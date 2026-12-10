@@ -6935,6 +6935,157 @@ static void test_cuphead_watchdog_flag_lifetime() {
         "watchdog observes the stop store and exits (Cuphead host fault)");
 }
 
+
+// SORRv52 (telemetry run 44): host fault 0xc0000005 in UCRT expand_time at
+// tiramisu.exe+0x91911a. Root cause: the x86 ptr-mask lookup had no entry
+// for strftime/wcsftime, so the page-mapped heuristic decided the format
+// string was not a pointer when it lived at a guest VA >= 0x80000000
+// (above the heuristic's 2GB line) and the host CRT read the raw guest VA.
+// The fix gives the time functions explicit masks (strftime/wcsftime 0xD,
+// _time64/_gmtime64/_localtime64 0x1). Offline check: dispatch strftime and
+// wcsftime with format strings at a high guest VA and confirm the output
+// lands in the guest buffer (pre-fix this segfaults the test process).
+static void test_sorrv52_strftime_high_va() {
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (!ctx.mem.base) {
+    check(false, "reserve strftime guest address space");
+    return;
+  }
+  check(x86_mem_commit(&ctx, 0x00010000u, 0x40000u) == 0, "commit strftime guest code/stack");
+  check(x86_mem_commit(&ctx, 0x80000000u, 0x2000u) == 0, "commit high-VA format string pages");
+  constexpr u32 kOut = 0x00021000, kTm = 0x00022000, kWOut = 0x00023000;
+  constexpr u32 kFmt = 0x80001000, kWFmt = 0x80001200, kT64 = 0x80000C00;
+  // win_tm fields in order: sec, min, hour, mday, mon, year, wday, yday, isdst.
+  // 2026-12-09 20:29:00 Wednesday (tm_year is years since 1900).
+  const u32 tm_fields[9] = {0, 29, 20, 9, 11, 126, 3, 342, 0};
+  for (int i = 0; i < 9; ++i) x86_mem_write32(&ctx, kTm + (u32)i * 4, tm_fields[i]);
+  memcpy(ctx.mem.base + kFmt, "%Y-%m-%d %H:%M", 15);
+  const u16 wfmt[] = {'%', 'Y', '-', '%', 'm', '-', '%', 'd', 0};
+  memcpy(ctx.mem.base + kWFmt, wfmt, sizeof(wfmt));
+  memset(ctx.mem.base + kOut, 0, 64);
+  ctx.regs.esp = 0x0003F000u;
+  ctx.regs.eip = 0xF0000010u;
+  int nargs = 0, is_cdecl = 0;
+  const auto call = [&](const char* module, const char* name,
+                        std::initializer_list<u32> args) {
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+    u32 stack = ctx.regs.esp;
+    x86_mem_write32(&ctx, stack, 0x10000);
+    for (u32 arg : args) {
+      stack += 4;
+      x86_mem_write32(&ctx, stack, arg);
+    }
+    return x86_dispatch_import(&ctx, -1, module, name, &nargs, &is_cdecl);
+  };
+  const u32 sret = call("msvcrt.dll", "strftime", {kOut, 64u, kFmt, kTm});
+  check(sret == 16u && nargs == 4 && is_cdecl == 1 &&
+            strcmp(reinterpret_cast<const char*>(ctx.mem.base + kOut), "2026-12-09 20:29") == 0,
+        "strftime formats through a high-VA format string (SORRv52 host fault)");
+  // NOTE: no ucrtbase call here on purpose. ucrtbase.dll is registered
+  // TRT_ROUTE_SYSTEM (module_table.cpp), so the dispatch loads the real
+  // OS ucrtbase.dll — which does not exist on the Linux test host, and
+  // the call returns the synth value instead of formatting. On Xbox the
+  // same call resolves to the real UCRT strftime and the mask still
+  // applies (lookup_ptr_mask covers ucrtbase via x86_ansi_crt), so the
+  // fix covers that route too; only the offline test cannot exercise
+  // it. The msvcrt call above pins the mask behavior.
+  memset(ctx.mem.base + kWOut, 0, 64);
+  const u32 wret = call("msvcrt.dll", "wcsftime", {kWOut, 64u, kWFmt, kTm});
+  const u16* wout = reinterpret_cast<const u16*>(ctx.mem.base + kWOut);
+  // "2026-12-09" is 10 units: wout[9] is '9', the NUL is at wout[10].
+  check(wret == 10u && nargs == 4 && is_cdecl == 1 && wout[0] == '2' && wout[4] == '-' &&
+            wout[9] == '9' && wout[10] == 0,
+        "wcsftime formats through a high-VA wide format string (SORRv52 host fault)");
+  // _time64 with a high-VA out pointer: the bridge writes the time into the
+  // arena instead of through the raw guest VA.
+  xg_write64(&ctx, kT64, 0);
+  const u32 tret = call("msvcrt.dll", "_time64", {kT64});
+  const u64 t64 = xg_read64(&ctx, kT64);
+  check(tret == (u32)t64 && t64 > 1700000000ULL && t64 < 2000000000ULL,
+        "_time64 writes through a high-VA out pointer (SORRv52 host fault)");
+  // _gmtime64 with a high-VA input pointer. NOTE: only "no fault on the
+  // input" is asserted here — the bridge still returns a truncated host
+  // pointer (&t_gmtime_buf), so the guest cannot read the result yet.
+  // That return-pointer hole is pre-existing and out of scope for this
+  // fix; the mask only stops the host fault on the argument.
+  xg_write64(&ctx, kT64 + 16, (u64)t64);
+  const u32 gret = call("msvcrt.dll", "_gmtime64", {kT64 + 16});
+  check(gret != 0 && nargs == 1 && is_cdecl == 1,
+        "_gmtime64 reads a high-VA time pointer without faulting (SORRv52 host fault)");
+  x86_mem_free(&ctx);
+}
+
+// Shadow Warrior Classic Redux (telemetry run 44): host fault 0xc0000005 in
+// sse_fetch/x86_mem_read8 at tiramisu.exe+0x5aa790, worker thread. Root
+// cause: a guest worker thread holds a copy of the parent's mem struct
+// (4GB arena base + page bitmap) and keeps interpreting after the main
+// thread returns; the host then released the reservation under it and the
+// next guest-memory read faulted on freed memory. The fix shares a
+// teardown flag with every worker and waits for the workers (bounded)
+// before the reservation is released. Offline check: spawn a real guest
+// worker through the CreateThread bridge running a tight SSE-load loop,
+// then free the arena on the main thread; pre-fix the worker segfaults
+// the test process, post-fix it exits cleanly and the free returns.
+static void test_shadow_warrior_worker_arena_lifetime() {
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (!ctx.mem.base) {
+    check(false, "reserve worker-lifetime guest address space");
+    return;
+  }
+  // The worker spins on this stub until the teardown flag stops it:
+  //   0x21000: movups xmm0, [0x22000]   ; SSE guest-memory load (sse_fetch)
+  //   0x21007: mov eax, [0x22000]       ; read the counter
+  //   0x2100D: add eax, 1
+  //   0x21010: mov [0x22000], eax       ; write the counter back
+  //   0x21016: jmp -24 (to 0x21000)
+  check(x86_mem_commit(&ctx, 0x00020000u, 0x4000u) == 0, "commit worker stub and counter pages");
+  static const u8 kStub[] = {
+      0x0F, 0x10, 0x05, 0x00, 0x20, 0x02, 0x00,  // movups xmm0, [0x22000]
+      0x8B, 0x05, 0x00, 0x20, 0x02, 0x00,        // mov eax, [0x22000]
+      0x83, 0xC0, 0x01,                          // add eax, 1
+      0x89, 0x05, 0x00, 0x20, 0x02, 0x00,        // mov [0x22000], eax
+      0xEB, 0xE8,                                // jmp -24
+  };
+  memcpy(ctx.mem.base + 0x21000, kStub, sizeof(kStub));
+  x86_mem_write32(&ctx, 0x22000, 0);
+  ctx.insn_limit = UINT64_MAX;  // spin until the teardown flag, not a limit
+  ctx.regs.esp = 0x0003F000u;
+  ctx.regs.eip = 0xF0000010u;
+  int nargs = 0, is_cdecl = 0;
+  const auto call = [&](const char* module, const char* name,
+                        std::initializer_list<u32> args) {
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+    u32 stack = ctx.regs.esp;
+    x86_mem_write32(&ctx, stack, 0x10000);
+    for (u32 arg : args) {
+      stack += 4;
+      x86_mem_write32(&ctx, stack, arg);
+    }
+    return x86_dispatch_import(&ctx, -1, module, name, &nargs, &is_cdecl);
+  };
+  const u32 tid_out = 0x00023000u;
+  const u32 handle = call("kernel32.dll", "CreateThread", {0u, 0x10000u, 0x21000u, 0u, 0u, tid_out});
+  check(handle != 0 && nargs == 6 && !is_cdecl,
+        "CreateThread spawns the guest worker (Shadow Warrior host fault)");
+  // Let the worker spin up and prove it is executing guest code.
+  bool ran = false;
+  for (int i = 0; i < 200 && !ran; ++i) {
+    if (x86_mem_read32(&ctx, 0x22000) != 0) ran = true;
+    else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  check(ran, "guest worker executes its SSE-load loop before teardown");
+  // Teardown: freeing the arena must stop the worker first. Pre-fix this
+  // releases the reservation under the spinning worker and segfaults,
+  // so reaching this line at all is the assertion (a regression kills
+  // the test binary with SIGSEGV instead of printing FAIL).
+  x86_mem_free(&ctx);
+  check(true, "process survived arena teardown with a spinning worker (Shadow Warrior host fault)");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -7195,6 +7346,8 @@ int main(int argc, char** argv) {
   test_vcruntime_destruct_exception_object();
   test_csgo_wsprintf_variadic_arity();
   test_cuphead_watchdog_flag_lifetime();
+  test_sorrv52_strftime_high_va();
+  test_shadow_warrior_worker_arena_lifetime();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

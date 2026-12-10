@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <new>
 
 // Guest object width, defined in bridge_thread.cpp: 32 makes the sync bridges
 // initialize the 24-byte i386 CRITICAL_SECTION instead of Win64's 40 bytes.
@@ -3780,6 +3781,16 @@ int x86_mem_commit(x86_context* ctx, uint32_t base, size_t size) {
 }
 
 void x86_mem_free(x86_context* ctx) {
+    // NOTE: the stop flag stays set after this call; only x86_cpu_init()
+    // installs a fresh one, so a context must be re-inited before it
+    // runs again (otherwise x86_run exits immediately with
+    // X86_EXEC_OK). Today the only reuse path (x86_run_pe32) re-inits
+    // when mem.base is null, so this is safe.
+    // A guest worker thread holds a copy of mem (base + bitmap) and keeps
+    // interpreting after the main thread returns; releasing the
+    // reservation under it is a host access violation (Shadow Warrior,
+    // tiramisu.exe+0x5aa790, telemetry run 44). Stop the workers first.
+    x86_stop_guest_threads(ctx);
     x86_crt_reset(ctx);
     if (ctx->mem.base) {
         xg_release4g(ctx->mem.base, (size_t)X86_PAGE_COUNT * X86_PAGE_SIZE);
@@ -3798,13 +3809,24 @@ int x86_mem_map_host(x86_context* ctx, uint32_t guest_addr, void* host_ptr, size
 
 // ---- CPU lifecycle ----
 void x86_cpu_init(x86_context* ctx) {
+    // A re-init releases the previous run's reservation: stop its worker
+    // threads first, or they keep interpreting against freed memory.
+    x86_stop_guest_threads(ctx);
     x86_crt_reset(ctx);
     void* old_base = ctx->mem.base; // preserve an existing reservation to free
     // A re-init must not silence the caller's log: x86_run_pe32() calls this
     // itself when the context has no reservation yet, and a host that set the
     // hook before that call would otherwise lose every diagnostic line.
     void (*old_log)(const char*) = ctx->log;
+    // stop_flag is a shared_ptr: destroy it explicitly before the blanket
+    // memset (memset over a live shared_ptr is UB and would leak the flag
+    // object), then reconstruct a fresh unset flag for the new run.
+    // Workers of the previous run hold their own copies and were stopped
+    // above, so the old flag object stays alive exactly as long as needed.
+    ctx->stop_flag.~shared_ptr<std::atomic<int>>();
     memset(ctx, 0, sizeof(*ctx));
+    new (&ctx->stop_flag) std::shared_ptr<std::atomic<int>>(
+        std::make_shared<std::atomic<int>>(0));
     ctx->log = old_log;
     // A new guest starts with an empty arena: the previous guest's blocks
     // pointed into a reservation that is about to be released.
@@ -3883,7 +3905,7 @@ int x86_run(x86_context* ctx) {
     eip_profile_reset();
     g_hot = {};
     g_x86_last_import[0] = 0;
-    while (ctx->running && ctx->execution == X86_EXEC_OK) {
+    while (ctx->running && ctx->execution == X86_EXEC_OK && !x86_stop_requested(ctx)) {
         // Run a recompiled basic block when one covers this address; otherwise
         // interpret exactly one instruction (which may itself end a block).
         int r = x86_jit_step(ctx);

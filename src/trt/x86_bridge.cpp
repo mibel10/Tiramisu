@@ -2789,6 +2789,20 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
             sym_eq(symbol, "strcpy") || sym_eq(symbol, "memcpy") ||
             sym_eq(symbol, "memset")) P(0x3);
     }
+    // Time formatting takes guest pointers (buf, fmt, tm) that the
+    // page-mapped heuristic misses when the format string lives in a
+    // high-VA image (>= 0x80000000, above the heuristic's 2GB line) or
+    // in a buffer the guest allocated but never touched; the host CRT
+    // then faults reading the raw guest VA (SORRv52 strftime ->
+    // expand_time +0x39e, telemetry run 44). Same hole for the
+    // one-pointer time functions. x86_ansi_crt covers every CRT
+    // generation that shares these bridges (msvcrt, ucrtbase,
+    // msvcr80/90/100/110/120, api-ms-win-crt-*).
+    if (x86_ansi_crt(module)) {
+        if (sym_eq(symbol, "strftime") || sym_eq(symbol, "wcsftime")) P(0xD);
+        if (sym_eq(symbol, "_time64")) P(0x1);
+        if (sym_eq(symbol, "_gmtime64") || sym_eq(symbol, "_localtime64")) P(0x1);
+    }
     if (mod_eq(module, "msvcrt")) {
         if (sym_eq(symbol, "_telli64")) P(0x0);
         if (sym_eq(symbol, "_ultoa")) P(0x2);
@@ -3390,6 +3404,10 @@ static uint32_t x86_spawn_thread(x86_context* ctx, uint32_t req_stack,
         }
         x86_context child = {};
         child.mem = st->parent->mem;
+        // Share the teardown flag: the parent's x86_mem_free sets it and
+        // waits for this thread, so the arena is never released under it
+        // (Shadow Warrior host fault tiramisu.exe+0x5aa790).
+        child.stop_flag = st->parent->stop_flag;
         child.image_base = st->parent->image_base;
         child.image_size = st->parent->image_size;
         child.image_va = st->parent->image_va;
@@ -3429,6 +3447,45 @@ static uint32_t x86_wait_thread_ms(const std::shared_ptr<x86_thread_entry>& st, 
     if (st->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return st->done; }))
         return 0u;
     return 0x00000102u; // WAIT_TIMEOUT
+}
+
+// Stop every worker thread spawned from `ctx` and wait (bounded) for them
+// to finish, so the caller can release the 4GB reservation safely. The
+// workers share ctx->stop_flag (see x86_spawn_thread); setting it makes
+// their x86_run loop exit at the next block boundary, and each one
+// reports done before its child context goes out of scope. The flag is
+// only consulted at the top of the run loop: a worker blocked inside a
+// host bridge call (Sleep, WaitForSingleObject, ...) does not see it
+// until that call returns, so if the 5s deadline expires first the
+// release still races, as before, and the timeout is logged. The
+// guarantee therefore covers workers executing guest code (the
+// Shadow Warrior fault class), not workers parked in a blocking call.
+void x86_stop_guest_threads(x86_context* ctx) {
+    if (!ctx) return;
+    if (ctx->stop_flag) ctx->stop_flag->store(1, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        bool any_live = false;
+        {
+            std::lock_guard<std::mutex> lk(g_x86_thread_mtx);
+            for (size_t i = 0; i < kX86MaxThreads; ++i) {
+                const auto& st = g_x86_threads[i];
+                if (!st || st->parent != ctx) continue;
+                bool done = false;
+                {
+                    std::lock_guard<std::mutex> slk(st->mtx);
+                    done = st->done;
+                }
+                if (!done) { any_live = true; break; }
+            }
+        }
+        if (!any_live) return;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (ctx->log) ctx->log("x86: teardown timed out waiting for a guest worker thread");
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 
 static int x86_pe32_thread_runtime(x86_context* ctx, const char* module,

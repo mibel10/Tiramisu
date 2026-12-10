@@ -45,7 +45,10 @@ static void put(x86_context* ctx, uint32_t addr, const uint8_t* bytes, size_t n)
 // Load a guest program at 0x10000 and run it to HLT with the recompiler on
 // (`jit` = 1) or off (pure interpreter).
 static void run_prog(x86_context* ctx, const uint8_t* code, size_t n, int jit, uint64_t limit) {
-    memset(ctx, 0, sizeof(*ctx));
+    // No memset here: x86_cpu_init does the full memset itself, and an
+    // extra one would overwrite the previous run's constructed
+    // shared_ptr stop_flag (leak) and zero mem.base so the old 4GB
+    // reservation is never released.
     x86_cpu_init(ctx);
     x86_mem_commit(ctx, 0x00010000, 0x10000);
     x86_mem_commit(ctx, 0x00100000, 0x10000);

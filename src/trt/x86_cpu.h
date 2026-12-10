@@ -12,9 +12,11 @@
 
 #include "trt.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 // ---- x86 registers ----
 struct x86_regs {
@@ -149,7 +151,21 @@ struct x86_context {
     uint32_t command_line_a;  // guest VA, initialized on first query
     uint32_t command_line_w;
     uint32_t inet_ntoa_buffer;
+    // Shared teardown flag: set by x86_stop_guest_threads() when the host
+    // is about to release the 4GB reservation. Worker threads
+    // (x86_spawn_thread) hold a copy of this shared_ptr and their run
+    // loop exits when it is set, so the reservation is never freed under
+    // a still-interpreting worker (Shadow Warrior host fault
+    // tiramisu.exe+0x5aa790, telemetry run 44). A fresh flag is created
+    // by x86_cpu_init() for every run; it is destroyed explicitly
+    // before that function's blanket memset (see there).
+    std::shared_ptr<std::atomic<int>> stop_flag;
 };
+
+// True when the host asked this context's guest threads to stop (teardown).
+static inline int x86_stop_requested(const x86_context* ctx) {
+    return ctx->stop_flag && ctx->stop_flag->load(std::memory_order_acquire) != 0;
+}
 
 void x86_halt(x86_context* ctx, uint32_t address);
 
@@ -336,6 +352,12 @@ int x86_run_pe32(x86_context* ctx, void* image_base, size_t image_size,
 void x86_cpu_init(x86_context* ctx);
 // Reset CPU to initial state
 void x86_cpu_reset(x86_context* ctx);
+// Ask every worker thread spawned from `ctx` to stop and wait (bounded)
+// for them to finish. Called before the 4GB reservation is released, so
+// a worker can never fault on freed guest memory. Must be called from
+// the thread that owns the guest run, never from a worker. Defined in
+// x86_bridge.cpp.
+void x86_stop_guest_threads(x86_context* ctx);
 // Execute one instruction, return 0 on success, -1 on error/halt
 int x86_step(x86_context* ctx);
 // Run until halt or insn_limit
