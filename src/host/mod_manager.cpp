@@ -594,7 +594,7 @@ bool read_pe_arch_match(const std::string& path, bool target_is_pe32) {
                           (static_cast<uint32_t>(hdr[0x3D]) << 8) |
                           (static_cast<uint32_t>(hdr[0x3E]) << 16) |
                           (static_cast<uint32_t>(hdr[0x3F]) << 24);
-  if (pe_off + 24 > n) return false;
+  if (pe_off > n || n - pe_off < 24) return false;
   if (hdr[pe_off] != 'P' || hdr[pe_off + 1] != 'E' ||
       hdr[pe_off + 2] != 0 || hdr[pe_off + 3] != 0)
     return false;
