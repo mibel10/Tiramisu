@@ -208,9 +208,18 @@ void ui_overlay_set_open(bool open);
 bool ui_overlay_is_open();
 void ui_overlay_nav(int delta);
 overlay_action ui_overlay_activate();
+// D-pad Left/Right on the current row: adjusts internal res / sharpness on
+// the TFX page, nothing anywhere else (returns overlay_action::none).
+overlay_action ui_overlay_adjust(int delta);
 bool ui_overlay_back();
 std::string ui_overlay_selected_game_key();
 overlay_action ui_overlay_click(int x, int y);
+// TFX page: which row is selected (a k_tfx_row_* index) and the values the
+// state machine cycled for the row that was just activated/adjusted. main.cpp
+// applies them through the settings API; the drawn values come from the
+// trt_settings_tfx_* getters, never from this snapshot.
+int ui_overlay_tfx_row();
+overlay_tfx_values ui_overlay_tfx_values();
 void ui_overlay_composite();
 void ui_overlay_composite_fallback();
 void ui_set_running_game(bool running, const std::wstring& name);

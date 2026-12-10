@@ -287,7 +287,13 @@ controller_battery g_status_battery;
 int g_ptr_x = -1000, g_ptr_y = -1000;
 bool g_cursor_visible = false;
 
-// Toast notification banner
+// Toast notification banner.
+// Written by the host loop (ui_toast, from hotkeys/overlay actions) and
+// read by the render thread (draw_toast_overlay, ui_render ttl decay).
+// A wstring assign racing a c_str() read is a use-after-free, so all
+// toast state goes through g_toast_mu; the draw copies it out under the
+// lock and renders from the copies, never holding the mutex over D2D.
+std::mutex g_toast_mu;
 std::wstring g_toast_msg;
 float g_toast_ttl = 0.0f;
 float g_toast_max = 3.2f;
@@ -4057,8 +4063,15 @@ void draw_sysinfo_overlay() {
 }
 
 void draw_toast_overlay() {
-  if (g_toast_ttl <= 0.0f || g_toast_msg.empty()) return;
-  const float alpha = std::clamp(g_toast_ttl / 0.45f, 0.0f, 1.0f);
+  std::wstring msg;
+  float ttl = 0.0f;
+  {
+    std::lock_guard<std::mutex> lk(g_toast_mu);
+    if (g_toast_ttl <= 0.0f || g_toast_msg.empty()) return;
+    msg = g_toast_msg;
+    ttl = g_toast_ttl;
+  }
+  const float alpha = std::clamp(ttl / 0.45f, 0.0f, 1.0f);
   const float tw = sx(480.0f);
   const float th = sy(42.0f);
   const float tx = (g_w - tw) * 0.5f;
@@ -4073,7 +4086,7 @@ void draw_toast_overlay() {
     fill_rrect(tx, ty, tw, th, th * 0.5f, bg);
     stroke_rrect(tx, ty, tw, th, th * 0.5f, bd, sc(1.4f));
     text_out(g_f_small, tx + sx(18.0f), ty, tw - sx(36.0f), th,
-             g_toast_msg.c_str(), fg, DWRITE_TEXT_ALIGNMENT_CENTER,
+             msg.c_str(), fg, DWRITE_TEXT_ALIGNMENT_CENTER,
              DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
   if (bg) bg->Release();
@@ -5084,6 +5097,7 @@ int ui_settings_next_section() {
 
 
 void ui_toast(std::wstring message, float duration_sec) {
+  std::lock_guard<std::mutex> lk(g_toast_mu);
   g_toast_msg = std::move(message);
   g_toast_max = std::max(0.5f, duration_sec);
   g_toast_ttl = g_toast_max;
@@ -5517,7 +5531,12 @@ void ui_shutdown() {
 }
 
 void ui_set_games(std::vector<ui_game> games, int selected) {
-  g_games = std::move(games);
+  {
+    // The Present-hook overlay draw reads g_games under
+    // g_overlay_draw_mu; replacing the vector anywhere else races it.
+    std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+    g_games = std::move(games);
+  }
   ui_set_game_selection(selected);
 }
 
@@ -6200,6 +6219,8 @@ static overlay_layout get_overlay_layout() {
   float ph = sy(392.0f);
   if (g_overlay.page == overlay_page::steam) ph = sy(430.0f);
   if (g_overlay.page == overlay_page::switch_game) ph = sy(560.0f);
+  // TFX page: 5 value rows (106 + 5*56 = 386) plus the footer line.
+  if (g_overlay.page == overlay_page::tfx) ph = sy(440.0f);
   const float max_ph = g_h - sy(36.0f);
   if (ph > max_ph) ph = max_ph;
   L.ph = ph;
@@ -6289,11 +6310,74 @@ static void draw_overlay() {
     }
   };
 
+  // A row with its current value trailing on the right — the TFX page's
+  // shape. The value is passed in already read from the live settings by
+  // the caller; nothing here caches a setting.
+  auto draw_value_row = [&](int slot, const wchar_t* label, const wchar_t* value,
+                            bool selected) {
+    const float ry = L.row_y0 + slot * L.row_h;
+    const float rh = L.row_h - sy(8.0f);
+    if (selected) {
+      draw_primary_control(L.row_x, ry, L.row_w, rh);
+      text_out(g_f_body, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
+               label, g_br_ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      text_out(g_f_nav, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
+               value, g_br_ink, DWRITE_TEXT_ALIGNMENT_TRAILING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+      fill_rrect(L.row_x, ry, L.row_w, rh, rh * 0.5f, g_br_pill_bg);
+      text_out(g_f_body, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
+               label, g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      text_out(g_f_nav, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
+               value, g_br_white, DWRITE_TEXT_ALIGNMENT_TRAILING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+  };
+
   if (g_overlay.page == overlay_page::root) {
     static const wchar_t* k_labels[overlay_state::k_root_items] = {
-        L"Resume", L"Switch Game", L"Steam", L"Tiramisu Home"};
+        L"Resume", L"Switch Game", L"Steam", L"TFX", L"Tiramisu Home"};
     for (int i = 0; i < overlay_state::k_root_items; ++i)
-      draw_row(i, k_labels[i], g_overlay.root_sel == i, i == 1 || i == 2);
+      draw_row(i, k_labels[i], g_overlay.root_sel == i,
+               i == 1 || i == 2 || i == 3);
+  } else if (g_overlay.page == overlay_page::tfx) {
+    // Every value is read live on every draw: the present path re-reads the
+    // settings per present, so a row can never show a stale value after the
+    // F6/F7 hotkeys or the web dashboard changed the same knob.
+    static const wchar_t* k_modes[4] = {L"Auto", L"FSR1", L"Integer", L"RCAS"};
+    static const wchar_t* k_frame_gens[3] = {L"Off", L"Auto", L"On"};
+    const int mode = std::clamp(trt_settings_tfx_mode_int(), 0, 3);
+    const int frame_gen = std::clamp(trt_settings_tfx_frame_gen_int(), 0, 2);
+    const int w = trt_settings_tfx_internal_width_int();
+    const int h = trt_settings_tfx_internal_height_int();
+    wchar_t res[32];
+    if (w <= 0 || h <= 0) {
+      wcscpy(res, L"Native");  // 0x0 = the guest's own backbuffer size
+    } else if (w == 1280 && h == 720) {
+      wcscpy(res, L"720p");
+    } else if (w == 960 && h == 540) {
+      wcscpy(res, L"540p");
+    } else if (w == 1920 && h == 1080) {
+      wcscpy(res, L"1080p");
+    } else {
+      swprintf(res, 32, L"%dx%d", w, h);
+    }
+    wchar_t sharp[16];
+    swprintf(sharp, 16, L"%d",
+             std::clamp(trt_settings_tfx_sharpness_int(), 0, 100));
+    draw_value_row(k_tfx_row_upscale, L"Upscale",
+                   trt_settings_tfx_upscale_int() ? L"On" : L"Off",
+                   g_overlay.tfx_sel == k_tfx_row_upscale);
+    draw_value_row(k_tfx_row_frame_gen, L"Frame Gen", k_frame_gens[frame_gen],
+                   g_overlay.tfx_sel == k_tfx_row_frame_gen);
+    draw_value_row(k_tfx_row_mode, L"Mode", k_modes[mode],
+                   g_overlay.tfx_sel == k_tfx_row_mode);
+    draw_value_row(k_tfx_row_internal_res, L"Internal Res", res,
+                   g_overlay.tfx_sel == k_tfx_row_internal_res);
+    draw_value_row(k_tfx_row_sharpness, L"Sharpness", sharp,
+                   g_overlay.tfx_sel == k_tfx_row_sharpness);
   } else if (g_overlay.page == overlay_page::switch_game) {
     const int n = (int)g_games.size();
     if (n == 0) {
@@ -6347,9 +6431,13 @@ static void draw_overlay() {
     }
   }
 
-  text_out(g_f_small, L.px, L.py + L.ph - sy(38.0f), L.pw, sy(22.0f),
-           L"F9 or View+Menu to close  -  B / Esc: Back", g_br_dim,
-           DWRITE_TEXT_ALIGNMENT_CENTER);
+  const wchar_t* footer =
+      g_overlay.page == overlay_page::tfx
+          ? L"Left / Right: adjust value  -  F9 or View+Menu to close  -  "
+            L"B / Esc: Back"
+          : L"F9 or View+Menu to close  -  B / Esc: Back";
+  text_out(g_f_small, L.px, L.py + L.ph - sy(38.0f), L.pw, sy(22.0f), footer,
+           g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER);
   g_ctx->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
@@ -6424,6 +6512,7 @@ static void overlay_draw_locked() {
 }
 
 void ui_overlay_set_open(bool open) {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
   if (open) {
     if (g_overlay.open_menu()) {
       g_overlay_open_ms = GetTickCount64();
@@ -6437,24 +6526,81 @@ void ui_overlay_set_open(bool open) {
   }
 }
 
-bool ui_overlay_is_open() { return g_overlay.open; }
+bool ui_overlay_is_open() {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  return g_overlay.open;
+}
 
-void ui_overlay_nav(int delta) { g_overlay.nav(delta); }
+void ui_overlay_nav(int delta) {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  g_overlay.nav(delta);
+}
 
-overlay_action ui_overlay_activate() { return g_overlay.activate(); }
+// The TFX rows model their values from the live settings: refresh the
+// snapshot right before the state machine cycles it, so a knob changed
+// outside the overlay (F6/F7 hotkeys, web dashboard, TV dashboard) is never
+// clobbered from a stale copy. The drawn rows read the getters themselves;
+// this copy only carries the cycled result back to main.cpp, which writes it
+// through the settings API.
+static void overlay_sync_tfx() {
+  // Caller holds g_overlay_draw_mu (overlay_activate_synced /
+  // ui_overlay_adjust take it); the set_tfx below mutates g_overlay.
+  overlay_tfx_values v;
+  v.upscale = trt_settings_tfx_upscale_int() != 0;
+  v.mode = trt_settings_tfx_mode_int();
+  v.frame_gen = trt_settings_tfx_frame_gen_int();
+  v.internal_w = trt_settings_tfx_internal_width_int();
+  v.internal_h = trt_settings_tfx_internal_height_int();
+  v.sharpness = trt_settings_tfx_sharpness_int();
+  g_overlay.set_tfx(v);
+}
+
+static overlay_action overlay_activate_synced() {
+  // Caller holds g_overlay_draw_mu (ui_overlay_activate /
+  // ui_overlay_click take it); the activate() below reads g_overlay.
+  // No lock here: locking again would deadlock the TFX click path,
+  // which calls this while already holding the mutex.
+  overlay_sync_tfx();
+  return g_overlay.activate();
+}
+
+overlay_action ui_overlay_activate() {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  return overlay_activate_synced();
+}
+
+overlay_action ui_overlay_adjust(int delta) {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  if (!g_overlay.open) return overlay_action::none;
+  overlay_sync_tfx();
+  return g_overlay.adjust(delta);
+}
+
+int ui_overlay_tfx_row() {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  return g_overlay.tfx_sel;
+}
+
+overlay_tfx_values ui_overlay_tfx_values() {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  return g_overlay.tfx;
+}
 
 bool ui_overlay_back() {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
   if (!g_overlay.open) return false;
   return g_overlay.back();
 }
 
 std::string ui_overlay_selected_game_key() {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
   const int i = g_overlay.game_sel;
   if (i < 0 || i >= (int)g_games.size()) return {};
   return g_games[(size_t)i].key_utf8;
 }
 
 overlay_action ui_overlay_click(int x, int y) {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
   if (!g_overlay.open) return overlay_action::none;
   // Hit-test in the same space the composite drew in: the live
   // swapchain size, which a guest may have resized.
@@ -6487,6 +6633,16 @@ overlay_action ui_overlay_click(int x, int y) {
       if (hits(L.row_x, ry, L.row_w, L.row_h - sy(8.0f))) {
         g_overlay.game_sel = L.first_row + j;
         return g_overlay.activate();
+      }
+    }
+  } else if (g_overlay.page == overlay_page::tfx) {
+    // A click on a TFX row does exactly what A does: select it, cycle its
+    // value, report tfx_changed so main.cpp applies it to the settings.
+    for (int i = 0; i < overlay_state::k_tfx_rows; ++i) {
+      const float ry = L.row_y0 + i * L.row_h;
+      if (hits(L.row_x, ry, L.row_w, L.row_h - sy(8.0f))) {
+        g_overlay.tfx_sel = i;
+        return overlay_activate_synced();
       }
     }
   }
@@ -6552,9 +6708,12 @@ void ui_render() {
   } else if (g_hero_xfade_t < 1.0f) {
     g_hero_xfade_t = std::min(1.0f, g_hero_xfade_t + dt / 0.34f);
   }
-  if (g_toast_ttl > 0.0f) {
-    g_toast_ttl -= dt;
-    if (g_toast_ttl < 0.0f) g_toast_ttl = 0.0f;
+  {
+    std::lock_guard<std::mutex> lk(g_toast_mu);
+    if (g_toast_ttl > 0.0f) {
+      g_toast_ttl -= dt;
+      if (g_toast_ttl < 0.0f) g_toast_ttl = 0.0f;
+    }
   }
 
   // Upload optional video before opening the dashboard's draw batch. Retain

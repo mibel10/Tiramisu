@@ -3713,6 +3713,96 @@ struct tiramisu_host
     }
   }
 
+  // A TFX row was activated or adjusted inside the overlay: apply it
+  // through the settings API the F6/Shift+F6/F7 hotkeys already use (the
+  // live flip and the settings.ini write happen there — no second
+  // persistence path) and confirm it with the same toasts.
+  //
+  // settings.h has no dedicated setter for the internal render size or the
+  // RCAS sharpness (verified: only the trt_settings_tfx_* getters and the
+  // three cycle/toggle functions exist). Those two rows therefore go
+  // through the exact get -> mutate -> settings_store sequence the TV
+  // dashboard's apply_settings_rows() uses — the same single writer of
+  // settings.ini, not a new API invented here. Nothing is faked: if the
+  // store fails, the failure toast shows and the live value stays put
+  // (settings_store only commits g_base/g_live after the write succeeds).
+  void apply_overlay_tfx_change() {
+    const int row = longan::ui_overlay_tfx_row();
+    switch (row) {
+      case 0: {  // Upscale: the F6 hotkey's path and toast, verbatim
+        const bool on = longan::trt_settings_toggle_tfx_upscale();
+        if (on) {
+          const std::string mode = longan::trt_settings_tfx_mode();
+          int w = longan::trt_settings_tfx_internal_width();
+          int h = longan::trt_settings_tfx_internal_height();
+          if (w <= 0 || h <= 0) trt_display_size(&w, &h);  // 0x0 = native
+          longan::ui_toast(L"TFX ON — " + u82ws(mode) + L", " +
+                               std::to_wstring(w) + L"x" + std::to_wstring(h),
+                           3.0f);
+          longan::log_line(("tfx: overlay -> ON (" + mode + ")").c_str());
+        } else {
+          longan::ui_toast(L"TFX OFF", 3.0f);
+          longan::log_line("tfx: overlay -> OFF");
+        }
+        break;
+      }
+      case 1: {  // Frame Gen: the F7 hotkey's path and toast, verbatim
+        const std::string frame_gen = longan::trt_settings_cycle_tfx_frame_gen();
+        longan::ui_toast(L"TFX frame gen: " + u82ws(frame_gen), 3.0f);
+        longan::log_line(("tfx: overlay -> frame gen " + frame_gen).c_str());
+        break;
+      }
+      case 2: {  // Mode: the Shift+F6 hotkey's path and toast, verbatim
+        const std::string mode = longan::trt_settings_cycle_tfx_mode();
+        longan::ui_toast(L"TFX mode: " + u82ws(mode), 3.0f);
+        longan::log_line(("tfx: overlay -> mode " + mode).c_str());
+        break;
+      }
+      case 3: {  // Internal Res: get -> mutate -> settings_store (see above)
+        const longan::overlay_tfx_values v = longan::ui_overlay_tfx_values();
+        longan::host_settings s = longan::settings_get_global();
+        s.tfx_internal_width = v.internal_w;
+        s.tfx_internal_height = v.internal_h;
+        // Same empty-dir guard the hotkey path has (persist_global_settings):
+        // an unset LocalState must never turn the write into "\settings.ini".
+        if (g_local_state.empty() ||
+            !longan::settings_store(s, g_local_state)) {
+          longan::ui_toast(L"Could not save settings. Check free storage.", 4.0f);
+          longan::log_line("tfx: overlay could not persist the internal res");
+          break;
+        }
+        longan::ui_toast(L"TFX internal res: " + std::to_wstring(v.internal_w) +
+                             L"x" + std::to_wstring(v.internal_h),
+                         3.0f);
+        longan::log_line(("tfx: overlay -> internal res " +
+                          std::to_string(v.internal_w) + "x" +
+                          std::to_string(v.internal_h))
+                             .c_str());
+        break;
+      }
+      case 4: {  // Sharpness: same path as internal res
+        const longan::overlay_tfx_values v = longan::ui_overlay_tfx_values();
+        longan::host_settings s = longan::settings_get_global();
+        s.tfx_sharpness = v.sharpness;
+        if (g_local_state.empty() ||
+            !longan::settings_store(s, g_local_state)) {
+          longan::ui_toast(L"Could not save settings. Check free storage.", 4.0f);
+          longan::log_line("tfx: overlay could not persist the sharpness");
+          break;
+        }
+        longan::ui_toast(L"TFX sharpness: " +
+                             std::to_wstring(v.sharpness),
+                         3.0f);
+        longan::log_line(
+            ("tfx: overlay -> sharpness " + std::to_string(v.sharpness))
+                .c_str());
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
   void execute_overlay_action(longan::overlay_action act) {
     using longan::overlay_action;
     switch (act) {
@@ -3739,6 +3829,11 @@ struct tiramisu_host
         }
         break;
       }
+      case overlay_action::tfx_changed:
+        // The overlay stays open: the player is mid-configuration and the
+        // guest stays input-starved, so nothing here can reach the game.
+        apply_overlay_tfx_change();
+        break;
       default:
         break;
     }
@@ -5769,7 +5864,8 @@ struct tiramisu_host
         // branch only feeds it input and keeps a parked guest's menu
         // alive via the throttled fallback composite.
         static bool ov_up = false, ov_dn = false, ov_go = false,
-                    ov_back = false, ov_click = false;
+                    ov_back = false, ov_click = false, ov_lf = false,
+                    ov_rt = false;
         XINPUT_STATE ov_xs{};
         ZeroMemory(&ov_xs, sizeof(ov_xs));
         const bool ov_pad = (XInputGetState(0, &ov_xs) == ERROR_SUCCESS);
@@ -5782,6 +5878,17 @@ struct tiramisu_host
                              (ov_pad && ov_xs.Gamepad.sThumbLY < -16000) ||
                              trt_key_down_host(0x28 /*VK_DOWN*/) ||
                              trt_key_down_host('S');
+        // Left/Right: value adjustment on the TFX page (internal res,
+        // sharpness); a no-op on every other page (ui_overlay_adjust answers
+        // none there), so the wiring is unconditional like Up/Down.
+        const bool want_lf = (ov_b & XINPUT_GAMEPAD_DPAD_LEFT) != 0 ||
+                             (ov_pad && ov_xs.Gamepad.sThumbLX < -16000) ||
+                             trt_key_down_host(0x25 /*VK_LEFT*/) ||
+                             trt_key_down_host('A');
+        const bool want_rt = (ov_b & XINPUT_GAMEPAD_DPAD_RIGHT) != 0 ||
+                             (ov_pad && ov_xs.Gamepad.sThumbLX > 16000) ||
+                             trt_key_down_host(0x27 /*VK_RIGHT*/) ||
+                             trt_key_down_host('D');
         const bool want_go = (ov_b & XINPUT_GAMEPAD_A) != 0 ||
                              trt_key_down_host(0x0D /*VK_RETURN*/) ||
                              trt_key_down_host(0x20 /*VK_SPACE*/);
@@ -5795,6 +5902,14 @@ struct tiramisu_host
           ov_dn = true;
           longan::ui_overlay_nav(1);
         } else if (!want_dn) ov_dn = false;
+        if (want_lf && !ov_lf) {
+          ov_lf = true;
+          execute_overlay_action(longan::ui_overlay_adjust(-1));
+        } else if (!want_lf) ov_lf = false;
+        if (want_rt && !ov_rt) {
+          ov_rt = true;
+          execute_overlay_action(longan::ui_overlay_adjust(1));
+        } else if (!want_rt) ov_rt = false;
         if (want_go && !ov_go) {
           ov_go = true;
           execute_overlay_action(longan::ui_overlay_activate());
