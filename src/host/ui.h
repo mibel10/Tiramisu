@@ -232,7 +232,8 @@ void ui_set_telemetry_modal(bool visible);
 bool ui_telemetry_modal_visible();
 void ui_telemetry_modal_select(int index);
 int ui_telemetry_modal_selected();
-inline constexpr int k_feedback_setting_row = 34;
+// Rows 34..37 are the live-stream (issue #16) rows; feedback follows them.
+inline constexpr int k_feedback_setting_row = 38;
 void ui_feedback_open();
 void ui_feedback_show_failure(const std::string& game, const std::string& result,
                               const std::string& launch_id);

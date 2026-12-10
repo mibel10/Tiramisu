@@ -183,6 +183,11 @@ std::mutex g_tfx_mu;
 std::atomic<bool> g_tfx_override_set{false};
 trt_tfx_config g_tfx_override{};
 trt_tfx_stats g_tfx_stats{};
+// Live stream counters, published by the host encoder (record_encoder.cpp).
+// The HTTP layer reads a snapshot; a failed encoder leaves error non-empty so
+// /api/render-status can say why the stream is down.
+trt_record_stats g_record_stats{};
+std::mutex g_record_stats_mu;
 std::atomic<u64> g_tfx_allocated_bytes{0};
 std::atomic<bool> g_fg_has_prev{false};
 std::atomic<bool> g_tfx_track_active{false};
@@ -1382,6 +1387,10 @@ void prepare_d3d11_or_tfx_present(void) {
   // cost when closed is one pointer check per frame.
   if (g_hooks.composite_overlay)
     g_hooks.composite_overlay();
+  // Live stream: capture the frame that is about to be presented, after the
+  // TFX upscale and the overlay composite. One atomic check while off.
+  if (g_hooks.capture_record_frame)
+    g_hooks.capture_record_frame();
 }
 
 int invoke_sc_present(void* sc, void* slot, u32 sync, u32 safe_flags,
@@ -1546,6 +1555,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
       did_generate = true;
       record_tfx_pass_stats(tfx_cfg, gen_desc, true, true, &frame_snap);
       if (g_hooks.composite_overlay) g_hooks.composite_overlay();
+      if (g_hooks.capture_record_frame) g_hooks.capture_record_frame();
       if (g_hooks.wait_tfx_present_slot) g_hooks.wait_tfx_present_slot(35u);
       if (pacer_plan.active && pacer_plan.gen_target_ns > 0) {
         trt_tfx_pace_until(std::chrono::steady_clock::time_point(
@@ -1566,6 +1576,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
       record_tfx_pass_stats(tfx_cfg, gen_desc, false, false, &frame_snap);
       if (g_hooks.prepare_d3d11_present) g_hooks.prepare_d3d11_present();
       if (g_hooks.composite_overlay) g_hooks.composite_overlay();
+      if (g_hooks.capture_record_frame) g_hooks.capture_record_frame();
       if (pacer_plan.active && pacer_plan.real_target_ns > 0) {
         trt_tfx_pace_until(std::chrono::steady_clock::time_point(
             std::chrono::nanoseconds(pacer_plan.real_target_ns)));
@@ -1590,6 +1601,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
     g_hooks.prepare_d3d11_present();
   }
   if (g_hooks.composite_overlay) g_hooks.composite_overlay();
+  if (g_hooks.capture_record_frame) g_hooks.capture_record_frame();
   if (g_hooks.wait_tfx_present_slot) g_hooks.wait_tfx_present_slot(35u);
   if (pacer_plan.active && pacer_plan.real_target_ns > 0) {
     trt_tfx_pace_until(std::chrono::steady_clock::time_point(
@@ -4324,6 +4336,18 @@ const trt_named_fn k_dxgi_fns[] = {
 
 void trt_gpu_set_hooks(const trt_gpu_hooks* hooks) {
   if (hooks) g_hooks = *hooks;
+}
+
+void trt_gpu_set_record_stats(const trt_record_stats* stats) {
+  if (!stats) return;
+  std::lock_guard<std::mutex> lock(g_record_stats_mu);
+  g_record_stats = *stats;
+}
+
+void trt_gpu_get_record_stats(trt_record_stats* stats) {
+  if (!stats) return;
+  std::lock_guard<std::mutex> lock(g_record_stats_mu);
+  *stats = g_record_stats;
 }
 
 const trt_gpu_hooks* trt_gpu_hooks_get(void) { return &g_hooks; }

@@ -1157,6 +1157,19 @@ clang++ -std=c++20 -O2 -Wall -no-pie -I src/trt \
   -o "$out/test_tfx"
 "$out/test_tfx"
 
+# --- 49ac. Live stream, video only (issue #16 slice 1): the fMP4 writer's
+#           boxes parse back (avcC carries the encoder's SPS/PPS, fragment 1's
+#           first sample is a keyframe, tfdt increases, box sizes add up), the
+#           stream settings are off by default and clamp in the ini, and the
+#           recorder starts/stops/fails, drops a frame submitted while off and
+#           cuts a slow client instead of blocking. The MF encoder and D3D
+#           capture are Windows-only and are NOT faked here.
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_record.cpp src/host/record_fmp4.cpp src/host/record_core.cpp \
+  src/host/settings.cpp -lpthread \
+  -o "$out/test_record"
+"$out/test_record"
+
 # --- 49ad. TFX hotkeys (F6 / Shift+F6 / F7): the press-edge state machine
 #           handle_host_cursor_key drives (120 ms debounce, auto-repeat, Shift
 #           sampled at the press, the same answer with and without a guest),

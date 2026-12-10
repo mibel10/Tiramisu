@@ -31,6 +31,7 @@
 #include <dxgi1_6.h>
 
 #include "settings.h"
+#include "record_encoder.h"
 #include "dashboard_motion_gpu.h"
 #include "dashboard_presentation.h"
 #include <atomic>
@@ -2971,6 +2972,7 @@ void publish_gpu_hooks() {
   hooks.get_d3d11_backbuffer = &get_d3d11_backbuffer;
   hooks.prepare_d3d11_present = &prepare_d3d11_present;
   hooks.composite_overlay = &composite_overlay;
+  hooks.capture_record_frame = &record_capture_present;
   hooks.upscale_d3d11_present = &upscale_d3d11_present;
   hooks.capture_tfx_pre_hud = &capture_tfx_pre_hud;
   hooks.wait_tfx_present_slot = [](u32 timeout_ms) -> int TRT_GUEST_ABI {

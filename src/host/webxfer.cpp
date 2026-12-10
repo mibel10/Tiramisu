@@ -29,6 +29,10 @@
 #ifdef TIRAMISU_UWP_HOST
   #include "cover_art.h"
   #include "telemetry.h"
+  // Live stream (issue #16, slice 1). The recorder state is pure logic; the
+  // encoder itself is only built on the console host.
+  #include "record_core.h"
+  #include "record_encoder.h"
   #include "../trt/bridge_d3d.h"
   #include "../trt/bridge_user32.h"
   #include "swapchain.h"
@@ -2026,6 +2030,202 @@ void send_chunk(sock_t s, const std::string& data) {
   send_all(s, "\r\n", 2);
 }
 
+// send_chunk's send_all swallows a failed send (it is used for short responses
+// where the client's disconnect is its own business). A live stream needs the
+// opposite: a dead or frozen client has to be noticed so its subscriber can be
+// dropped and its worker thread released.
+bool stream_send_raw(sock_t s, const char* data, size_t len) {
+  size_t sent = 0;
+  while (sent < len) {
+    const int n = send(s, data + sent, (int)(len - sent), 0);
+    if (n <= 0) return false;
+    sent += (size_t)n;
+  }
+  return true;
+}
+
+bool stream_send_chunk(sock_t s, const std::string& data) {
+  if (data.empty()) return true;
+  char hdr[32];
+  const int hl = snprintf(hdr, sizeof(hdr), "%zx\r\n", data.size());
+  if (hl <= 0) return false;
+  return stream_send_raw(s, hdr, (size_t)hl) &&
+         stream_send_raw(s, data.data(), data.size()) &&
+         stream_send_raw(s, "\r\n", 2);
+}
+
+// The OBS browser source / browser viewer page. Dependency-free on purpose:
+// one <video> fed by Media Source Extensions from /api/stream. The codec
+// string is read out of the stream's own avcC box (no second request, and no
+// guessed profile), because MSE rejects a SourceBuffer whose codecs string
+// does not match the samples.
+const char* stream_viewer_page() {
+  return R"HTML(<!doctype html><html><head><meta charset="utf-8">
+<title>Tiramisu live stream</title>
+<style>html,body{margin:0;height:100%;background:#000;color:#9a9a9a;font:14px system-ui,sans-serif}video{width:100%;height:100%;background:#000}#msg{position:fixed;left:10px;bottom:10px}</style>
+</head><body>
+<video id="v" autoplay muted playsinline></video><div id="msg">connecting...</div>
+<script>
+(function(){
+  var v=document.getElementById('v');
+  var msg=document.getElementById('msg');
+  function hex(n){return ('0'+n.toString(16)).slice(-2);}
+  function codecFromInit(bytes){
+    for(var i=0;i+12<=bytes.length;i++){
+      if(bytes[i+4]===0x61&&bytes[i+5]===0x76&&bytes[i+6]===0x63&&bytes[i+7]===0x43){
+        return 'avc1.'+hex(bytes[i+9])+hex(bytes[i+10])+hex(bytes[i+11]);
+      }
+    }
+    return null;
+  }
+  function connect(){
+    if(!window.MediaSource){msg.textContent='This browser has no Media Source Extensions.';return;}
+    fetch('/api/stream').then(function(r){
+      if(!r.ok)return r.text().then(function(t){throw new Error(t||('HTTP '+r.status));});
+      msg.textContent='waiting for video...';
+      var rd=r.body.getReader();
+      var init=new Uint8Array(0);
+      var ms=null,sb=null,queue=null,busy=false;
+      function pump(){
+        if(!sb||busy||!queue||!queue.length)return;
+        busy=true;
+        var buf=queue;
+        queue=new Uint8Array(0);
+        try{sb.appendBuffer(buf);}catch(e){busy=false;msg.textContent='buffer error: '+e.message;}
+      }
+      function trim(){
+        if(!sb||sb.updating||!sb.buffered.length)return;
+        var start=sb.buffered.start(0);
+        var end=sb.buffered.end(sb.buffered.length-1);
+        if(end-start>30){try{sb.remove(start,end-15);return;}catch(e){}}
+        if(v.currentTime<end-0.5){try{v.currentTime=end-0.2;}catch(e){}}
+      }
+      function readLoop(){
+        return rd.read().then(function(res){
+          if(res.done){
+            msg.textContent='stream ended, reconnecting...';
+            try{ms.endOfStream();}catch(e){}
+            setTimeout(connect,1000);
+            return;
+          }
+          queue=res.value;
+          pump();
+          return readLoop();
+        });
+      }
+      function findCodec(){
+        return rd.read().then(function(res){
+          if(res.done)throw new Error('stream ended before the init segment');
+          var merged=new Uint8Array(init.length+res.value.length);
+          merged.set(init);merged.set(res.value,init.length);init=merged;
+          var codec=codecFromInit(init);
+          if(!codec)return findCodec();
+          return codec;
+        });
+      }
+      findCodec().then(function(codec){
+        ms=new MediaSource();
+        v.src=URL.createObjectURL(ms);
+        ms.addEventListener('sourceopen',function(){
+          try{sb=ms.addSourceBuffer('video/mp4; codecs="'+codec+'"');}
+          catch(e){msg.textContent='this browser cannot play '+codec;return;}
+          msg.textContent='';
+          sb.addEventListener('updateend',function(){busy=false;trim();pump();});
+          queue=init;
+          pump();
+          readLoop().catch(function(e){msg.textContent=e.message;});
+        });
+      }).catch(function(e){msg.textContent=e.message;setTimeout(connect,2000);});
+    }).catch(function(e){msg.textContent=e.message;setTimeout(connect,2000);});
+  }
+  connect();
+})();
+</script>
+</body></html>)HTML";
+}
+
+#ifdef TIRAMISU_UWP_HOST
+// Start the recorder when nobody is streaming, then fan the encoder's fMP4
+// fragments out to this client until it leaves or the recorder stops. The
+// encoder never waits for this socket: record_core queues fragments and drops
+// a client that stops draining, and each send here has a short timeout.
+void serve_live_stream(sock_t s) {
+  record_core& core = record_shared();
+  if (!settings_get().record_enabled) {
+    respond(s, "503 Service Unavailable", "text/plain",
+            "live streaming is disabled in settings");
+    return;
+  }
+
+#ifdef _WIN32
+  const DWORD snd_ms = 5000;
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd_ms, sizeof(snd_ms));
+#else
+  struct timeval snd_tv = {5, 0};
+  setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd_tv, sizeof(snd_tv));
+#endif
+
+  std::string start_error;
+  if (!record_running() && !record_start(&start_error)) {
+    respond(s, "503 Service Unavailable", "text/plain",
+            start_error.empty() ? "the H.264 encoder is unavailable" : start_error);
+    return;
+  }
+
+  const int id = core.subscribe();
+  // The first queued item is always ftyp+moov (see record_core::set_init_segment).
+  // Wait for it before writing a 200 so an encoder that dies immediately still
+  // produces an honest 5xx instead of an empty chunked body.
+  std::string first;
+  bool dropped = false;
+  const bool got_first =
+      core.take(id, &first, 5000, &dropped) && !dropped && !first.empty();
+  auto stop_if_idle = [&core]() {
+    if (core.subscribers() == 0 && record_running()) record_stop();
+  };
+  if (!got_first) {
+    core.unsubscribe(id);
+    const std::string err = core.error();
+    respond(s, "503 Service Unavailable", "text/plain",
+            err.empty() ? "the encoder produced no video within 5 seconds" : err);
+    stop_if_idle();
+    return;
+  }
+
+  const char* hdr =
+      "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n"
+      "Transfer-Encoding: chunked\r\nCache-Control: no-store\r\n"
+      "Connection: close\r\n\r\n";
+  send_all(s, hdr, strlen(hdr));
+  if (!stream_send_chunk(s, first)) {
+    core.unsubscribe(id);
+    stop_if_idle();
+    return;
+  }
+  {
+    char line[128];
+    snprintf(line, sizeof(line), "webxfer: stream client connected (clients=%zu)",
+             core.subscribers());
+    log_line(line);
+  }
+
+  for (;;) {
+    std::string bytes;
+    bool gone = false;
+    if (!core.take(id, &bytes, 1000, &gone)) {
+      if (gone) break;                              // dropped: slow client
+      if (!record_running() || !core.active()) break;  // recorder stopped
+      continue;
+    }
+    if (!stream_send_chunk(s, bytes)) break;        // dead or frozen socket
+  }
+
+  core.unsubscribe(id);
+  stop_if_idle();
+  log_line("webxfer: stream client disconnected");
+}
+#endif  // TIRAMISU_UWP_HOST
+
 bool parse_control_events(const std::string& body, std::vector<web_control_event>* events) {
   std::istringstream input(body);
   std::string line;
@@ -2735,6 +2935,22 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
              static_cast<unsigned long long>(tfx.fg_real_frames),
              static_cast<unsigned long long>(tfx.allocated_bytes));
     body += target_stats;
+    {
+      // Live stream (issue #16): the encoder publishes its counters into the
+      // bridge stats, so this is the same snapshot the dashboard shows.
+      trt_record_stats rec{};
+      trt_gpu_get_record_stats(&rec);
+      char record_stats[384];
+      snprintf(record_stats, sizeof(record_stats),
+               ",\"record_active\":%u,\"record_fps\":%u,\"record_bitrate_bps\":%u,"
+               "\"record_frames_encoded\":%llu,\"record_bytes_sent\":%llu,"
+               "\"record_error\":\"%s\"",
+               rec.active, rec.fps, rec.bitrate_bps,
+               static_cast<unsigned long long>(rec.frames_encoded),
+               static_cast<unsigned long long>(rec.bytes_sent),
+               json_escape(rec.error).c_str());
+      body += record_stats;
+    }
     body += ",\"shader_input_views\":[";
     const auto views = swapchain_guest_shader_views();
     for (size_t i = 0; i < views.size(); ++i) {
@@ -2751,6 +2967,19 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     return false;
   }
 #endif
+  if (strcmp(method, "GET") == 0 && url_path == "/api/stream") {
+#ifdef TIRAMISU_UWP_HOST
+    serve_live_stream(s);
+#else
+    respond(s, "503 Service Unavailable", "text/plain",
+            "live streaming needs the console host");
+#endif
+    return false;
+  }
+  if (strcmp(method, "GET") == 0 && url_path == "/stream") {
+    respond(s, "200 OK", "text/html; charset=utf-8", stream_viewer_page());
+    return false;
+  }
   if (strcmp(method, "GET") == 0 && url_path == "/api/storage") {
     std::vector<webxfer_storage_volume> volumes;
     std::string broker_status;

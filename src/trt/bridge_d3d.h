@@ -114,6 +114,21 @@ typedef struct trt_tfx_stats {
   char profile_fg_reason[96];
 } trt_tfx_stats;
 
+// Live stream (issue #16, slice 1: video only). The host encoder publishes its
+// counters here; /api/render-status reads them. Every field is a plain number
+// except the error text, which is empty while the stream is healthy.
+typedef struct trt_record_stats {
+  u32 active;
+  u32 fps;              // rounded encode rate over the last second
+  u32 bitrate_bps;
+  u64 frames_encoded;
+  u64 bytes_sent;       // fMP4 bytes handed to stream clients
+  char error[160];      // last encoder failure, "" when none
+} trt_record_stats;
+
+void trt_gpu_set_record_stats(const trt_record_stats* stats);
+void trt_gpu_get_record_stats(trt_record_stats* stats);
+
 typedef struct trt_tfx_settings {
   int enabled;
   int mode;             // trt_tfx_mode_kind
@@ -171,6 +186,10 @@ typedef struct trt_gpu_hooks {
   // has the guest frame in the backbuffer, before the real Present flips it.
   // The host hook no-ops unless the overlay menu is open.
   void (TRT_GUEST_ABI *composite_overlay)(void);
+  // Live stream capture: called from the Present path after the TFX upscale
+  // and the overlay composite, once per presented frame (generated frames
+  // included). The host hook is one atomic flag check while streaming is off.
+  void (TRT_GUEST_ABI *capture_record_frame)(void);
   // TFX Phase 0 (FSR 1 EASU+RCAS / integer / RCAS-only) swapchain present
   // hook. Returns 0 (S_OK) when handled; negative HRESULT falls back to
   // prepare_d3d11_present. Never invoked while TFX is disabled.

@@ -2552,6 +2552,9 @@ const wchar_t* k_tfx_mode_choices[4] = {L"auto", L"fsr1", L"integer", L"rcas"};
 const wchar_t* k_tfx_fg_choices[3] = {L"off", L"auto", L"on"};
 const wchar_t* k_tfx_res_choices[4] = {
     L"720p (1280x720)", L"900p (1600x900)", L"540p (960x540)", L"Native (0x0)"};
+const wchar_t* k_record_res_choices[4] = {
+    L"Native (0x0)", L"1080p (1920x1080)", L"720p (1280x720)", L"480p (854x480)"};
+const wchar_t* k_record_fps_choices[3] = {L"Present", L"30", L"60"};
 
 void sync_settings_rows() {
   const auto s = longan::settings_get_global();
@@ -2758,6 +2761,44 @@ void sync_settings_rows() {
     wcscpy(g_set_rows[i].value, k_tfx_fg_choices[fi]);
   }
   ++i;
+  // 34 Live stream (issue #16, video only)
+  wcscpy(g_set_rows[i].label, L"Live stream (LAN video)");
+  set_bool(g_set_rows[i], s.record_enabled);
+  ++i;
+  // 35 Stream resolution
+  wcscpy(g_set_rows[i].label, L"Stream resolution");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
+  g_set_rows[i].is_int = false;
+  if (s.record_width == 0 || s.record_height == 0) {
+    wcscpy(g_set_rows[i].value, k_record_res_choices[0]);
+  } else if (s.record_width == 1920 && s.record_height == 1080) {
+    wcscpy(g_set_rows[i].value, k_record_res_choices[1]);
+  } else if (s.record_width == 1280 && s.record_height == 720) {
+    wcscpy(g_set_rows[i].value, k_record_res_choices[2]);
+  } else if (s.record_width == 854 && s.record_height == 480) {
+    wcscpy(g_set_rows[i].value, k_record_res_choices[3]);
+  } else {
+    swprintf(g_set_rows[i].value, 64, L"%dx%d", s.record_width, s.record_height);
+  }
+  ++i;
+  // 36 Stream bitrate, shown in Mbps (settings store bps)
+  wcscpy(g_set_rows[i].label, L"Stream bitrate Mbps (1-50)");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
+  g_set_rows[i].is_int = true;
+  swprintf(g_set_rows[i].value, 64, L"%d",
+           (s.record_bitrate_bps + 500000) / 1000000);
+  ++i;
+  // 37 Stream frame rate
+  wcscpy(g_set_rows[i].label, L"Stream frame rate");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
+  g_set_rows[i].is_int = false;
+  {
+    const wchar_t* label = k_record_fps_choices[0];
+    if (s.record_fps == 30) label = k_record_fps_choices[1];
+    else if (s.record_fps == 60) label = k_record_fps_choices[2];
+    wcscpy(g_set_rows[i].value, label);
+  }
+  ++i;
   g_set_rows[longan::k_feedback_setting_row] = {};
   wcscpy(g_set_rows[i].label, L"Send feedback");
   wcscpy(g_set_rows[i].value, L"Open");
@@ -2838,6 +2879,19 @@ void apply_settings_rows() {
       if (wcscmp(r.value, L"auto") == 0) s.tfx_frame_gen = "auto";
       else if (wcscmp(r.value, L"on") == 0) s.tfx_frame_gen = "on";
       else s.tfx_frame_gen = "off";
+    } else if (i == 34) {
+      s.record_enabled = (wcscmp(r.value, L"1") == 0);
+    } else if (i == 35) {
+      if (wcscmp(r.value, k_record_res_choices[1]) == 0) { s.record_width = 1920; s.record_height = 1080; }
+      else if (wcscmp(r.value, k_record_res_choices[2]) == 0) { s.record_width = 1280; s.record_height = 720; }
+      else if (wcscmp(r.value, k_record_res_choices[3]) == 0) { s.record_width = 854; s.record_height = 480; }
+      else { s.record_width = 0; s.record_height = 0; }
+    } else if (i == 36) {
+      s.record_bitrate_bps = _wtoi(r.value) * 1000000;
+    } else if (i == 37) {
+      if (wcscmp(r.value, k_record_fps_choices[1]) == 0) s.record_fps = 30;
+      else if (wcscmp(r.value, k_record_fps_choices[2]) == 0) s.record_fps = 60;
+      else s.record_fps = 0;
     }
   }
   if (!s.crash_report) longan::telemetry_purge_queue(g_local_state);
@@ -2909,6 +2963,8 @@ bool edit_setting_row(int dir) {
     else if (g_set_selected == 30) { list = k_tfx_mode_choices; count = 4; }
     else if (g_set_selected == 31) { list = k_tfx_res_choices; count = 4; }
     else if (g_set_selected == 33) { list = k_tfx_fg_choices; count = 3; }
+    else if (g_set_selected == 35) { list = k_record_res_choices; count = 4; }
+    else if (g_set_selected == 37) { list = k_record_fps_choices; count = 3; }
     int cur = 0;
     for (int k = 0; k < count; ++k)
       if (wcscmp(r.value, list[k]) == 0) cur = k;
@@ -2925,6 +2981,7 @@ bool edit_setting_row(int dir) {
     else if (g_set_selected == 18) { step = 10; lo = 50; hi = 200; }
     else if (g_set_selected == 24) { step = 5; lo = 50; hi = 100; }
     else if (g_set_selected == 32) { step = 5; lo = 0; hi = 100; }
+    else if (g_set_selected == 36) { step = 1; lo = 1; hi = 50; }
     int v = _wtoi(r.value) + dir * step;
     if (v < lo) v = lo;
     if (v > hi) v = hi;

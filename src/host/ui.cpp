@@ -200,7 +200,7 @@ const settings_section k_settings_sections[] = {
     {L"Input", L"Default controls, cursor speed and controller response.", {0, 1, 2, 3, 15}},
     {L"Display",
      L"Frame pacing, render targets, TFX upscaling and on-screen indicators.",
-     {12, 13, 18, 19, 29, 30, 31, 32, 33, 9, 10}},
+     {12, 13, 18, 19, 29, 30, 31, 32, 33, 34, 35, 36, 37, 9, 10}},
     {L"Appearance", L"Dashboard colors, backgrounds and animation settings.", {26, 22, 23, 24, 25}},
     {L"Audio", L"Audio latency and decoding options for compatible games.", {16, 20}},
     {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 27}},
@@ -253,6 +253,10 @@ constexpr const wchar_t* k_setting_help[] = {
     L"Sets the internal render resolution override when TFX upscaling is active (720p default).",
     L"Adjusts TFX RCAS sharpening intensity from 0 (soft) to 100 (maximum crispness).",
     L"Controls TFX Frame Generation per game: off (default), auto (adaptive), or on (forced).",
+    L"Streams the game's video to a PC on the local network. Open the LAN address and /stream in OBS. Video only; audio comes later.",
+    L"Sets the captured resolution. Native captures the display size; smaller sizes cost less bandwidth.",
+    L"Sets the H.264 bitrate. Higher is sharper and needs more network headroom.",
+    L"Sets the capture frame rate. Present follows the game's own frame rate.",
     L"Opens a form for feature requests and bug reports.",
 };
 

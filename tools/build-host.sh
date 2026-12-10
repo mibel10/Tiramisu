@@ -139,6 +139,7 @@ UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp \
   --link-arg d3d11.lib --link-arg d3d12.lib --link-arg dxgi.lib --link-arg xinput.lib \
   --link-arg d3dcompiler.lib --link-arg xaudio2_8.lib --link-arg ws2_32.lib \
   --link-arg mfplat.lib --link-arg mfreadwrite.lib --link-arg mfuuid.lib \
+  --link-arg wmcodecdspuuid.lib --link-arg strmiids.lib \
   --link-arg bcrypt.lib --link-arg "$MONO_LIB" \
   --link-arg /STACK:0x800000 \
   --link-arg "/DEF:$PWD/third_party/mono-bridges/host-bridges.def" \

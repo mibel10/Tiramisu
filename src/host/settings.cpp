@@ -53,6 +53,15 @@ int clamp_tfx_dim(int v, int lo, int hi) {
   return clampi(v, lo, hi);
 }
 
+// 0 keeps "native / present rate"; anything else has to sit in the range the
+// H.264 encoder and the browser MSE player can actually handle.
+int clamp_record_dim(int v, int lo, int hi) { return clamp_tfx_dim(v, lo, hi); }
+
+int clamp_record_fps(int v) {
+  if (v <= 0) return 0;
+  return clampi(v, 15, 60);
+}
+
 int tfx_mode_code(const std::string& mode) {
   if (mode == "fsr1") return 1;
   if (mode == "integer") return 2;
@@ -102,6 +111,7 @@ constexpr dashboard_setting<bool> dashboard_flags[] = {
     {"bg_motion", &host_settings::bg_motion},
     {"startup_animation", &host_settings::startup_animation},
     {"tfx_upscale", &host_settings::tfx_upscale},
+    {"record_enabled", &host_settings::record_enabled},
 };
 constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"mouse_speed", &host_settings::mouse_speed},
@@ -120,6 +130,10 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"tfx_internal_width", &host_settings::tfx_internal_width},
     {"tfx_internal_height", &host_settings::tfx_internal_height},
     {"tfx_sharpness", &host_settings::tfx_sharpness},
+    {"record_bitrate_bps", &host_settings::record_bitrate_bps},
+    {"record_width", &host_settings::record_width},
+    {"record_height", &host_settings::record_height},
+    {"record_fps", &host_settings::record_fps},
     {"theme_preset", &host_settings::theme_preset},
     {"bg_style", &host_settings::bg_style},
     {"bg_brightness", &host_settings::bg_brightness},
@@ -426,6 +440,11 @@ std::string host_settings::to_ini() const {
            "tfx_mode=%s\ntfx_internal_width=%d\ntfx_internal_height=%d\ntfx_sharpness=%d\n",
            tfx_mode.c_str(), tfx_internal_width, tfx_internal_height, tfx_sharpness);
   s += buf;
+  s += record_enabled ? "record_enabled=1\n" : "record_enabled=0\n";
+  snprintf(buf, sizeof(buf),
+           "record_bitrate_bps=%d\nrecord_width=%d\nrecord_height=%d\nrecord_fps=%d\n",
+           record_bitrate_bps, record_width, record_height, record_fps);
+  s += buf;
   if (!mod_profile.empty()) s += "mod_profile=" + mod_profile + "\n";
   if (!mod_path.empty()) s += "mod_path=" + mod_path + "\n";
   if (!mods_enabled) s += "mods_enabled=0\n";
@@ -551,6 +570,16 @@ int host_settings::apply_ini(const std::string& text) {
       std::string norm;
       if (!normalize_tfx_frame_gen(val, norm)) continue;
       tfx_frame_gen = norm;
+    } else if (key == "record_enabled") {
+      record_enabled = (val == "1" || val == "true");
+    } else if (key == "record_bitrate_bps") {
+      record_bitrate_bps = clampi(atoi(val.c_str()), 1000000, 50000000);
+    } else if (key == "record_width") {
+      record_width = clamp_record_dim(atoi(val.c_str()), 320, 3840);
+    } else if (key == "record_height") {
+      record_height = clamp_record_dim(atoi(val.c_str()), 180, 2160);
+    } else if (key == "record_fps") {
+      record_fps = clamp_record_fps(atoi(val.c_str()));
     } else if (key == "mod_profile") {
       mod_profile = val.size() > 256 ? val.substr(0, 256) : val;
     } else if (key == "mod_path") {
@@ -603,6 +632,8 @@ static std::string settings_environment_ini() {
       "tfx_internal_height", "tfx_sharpness",
       "tfx_disable_depth", "tfx_disable_hud", "tfx_disable_camera",
       "tfx_frame_gen",
+      "record_enabled", "record_bitrate_bps", "record_width",
+      "record_height",  "record_fps",
       "mod_profile",    "mod_path",           "mods_enabled",
       "theme_preset",   "bg_style",           "bg_brightness",
       "bg_motion", "startup_animation"};
@@ -1275,7 +1306,18 @@ bool apply_dashboard_settings(std::string_view input, host_settings& settings) {
         }
       } else {
         const auto token = input.substr(0, input.find_first_of(" \t\r\n,}"));
-        if (token == "true" || token == "false") {
+        if (key == "record_bitrate_bps") {
+          // A bitrate in bps runs past the generic dashboard int clamp
+          // (100000), so it is parsed and validated on its own path: 12 Mbps
+          // from the web UI must stay 12 Mbps, not become 100 kbps.
+          const long long bps =
+              strtoll(std::string(token).c_str(), nullptr, 10);
+          updated.record_bitrate_bps =
+              clampi(bps < 1000000 ? 1000000 : bps > 50000000 ? 50000000
+                                                             : (int)bps,
+                     1000000, 50000000);
+          // input is advanced by the shared remove_prefix below.
+        } else if (token == "true" || token == "false") {
           assign_dashboard_value(updated, key, token == "true", dashboard_flags);
         } else if (token != "null") {
           int number;
