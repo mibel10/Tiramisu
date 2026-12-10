@@ -211,6 +211,16 @@ void trt_unmap(const trt_backend* be, trt_image* img);
 
 const char* trt_errstr(int code);
 
+// Short lowercase name for a host SEH/exception code (breakpoint, access
+// violation, C++ exception, ...). Never NULL.
+const char* trt_seh_name(u32 code);
+
+// Map a host SEH raised inside trt_map_pe to the loader error. An SEH is a
+// fault during mapping, NOT a PE-signature failure, so it must never be
+// reported as TRT_ERR_BAD_PE. Returns TRT_ERR_MAP_SEH and formats detail
+// as "host exception 0x........ (name) at 0x........ during PE mapping".
+int trt_map_seh_error(u32 seh_code, u64 seh_addr, char* detail, size_t detail_size);
+
 // ---- module table: routing policy + builtin function registration ----
 typedef enum {
   TRT_ROUTE_MISSING = 0, // module not registered: import from it fails

@@ -7458,6 +7458,139 @@ static void test_run53_spiderman_imports() {
   // registered, so they are deliberately NOT asserted here.
 }
 
+
+// BAD_PE misreport (Stay Out #17/#19): an SEH raised inside trt_map_pe must
+// be reported as MAP_SEH with the real exception code, never as BAD_PE.
+static void test_badpe_seh_not_bad_pe() {
+  char detail[256] = {};
+  const int rc = trt_map_seh_error(0x80000003u, 0x1234, detail, sizeof(detail));
+  check(rc == TRT_ERR_MAP_SEH, "badpe SEH maps to MAP_SEH");
+  check(rc != TRT_ERR_BAD_PE, "badpe MAP_SEH code differs from BAD_PE");
+  check(strstr(detail, "0x80000003") != nullptr, "badpe detail carries the SEH code");
+  check(strstr(detail, "breakpoint") != nullptr, "badpe detail names the breakpoint");
+  memset(detail, 0, sizeof(detail));
+  check(trt_map_seh_error(0xc0000005u, 0x0, detail, sizeof(detail)) == TRT_ERR_MAP_SEH,
+        "badpe access violation maps to MAP_SEH");
+  check(strstr(detail, "access violation") != nullptr, "badpe detail names access violation");
+  memset(detail, 0, sizeof(detail));
+  check(trt_map_seh_error(0xe06d7363u, 0x0, detail, sizeof(detail)) == TRT_ERR_MAP_SEH,
+        "badpe C++ exception maps to MAP_SEH");
+  check(strstr(detail, "C++ exception") != nullptr, "badpe detail names C++ exception");
+  check(strstr(trt_errstr(TRT_ERR_MAP_SEH), "MAP_SEH") != nullptr,
+        "badpe errstr names MAP_SEH");
+  check(strstr(trt_errstr(TRT_ERR_MAP_SEH), "BAD_PE") == nullptr,
+        "badpe errstr for MAP_SEH is not BAD_PE");
+  check(strstr(trt_errstr(TRT_ERR_BAD_PE), "BAD_PE") != nullptr,
+        "badpe errstr for BAD_PE still names BAD_PE");
+}
+
+// run54: the 21 MSVCP140 imports Old School RuneScape still lacked after
+// run53 (0.2.47.0 code-51 record). All must resolve; the facet/_Getcat/
+// sleep/exception_ptr behaviours are exercised below.
+static void test_run54_osrs_imports() {
+  trt_bridge_register_hid();
+  trt_bridge_register_sys_extras();
+  auto locinfo_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, const char*)>("msvcp140.dll", "??0_Locinfo@std@@QEAA@PEBD@Z");
+  auto facet_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u64)>("msvcp140.dll", "??0facet@locale@std@@IEAA@_K@Z");
+  auto locinfo_dtor = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "??1_Locinfo@std@@QEAA@XZ");
+  auto is_read_int = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*)>("msvcp140.dll", "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z");
+  auto os_print_ulong = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u32)>("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z");
+  auto facet_vtbl = resolve_fn<void**>("msvcp140.dll", "??_7facet@locale@std@@6B@");
+  auto facet_base_vtbl = resolve_fn<void**>("msvcp140.dll", "??_7_Facet_base@std@@6B@");
+  auto ctype_getcat = resolve_fn<u64(TRT_GUEST_ABI*)(void**, const void*)>("msvcp140.dll", "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+  auto time_getcat = resolve_fn<u64(TRT_GUEST_ABI*)(void**, const void*)>("msvcp140.dll", "?_Getcat@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+  auto raise_handler = resolve_fn<void**>("msvcp140.dll", "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA");
+  auto xinvalid_arg = resolve_fn<void(TRT_GUEST_ABI*)(const char*)>("msvcp140.dll", "?_Xinvalid_argument@std@@YAXPEBD@Z");
+  auto ep_copy = resolve_fn<void(TRT_GUEST_ABI*)(void*, const void*)>("msvcp140.dll", "?__ExceptionPtrCopy@@YAXPEAXPEBX@Z");
+  auto ep_create = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?__ExceptionPtrCreate@@YAXPEAX@Z");
+  auto ep_destroy = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?__ExceptionPtrDestroy@@YAXPEAX@Z");
+  auto ep_rethrow = resolve_fn<void(TRT_GUEST_ABI*)(const void*)>("msvcp140.dll", "?__ExceptionPtrRethrow@@YAXPEBX@Z");
+  auto ep_tobool = resolve_fn<u8(TRT_GUEST_ABI*)(const void*)>("msvcp140.dll", "?__ExceptionPtrToBool@@YA_NPEBX@Z");
+  auto classic = resolve_fn<void*(TRT_GUEST_ABI*)()>("msvcp140.dll", "?classic@locale@std@@SAAEBV12@XZ");
+  auto tg_get = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, const void*, const void*, void*, i32*, void*, char)>("msvcp140.dll", "?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@D@Z");
+  auto tg_id = resolve_fn<u64*>("msvcp140.dll", "?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A");
+  auto imbue = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, const void*)>("msvcp140.dll", "?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z");
+  auto thrd_sleep = resolve_fn<i32(TRT_GUEST_ABI*)(const void*)>("msvcp140.dll", "_Thrd_sleep");
+  check(locinfo_ctor && facet_ctor && locinfo_dtor && is_read_int && os_print_ulong &&
+            facet_vtbl && facet_base_vtbl && ctype_getcat && time_getcat &&
+            raise_handler && xinvalid_arg && ep_copy && ep_create && ep_destroy &&
+            ep_rethrow && ep_tobool && classic && tg_get && tg_id && imbue && thrd_sleep,
+        "run54 all 21 OSRS imports resolve (msvcp140)");
+  // _Thrd_sleep: null and already-past times return -1 (no sleep).
+  if (thrd_sleep) {
+    check(thrd_sleep(nullptr) == -1, "run54 _Thrd_sleep(null) returns -1");
+    struct xtime { i64 sec; i32 nsec; } past{0, 0};
+    check(thrd_sleep(&past) == -1, "run54 _Thrd_sleep(past time) returns -1");
+  }
+  // _Locinfo ctor/dtor round-trip (stack object, name "C").
+  if (locinfo_ctor && locinfo_dtor) {
+    alignas(8) u8 li[64]{};
+    check(locinfo_ctor(li, "C") == (void*)li, "run54 _Locinfo ctor returns self");
+    locinfo_dtor(li);
+    check(true, "run54 _Locinfo dtor completes");
+  }
+  // facet ctor: vptr is the base facet vtable, refs stored.
+  if (facet_ctor && facet_vtbl) {
+    alignas(8) u8 f[16]{};
+    check(facet_ctor(f, 3) == (void*)f, "run54 facet ctor returns self");
+    void* vptr = nullptr;
+    memcpy(&vptr, f, sizeof(vptr));
+    check(vptr == (void*)facet_vtbl, "run54 facet ctor sets the facet vtable");
+    i32 refs = 0;
+    memcpy(&refs, f + 8, sizeof(refs));
+    check(refs == 3, "run54 facet ctor stores the ref count");
+    // The facet vtable slots are the dtor / _Incref / _Decref.
+    check(facet_vtbl[0] != nullptr && facet_vtbl[1] != nullptr && facet_vtbl[2] != nullptr,
+          "run54 facet vtable has dtor/incref/decref");
+    check(facet_base_vtbl[0] != nullptr, "run54 _Facet_base vtable has a dtor");
+  }
+  // _Getcat: ctype returns category 2, time_get returns 16, and each creates
+  // a facet with the right vtable.
+  if (ctype_getcat && facet_vtbl) {
+    void* f = nullptr;
+    check(ctype_getcat(&f, nullptr) == 2, "run54 ctype::_Getcat returns category 2");
+    check(f != nullptr, "run54 ctype::_Getcat creates a facet");
+    if (f) {
+      void* vptr = nullptr;
+      memcpy(&vptr, f, sizeof(vptr));
+      check(vptr != (void*)facet_vtbl, "run54 ctype facet uses the ctype vtable, not the base facet vtable");
+    }
+  }
+  if (time_getcat && facet_vtbl) {
+    void* f = nullptr;
+    check(time_getcat(&f, nullptr) == 16, "run54 time_get::_Getcat returns category 16");
+    check(f != nullptr, "run54 time_get::_Getcat creates a facet");
+  }
+  // locale::classic returns a locale object whose _Locimp* is non-null.
+  if (classic) {
+    void* loc = classic();
+    check(loc != nullptr, "run54 locale::classic returns a locale");
+    if (loc) {
+      void* imp = nullptr;
+      memcpy(&imp, (char*)loc + 8, sizeof(imp));
+      check(imp != nullptr, "run54 locale::classic locale holds a _Locimp");
+    }
+  }
+  // _Raise_handler is a null function-pointer variable initially.
+  if (raise_handler) {
+    check(*raise_handler == nullptr, "run54 _Raise_handler starts null");
+  }
+  // __ExceptionPtr*: an empty exception_ptr is false, copies, and destroys.
+  if (ep_tobool && ep_copy && ep_destroy && ep_create) {
+    alignas(8) u8 ep1[16]{}, ep2[16]{};
+    check(ep_tobool(ep1) == 0, "run54 __ExceptionPtrToBool(empty) is false");
+    ep_copy(ep2, ep1);
+    check(ep_tobool(ep2) == 0, "run54 __ExceptionPtrCopy(empty) stays empty");
+    ep_create(ep1);
+    check(ep_tobool(ep1) == 0, "run54 __ExceptionPtrCreate with no current exception is empty");
+    ep_destroy(ep1);
+    ep_destroy(ep2);
+    check(true, "run54 __ExceptionPtrDestroy(empty) completes");
+  }
+  // time_get::id DATA resolves.
+  check(tg_id != nullptr, "run54 time_get::id DATA resolves");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -7722,6 +7855,8 @@ int main(int argc, char** argv) {
   test_sorrv52_strftime_high_va();
   test_shadow_warrior_worker_arena_lifetime();
   test_run53_spiderman_imports();
+  test_badpe_seh_not_bad_pe();
+  test_run54_osrs_imports();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

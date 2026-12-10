@@ -4684,6 +4684,64 @@ static void TRT_GUEST_ABI msvcp_cnd_register_at_thread_exit(void* cnd, void* mtx
 static void TRT_GUEST_ABI msvcp_cnd_unregister_at_thread_exit(void* mtx) {
   trt_msvcp140_cnd_unregister_at_thread_exit(as_va(mtx));
 }
+// _Raise_handler: the MSVC runtime's exception-raise hook, a function
+// pointer variable (initially null). The guest reads/writes it to install
+// a custom handler that runs when an exception is raised.
+static void (*g_pe64_msvcp_raise_handler)(const void*) = nullptr;
+
+// Forward: __ExceptionPtrAssign is defined below (Wine exception_ptr.c:113).
+static void TRT_GUEST_ABI msvcp_exception_ptr_assign(void* ep, const void* src);
+
+// __ExceptionPtrCopy: same as __ExceptionPtrAssign (copy the record/ref
+// pointers, bump the refcount). Destroy the destination first.
+static void TRT_GUEST_ABI msvcp_exception_ptr_copy(void* dest, const void* src) {
+  if (!dest) return;
+  msvcp_exception_ptr_assign(dest, src);
+}
+
+// __ExceptionPtrDestroy: drop the reference (pe64_exception_ptr_destroy
+// frees the record/data/ref when the count reaches zero).
+static void TRT_GUEST_ABI msvcp_exception_ptr_destroy_fn(void* ep) {
+  pe64_exception_ptr_destroy(as_va(ep));
+}
+
+// __ExceptionPtrToBool: true when the exception_ptr holds an exception.
+static u8 TRT_GUEST_ABI msvcp_exception_ptr_to_bool(const void* ep) {
+  if (!ep) return 0;
+  return pe64_read_ptr(nullptr, as_va(ep)) != 0 ? 1 : 0;
+}
+
+// __ExceptionPtrRethrow: rethrow the stored exception through
+// _CxxThrowException with its saved object and throw info.
+static void TRT_GUEST_ABI msvcp_exception_ptr_rethrow(const void* ep) {
+  if (!ep) return;
+  const u64 ep_va = as_va(ep);
+  const u64 rec_va = pe64_read_ptr(nullptr, ep_va);
+  if (!rec_va) return;
+  pe64_exception_record rec{};
+  memcpy(&rec, as_ptr(rec_va), sizeof(rec));
+  if (rec.code != kCxxExceptionCode) return;
+  typedef void(TRT_GUEST_ABI * pfn_cxx_throw)(void*, const void*);
+  void* resolved = trt_resolve_module(nullptr, "vcruntime140.dll", "_CxxThrowException", 0);
+  pfn_cxx_throw throw_fn = resolved ? reinterpret_cast<pfn_cxx_throw>(resolved)
+                                    : &crt__CxxThrowException;
+  throw_fn(as_ptr(rec.info[1]), as_ptr(rec.info[2]));
+}
+
+// __ExceptionPtrCreate: capture the exception currently being handled
+// into *ep. The bridge does not yet track a "current exception"
+// (crt___current_exception also returns null), so there is nothing to
+// capture: this leaves *ep empty, which is the correct result when no
+// C++ exception is being handled. A non-empty capture needs thread-local
+// current-exception tracking in the EH personality; that is a separate
+// piece of work, not a missing import.
+static void TRT_GUEST_ABI msvcp_exception_ptr_create(void* ep) {
+  if (!ep) return;
+  pe64_write_ptr(nullptr, as_va(ep), 0);
+  pe64_write_ptr(nullptr, as_va(ep) + sizeof(void*), 0);
+  trt_core_log("msvcp140: __ExceptionPtrCreate with no tracked current exception (empty)");
+}
+
 // Wine dlls/msvcrt/exception_ptr.c:113-123 (__ExceptionPtrAssign @ 42c95e676ec8)
 static void TRT_GUEST_ABI msvcp_exception_ptr_assign(void* ep, const void* src) {
   const u64 ep_va = as_va(ep), src_va = as_va(src);
@@ -5008,6 +5066,29 @@ static i64 TRT_GUEST_ABI msvcp_codecvt_char_do_length(const void*, void*, const 
 // (under a static mutex) and returns the same _Locimp* on every call. The
 // _Locimp is a fresh copy of the "C" locale (refs 1) in a 16-byte locale
 // object (zeroed, _Locimp* at loc_ptr_off = 8).
+// Forward: the global-locale creator is defined just below.
+static void* TRT_GUEST_ABI msvcp_locale_getgloballocale();
+
+// locale::classic: the "C" locale, returned by reference. The locale
+// object is a persistent 16-byte guest allocation holding the global
+// _Locimp* at loc_ptr_off (same layout msvcp_locale_getgloballocale
+// builds). Created once; the global _Locimp never changes.
+static void* TRT_GUEST_ABI msvcp_locale_classic() {
+  static u64 g_classic_loc_va = 0;
+  static std::mutex g_classic_lock;
+  std::lock_guard<std::mutex> lk(g_classic_lock);
+  if (g_classic_loc_va) return as_ptr(g_classic_loc_va);
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 loc_va = env.alloc(env.user, off.loc_size);
+  if (!loc_va) return nullptr;
+  memset(as_ptr(loc_va), 0, (size_t)off.loc_size);
+  void* locimp = msvcp_locale_getgloballocale();
+  if (locimp) env.write_ptr(env.user, loc_va + off.loc_ptr_off, as_va(locimp));
+  g_classic_loc_va = loc_va;
+  return as_ptr(loc_va);
+}
+
 static void* TRT_GUEST_ABI msvcp_locale_getgloballocale() {
   static std::mutex g_getglobal_lock;
   static u64 g_global_locimp_va = 0;
@@ -5043,6 +5124,15 @@ static void TRT_GUEST_ABI msvcp_xout_of_range(const char* msg) {
   pe64_throw_cxx(msg ? msg : "std::_Xout_of_range", false);
 }
 
+// _Xinvalid_argument: same shape as _Xout_of_range above -- log, then
+// throw std::invalid_argument through _CxxThrowException.
+static void TRT_GUEST_ABI msvcp_xinvalid_argument(const char* msg) {
+  char buf[256];
+  snprintf(buf, sizeof(buf), "msvcp140: _Xinvalid_argument(%s)", msg ? msg : "");
+  trt_core_log(buf);
+  pe64_throw_cxx(msg ? msg : "std::_Xinvalid_argument", false);
+}
+
 // _Mtx_lock / _Mtx_unlock: the _Mtx_t object is its own key into the host
 // recursive-mutex table (pe64_mtx_lock/unlock); the contents are never
 // read. Return 0 on success, 4 (_Thrd_error) on a null mutex.
@@ -5062,6 +5152,22 @@ static i32 TRT_GUEST_ABI msvcp_mtx_unlock(void* mtx) {
 // thread HANDLE and maps the result to MSVC _Thrd_result (0 success,
 // 2 timed out, 4 error); a null handle is an error, never a fake success.
 static u32 TRT_GUEST_ABI msvcp_thrd_id() { return trt_GetCurrentThreadId(); }
+
+// _Thrd_sleep: sleep until the absolute time *xt (_Timespec64 {i64 sec;
+// i32 nsec}). Returns 0 if it slept until the time, -1 if xt is null or
+// the time has already passed (no sleep). Uses the host system clock.
+static i32 TRT_GUEST_ABI msvcp_thrd_sleep(const void* xt) {
+  if (!xt) return -1;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const u64 xt_va = as_va(xt);
+  const i64 sec = env.read_i64(env.user, xt_va);
+  const i32 nsec = env.read_i32(env.user, xt_va + 8);
+  using namespace std::chrono;
+  const auto target = system_clock::from_time_t((time_t)sec) + nanoseconds(nsec);
+  if (target <= system_clock::now()) return -1;
+  std::this_thread::sleep_until(target);
+  return 0;
+}
 static i32 TRT_GUEST_ABI msvcp_thrd_join(void* thr) {
   if (!thr) return 4;
   const u32 rc = trt_WaitForSingleObject(as_va(thr), 0xFFFFFFFFu);
@@ -5299,6 +5405,13 @@ static void* TRT_GUEST_ABI msvcp120_basic_ostream_print_uint(void* self, u32 val
   const trt_msvcp140_env env = make_pe64_msvcp120_env();
   return as_ptr(trt_msvcp120_basic_ostream_print_ulong(&env, as_va(self), val));
 }
+
+// basic_istream<char>::operator>>(int&): signed twin of the unsigned
+// reader (msvcp120_basic_istream_read_uint in the core inc).
+static void* TRT_GUEST_ABI msvcp120_basic_istream_read_int(void* self, void* dst) {
+  const trt_msvcp140_env env = make_pe64_msvcp120_env();
+  return as_ptr(trt_msvcp120_basic_istream_read_int(&env, as_va(self), as_va(dst)));
+}
 static void* TRT_GUEST_ABI msvcp120_basic_ostream_print_bool(void* self, u8 val) {
   const trt_msvcp140_env env = make_pe64_msvcp120_env();
   return as_ptr(trt_msvcp120_basic_ostream_print_bool(&env, as_va(self), val != 0));
@@ -5456,6 +5569,40 @@ const void* const g_pe64_vtable_codecvt_char[10] = {
     reinterpret_cast<const void*>(&msvcp_codecvt_char_do_unshift),
     reinterpret_cast<const void*>(&msvcp_codecvt_char_do_length),
 };
+
+// locale::facet vector deleting dtor: a base facet holds no heap state,
+// so destroying in place is a no-op; flags&1 frees (the deleting-dtor
+// contract, same as the codecvt vector dtors above). The free is done
+// here, not by the caller: facet_decref_destroy calls this slot and does
+// not free again when the vcall is set.
+static void* TRT_GUEST_ABI msvcp120_locale_facet_vector_dtor(void* self, u32 flags) {
+  if (flags & 1u) crt_free(self);
+  return self;
+}
+
+// locale::facet vtable (3 slots: vector dtor, _Incref, _Decref) and the
+// _Facet_base vtable (1 slot: vector dtor only). Layout matches the
+// codecvt vtables above (slots 0-2 are the facet base virtuals).
+const void* const g_pe64_vtable_facet[3] = {
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_vector_dtor),
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_incref),
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_decref),
+};
+const void* const g_pe64_vtable_facet_base[1] = {
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_vector_dtor),
+};
+
+// locale::facet ctor: sets the vptr to the base facet vtable and the ref
+// count (facet is 16 bytes: vptr at 0, refs i32 at 8).
+static void* TRT_GUEST_ABI msvcp_locale_facet_ctor(void* self, u64 refs) {
+  if (!self) return nullptr;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 self_va = as_va(self);
+  env.write_ptr(env.user, self_va, (u64)g_pe64_vtable_facet);
+  env.write_i32(env.user, self_va + off.facet_refs, (i32)refs);
+  return self;
+}
 
 static i32 pe64_vcall_codecvt_do_in(void*, u64 self_va, u64 state_va, u64 from_va,
                                     u64 from_end_va, u64 from_next_va, u64 to_va,
@@ -5970,6 +6117,61 @@ static void* TRT_GUEST_ABI msvcp_ios_base_getloc(void* self, void* ret) {
   }
   return ret;
 }
+
+// basic_ios<char>::imbue: stores a copy of the new locale in the ios_base
+// (a fresh guest allocation, so it never aliases the caller's locale),
+// updates the streambuf's locale via pubimbue, and returns the previous
+// locale by value. The previous locale object is intentionally not freed:
+// it may be the shared global locale, and imbue is rare enough that the
+// one-object leak per call is the safe trade.
+static void* TRT_GUEST_ABI msvcp_basic_ios_imbue(void* self, void* ret, const void* loc) {
+  if (!ret) return nullptr;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 self_va = as_va(self);
+  const u64 old_loc_va = self_va ? env.read_ptr(env.user, self_va + off.ib_loc) : 0;
+  if (old_loc_va) {
+    memcpy(ret, as_ptr(old_loc_va), off.loc_size);
+  } else {
+    memset(ret, 0, off.loc_size);
+  }
+  if (self_va && loc) {
+    const u64 new_loc_va = env.alloc(env.user, off.loc_size);
+    if (new_loc_va) {
+      memcpy(as_ptr(new_loc_va), loc, off.loc_size);
+      env.write_ptr(env.user, self_va + off.ib_loc, new_loc_va);
+      const u64 sb_va = env.read_ptr(env.user, self_va + off.bios_strbuf);
+      if (sb_va) trt_msvcp140_streambuf_imbue(&env, sb_va, new_loc_va);
+    }
+  }
+  return ret;
+}
+
+// _Locinfo ctor/dtor (MSVCP140 locale). _Locinfo's first member is the
+// locale-name _Yarn<char> (offset 0, 16 bytes); the ctor stores the name
+// in it, the dtor frees the yarn's copy. The remaining _Locinfo fields
+// are locale-category handles the "C" facets never read, so they are left
+// as the guest allocated them. The ctor zeroes the yarn first: the guest
+// allocates the _Locinfo (often on its stack) and the yarn may hold
+// garbage, which yarn_assign_cstr would otherwise try to free.
+static void* TRT_GUEST_ABI msvcp_locinfo_ctor(void* self, const char* name) {
+  if (!self) return nullptr;
+  const trt_msvcp140_env env = make_pe64_msvcp120_env();
+  const u64 self_va = as_va(self);
+  env.write_ptr(env.user, self_va, 0);
+  trt_msvcp120_yarn_assign_cstr(&env, self_va, as_va(name));
+  return self;
+}
+static void TRT_GUEST_ABI msvcp_locinfo_dtor(void* self) {
+  if (!self) return;
+  const trt_msvcp140_env env = make_pe64_msvcp120_env();
+  const u64 self_va = as_va(self);
+  const u64 str_va = env.read_ptr(env.user, self_va);
+  if (str_va) {
+    env.free_mem(env.user, str_va);
+    env.write_ptr(env.user, self_va, 0);
+  }
+}
 static void TRT_GUEST_ABI msvcp120_codecvt_wchar_dtor(void* self) {
   // codecvt<wchar_t>::~codecvt(): the facet holds no heap state (the _Cvtvec
   // is inline storage written by the ctor) and the base facet dtor is a
@@ -5980,6 +6182,446 @@ static void TRT_GUEST_ABI msvcp120_codecvt_wchar_dtor(void* self) {
 static void* TRT_GUEST_ABI msvcp120_basic_ostream_print_ulonglong(void* self, u64 val) {
   const trt_msvcp140_env env = make_pe64_msvcp120_env();
   return as_ptr(trt_msvcp120_basic_ostream_print_ulonglong(&env, as_va(self), val));
+}
+
+
+// ---- ctype<char> facet (MSVCP140, run54 OSRS) --------------------------
+// MSVC ctype_base::mask bits (xlocale). The "C" locale classification comes
+// straight from the host <ctype.h>, which is the C locale.
+static const i32 kCtypeSpace = 0x0001;
+static const i32 kCtypePrint = 0x0002;
+static const i32 kCtypeCntrl = 0x0004;
+static const i32 kCtypeUpper = 0x0008;
+static const i32 kCtypeLower = 0x0010;
+static const i32 kCtypeDigit = 0x0020;
+static const i32 kCtypePunct = 0x0040;
+static const i32 kCtypeXdigit = 0x0080;
+static const i32 kCtypeAlpha = 0x0100;
+static const i32 kCtypeAlnum = 0x0200;
+static const i32 kCtypeGraph = 0x0400;
+
+static i32 ctype_char_mask(unsigned char ch) {
+  i32 m = 0;
+  if (isspace(ch)) m |= kCtypeSpace;
+  if (isprint(ch)) m |= kCtypePrint;
+  if (iscntrl(ch)) m |= kCtypeCntrl;
+  if (isupper(ch)) m |= kCtypeUpper;
+  if (islower(ch)) m |= kCtypeLower;
+  if (isdigit(ch)) m |= kCtypeDigit;
+  if (ispunct(ch)) m |= kCtypePunct;
+  if (isxdigit(ch)) m |= kCtypeXdigit;
+  if (isalpha(ch)) m |= kCtypeAlpha;
+  if (isalnum(ch)) m |= kCtypeAlnum;
+  if (isgraph(ch)) m |= kCtypeGraph;
+  return m;
+}
+
+// ctype<char> virtuals, in MSVC vtable order (slots 3-14 after the facet
+// base slots 0-2: vector dtor, _Incref, _Decref).
+static u8 TRT_GUEST_ABI msvcp_ctype_do_is(const void*, i32 mask, char ch) {
+  return (ctype_char_mask((unsigned char)ch) & mask) != 0 ? 1 : 0;
+}
+static const char* TRT_GUEST_ABI msvcp_ctype_do_is_range(const void*, const char* first,
+                                                          const char* last, i32* vec) {
+  if (!first || !last || !vec) return last;
+  for (const char* p = first; p < last; ++p)
+    vec[p - first] = ctype_char_mask((unsigned char)*p);
+  return last;
+}
+static const char* TRT_GUEST_ABI msvcp_ctype_do_scan_is(const void*, i32 mask,
+                                                         const char* first, const char* last) {
+  if (!first || !last) return last;
+  for (const char* p = first; p < last; ++p)
+    if ((ctype_char_mask((unsigned char)*p) & mask) != 0) return p;
+  return last;
+}
+static const char* TRT_GUEST_ABI msvcp_ctype_do_scan_not(const void*, i32 mask,
+                                                          const char* first, const char* last) {
+  if (!first || !last) return last;
+  for (const char* p = first; p < last; ++p)
+    if ((ctype_char_mask((unsigned char)*p) & mask) == 0) return p;
+  return last;
+}
+static char TRT_GUEST_ABI msvcp_ctype_do_toupper(const void*, char ch) {
+  return (char)toupper((unsigned char)ch);
+}
+static const char* TRT_GUEST_ABI msvcp_ctype_do_toupper_range(const void*, char* first,
+                                                               const char* last) {
+  if (!first || !last) return last;
+  for (char* p = first; p < last; ++p) *p = (char)toupper((unsigned char)*p);
+  return last;
+}
+static char TRT_GUEST_ABI msvcp_ctype_do_tolower(const void*, char ch) {
+  return (char)tolower((unsigned char)ch);
+}
+static const char* TRT_GUEST_ABI msvcp_ctype_do_tolower_range(const void*, char* first,
+                                                               const char* last) {
+  if (!first || !last) return last;
+  for (char* p = first; p < last; ++p) *p = (char)tolower((unsigned char)*p);
+  return last;
+}
+static char TRT_GUEST_ABI msvcp_ctype_do_widen(const void*, char ch) { return ch; }
+static const char* TRT_GUEST_ABI msvcp_ctype_do_widen_range(const void*, const char* first,
+                                                             const char* last, char* dest) {
+  if (!first || !last || !dest) return last;
+  for (const char* p = first; p < last; ++p) dest[p - first] = *p;
+  return last;
+}
+static char TRT_GUEST_ABI msvcp_ctype_do_narrow(const void*, char ch, char) { return ch; }
+static const char* TRT_GUEST_ABI msvcp_ctype_do_narrow_range(const void*, const char* first,
+                                                              const char* last, char, char* dest) {
+  if (!first || !last || !dest) return last;
+  for (const char* p = first; p < last; ++p) dest[p - first] = *p;
+  return last;
+}
+
+// ctype<char> vtable: 15 slots (3 facet base + 12 ctype virtuals).
+const void* const g_pe64_vtable_ctype_char[15] = {
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_vector_dtor),
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_incref),
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_decref),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_is),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_is_range),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_scan_is),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_scan_not),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_toupper),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_toupper_range),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_tolower),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_tolower_range),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_widen),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_widen_range),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_narrow),
+    reinterpret_cast<const void*>(&msvcp_ctype_do_narrow_range),
+};
+
+// ctype<char>::_Getcat: create the facet once (16-byte bare facet over the
+// ctype vtable), return the ctype category (2).
+static u64 TRT_GUEST_ABI msvcp_ctype_char_getcat(void** pfacet, const void* loc) {
+  (void)loc;
+  if (pfacet && *pfacet == nullptr) {
+    const trt_msvcp140_env env = make_pe64_msvcp_env();
+    const msvcp140_abi_offsets off = get_abi_offsets(true);
+    const u64 obj_va = env.alloc(env.user, off.facet_size);
+    if (obj_va) {
+      env.write_ptr(env.user, obj_va, (u64)g_pe64_vtable_ctype_char);
+      env.write_i32(env.user, obj_va + off.facet_refs, 0);
+      *pfacet = as_ptr(obj_va);
+    }
+  }
+  return 2;
+}
+
+
+// ---- time_get<char> facet (MSVCP140, run54 OSRS) ------------------------
+// MSVC struct tm layout (9 ints, 36 bytes).
+static const u64 kTmSec = 0, kTmMin = 4, kTmHour = 8, kTmMday = 12, kTmMon = 16;
+static const u64 kTmYear = 20, kTmWday = 24;
+
+// istreambuf_iterator<char> (MSVC x64, 16 bytes): streambuf* at 0, then a
+// cached char and a _Got flag. The return iterator is built by copying the
+// input iterator and clearing bytes 8-9 (cached char + _Got), so the next
+// dereference re-reads from the streambuf at its advanced position.
+static const u64 kIterSize = 16;
+
+static const char* const kMonthAbbrev[12] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+static const char* const kMonthFull[12] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"};
+static const char* const kWeekdayAbbrev[7] = {
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+static const char* const kWeekdayFull[7] = {
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+
+// Read up to max_digits decimal digits from the streambuf into *val.
+// Returns the number of digits consumed (0 = none). Advances the get area.
+static int tg_read_uint(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                        u64 sb_va, int max_digits, int* val) {
+  int v = 0, n = 0;
+  while (n < max_digits) {
+    const i32 ch = sb_sgetc_inline(env, off, sb_va);
+    if (ch < '0' || ch > '9') break;
+    v = v * 10 + (ch - '0');
+    ++n;
+    sb_snextc_inline(env, off, sb_va);
+  }
+  if (val) *val = v;
+  return n;
+}
+
+// Consume the exact separator char if present; return true when consumed.
+static bool tg_expect(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                      u64 sb_va, char want) {
+  if (sb_sgetc_inline(env, off, sb_va) != (i32)(unsigned char)want) return false;
+  sb_snextc_inline(env, off, sb_va);
+  return true;
+}
+
+// Match a month/weekday name (abbrev or full, case-insensitive) at the
+// streambuf position; on a match consume it and return the index, else -1.
+static int tg_match_name(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                         u64 sb_va, const char* const* names, int count, bool full) {
+  char buf[16];
+  int n = 0;
+  while (n < 15) {
+    const i32 ch = sb_sgetc_inline(env, off, sb_va);
+    if ((ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z')) break;
+    buf[n++] = (char)ch;
+    sb_snextc_inline(env, off, sb_va);
+  }
+  buf[n] = '\0';
+  if (n == 0) return -1;
+  for (int i = 0; i < count; ++i) {
+    const char* cand = names[i];
+    // Compare case-insensitively; accept the abbrev (3 chars) or the full name.
+    int j = 0;
+    while (buf[j] && cand[j] &&
+           tolower((unsigned char)buf[j]) == tolower((unsigned char)cand[j])) ++j;
+    if (buf[j] == '\0' && (j == 3 || (full && cand[j] == '\0'))) return i;
+  }
+  return -1;
+}
+
+// Parse a date into the tm: MM/DD/YYYY, MM/DD/YY (C locale, mdy), or
+// YYYY-MM-DD (ISO, accepted as a fallback). Returns false on failure.
+static bool tg_parse_date(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                          u64 sb_va, u64 tm_va) {
+  int a = 0, b = 0, c = 0;
+  if (tg_read_uint(env, off, sb_va, 4, &a) == 0) return false;
+  // ISO form: YYYY-MM-DD (first field is 4 digits followed by '-').
+  if (sb_sgetc_inline(env, off, sb_va) == '-') {
+    if (a < 1000 || a > 9999) return false;
+    sb_snextc_inline(env, off, sb_va);
+    if (tg_read_uint(env, off, sb_va, 2, &b) == 0 || b < 1 || b > 12) return false;
+    if (!tg_expect(env, off, sb_va, '-')) return false;
+    if (tg_read_uint(env, off, sb_va, 2, &c) == 0 || c < 1 || c > 31) return false;
+    env->write_i32(env->user, tm_va + kTmYear, a - 1900);
+    env->write_i32(env->user, tm_va + kTmMon, b - 1);
+    env->write_i32(env->user, tm_va + kTmMday, c);
+    return true;
+  }
+  // C locale form: MM/DD/YYYY or MM/DD/YY.
+  if (!tg_expect(env, off, sb_va, '/')) return false;
+  if (tg_read_uint(env, off, sb_va, 2, &b) == 0 || b < 1 || b > 31) return false;
+  if (!tg_expect(env, off, sb_va, '/')) return false;
+  const int nd = tg_read_uint(env, off, sb_va, 4, &c);
+  if (nd == 0) return false;
+  if (a < 1 || a > 12) return false;
+  if (nd <= 2) c += (c < 70) ? 2000 : 1900;  // 2-digit year: 00-69 -> 2000s
+  env->write_i32(env->user, tm_va + kTmMon, a - 1);
+  env->write_i32(env->user, tm_va + kTmMday, b);
+  env->write_i32(env->user, tm_va + kTmYear, c - 1900);
+  return true;
+}
+
+// Parse a time into the tm: HH:MM:SS (24h) or HH:MM:SS AM/PM. Seconds are
+// optional. Returns false on failure.
+static bool tg_parse_time(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                          u64 sb_va, u64 tm_va) {
+  int h = 0, m = 0, s = 0;
+  if (tg_read_uint(env, off, sb_va, 2, &h) == 0 || h > 23) return false;
+  if (!tg_expect(env, off, sb_va, ':')) return false;
+  if (tg_read_uint(env, off, sb_va, 2, &m) == 0 || m > 59) return false;
+  if (tg_expect(env, off, sb_va, ':')) {
+    if (tg_read_uint(env, off, sb_va, 2, &s) == 0 || s > 60) return false;
+  }
+  // Optional AM/PM (consume a space first if present).
+  if (sb_sgetc_inline(env, off, sb_va) == ' ') sb_snextc_inline(env, off, sb_va);
+  const i32 c0 = sb_sgetc_inline(env, off, sb_va);
+  if (c0 == 'A' || c0 == 'a' || c0 == 'P' || c0 == 'p') {
+    sb_snextc_inline(env, off, sb_va);
+    const i32 c1 = sb_sgetc_inline(env, off, sb_va);
+    if (c1 == 'M' || c1 == 'm') sb_snextc_inline(env, off, sb_va);
+    const bool pm = (c0 == 'P' || c0 == 'p');
+    if (h == 12) h = pm ? 12 : 0;
+    else if (pm) h += 12;
+  }
+  env->write_i32(env->user, tm_va + kTmHour, h);
+  env->write_i32(env->user, tm_va + kTmMin, m);
+  env->write_i32(env->user, tm_va + kTmSec, s);
+  return true;
+}
+
+// Core do_get worker: parse per the fmt char, fill the tm, set *state_out
+// (failbit on failure, eofbit when the stream ends). Returns false on failure.
+static bool tg_do_get_impl(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                           u64 sb_va, u64 tm_va, char fmt, i32* state_out) {
+  if (!sb_va || !tm_va) { if (state_out) *state_out |= kIoFailbit; return false; }
+  bool ok = false;
+  switch (fmt) {
+    case 'x': ok = tg_parse_date(env, off, sb_va, tm_va); break;
+    case 'X': ok = tg_parse_time(env, off, sb_va, tm_va); break;
+    case 'Y': { int y = 0; ok = tg_read_uint(env, off, sb_va, 4, &y) == 4 && y >= 1000;
+                if (ok) env->write_i32(env->user, tm_va + kTmYear, y - 1900); break; }
+    case 'y': { int y = 0; ok = tg_read_uint(env, off, sb_va, 2, &y) == 2;
+                if (ok) env->write_i32(env->user, tm_va + kTmYear, y + ((y < 70) ? 100 : 0)); break; }
+    case 'm': { int v = 0; ok = tg_read_uint(env, off, sb_va, 2, &v) >= 1 && v >= 1 && v <= 12;
+                if (ok) env->write_i32(env->user, tm_va + kTmMon, v - 1); break; }
+    case 'd': case 'e': { int v = 0; ok = tg_read_uint(env, off, sb_va, 2, &v) >= 1 && v >= 1 && v <= 31;
+                if (ok) env->write_i32(env->user, tm_va + kTmMday, v); break; }
+    case 'H': { int v = 0; ok = tg_read_uint(env, off, sb_va, 2, &v) >= 1 && v <= 23;
+                if (ok) env->write_i32(env->user, tm_va + kTmHour, v); break; }
+    case 'I': { int v = 0; ok = tg_read_uint(env, off, sb_va, 2, &v) >= 1 && v >= 1 && v <= 12;
+                if (ok) env->write_i32(env->user, tm_va + kTmHour, v % 12); break; }
+    case 'M': { int v = 0; ok = tg_read_uint(env, off, sb_va, 2, &v) >= 1 && v <= 59;
+                if (ok) env->write_i32(env->user, tm_va + kTmMin, v); break; }
+    case 'S': { int v = 0; ok = tg_read_uint(env, off, sb_va, 2, &v) >= 1 && v <= 60;
+                if (ok) env->write_i32(env->user, tm_va + kTmSec, v); break; }
+    case 'b': case 'B': { const int idx = tg_match_name(env, off, sb_va, fmt == 'B' ? kMonthFull : kMonthAbbrev, 12, fmt == 'B');
+                ok = idx >= 0; if (ok) env->write_i32(env->user, tm_va + kTmMon, idx); break; }
+    case 'a': case 'A': { const int idx = tg_match_name(env, off, sb_va, fmt == 'A' ? kWeekdayFull : kWeekdayAbbrev, 7, fmt == 'A');
+                ok = idx >= 0; if (ok) env->write_i32(env->user, tm_va + kTmWday, idx); break; }
+    case 'p': { const i32 c0 = sb_sgetc_inline(env, off, sb_va);
+                if (c0 == 'A' || c0 == 'a' || c0 == 'P' || c0 == 'p') {
+                  sb_snextc_inline(env, off, sb_va);
+                  const i32 c1 = sb_sgetc_inline(env, off, sb_va);
+                  if (c1 == 'M' || c1 == 'm') sb_snextc_inline(env, off, sb_va);
+                  const int h = env->read_i32(env->user, tm_va + kTmHour);
+                  if ((c0 == 'P' || c0 == 'p') && h < 12) env->write_i32(env->user, tm_va + kTmHour, h + 12);
+                  if ((c0 == 'A' || c0 == 'a') && h == 12) env->write_i32(env->user, tm_va + kTmHour, 0);
+                  ok = true;
+                } break; }
+    default: break;
+  }
+  if (!ok && state_out) *state_out |= kIoFailbit;
+  if (sb_sgetc_inline(env, off, sb_va) == -1 && state_out) *state_out |= kIoEofbit;
+  return ok;
+}
+
+// time_get<char> virtuals, in MSVC vtable order (slots 3-7 after the facet
+// base slots 0-2). Iterators are 16-byte structs passed by invisible
+// reference; the return iterator comes back through the hidden ret pointer.
+static i32 TRT_GUEST_ABI msvcp_time_get_do_date_order(const void*) {
+  return 2;  // mdy (month/day/year) for the C locale
+}
+static void* TRT_GUEST_ABI msvcp_time_get_do_get_weekday(const void*, void* ret,
+    const void* first, const void*, void*, i32* state, void* tm_ptr) {
+  if (!ret) return nullptr;
+  if (first) memcpy(ret, first, (size_t)kIterSize);
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 sb_va = first ? env.read_ptr(env.user, as_va(first)) : 0;
+  i32 st = 0;
+  const int idx = sb_va ? tg_match_name(&env, off, sb_va, kWeekdayAbbrev, 7, false) : -1;
+  if (idx >= 0 && tm_ptr) env.write_i32(env.user, as_va(tm_ptr) + kTmWday, idx);
+  else st |= kIoFailbit;
+  if (sb_va && sb_sgetc_inline(&env, off, sb_va) == -1) st |= kIoEofbit;
+  if (state) *state |= st;
+  if (ret) { memset((char*)ret + 8, 0, 2); }
+  return ret;
+}
+static void* TRT_GUEST_ABI msvcp_time_get_do_get_monthname(const void*, void* ret,
+    const void* first, const void*, void*, i32* state, void* tm_ptr) {
+  if (!ret) return nullptr;
+  if (first) memcpy(ret, first, (size_t)kIterSize);
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 sb_va = first ? env.read_ptr(env.user, as_va(first)) : 0;
+  i32 st = 0;
+  const int idx = sb_va ? tg_match_name(&env, off, sb_va, kMonthAbbrev, 12, false) : -1;
+  if (idx >= 0 && tm_ptr) env.write_i32(env.user, as_va(tm_ptr) + kTmMon, idx);
+  else st |= kIoFailbit;
+  if (sb_va && sb_sgetc_inline(&env, off, sb_va) == -1) st |= kIoEofbit;
+  if (state) *state |= st;
+  if (ret) { memset((char*)ret + 8, 0, 2); }
+  return ret;
+}
+static void* TRT_GUEST_ABI msvcp_time_get_do_get_year(const void*, void* ret,
+    const void* first, const void*, void*, i32* state, void* tm_ptr) {
+  if (!ret) return nullptr;
+  if (first) memcpy(ret, first, (size_t)kIterSize);
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 sb_va = first ? env.read_ptr(env.user, as_va(first)) : 0;
+  i32 st = 0;
+  int y = 0;
+  const int nd = sb_va ? tg_read_uint(&env, off, sb_va, 4, &y) : 0;
+  if (nd == 4 && y >= 1000 && tm_ptr) env.write_i32(env.user, as_va(tm_ptr) + kTmYear, y - 1900);
+  else if (nd == 2 && tm_ptr) env.write_i32(env.user, as_va(tm_ptr) + kTmYear, y + ((y < 70) ? 100 : 0));
+  else st |= kIoFailbit;
+  if (sb_va && sb_sgetc_inline(&env, off, sb_va) == -1) st |= kIoEofbit;
+  if (state) *state |= st;
+  if (ret) { memset((char*)ret + 8, 0, 2); }
+  return ret;
+}
+static void* TRT_GUEST_ABI msvcp_time_get_do_get(const void*, void* ret,
+    const void* first, const void*, void*, i32* state, void* tm_ptr, char fmt) {
+  if (!ret) return nullptr;
+  if (first) memcpy(ret, first, (size_t)kIterSize);
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 sb_va = first ? env.read_ptr(env.user, as_va(first)) : 0;
+  i32 st = 0;
+  tg_do_get_impl(&env, off, sb_va, as_va(tm_ptr), fmt, &st);
+  if (state) *state |= st;
+  if (ret) { memset((char*)ret + 8, 0, 2); }
+  return ret;
+}
+
+// time_get<char> vtable: 8 slots (3 facet base + 5 time_get virtuals).
+const void* const g_pe64_vtable_time_get_char[8] = {
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_vector_dtor),
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_incref),
+    reinterpret_cast<const void*>(&msvcp120_locale_facet_decref),
+    reinterpret_cast<const void*>(&msvcp_time_get_do_date_order),
+    reinterpret_cast<const void*>(&msvcp_time_get_do_get_weekday),
+    reinterpret_cast<const void*>(&msvcp_time_get_do_get_monthname),
+    reinterpret_cast<const void*>(&msvcp_time_get_do_get_year),
+    reinterpret_cast<const void*>(&msvcp_time_get_do_get),
+};
+
+// time_get<char>::_Getcat: create the facet once (16-byte bare facet over
+// the time_get vtable), return the time category (16).
+static u64 TRT_GUEST_ABI msvcp_time_get_char_getcat(void** pfacet, const void* loc) {
+  (void)loc;
+  if (pfacet && *pfacet == nullptr) {
+    const trt_msvcp140_env env = make_pe64_msvcp_env();
+    const msvcp140_abi_offsets off = get_abi_offsets(true);
+    const u64 obj_va = env.alloc(env.user, off.facet_size);
+    if (obj_va) {
+      env.write_ptr(env.user, obj_va, (u64)g_pe64_vtable_time_get_char);
+      env.write_i32(env.user, obj_va + off.facet_refs, 0);
+      *pfacet = as_ptr(obj_va);
+    }
+  }
+  return 16;
+}
+
+// time_get<char>::id (DATA): the facet's static id object, like the
+// time_put id above (g_pe64_msvcp140_time_put_char_id).
+u64 g_pe64_msvcp140_time_get_char_id = 0;
+
+// time_get<char>::get: the public (non-virtual) entry. Dispatches to the
+// facet's do_get virtual (vtable slot 7) so a derived time_get is honoured;
+// falls back to the local parser when the facet has no vtable.
+static void* TRT_GUEST_ABI msvcp_time_get_get(void* self, void* ret,
+    const void* first, const void* last, void* ios_base, i32* state, void* tm_ptr, char fmt) {
+  (void)ios_base;
+  if (!ret) return nullptr;
+  if (first) memcpy(ret, first, (size_t)kIterSize);
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 sb_va = first ? env.read_ptr(env.user, as_va(first)) : 0;
+  i32 st = 0;
+  bool dispatched = false;
+  if (self) {
+    const u64 vptr = env.read_ptr(env.user, as_va(self));
+    if (vptr) {
+      const u64 fn = env.read_ptr(env.user, vptr + 7u * sizeof(void*));
+      if (fn) {
+        typedef void*(TRT_GUEST_ABI * pfn_do_get)(const void*, void*, const void*,
+            const void*, void*, i32*, void*, char);
+        reinterpret_cast<pfn_do_get>(static_cast<uintptr_t>(fn))(
+            self, ret, first, last, ios_base, &st, tm_ptr, fmt);
+        dispatched = true;
+      }
+    }
+  }
+  if (!dispatched) tg_do_get_impl(&env, off, sb_va, as_va(tm_ptr), fmt, &st);
+  if (state) *state |= st;
+  if (ret) { memset((char*)ret + 8, 0, 2); }
+  return ret;
 }
 
 extern "C" int trt_bridge_register_msvcp140_fallback(void) {
@@ -6229,6 +6871,32 @@ extern "C" int trt_bridge_register_msvcp140_fallback(void) {
       {"_Thrd_detach", (void*)&msvcp_thrd_detach},
       {"_Thrd_hardware_concurrency", (void*)&msvcp_thrd_hardware_concurrency},
       {"_Thrd_yield", (void*)&msvcp_thrd_yield},
+      // run54 (Old School RuneScape): the 21 MSVCP140 imports the 0.2.47.0
+      // code-51 record still lacked after run53. Thread sleep, invalid
+      // argument, istream>>(int) / ostream<<(ulong), basic_ios::imbue,
+      // _Locinfo, locale::facet + vftables, locale::classic, ctype/time_get
+      // facets (_Getcat, get, id), _Raise_handler, __ExceptionPtr*.
+      {"_Thrd_sleep", (void*)&msvcp_thrd_sleep},
+      {"?_Xinvalid_argument@std@@YAXPEBD@Z", (void*)&msvcp_xinvalid_argument},
+      {"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z", (void*)&msvcp120_basic_istream_read_int},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z", (void*)&msvcp120_basic_ostream_print_uint},
+      {"?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z", (void*)&msvcp_basic_ios_imbue},
+      {"??0_Locinfo@std@@QEAA@PEBD@Z", (void*)&msvcp_locinfo_ctor},
+      {"??1_Locinfo@std@@QEAA@XZ", (void*)&msvcp_locinfo_dtor},
+      {"??0facet@locale@std@@IEAA@_K@Z", (void*)&msvcp_locale_facet_ctor},
+      {"??_7facet@locale@std@@6B@", (void*)g_pe64_vtable_facet},
+      {"??_7_Facet_base@std@@6B@", (void*)g_pe64_vtable_facet_base},
+      {"?classic@locale@std@@SAAEBV12@XZ", (void*)&msvcp_locale_classic},
+      {"?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", (void*)&msvcp_ctype_char_getcat},
+      {"?_Getcat@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", (void*)&msvcp_time_get_char_getcat},
+      {"?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@D@Z", (void*)&msvcp_time_get_get},
+      {"?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", (void*)&g_pe64_msvcp140_time_get_char_id},
+      {"?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA", (void*)&g_pe64_msvcp_raise_handler},
+      {"?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", (void*)&msvcp_exception_ptr_copy},
+      {"?__ExceptionPtrCreate@@YAXPEAX@Z", (void*)&msvcp_exception_ptr_create},
+      {"?__ExceptionPtrDestroy@@YAXPEAX@Z", (void*)&msvcp_exception_ptr_destroy_fn},
+      {"?__ExceptionPtrRethrow@@YAXPEBX@Z", (void*)&msvcp_exception_ptr_rethrow},
+      {"?__ExceptionPtrToBool@@YA_NPEBX@Z", (void*)&msvcp_exception_ptr_to_bool},
       // shared_ptr spin lock + call_once
       {"_Lock_shared_ptr_spin_lock", (void*)&msvcp_lock_shared_ptr_spin_lock},
       {"_Unlock_shared_ptr_spin_lock", (void*)&msvcp_unlock_shared_ptr_spin_lock},

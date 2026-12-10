@@ -697,8 +697,51 @@ extern "C" const char* trt_errstr(int code) {
     case TRT_ERR_MONO: return "MONO (Mono embedding failure; see trt_mono_last_error)";
     case TRT_ERR_PE32_EXECUTION: return "PE32_EXECUTION (see interpreter diagnostics)";
     case TRT_ERR_FNA3D: return "FNA3D (FNA3D host-device handoff failure; see trt_fna3d_last_error)";
+    case TRT_ERR_MAP_SEH: return "MAP_SEH (host exception during PE mapping; see detail)";
     default: return "UNKNOWN";
   }
+}
+
+extern "C" const char* trt_seh_name(u32 code) {
+  switch (code) {
+    case 0x80000003u: return "breakpoint";
+    case 0xc0000005u: return "access violation";
+    case 0xc00000fdu: return "stack overflow";
+    case 0xc0000094u: return "integer divide by zero";
+    case 0xc0000095u: return "integer overflow";
+    case 0xc0000008u: return "invalid handle";
+    case 0xc000001du: return "illegal instruction";
+    case 0xc000008cu: return "array bounds exceeded";
+    case 0xc000008du: return "float denormal operand";
+    case 0xc000008eu: return "float divide by zero";
+    case 0xc000008fu: return "float inexact result";
+    case 0xc0000090u: return "float invalid operation";
+    case 0xc0000091u: return "float overflow";
+    case 0xc0000092u: return "float stack check";
+    case 0xc0000093u: return "float underflow";
+    case 0xe06d7363u: return "C++ exception";
+    case 0x80000001u: return "guard page violation";
+    case 0x80000002u: return "datatype misalignment";
+    case 0xc00002b5u: return "multiple floating point traps";
+    case 0xc0000374u: return "heap corruption";
+    default: return "host exception";
+  }
+}
+
+// BAD_PE misreport fix (Stay Out #17/#19): a host SEH raised while mapping
+// a PE is a fault in the mapping step, not a missing PE signature. Map it
+// to TRT_ERR_MAP_SEH and carry the real exception code in the detail so the
+// user (and the failure card) sees the breakpoint/access violation instead
+// of a bogus "BAD_PE (no PE signature)".
+extern "C" int trt_map_seh_error(u32 seh_code, u64 seh_addr, char* detail,
+                                 size_t detail_size) {
+  if (detail && detail_size > 0) {
+    snprintf(detail, detail_size,
+             "host exception 0x%08x (%s) at 0x%llx during PE mapping",
+             seh_code, trt_seh_name(seh_code),
+             (unsigned long long)seh_addr);
+  }
+  return TRT_ERR_MAP_SEH;
 }
 
 extern "C" int trt_map_pe(const trt_backend* be, const trt_resolver* rs,

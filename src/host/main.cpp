@@ -2425,7 +2425,11 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       longan::log_line(errline);
       checkpoint_outcome(longan::launch_outcome::host_fault, map_seh_code, map_seh_addr,
                          static_cast<uint32_t>(GetCurrentThreadId()), "worker");
-      r.map_rc = TRT_ERR_BAD_PE;
+      // A host SEH during mapping is a fault, not a PE-signature failure.
+      // Report it as MAP_SEH with the real code so the user sees the
+      // breakpoint/access violation instead of a bogus BAD_PE.
+      r.map_rc = trt_map_seh_error(map_seh_code, map_seh_addr, r.detail,
+                                   sizeof(r.detail));
     } else {
       r.map_rc = ma.rc;
     }
@@ -2435,7 +2439,12 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   }
   log_guest_memory("after image load");
   if (r.map_rc != TRT_OK) {
-    strncpy(r.detail, trt_errstr(r.map_rc), sizeof(r.detail) - 1);
+    // Preserve a detail already set by the failing stage (e.g. the SEH
+    // branch above); only fall back to the generic error string when the
+    // stage did not explain itself.
+    if (r.detail[0] == '\0') {
+      strncpy(r.detail, trt_errstr(r.map_rc), sizeof(r.detail) - 1);
+    }
     return r;
   }
   checkpoint_phase(longan::launch_phase::native_sealing);
