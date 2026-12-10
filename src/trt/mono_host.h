@@ -84,6 +84,11 @@ typedef struct trt_mono_config {
   const char* const* mod_dirs;
   int mod_dir_count;
   const char* preloader_assembly;
+  // 1 = leave the runtime initialised when Main returns. The host is going
+  // to restart the process anyway (Mono is one-shot), and teardown of a
+  // large managed tool can fault after the work is already done. The
+  // one-shot guard still refuses a second managed run in this process.
+  int keep_runtime;
 } trt_mono_config;
 
 // Returns 1 if the PE file image has a CLR (COM descriptor) directory —
@@ -106,6 +111,23 @@ int trt_mono_run(const trt_mono_config* cfg, const char* const* args,
 
 // Human-readable detail of the last embedding failure ("" when none).
 const char* trt_mono_last_error(void);
+
+// True once mono_jit_init has succeeded in this process. Mono cannot be
+// re-initialised after cleanup, so any further managed run needs a fresh
+// process; the host uses this to offer "restart Tiramisu".
+int trt_mono_runtime_consumed(void);
+
+// Run a managed *tool* (Everest's legacy MiniInstaller.exe) under the same
+// embedded Mono runtime. Unlike trt_mono_run it selects no FNA backend and
+// opens no window: the tool's Main is invoked with the exe's directory as
+// the working directory (which is how MiniInstaller locates Celeste.exe).
+// The runtime is one-shot: a tool run consumes it, so the host must restart
+// the app before launching a managed game (the Everest tab does).
+// Returns TRT_OK when Main returned; the tool's exit code goes to
+// *exit_code_out (a non-zero installer exit is a failed install).
+int trt_mono_run_tool(const char* exe_path, void (*log)(const char* line),
+                      const char* const* args, int nargs,
+                      int* exit_code_out);
 
 // 1 when this build embeds a managed runtime (Mono), 0 when it was compiled
 // without one. The launch preflight uses it to name a managed title as

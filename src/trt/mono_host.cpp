@@ -54,6 +54,12 @@ void mono_log(const char* line) {
 
 char g_last_error[512] = "";
 
+// Mono cannot be re-initialised after mono_jit_cleanup (see mono_host.h:
+// one run per process). A tool run (Everest's MiniInstaller) consumes the
+// runtime too, so the following game launch must fail with a clear
+// "restart" message instead of calling mono_jit_init a second time.
+bool g_mono_consumed = false;
+
 int fail(const char* detail) {
   std::snprintf(g_last_error, sizeof(g_last_error), "%s", detail);
   char line[600];
@@ -147,6 +153,10 @@ static bool mono_has_module_ext(const char* nm) {
 }
 
 extern "C" const char* trt_mono_last_error(void) { return g_last_error; }
+
+extern "C" int trt_mono_runtime_consumed(void) {
+  return g_mono_consumed ? 1 : 0;
+}
 
 extern "C" int trt_mono_host_present(void) {
 #if defined(TRT_NO_MONO_HOST)
@@ -509,6 +519,9 @@ extern "C" int trt_mono_run(const trt_mono_config* cfg,
   if (exit_code_out) *exit_code_out = 0;
   if (!cfg || !cfg->exe_path || !cfg->exe_path[0])
     return fail("trt_mono_run: no exe_path");
+  if (g_mono_consumed)
+    return fail("Mono runtime already used in this process; restart "
+                "Tiramisu to run another managed title");
   if (cfg->log) g_log = cfg->log;
 
   // UWP: Mono/game stderr goes nowhere. Redirect it to a file in the
@@ -752,6 +765,9 @@ extern "C" int trt_mono_run(const trt_mono_config* cfg,
   }
   if (!domain) return fail("mono_jit_init returned NULL");
   mono_log("mono_jit_init: domain ok");
+  // The runtime is now live: a second trt_mono_run in this process must
+  // fail with the restart message instead of re-initialising Mono.
+  g_mono_consumed = true;
 
   // NOTE (.125): mono_aot_only is NOT set here. .123 (pre-init) died in
   // mini_init; .124 (post-init) died in mono_assembly_open. aot_only
@@ -936,7 +952,11 @@ extern "C" int trt_mono_run(const trt_mono_config* cfg,
                   exec_rc);
     mono_log(line);
   }
-  mono_jit_cleanup(domain);
+  if (cfg->keep_runtime) {
+    mono_log("mono_jit_cleanup skipped (one-shot tool; restart required)");
+  } else {
+    mono_jit_cleanup(domain);
+  }
   return TRT_OK;
 }
 
@@ -1106,6 +1126,9 @@ extern "C" int trt_mono_run(const trt_mono_config* cfg,
   if (exit_code_out) *exit_code_out = 0;
   if (!cfg || !cfg->exe_path || !cfg->exe_path[0])
     return fail("trt_mono_run: no exe_path");
+  if (g_mono_consumed)
+    return fail("Mono runtime already used in this process; restart "
+                "Tiramisu to run another managed title");
   if (cfg->log) g_log = cfg->log;
 
   // FNA platform selection: applied as env vars before Main runs (the
@@ -1181,6 +1204,9 @@ extern "C" int trt_mono_run(const trt_mono_config* cfg,
   MonoDomain* domain = api.p_mono_jit_init(
       cfg->domain_name ? cfg->domain_name : "tiramisu-mono");
   if (!domain) return fail("mono_jit_init returned NULL");
+  // The runtime is now live: a second trt_mono_run in this process must
+  // fail with the restart message instead of re-initialising Mono.
+  g_mono_consumed = true;
 
   // Register the Tiramisu backend's native internal calls now, before
   // any managed code runs: the FNA static constructor (inside Main)
@@ -1284,8 +1310,35 @@ extern "C" int trt_mono_run(const trt_mono_config* cfg,
                   exec_rc);
     mono_log(line);
   }
-  api.p_mono_jit_cleanup(domain);
+  if (cfg->keep_runtime) {
+    mono_log("mono_jit_cleanup skipped (one-shot tool; restart required)");
+  } else {
+    api.p_mono_jit_cleanup(domain);
+  }
   return TRT_OK;
 }
 
 #endif  // _WIN32
+
+// One-shot tool entry point (Everest's MiniInstaller.exe). Same embedded
+// runtime and working-directory semantics as a game run, but no FNA
+// backend selection: a patch tool opens no window and must not inherit the
+// game's FNA_PLATFORM_BACKEND. The runtime is consumed by the run, so a
+// following game launch in this process is refused with the restart
+// message above; the host restarts the app after a successful install.
+extern "C" int trt_mono_run_tool(const char* exe_path,
+                                 void (*log)(const char* line),
+                                 const char* const* args, int nargs,
+                                 int* exit_code_out) {
+  if (!exe_path || !exe_path[0])
+    return fail("trt_mono_run_tool: no exe_path");
+  trt_mono_config cfg = {};
+  cfg.exe_path = exe_path;
+  cfg.fna_platform = nullptr;
+  cfg.domain_name = "tiramisu-everest-installer";
+  cfg.log = log;
+  // The host restarts after an install; tearing down MiniInstaller's large
+  // managed graph can fault after the patch is already on disk.
+  cfg.keep_runtime = 1;
+  return trt_mono_run(&cfg, args, nargs, exit_code_out);
+}
