@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <memory>
 #include "trt.h"
+#include "cxx_eh.h"
 #include "pe.h"
 #include "thunk.h"
 #include "images.h"
@@ -8112,6 +8113,419 @@ u32 TRT_STDCALL trt_C_specific_handler(u64 rec_p, u64 frame,
 }
 
 // (end __C_specific_handler host personality)
+
+// ---- __CxxFrameHandler3/4 (real MSVC C++ personality) ----
+// Blasphemous (issue #18): Galaxy64.dll (GOG SDK, dynamically-linked CRT)
+// throws a C++ exception (gog::RuntimeError, 0xE06D7363) on a worker thread
+// and catches it internally. The vcruntime140 bridge mapped
+// __CxxFrameHandler4 to the ContinueSearch stub (and did not provide
+// __CxxFrameHandler3 at all), so the host unwinder walked every Galaxy
+// frame, found no catch, and the exception reached the worker's top-level
+// SEH filter, killing the thread (black screen). GAP-MAP's "do NOT
+// implement __CxxFrameHandler3/4" assumed the guest's statically-linked
+// CRT provides its own personality; that does not hold for a
+// dynamically-linked vcruntime140 import. This is the real personality:
+// it reads the frame's FuncInfo (.xdata handler data), finds the catch
+// whose type matches the thrown object (via the ThrowInfo's
+// CatchableTypeArray), sets up the catch object, and unwinds to the catch
+// handler through trt_RtlUnwindEx — the same resume pattern as
+// trt_C_specific_handler. Destructors run during phase 2 via the unwind map.
+namespace cxx_eh {
+
+constexpr u32 kCxxExceptCode = 0xE06D7363u;
+constexpr u32 kExcUnwinding = 0x02u;  // EXCEPTION_UNWINDING
+
+// Guarded guest reads. On Windows the deref goes through a noinline call
+// inside __try (same pattern as k32_read_qword_guarded_249): a bad RVA
+// declines instead of faulting the host. On Linux (gate) the test builds
+// the EH tables in process memory, so a direct read is correct there.
+__attribute__((noinline, unused)) static u32 cxx_deref_u32(u64 addr) {
+  return *(const u32*)(uintptr_t)addr;
+}
+__attribute__((noinline, unused)) static u64 cxx_deref_u64(u64 addr) {
+  return *(const u64*)(uintptr_t)addr;
+}
+__attribute__((noinline, unused)) static i32 cxx_deref_i32(u64 addr) {
+  return *(const i32*)(uintptr_t)addr;
+}
+static bool cxx_read_u32(u64 addr, u32* out) {
+  if (!addr || !out) return false;
+#if defined(_WIN32)
+  __try {
+    *out = cxx_deref_u32(addr);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+#else
+  memcpy(out, (const void*)(uintptr_t)addr, sizeof(*out));
+  return true;
+#endif
+}
+static bool cxx_read_i32(u64 addr, i32* out) {
+  if (!addr || !out) return false;
+#if defined(_WIN32)
+  __try {
+    *out = cxx_deref_i32(addr);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+#else
+  memcpy(out, (const void*)(uintptr_t)addr, sizeof(*out));
+  return true;
+#endif
+}
+static bool cxx_read_u64(u64 addr, u64* out) {
+  if (!addr || !out) return false;
+#if defined(_WIN32)
+  __try {
+    *out = cxx_deref_u64(addr);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+#else
+  memcpy(out, (const void*)(uintptr_t)addr, sizeof(*out));
+  return true;
+#endif
+}
+
+// Read one table entry (a fixed-size struct) from guest memory.
+// Reads qword-by-qword through the noinline deref (same __try/call
+// discipline as k32_read_qword_guarded_249) so a bad RVA declines
+// instead of faulting the host. On Linux the test data is in process
+// memory and a plain memcpy is correct.
+static bool cxx_read_bytes(u64 addr, void* out, size_t size) {
+  if (!addr || !out || !size) return false;
+#if defined(_WIN32)
+  __try {
+    u64* dst = (u64*)(uintptr_t)out;
+    const size_t nq = (size + 7) / 8;
+    for (size_t i = 0; i < nq; ++i)
+      dst[i] = cxx_deref_u64(addr + i * 8);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+#else
+  memcpy(out, (const void*)(uintptr_t)addr, size);
+  return true;
+#endif
+}
+
+// Resolve an RVA to an absolute address. The ThrowInfo/FuncInfo tables use
+// image-relative RVAs; the primary resolution is image_base + RVA. If that
+// read fails, fall back to the raw value as a direct pointer (some
+// toolchains emit absolute pointers in these slots).
+static bool cxx_resolve(u64 rva, u64 image_base, u64* out) {
+  if (!rva || !out) return false;
+  if (image_base) {
+    u64 probe = 0;
+    if (cxx_read_u64(image_base + (u32)rva, &probe)) {
+      *out = image_base + (u32)rva;
+      return true;
+    }
+  }
+  u64 probe = 0;
+  if (cxx_read_u64(rva, &probe)) {
+    *out = rva;
+    return true;
+  }
+  return false;
+}
+
+// Does catch `clause` match the thrown object described by `throw_info`
+// (ThrowInfo pointer, absolute) and `throw_image` (the throwing module's
+// image base, 0 when unknown)? On match, `catchable_out` receives the
+// CatchableType entry that matched (for catch-object setup).
+static bool cxx_catch_matches(const cxx_catch_clause& clause, u64 throw_info,
+                              u64 throw_image, u64 catch_image,
+                              cxx_catchable_type* catchable_out) {
+  if (!clause.type_rva) return true;  // catch(...) matches everything
+  // Resolve the catch type descriptor.
+  u64 catch_td = 0;
+  {
+    u64 probe = 0;
+    if (catch_image && cxx_read_u64(catch_image + clause.type_rva, &probe)) {
+      catch_td = catch_image + clause.type_rva;
+    } else if (cxx_read_u64(clause.type_rva, &probe)) {
+      catch_td = clause.type_rva;
+    } else {
+      return false;
+    }
+  }
+  // Read the ThrowInfo's CatchableTypeArray RVA (ti+12).
+  u32 cta_rva = 0;
+  if (!cxx_read_u32(throw_info + 12, &cta_rva) || !cta_rva) return false;
+  u64 cta = 0;
+  if (!cxx_resolve(cta_rva, throw_image, &cta)) {
+    // Fall back to the catch frame's image base (thrower and catcher are
+    // usually the same module, e.g. Galaxy64.dll).
+    if (!cxx_resolve(cta_rva, catch_image, &cta)) return false;
+  }
+  i32 n_types = 0;
+  if (!cxx_read_i32(cta, &n_types) || n_types < 1 || n_types > 64) return false;
+  for (i32 i = 0; i < n_types; ++i) {
+    u32 ct_rva = 0;
+    if (!cxx_read_u32(cta + 4 + (u64)i * 4, &ct_rva) || !ct_rva) continue;
+    u64 ct_addr = 0;
+    if (!cxx_resolve(ct_rva, throw_image, &ct_addr)) {
+      if (!cxx_resolve(ct_rva, catch_image, &ct_addr)) continue;
+    }
+    cxx_catchable_type ct{};
+    if (!cxx_read_bytes(ct_addr, &ct, sizeof(ct))) continue;
+    u64 ct_td = 0;
+    {
+      u64 probe = 0;
+      if (throw_image && cxx_read_u64(throw_image + ct.type_rva, &probe)) {
+        ct_td = throw_image + ct.type_rva;
+      } else if (catch_image &&
+                 cxx_read_u64(catch_image + ct.type_rva, &probe)) {
+        ct_td = catch_image + ct.type_rva;
+      } else if (cxx_read_u64(ct.type_rva, &probe)) {
+        ct_td = ct.type_rva;
+      } else {
+        continue;
+      }
+    }
+    if (ct_td != catch_td) continue;
+    // Qualifier compatibility: a const catchable type needs a const catch;
+    // a volatile catchable needs a volatile catch. A non-const thrown
+    // object may be caught by a const (or non-const) catch.
+    if ((ct.properties & CXX_CATCH_CONST) &&
+        !(clause.adjectives & CXX_CATCH_CONST))
+      continue;
+    if ((ct.properties & CXX_CATCH_VOLATILE) &&
+        !(clause.adjectives & CXX_CATCH_VOLATILE))
+      continue;
+    if (catchable_out) *catchable_out = ct;
+    return true;
+  }
+  return false;
+}
+
+static bool cxx_find_catch_inner(const cxx_func_info& fi, u64 image_base,
+                                 i32 state, u64 throw_info, u64 throw_image,
+                                 cxx_catch_clause* clause_out,
+                                 cxx_catchable_type* catchable_out) {
+  if (!fi.try_map || state < 0) return false;
+  const u64 try_base = image_base + fi.try_map;
+  // Innermost try block containing the state wins: pick the match with the
+  // largest try_low.
+  cxx_try_entry best{};
+  bool have_best = false;
+  for (u32 i = 0; i < 64; ++i) {
+    cxx_try_entry t{};
+    if (!cxx_read_bytes(try_base + (u64)i * sizeof(cxx_try_entry), &t, sizeof(t))) break;
+    if (t.try_low < 0) break;  // sentinel
+    if (state < t.try_low || state > t.try_high) continue;
+    if (!have_best || t.try_low > best.try_low) {
+      best = t;
+      have_best = true;
+    }
+  }
+  if (!have_best || !best.handlers || best.n_catches < 1 ||
+      best.n_catches > 64)
+    return false;
+  const u64 hbase = image_base + best.handlers;
+  for (i32 i = 0; i < best.n_catches; ++i) {
+    cxx_catch_clause c{};
+    if (!cxx_read_bytes(hbase + (u64)i * sizeof(cxx_catch_clause), &c, sizeof(c))) break;
+    cxx_catchable_type ct{};
+    if (cxx_catch_matches(c, throw_info, throw_image, image_base, &ct)) {
+      if (clause_out) *clause_out = c;
+      if (catchable_out) *catchable_out = ct;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Set up the catch object in the establisher frame, then unwind to the
+// catch handler. Does not return on the console (RtlUnwindEx resumes at
+// the handler); on Linux (gate) RtlUnwindEx is a no-op and this returns.
+static void cxx_transfer_to_catch(u64 frame, u64 image_base,
+                                  const cxx_catch_clause& clause,
+                                  const cxx_catchable_type& ct, u64 object,
+                                  u64 throw_image, trt_ex_record* rec,
+                                  u8* ctx) {
+  const u64 obj_addr = (u64)(uintptr_t)frame + (i64)clause.disp_catch_obj;
+  if (clause.type_rva) {
+    if (clause.adjectives & CXX_CATCH_REFERENCE) {
+      // Catch by reference: the catch object is a pointer to the thrown
+      // object, adjusted by the this-displacement for the matched base.
+      u64 adjusted = object;
+      if (ct.mdisp) adjusted = object + (i64)ct.mdisp;
+      // pdisp/vdisp handle virtual-base adjustment; the common
+      // single-inheritance case has them 0.
+      if (ct.pdisp) {
+        u64 vbptr = 0;
+        if (cxx_read_u64(adjusted + (i64)ct.pdisp, &vbptr) && vbptr) {
+          i32 voff = 0;
+          if (cxx_read_i32(vbptr + (i64)ct.vdisp, &voff))
+            adjusted = object + voff;
+        }
+      }
+#if defined(_WIN32)
+      __try {
+        *(u64*)(uintptr_t)obj_addr = adjusted;
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+      }
+#else
+      memcpy((void*)(uintptr_t)obj_addr, &adjusted, sizeof(adjusted));
+#endif
+    } else {
+      // Catch by value: copy the thrown object into the frame. Prefer the
+      // copy function; otherwise memcpy size_or_offset bytes.
+      if (ct.copy_fn_rva) {
+        u64 copy_fn = 0;
+        if (cxx_resolve(ct.copy_fn_rva, throw_image, &copy_fn) ||
+            cxx_resolve(ct.copy_fn_rva, image_base, &copy_fn)) {
+          trt_call_guest((void*)(uintptr_t)copy_fn, obj_addr, object, 0, 0);
+        }
+      } else if (ct.size_or_offset > 0 && ct.size_or_offset <= 4096) {
+#if defined(_WIN32)
+        __try {
+          memcpy((void*)(uintptr_t)obj_addr, (const void*)(uintptr_t)object,
+                 (size_t)ct.size_or_offset);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+#else
+        memcpy((void*)(uintptr_t)obj_addr, (const void*)(uintptr_t)object,
+               (size_t)ct.size_or_offset);
+#endif
+      }
+    }
+  }
+  u64 history_buf[16] = {};
+  // The catch handler (funclet) resumes with the thrown object in rax and
+  // the establisher frame intact; the object itself lives at
+  // frame+disp_catch_obj (set above) for reference/value catches.
+  trt_RtlUnwindEx(frame, image_base + clause.handler_rva, rec,
+                  object, ctx, history_buf);
+}
+
+// Phase 2 (unwinding): run destructors/finally actions for the states
+// being unwound, from `from_state` down to (but not including)
+// `to_state`. `to_state` is -1 when the whole frame is unwound.
+static void cxx_unwind_destructors(const cxx_func_info& fi, u64 image_base,
+                                   u64 frame, i32 from_state, i32 to_state) {
+  if (!fi.unwind_map || from_state < 0) return;
+  const u64 ubase = image_base + fi.unwind_map;
+  i32 state = from_state;
+  for (int guard = 0; guard <= fi.max_state + 1; ++guard) {
+    if (state <= to_state) break;
+    if (state > fi.max_state) break;
+    cxx_unwind_entry e{};
+    if (!cxx_read_bytes(ubase + (u64)state * sizeof(cxx_unwind_entry), &e, sizeof(e)))
+      break;
+    const i32 next = e.to_state;
+    if (e.action) {
+      const u64 fn = image_base + e.action;
+      trt_call_guest((void*)(uintptr_t)fn, frame, 0, 0, 0);
+    }
+    if (next >= state) break;  // malformed map: never loop
+    state = next;
+  }
+}
+
+}  // namespace cxx_eh
+
+// Testable entry points (see cxx_eh.h). The personality below calls these.
+extern "C" i32 trt_cxx_state_for_pc(u64 image_base, u32 ip_map_rva,
+                                    u32 pc_rva) {
+  using namespace cxx_eh;
+  if (!ip_map_rva) return -1;
+  const u64 base = image_base + ip_map_rva;
+  i32 state = -1;
+  for (u32 i = 0; i < 4096; ++i) {
+    cxx_ip_entry e{};
+    if (!cxx_read_bytes(base + (u64)i * sizeof(cxx_ip_entry), &e, sizeof(e))) break;
+    if (e.ip == 0xFFFFFFFFu) break;
+    if (pc_rva < e.ip) break;
+    state = e.state;
+  }
+  return state;
+}
+
+extern "C" int trt_cxx_find_catch(const cxx_func_info* fi, u64 image_base,
+                                  i32 state, u64 throw_info, u64 throw_image,
+                                  cxx_catch_clause* clause_out,
+                                  cxx_catchable_type* catchable_out) {
+  if (!fi) return 0;
+  return cxx_eh::cxx_find_catch_inner(*fi, image_base, state, throw_info,
+                                      throw_image, clause_out,
+                                      catchable_out)
+             ? 1
+             : 0;
+}
+
+// The personality routine the host unwinder calls for a guest frame whose
+// .pdata names __CxxFrameHandler3/4. Signature matches the Win64
+// EXCEPTION_ROUTINE contract (rec, frame, ctx, dispatcher-context).
+// Returns an EXCEPTION_DISPOSITION: 0 ContinueSearch, 1 ContinueExecution.
+static u32 trt_cxx_frame_handler_impl(u64 rec_p, u64 frame, u64 ctx_p,
+                                      u64 dc_p) {
+  using namespace cxx_eh;
+  auto* rec = (trt_ex_record*)(uintptr_t)rec_p;
+  auto* dc = (trt_dispatcher_ctx*)(uintptr_t)dc_p;
+  if (!rec || !dc || !dc->handler_data) return 0;  // ContinueSearch
+  // C++ personality only handles C++ exceptions (0xE06D7363). Anything
+  // else (AV, breakpoint, ...) keeps walking outward.
+  if (rec->code != kCxxExceptCode) return 0;
+  if (rec->num_params < 3) return 0;
+  if (rec->info[0] != 0x19930520ull) return 0;  // not a C++ throw
+  cxx_func_info fi{};
+  if (!cxx_read_bytes(dc->handler_data, &fi, sizeof(fi))) return 0;
+  if (fi.magic != CXX_EH_MAGIC_EH3 && fi.magic != CXX_EH_MAGIC_EH4) return 0;
+  const u64 image = dc->image_base;
+  const u32 pc_rva = (u32)(dc->control_pc - image);
+  const i32 state = trt_cxx_state_for_pc(image, fi.ip_map, pc_rva);
+  const bool unwinding = (rec->flags & kExcUnwinding) != 0;
+  if (unwinding) {
+    // Phase 2: run destructors for the states being unwound. When the
+    // unwind target is inside this frame (TargetIp set and within the
+    // frame), stop at the target's state; otherwise unwind the frame fully.
+    i32 to_state = -1;
+    if (dc->target_pc && dc->target_pc > image) {
+      const u32 t_rva = (u32)(dc->target_pc - image);
+      const i32 ts = trt_cxx_state_for_pc(image, fi.ip_map, t_rva);
+      if (ts >= 0) to_state = ts;
+    }
+    cxx_unwind_destructors(fi, image, frame, state, to_state);
+    return 0;  // ContinueSearch: keep unwinding outward
+  }
+  // Phase 1 (search): find a catch for this frame's state.
+  const u64 throw_info = rec->info[2];
+  const u64 throw_image = (rec->num_params >= 4) ? rec->info[3] : 0;
+  const u64 object = rec->info[1];
+  if (!throw_info) return 0;
+  cxx_catch_clause clause{};
+  cxx_catchable_type ct{};
+  if (!cxx_find_catch_inner(fi, image, state, throw_info, throw_image,
+                            &clause, &ct))
+    return 0;  // no catch here: keep walking outward
+  // Found it: set up the catch object and unwind to the handler. On the
+  // console RtlUnwindEx resumes at the catch and never returns.
+  u8* ctx = (u8*)(uintptr_t)ctx_p;
+  cxx_transfer_to_catch(frame, image, clause, ct, object, throw_image, rec,
+                        ctx);
+  return 0;  // Linux gate: RtlUnwindEx is a no-op, so keep searching
+}
+
+extern "C" u32 TRT_STDCALL trt_CxxFrameHandler3(u64 rec_p, u64 frame,
+                                                u64 ctx_p, u64 dc_p) {
+  return trt_cxx_frame_handler_impl(rec_p, frame, ctx_p, dc_p);
+}
+
+extern "C" u32 TRT_STDCALL trt_CxxFrameHandler4(u64 rec_p, u64 frame,
+                                                u64 ctx_p, u64 dc_p) {
+  return trt_cxx_frame_handler_impl(rec_p, frame, ctx_p, dc_p);
+}
+
+// (end __CxxFrameHandler3/4 host personality)
+
 
 void* TRT_STDCALL trt_SetUnhandledExceptionFilter(void* filter) {
   const void* prev = g_unhandled_filter.exchange(filter);

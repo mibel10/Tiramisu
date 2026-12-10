@@ -79,6 +79,8 @@ i32   trt_crt_sys_nerr(void);
 void* TRT_GUEST_ABI trt_crt_encoded_null(void);
 i32   TRT_GUEST_ABI trt_crt_CppXcptFilter(u32 ex, void* ptrs);
 i32   TRT_GUEST_ABI trt_crt_C_specific_handler(void* rec, void* frame, void* ctx, void* disp);
+u32   TRT_STDCALL trt_CxxFrameHandler3(u64 rec, u64 frame, u64 ctx, u64 disp);
+u32   TRT_STDCALL trt_CxxFrameHandler4(u64 rec, u64 frame, u64 ctx, u64 disp);
 i32   TRT_GUEST_ABI trt_crt_chmod(const char* p, i32 mode);
 i32   TRT_GUEST_ABI trt_crt_mkdir(const char* p);
 i64   TRT_GUEST_ABI trt_crt_time64(i64* t);

@@ -3447,7 +3447,11 @@ extern "C" int trt_bridge_register_vcruntime_fallback(void) {
       {"__std_type_info_destroy_list", (void*)&crt___std_type_info_destroy_list},
       {"_CxxThrowException", (void*)&crt__CxxThrowException},
       {"__C_specific_handler", (void*)&crt___C_specific_handler},
-      {"__CxxFrameHandler4", (void*)&crt___C_specific_handler},
+      // Blasphemous #18: real C++ personality (was the ContinueSearch
+      // stub; __CxxFrameHandler3 was absent entirely). See
+      // bridge_kernel32.cpp trt_CxxFrameHandler3/4.
+      {"__CxxFrameHandler3", (void*)&trt_CxxFrameHandler3},
+      {"__CxxFrameHandler4", (void*)&trt_CxxFrameHandler4},
       // Balatro 0.2.46.0: lua51.dll throws during startup and the C++ EH
       // cleanup calls this; without it the import dangles and the guest
       // faults 0xc0000005 at lua51.dll+0x55ec0 before the first present.

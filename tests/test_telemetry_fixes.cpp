@@ -10,6 +10,7 @@
 #include "../src/trt/trt.h"
 #include "../src/trt/apiset.h"
 #include "../src/trt/bridge_msvcrt.h"
+#include "../src/trt/cxx_eh.h"
 #include "../src/trt/bridge_audio.h"
 #include "../src/trt/bridge_miles.h"
 #include "../src/trt/bridge_opengl32.h"
@@ -6764,6 +6765,145 @@ static void TRT_GUEST_ABI vcr_test_dtor(void* obj) {
   g_vcr_dtor_obj = obj;
 }
 
+// Blasphemous (issue #18): the GOG SDK (Galaxy64.dll) throws a C++
+// exception (gog::RuntimeError) on a worker thread and catches it
+// internally, but the vcruntime140 bridge mapped __CxxFrameHandler4 to the
+// ContinueSearch stub (and did not provide __CxxFrameHandler3 at all), so
+// no catch ever ran and the thread died (black screen). This test builds a
+// synthetic MSVC C++ EH image (Galaxy-shaped: RuntimeError derived from
+// std::exception, caught by const std::exception&) and verifies the real
+// personality finds the catch, rejects a non-matching type, honours
+// catch(...), and is what vcruntime140 actually resolves to.
+static void test_blasphemous_cxx_frame_handler() {
+  // --- the vcruntime140 table must resolve to the real personality ---
+  auto fh3 = resolve_fn<void*>("vcruntime140.dll", "__CxxFrameHandler3");
+  auto fh4 = resolve_fn<void*>("vcruntime140.dll", "__CxxFrameHandler4");
+  check(fh3 != nullptr, "Blasphemous: vcruntime140 __CxxFrameHandler3 resolves");
+  check(fh4 != nullptr, "Blasphemous: vcruntime140 __CxxFrameHandler4 resolves");
+  check(fh3 == reinterpret_cast<void*>(&trt_CxxFrameHandler3),
+        "Blasphemous: __CxxFrameHandler3 is the real C++ personality");
+  check(fh4 == reinterpret_cast<void*>(&trt_CxxFrameHandler4),
+        "Blasphemous: __CxxFrameHandler4 is the real C++ personality");
+
+  // --- synthetic image (all RVAs relative to `img`) ---
+  // Layout (offsets are RVAs):
+  //   0x0000 TypeDescriptor std::exception  ".?AVexception@std@@"
+  //   0x0040 TypeDescriptor gog::RuntimeError ".?AVRuntimeError@gog_1_125_1@@"
+  //   0x0080 CatchableTypeArray [RuntimeError, std::exception]
+  //   0x00a0 CatchableType RuntimeError
+  //   0x00c0 CatchableType std::exception (base)
+  //   0x0100 ThrowInfo -> CatchableTypeArray @0x0080
+  //   0x0200 FuncInfo (EH3), ip_map @0x0500, try_map @0x0400, unwind @0x0300
+  //   0x0300 UnwindMap (states 0..10)
+  //   0x0400 TryBlockMap: [5,5] x1 catch, then sentinel
+  //   0x0500 IP map: 0x1000 -> state 5, sentinel
+  //   0x0600 HandlerType[1]: const std::exception&, handler @0x2000
+  constexpr size_t kImgSize = 0x1000;
+  u8* img = (u8*)calloc(1, kImgSize);
+  check(img != nullptr, "Blasphemous: synthetic EH image allocates");
+  if (!img) return;
+  const u64 base = (u64)(uintptr_t)img;
+  auto put32 = [&](u64 off, u32 v) { memcpy(img + off, &v, 4); };
+  auto put_i32 = [&](u64 off, i32 v) { memcpy(img + off, &v, 4); };
+  auto put_str = [&](u64 off, const char* s) {
+    memcpy(img + off, s, strlen(s) + 1);
+  };
+  // TypeDescriptors: pVFTable @0 (0), spare @8 (0), name @16 (inline).
+  put_str(0x0000 + 16, ".?AVexception@std@@");
+  put_str(0x0040 + 16, ".?AVRuntimeError@gog_1_125_1@@");
+  // CatchableTypeArray @0x0080: n=2, RVAs to the two CatchableTypes.
+  put_i32(0x0080, 2);
+  put32(0x0080 + 4, 0x00a0);
+  put32(0x0080 + 8, 0x00c0);
+  // CatchableType RuntimeError @0x00a0: props 0, type 0x0040, disp 0, size 16.
+  put32(0x00a0 + 0, 0);
+  put32(0x00a0 + 4, 0x0040);
+  put_i32(0x00a0 + 20, 16);
+  // CatchableType std::exception (base) @0x00c0: type 0x0000.
+  put32(0x00c0 + 0, 0);
+  put32(0x00c0 + 4, 0x0000);
+  put_i32(0x00c0 + 20, 16);
+  // ThrowInfo @0x0100: attributes 0, unwind 0, forward 0, cta 0x0080.
+  put32(0x0100 + 12, 0x0080);
+  // FuncInfo @0x0200 (EH3): magic, max_state 10, unwind 0x0300,
+  // try 0x0400, ip 0x0500, unwind_help 0.
+  put32(0x0200 + 0, CXX_EH_MAGIC_EH3);
+  put_i32(0x0200 + 4, 10);
+  put32(0x0200 + 8, 0x0300);
+  put32(0x0200 + 12, 0x0400);
+  put32(0x0200 + 16, 0x0500);
+  // UnwindMap @0x0300: state s -> to_state s-1, action 0.
+  for (int s = 0; s <= 10; ++s) {
+    put_i32(0x0300 + (u64)s * 8 + 0, s - 1);
+    put32(0x0300 + (u64)s * 8 + 4, 0);
+  }
+  // TryBlockMap @0x0400: [5,5] 1 catch @0x0600, then sentinel (try_low -1).
+  put_i32(0x0400 + 0, 5);
+  put_i32(0x0400 + 4, 5);
+  put_i32(0x0400 + 8, 5);
+  put_i32(0x0400 + 12, 1);
+  put32(0x0400 + 16, 0x0600);
+  put_i32(0x0400 + 20, -1);
+  // IP map @0x0500: 0x1000 -> state 5, sentinel 0xFFFFFFFF.
+  put32(0x0500 + 0, 0x1000);
+  put_i32(0x0500 + 4, 5);
+  put32(0x0500 + 8, 0xFFFFFFFFu);
+  // HandlerType @0x0600: const|reference, type std::exception (0x0000),
+  // disp 0x20, handler 0x2000.
+  put32(0x0600 + 0, CXX_CATCH_CONST | CXX_CATCH_REFERENCE);
+  put32(0x0600 + 4, 0x0000);
+  put_i32(0x0600 + 8, 0x20);
+  put32(0x0600 + 12, 0x2000);
+
+  cxx_func_info fi{};
+  memcpy(&fi, img + 0x0200, sizeof(fi));
+  const u64 throw_info = base + 0x0100;
+
+  // State lookup: PC 0x1000 is in state 5; PC 0x0800 is before it (-1).
+  check(trt_cxx_state_for_pc(base, 0x0500, 0x1000) == 5,
+        "Blasphemous: IP map gives state 5 for the throw PC");
+  check(trt_cxx_state_for_pc(base, 0x0500, 0x0800) == -1,
+        "Blasphemous: IP map gives -1 before the first entry");
+
+  // Base-class catch: const std::exception& catches gog::RuntimeError.
+  cxx_catch_clause clause{};
+  cxx_catchable_type ct{};
+  const int found = trt_cxx_find_catch(&fi, base, 5, throw_info, base,
+                                       &clause, &ct);
+  check(found == 1,
+        "Blasphemous: const std::exception& catches gog::RuntimeError");
+  check(clause.handler_rva == 0x2000,
+        "Blasphemous: matched catch targets handler 0x2000");
+  check(ct.type_rva == 0x0000,
+        "Blasphemous: matched via the std::exception base catchable type");
+
+  // Non-matching catch: a handler for an unrelated type must not match.
+  // Rewrite the single catch's type to a fresh TypeDescriptor that is not
+  // in the CatchableTypeArray.
+  put_str(0x0700 + 16, ".?AVUnrelated@@");
+  put32(0x0600 + 4, 0x0700);  // catch type = Unrelated TD
+  const int nomatch = trt_cxx_find_catch(&fi, base, 5, throw_info, base,
+                                         &clause, &ct);
+  check(nomatch == 0,
+        "Blasphemous: unrelated catch type does not match RuntimeError");
+  put32(0x0600 + 4, 0x0000);  // restore: catch std::exception
+
+  // catch(...): type_rva 0 matches any thrown type.
+  put32(0x0600 + 4, 0);
+  const int ell = trt_cxx_find_catch(&fi, base, 5, throw_info, base,
+                                     &clause, &ct);
+  check(ell == 1, "Blasphemous: catch(...) matches RuntimeError");
+  put32(0x0600 + 4, 0x0000);  // restore
+
+  // Wrong state: state 0 is outside the [5,5] try block, so no catch.
+  const int wrong_state = trt_cxx_find_catch(&fi, base, 0, throw_info, base,
+                                             &clause, &ct);
+  check(wrong_state == 0,
+        "Blasphemous: no catch outside the try block's state range");
+
+  free(img);
+}
+
 static void test_vcruntime_destruct_exception_object() {
   using DestructFn = void(TRT_GUEST_ABI*)(u64);
   auto destruct = resolve_fn<DestructFn>("vcruntime140.dll",
@@ -7344,6 +7484,7 @@ int main(int argc, char** argv) {
   test_mss64_miles_exports();
   test_vc10_jvm_gap();
   test_vcruntime_destruct_exception_object();
+  test_blasphemous_cxx_frame_handler();
   test_csgo_wsprintf_variadic_arity();
   test_cuphead_watchdog_flag_lifetime();
   test_sorrv52_strftime_high_va();
