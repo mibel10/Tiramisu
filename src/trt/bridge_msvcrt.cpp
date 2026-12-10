@@ -29,6 +29,7 @@
 
 #include "bridge_msvcrt.h"
 #include "thunk.h"
+#include "images.h"
 #include "trt.h"
 
 // Settings knob (memory_budget_mb); weak symbol keeps offline tests green
@@ -44,6 +45,9 @@ extern "C" void trt_mem_budget_discharge_commit(u64 bytes);
 extern "C" int trt_mem_budget_charge_va(u64 bytes);
 extern "C" void trt_mem_budget_discharge_va(u64 bytes);
 extern "C" void* TRT_STDCALL trt_EncodePointer(void* p);
+extern "C" u64 TRT_STDCALL trt_CreateThread(void* attrs, void* stack_size, void* routine,
+                                            void* param, u32 flags, u32* tid);
+extern "C" int TRT_STDCALL trt_CloseHandle(void* handle);
 
 #include <ctype.h>
 #include <errno.h>
@@ -53,6 +57,7 @@ extern "C" void* TRT_STDCALL trt_EncodePointer(void* p);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <thread>
 #include <time.h>
 #if defined(__x86_64__) || defined(_M_X64)
 #  include <emmintrin.h>
@@ -3406,6 +3411,22 @@ static const char* TRT_GUEST_ABI crt___std_type_info_name(
   return type_info ? (const char*)type_info + 8 : nullptr;
 }
 
+// run53 (Spider-Man): __std_type_info_hash — MSVC hashes the type_info name
+// with _Hash_bytes (FNV-1a, 64-bit). The name is stored inline at offset 8
+// in the type_info object (see crt___std_type_info_name above). The hash only
+// needs to be stable per name (unordered containers of type_index); FNV-1a
+// over the name bytes is exactly what the CRT computes.
+static u64 TRT_GUEST_ABI crt___std_type_info_hash(const void* type_info) {
+  if (!type_info) return 0;
+  const char* name = (const char*)type_info + 8;
+  u64 hash = 14695981039346656037ULL;  // FNV-1a offset basis
+  for (size_t i = 0; i < 1024 && name[i]; ++i) {
+    hash ^= (u64)(unsigned char)name[i];
+    hash *= 1099511628211ULL;  // FNV-1a prime
+  }
+  return hash;
+}
+
 static void* TRT_GUEST_ABI crt___current_exception(void) {
   return nullptr;
 }
@@ -3461,6 +3482,7 @@ extern "C" int trt_bridge_register_vcruntime_fallback(void) {
       {"__std_exception_copy", (void*)&crt___std_exception_copy},
       {"__std_exception_destroy", (void*)&crt___std_exception_destroy},
       {"__std_type_info_name", (void*)&crt___std_type_info_name},
+      {"__std_type_info_hash", (void*)&crt___std_type_info_hash},
       {"__current_exception", (void*)&crt___current_exception},
       {"__current_exception_context", (void*)&crt___current_exception_context},
   };
@@ -3543,9 +3565,15 @@ void pe64_free(void*, u64 va) {
 std::mutex g_pe64_msvcp_mtx_guard;
 std::unordered_map<u64, std::shared_ptr<std::recursive_mutex>> g_pe64_msvcp_mtx;
 trt_msvcp_cnd_table g_pe64_msvcp_cnd;
+// run53 (Spider-Man): _Mtx_current_owns needs the owning guest thread id and
+// recursion depth per key. std::recursive_mutex does not expose ownership, so
+// the table tracks it alongside the mutex. _Cnd_wait releases/reacquires the
+// mutex through pe64_mtx_lock/unlock, so the counts stay exact there too.
+std::unordered_map<u64, std::pair<u64, int>> g_pe64_msvcp_mtx_owner;  // key -> {guest tid, depth}
 
 void pe64_mtx_lock(void*, u64 key_va) {
   if (!key_va) return;
+  const u64 me = trt_GetCurrentThreadId();
   std::shared_ptr<std::recursive_mutex> m;
   {
     std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
@@ -3554,9 +3582,22 @@ void pe64_mtx_lock(void*, u64 key_va) {
     m = sp;
   }
   m->lock();
+  {
+    // We hold the mutex now, so no other thread can own it: a zero depth
+    // means a fresh acquire, a nonzero depth means our own recursion.
+    std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
+    auto& o = g_pe64_msvcp_mtx_owner[key_va];
+    if (o.second == 0) {
+      o.first = me;
+      o.second = 1;
+    } else {
+      ++o.second;
+    }
+  }
 }
 void pe64_mtx_unlock(void*, u64 key_va) {
   if (!key_va) return;
+  const u64 me = trt_GetCurrentThreadId();
   std::shared_ptr<std::recursive_mutex> m;
   {
     std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
@@ -3565,11 +3606,32 @@ void pe64_mtx_unlock(void*, u64 key_va) {
     m = it->second;
   }
   m->unlock();
+  {
+    std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
+    auto it = g_pe64_msvcp_mtx_owner.find(key_va);
+    if (it != g_pe64_msvcp_mtx_owner.end() && it->second.second > 0 &&
+        it->second.first == me) {
+      if (--it->second.second == 0) it->second.first = 0;
+    }
+  }
 }
 void pe64_mtx_destroy(void*, u64 key_va) {
   if (!key_va) return;
   std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
   g_pe64_msvcp_mtx.erase(key_va);
+  g_pe64_msvcp_mtx_owner.erase(key_va);
+}
+
+// run53: _Mtx_current_owns — nonzero iff the calling guest thread owns the key.
+int pe64_mtx_current_owns(void*, u64 key_va) {
+  if (!key_va) return 0;
+  const u64 me = trt_GetCurrentThreadId();
+  std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
+  auto it = g_pe64_msvcp_mtx_owner.find(key_va);
+  return (it != g_pe64_msvcp_mtx_owner.end() && it->second.second > 0 &&
+          it->second.first == me)
+             ? 1
+             : 0;
 }
 std::shared_ptr<std::recursive_mutex> pe64_mtx_find(void*, u64 key_va) {
   if (!key_va) return nullptr;
@@ -5070,6 +5132,11 @@ u64 g_pe64_msvcp120_codecvt_wchar_id = 0;
 // static counter locale::id::operator size_t() draws new facet ids from.
 u64 g_pe64_msvcp140_codecvt_char_id = 0;
 i32 g_pe64_msvcp140_locale_id_cnt = 0;
+// run53 (Spider-Man): locale::id objects for the _Mbstatet facet forms the
+// game imports. Each instantiation has its own id object (8-byte size_t),
+// distinct from the _WDH (msvcp120) ones.
+u64 g_pe64_msvcp140_codecvt_wchar_id = 0;
+u64 g_pe64_msvcp140_time_put_char_id = 0;
 const u32 g_msvcp120_finf = 0x7f800000u;
 const u32 g_msvcp120_fnan = 0x7fc00000u;
 const u64 g_msvcp120_inf  = 0x7ff0000000000000ULL;
@@ -5630,6 +5697,291 @@ static void TRT_GUEST_ABI msvcp_concrt_release_chore(void* chore) {
   concrt_release_chore(as_va(chore));
 }
 
+// ---- run53 (Spider-Man): MSVCP140 thread/mutex/once/error primitives ----
+// Marvels Spider-Man Remastered (0.2.51.0) exits code 1 after 8s / 0 presents
+// (exit_caller Spider-Man.exe+0x3685fb9, last_api GetProcAddress) with 46
+// missing imports. The thread/mutex set below is the fatal core: std::mutex,
+// std::thread and std::call_once during engine init call these directly, and
+// the shared stub thunk returns garbage, so init fails and the game exits(1)
+// from its own code. Implemented for real on the existing host tables
+// (pe64_mtx_*, g_pe64_msvcp_cnd, trt_CreateThread); the locale/iostream half
+// of the batch is aliases to implementations that already exist (see the
+// run53 table entries below).
+//
+// _Mtx_t is a pointer to an opaque _Mtx_internal_imp_t (Wine msvcp90 msvcp.h:
+// {DWORD flags; CRITICAL_SECTION cs; DWORD thread_id; DWORD count}). The
+// bridge never reads the contents: pe64_mtx_lock keys the host recursive
+// mutex off the guest VA, so _Mtx_init only needs a unique, stable guest-side
+// allocation (64 bytes covers the Wine layout).
+static void TRT_GUEST_ABI msvcp_mtx_init_in_situ(void* mtx, i32 type) {
+  (void)mtx;
+  (void)type;
+  // No-op: the host table creates the mutex lazily on first lock, keyed by
+  // the object VA. A real init returns nothing (void).
+}
+static i32 TRT_GUEST_ABI msvcp_mtx_init(void* mtx_slot, i32 type) {
+  (void)type;
+  if (!mtx_slot) return 4;  // _Thrd_error
+  const u64 obj_va = pe64_alloc(nullptr, 64);
+  if (!obj_va) return 4;
+  *static_cast<void**>(mtx_slot) =
+      reinterpret_cast<void*>(static_cast<uintptr_t>(obj_va));
+  return 0;  // _Thrd_success
+}
+static void TRT_GUEST_ABI msvcp_mtx_destroy_in_situ(void* mtx) {
+  if (!mtx) return;
+  pe64_mtx_destroy(nullptr, as_va(mtx));
+}
+static void TRT_GUEST_ABI msvcp_mtx_destroy(void* mtx_slot) {
+  if (!mtx_slot) return;
+  void* obj = *static_cast<void**>(mtx_slot);
+  if (obj) pe64_mtx_destroy(nullptr, as_va(obj));
+  // Deliberately NOT pe64_free: _Mtx_destroy must pair with _Mtx_init, but a
+  // game that destroys an in-situ mutex through this entry would free memory
+  // it owns. The 64-byte allocation leaks per destroyed heap mutex instead; a
+  // session creates a bounded number of them.
+  *static_cast<void**>(mtx_slot) = nullptr;
+}
+static i32 TRT_GUEST_ABI msvcp_mtx_current_owns(void* mtx) {
+  if (!mtx) return 0;
+  return pe64_mtx_current_owns(nullptr, as_va(mtx));
+}
+static i32 TRT_GUEST_ABI msvcp_cnd_init(void* cnd_slot) {
+  if (!cnd_slot) return 4;  // _Thrd_error
+  const u64 obj_va = pe64_alloc(nullptr, 8);
+  if (!obj_va) return 4;
+  *static_cast<void**>(cnd_slot) =
+      reinterpret_cast<void*>(static_cast<uintptr_t>(obj_va));
+  // init_in_situ writes into the OBJECT storage (not the slot), which is why
+  // the heap form needs its own allocation rather than reusing the slot.
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_cnd_init_in_situ(&env, &g_pe64_msvcp_cnd, obj_va);
+  return 0;  // _Thrd_success
+}
+static void TRT_GUEST_ABI msvcp_cnd_destroy(void* cnd_slot) {
+  if (!cnd_slot) return;
+  void* obj = *static_cast<void**>(cnd_slot);
+  if (obj) trt_msvcp140_cnd_destroy_in_situ(&g_pe64_msvcp_cnd, as_va(obj));
+  *static_cast<void**>(cnd_slot) = nullptr;
+}
+static i32 TRT_GUEST_ABI msvcp_thrd_start(void* thr_slot, void* func, void* arg) {
+  if (!thr_slot || !func) return 4;  // _Thrd_error
+  // _Thrd_t is a guest thread HANDLE; trt_CreateThread spawns the host thread
+  // whose trampoline runs the guest start routine (cdecl int(void*) == the
+  // Win64 ABI on x64, so no adapter is needed).
+  const u64 h = trt_CreateThread(nullptr, nullptr, func, arg, 0, nullptr);
+  if (!h) return 4;
+  *static_cast<void**>(thr_slot) =
+      reinterpret_cast<void*>(static_cast<uintptr_t>(h));
+  return 0;  // _Thrd_success
+}
+static void TRT_GUEST_ABI msvcp_thrd_detach(void* thr) {
+  if (!thr) return;
+  trt_CloseHandle(thr);
+}
+static u32 TRT_GUEST_ABI msvcp_thrd_hardware_concurrency() {
+  const unsigned n = std::thread::hardware_concurrency();
+  return n ? (u32)n : 1u;
+}
+static void TRT_GUEST_ABI msvcp_thrd_yield() { std::this_thread::yield(); }
+
+// Shared-pointer spin lock (MSVC xmemory): one global lock, no arguments. A
+// std::mutex is the honest equivalent of the CRT's spin lock here (the game
+// never locks it twice without unlocking, same as the real CRT).
+static std::mutex g_msvcp_shared_ptr_spin_mu;
+static void TRT_GUEST_ABI msvcp_lock_shared_ptr_spin_lock() {
+  g_msvcp_shared_ptr_spin_mu.lock();
+}
+static void TRT_GUEST_ABI msvcp_unlock_shared_ptr_spin_lock() {
+  g_msvcp_shared_ptr_spin_mu.unlock();
+}
+
+// _Execute_once: MSVC _Once_flag (xthreads.h / Wine msvcp90 msvcp.h) is
+// { _Mtx_t _Mtx; int _Done; } — the mutex is heap-allocated by _Mtx_init in
+// the once_flag ctor, but a constexpr-constructed flag starts with a null
+// _Mtx, so the first call lazily installs one under a host lock (the same
+// lazy-init the CRT does with an interlocked exchange). The callback is guest
+// code: invoke it through trt_call_guest (images.h), never as a host pointer.
+struct msvcp_once_flag {
+  void* mtx;  // _Mtx_t
+  i32 done;
+};
+static i32 TRT_GUEST_ABI msvcp_execute_once(void* flag, void* func, void* arg) {
+  if (!flag || !func) return 4;  // _Thrd_error
+  auto* f = static_cast<msvcp_once_flag*>(flag);
+  if (!f->mtx) {
+    static std::mutex g_execute_once_init_mu;
+    std::lock_guard<std::mutex> lk(g_execute_once_init_mu);
+    if (!f->mtx) {
+      void* fresh = nullptr;
+      if (msvcp_mtx_init(&fresh, 0) != 0) return 4;
+      f->mtx = fresh;
+    }
+  }
+  pe64_mtx_lock(nullptr, as_va(f->mtx));
+  if (!f->done) {
+    trt_call_guest(func, as_va(arg), 0, 0, 0);
+    f->done = 1;
+  }
+  pe64_mtx_unlock(nullptr, as_va(f->mtx));
+  return 0;  // _Thrd_success
+}
+
+// Error-code maps (MSVC <system_error>).
+static i32 TRT_GUEST_ABI msvcp_winerror_map(i32 err) {
+  // Maps a Win32 error to the std::errc value _Winerror_map returns (MSVC
+  // system_error.cpp). Default is the input unchanged.
+  switch (err) {
+    case 2:   // ERROR_FILE_NOT_FOUND
+    case 3:   // ERROR_PATH_NOT_FOUND
+      return 2;   // errc::no_such_file_or_directory
+    case 5:   // ERROR_ACCESS_DENIED
+      return 13;  // errc::permission_denied
+    case 8:   // ERROR_NOT_ENOUGH_MEMORY
+      return 12;  // errc::not_enough_memory
+    case 17:  // ERROR_ALREADY_EXISTS
+    case 80:  // ERROR_FILE_EXISTS
+    case 183:  // ERROR_ALREADY_EXISTS
+      return 17;  // errc::file_exists
+    case 32:   // ERROR_SHARING_VIOLATION
+      return 13;  // errc::permission_denied (closest errc)
+    case 87:   // ERROR_INVALID_PARAMETER
+    case 123:  // ERROR_INVALID_NAME
+      return 22;  // errc::invalid_argument
+    case 206:  // ERROR_FILENAME_EXCED_RANGE
+      return 36;  // errc::filename_too_long
+    case 267:  // ERROR_DIRECTORY
+      return 20;  // errc::not_a_directory
+    default:
+      return err;
+  }
+}
+static const char* TRT_GUEST_ABI msvcp_syserror_map(i32 err) {
+  // _Syserror_map returns the strerror text for an errno. The string must
+  // live in guest-readable memory: strerror's host buffer is not guest-mapped,
+  // so copy it into a pe64_alloc'd buffer once per errno and cache it.
+  static std::mutex g_syserror_mu;
+  static std::unordered_map<int, u64> g_syserror_cache;
+  std::lock_guard<std::mutex> lk(g_syserror_mu);
+  auto it = g_syserror_cache.find(err);
+  if (it != g_syserror_cache.end())
+    return static_cast<const char*>(as_ptr(it->second));
+  const char* msg = strerror(err);
+  if (!msg || !msg[0]) msg = "Unknown error";
+  const size_t len = strlen(msg);
+  const u64 va = pe64_alloc(nullptr, len + 1);
+  if (!va) return nullptr;
+  memcpy(as_ptr(va), msg, len + 1);
+  g_syserror_cache[err] = va;
+  return static_cast<const char*>(as_ptr(va));
+}
+static u32 TRT_GUEST_ABI msvcp_winerror_message(u32 err, char* buf, u32 len) {
+  // _Winerror_message(err, buf, len): formats the Win32 error text into the
+  // guest buffer, returns the message length (not counting the null). Small
+  // built-in table for the errors games hit; anything else gets a generic
+  // "Unknown error %u" text.
+  if (!buf || len == 0) return 0;
+  const char* msg = nullptr;
+  switch (err) {
+    case 0: msg = "The operation completed successfully."; break;
+    case 2: msg = "The system cannot find the file specified."; break;
+    case 3: msg = "The system cannot find the path specified."; break;
+    case 5: msg = "Access is denied."; break;
+    case 8: msg = "Not enough storage is available to process this command."; break;
+    case 32: msg = "The process cannot access the file because it is being used by another process."; break;
+    case 87: msg = "The parameter is incorrect."; break;
+    case 183: msg = "Cannot create a file when that file already exists."; break;
+    default: break;
+  }
+  char tmp[96];
+  if (!msg) {
+    snprintf(tmp, sizeof(tmp), "Unknown error %u", err);
+    msg = tmp;
+  }
+  const size_t n = strlen(msg);
+  const size_t copy = n < (size_t)(len - 1) ? n : (size_t)(len - 1);
+  memcpy(buf, msg, copy);
+  buf[copy] = '\0';
+  return (u32)copy;
+}
+static void TRT_GUEST_ABI msvcp_throw_c_error(i32 code) {
+  char buf[64];
+  snprintf(buf, sizeof(buf), "msvcp140: _Throw_C_error(%d)", code);
+  trt_core_log(buf);
+  pe64_throw_cxx("std::_Throw_C_error", false);
+}
+static void TRT_GUEST_ABI msvcp_xbad_alloc() {
+  trt_core_log("msvcp140: _Xbad_alloc()");
+  pe64_throw_cxx("std::bad_alloc", false);
+}
+static i64 TRT_GUEST_ABI msvcp_xtime_get_ticks(void* xt) {
+  if (!xt) return -1;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_xtime_get_ticks(&env, as_va(xt));
+}
+// (msvcp120_locale_facet_decref already exists above at file scope; the
+// run53 table entry reuses it — no duplicate wrapper here.)
+static void* TRT_GUEST_ABI msvcp_locale_init(u8 transparent) {
+  (void)transparent;
+  // locale::_Init(bool): create (or return) the global C locale's _Locimp.
+  // The bool selects a transparent locale; Tiramisu only has the one global
+  // locale, so this is _Getgloballocale.
+  return msvcp_locale_getgloballocale();
+}
+static u64 TRT_GUEST_ABI msvcp_locale_id_op(void* self) {
+  // locale::id::operator size_t(): the id object is one size_t; 0 means "not
+  // yet assigned" — draw the next id from locale::id::_Id_cnt (the registered
+  // DATA export) under a host lock, store it, return it. Mirrors MSVC's
+  // lazy assignment (first id is 1).
+  if (!self) return 0;
+  static std::mutex g_locale_id_mu;
+  const u64 va = as_va(self);
+  u64 id = (u64)pe64_read_i64(nullptr, va);
+  if (id == 0) {
+    std::lock_guard<std::mutex> lk(g_locale_id_mu);
+    id = (u64)pe64_read_i64(nullptr, va);
+    if (id == 0) {
+      id = (u64)++g_pe64_msvcp140_locale_id_cnt;
+      pe64_write_i64(nullptr, va, (i64)id);
+    }
+  }
+  return id;
+}
+static void TRT_GUEST_ABI msvcp_setw_func(void* ios_base, i64 w) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_setw_apply(&env, as_va(ios_base), w);
+}
+static void* TRT_GUEST_ABI msvcp_setw(void* ret, i64 w) {
+  // setw: same _Smanip shape as setprecision (ret+0 = apply fn, ret+8 = value).
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_setprecision(
+      &env, as_va(ret),
+      as_va(reinterpret_cast<const void*>(&msvcp_setw_func)), w));
+}
+static void* TRT_GUEST_ABI msvcp_ios_base_getloc(void* self, void* ret) {
+  // ios_base::getloc: mirrors msvcp_sb_getloc; the locale lives at ib_loc.
+  if (!ret) return nullptr;
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 loc_va = self ? pe64_read_ptr(nullptr, as_va(self) + off.ib_loc) : 0;
+  if (loc_va) {
+    memcpy(ret, as_ptr(loc_va), off.loc_size);
+  } else {
+    memset(ret, 0, off.loc_size);
+  }
+  return ret;
+}
+static void TRT_GUEST_ABI msvcp120_codecvt_wchar_dtor(void* self) {
+  // codecvt<wchar_t>::~codecvt(): the facet holds no heap state (the _Cvtvec
+  // is inline storage written by the ctor) and the base facet dtor is a
+  // no-op, so destroying in place is a no-op. (The deleting dtor goes through
+  // the vtable slot 0 / pe64_vcall_facet_dtor, not this import.)
+  (void)self;
+}
+static void* TRT_GUEST_ABI msvcp120_basic_ostream_print_ulonglong(void* self, u64 val) {
+  const trt_msvcp140_env env = make_pe64_msvcp120_env();
+  return as_ptr(trt_msvcp120_basic_ostream_print_ulonglong(&env, as_va(self), val));
+}
+
 extern "C" int trt_bridge_register_msvcp140_fallback(void) {
   static const trt_named_fn k_msvcp140_fns[] = {
       // Upgraded iostream + _Cnd_* entries (_Fiopen, _Xbad_function_call kept)
@@ -5857,6 +6209,62 @@ extern "C" int trt_bridge_register_msvcp140_fallback(void) {
       // istream/ostream @_N@Z/@_N1@Z forms already in the table)
       {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", (void*)&msvcp_basic_iostream_ctor_bool},
       {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N1@Z", (void*)&msvcp_basic_iostream_ctor_bool2},
+      // run53 (Spider-Man): the 46 missing imports from the 0.2.51.0
+      // guest_exit code 1 record. Thread/mutex/once/error primitives are new
+      // implementations above; the locale/iostream entries alias
+      // implementations that already exist (msvcp120 table / core inc) under
+      // the MSVCP140 manglings the game uses. The two time_put imports
+      // (_Getcat, put) are NOT here: time_put has no facet implementation in
+      // the bridge yet; only its id DATA export below.
+      // _Mtx_/_Cnd_ heap + in-situ forms
+      {"_Mtx_init_in_situ", (void*)&msvcp_mtx_init_in_situ},
+      {"_Mtx_init", (void*)&msvcp_mtx_init},
+      {"_Mtx_destroy_in_situ", (void*)&msvcp_mtx_destroy_in_situ},
+      {"_Mtx_destroy", (void*)&msvcp_mtx_destroy},
+      {"_Mtx_current_owns", (void*)&msvcp_mtx_current_owns},
+      {"_Cnd_init", (void*)&msvcp_cnd_init},
+      {"_Cnd_destroy", (void*)&msvcp_cnd_destroy},
+      // _Thrd_ (join/id/lock/unlock were already registered)
+      {"_Thrd_start", (void*)&msvcp_thrd_start},
+      {"_Thrd_detach", (void*)&msvcp_thrd_detach},
+      {"_Thrd_hardware_concurrency", (void*)&msvcp_thrd_hardware_concurrency},
+      {"_Thrd_yield", (void*)&msvcp_thrd_yield},
+      // shared_ptr spin lock + call_once
+      {"_Lock_shared_ptr_spin_lock", (void*)&msvcp_lock_shared_ptr_spin_lock},
+      {"_Unlock_shared_ptr_spin_lock", (void*)&msvcp_unlock_shared_ptr_spin_lock},
+      {"_Execute_once", (void*)&msvcp_execute_once},
+      // error maps + throw helpers + xtime
+      {"?_Winerror_map@std@@YAHH@Z", (void*)&msvcp_winerror_map},
+      {"?_Winerror_message@std@@YAKKPEADK@Z", (void*)&msvcp_winerror_message},
+      {"?_Syserror_map@std@@YAPEBDH@Z", (void*)&msvcp_syserror_map},
+      {"?_Throw_C_error@std@@YAXH@Z", (void*)&msvcp_throw_c_error},
+      {"?_Xbad_alloc@std@@YAXXZ", (void*)&msvcp_xbad_alloc},
+      {"_Xtime_get_ticks", (void*)&msvcp_xtime_get_ticks},
+      // locale: aliases to the msvcp120 implementations
+      {"?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z", (void*)&msvcp120_locimp_new_copy},
+      {"?_Addfac@_Locimp@locale@std@@AEAAXPEAVfacet@23@_K@Z", (void*)&msvcp120_locimp_addfac},
+      {"?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", (void*)&msvcp120_locale_facet_decref},
+      {"?_Incref@facet@locale@std@@UEAAXXZ", (void*)&msvcp120_locale_facet_incref},
+      {"?uncaught_exception@std@@YA_NXZ", (void*)&msvcp_uncaught_exception},
+      {"?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", (void*)&msvcp_locale_init},
+      {"??Bid@locale@std@@QEAA_KXZ", (void*)&msvcp_locale_id_op},
+      // codecvt<wchar_t,char,_Mbstatet>: aliases to the _WDH implementations
+      // (same binary ABI: the state is passed by pointer and ignored).
+      {"?_Getcat@?$codecvt@_WDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", (void*)&msvcp120_codecvt_wchar_getcat},
+      {"?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A", (void*)&g_pe64_msvcp140_codecvt_wchar_id},
+      {"??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z", (void*)&msvcp120_codecvt_wchar_ctor},
+      {"??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ", (void*)&msvcp120_codecvt_wchar_dtor},
+      {"?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z", (void*)&msvcp120_codecvt_wchar_in},
+      {"?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z", (void*)&msvcp120_codecvt_wchar_out},
+      // iostream operators + manipulators
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z", (void*)&msvcp120_basic_ostream_print_uint},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z", (void*)&msvcp120_basic_ostream_print_ulonglong},
+      {"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z", (void*)&msvcp120_basic_istream_read_float},
+      {"??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z", (void*)&msvcp120_yarn_assign_cstr},
+      {"?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z", (void*)&msvcp_setw},
+      {"?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", (void*)&msvcp_ios_base_getloc},
+      // time_put facet id (DATA only; _Getcat/put have no implementation yet)
+      {"?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", (void*)&g_pe64_msvcp140_time_put_char_id},
   };
   const int n = (int)(sizeof(k_msvcp140_fns) / sizeof(k_msvcp140_fns[0]));
   pe64_ensure_msvcp120_std_streams();  // cout/cerr/clog DATA exports must be live

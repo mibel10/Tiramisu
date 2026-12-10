@@ -618,6 +618,15 @@ extern "C" void trt_msvcp140_setprecision_apply(const trt_msvcp140_env* env, u64
   env->write_i64(env->user, ios_base_va + off.ib_prec, prec);
 }
 
+// run53 (Spider-Man): setw's _Smanip apply function — writes the width
+// (off.ib_wide, same slot ios_base::width reads). Mirrors setprecision_apply.
+extern "C" void trt_msvcp140_setw_apply(const trt_msvcp140_env* env, u64 ios_base_va,
+                                        i64 w) {
+  if (!env || !ios_base_va) return;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  env->write_i64(env->user, ios_base_va + off.ib_wide, w);
+}
+
 // ---- basic_streambuf<char> --------------------------------------------------
 // Wine dlls/msvcp90/ios.c (basic_streambuf_char_* @ 42c95e676ec8)
 extern "C" void trt_msvcp140_streambuf_setp(const trt_msvcp140_env* env, u64 self_va,
@@ -1770,6 +1779,43 @@ extern "C" u64 trt_msvcp120_basic_ostream_print_ulong(const trt_msvcp140_env* en
   return self_va;
 }
 
+// run53 (Spider-Man): basic_ostream::operator<<(unsigned __int64). Mirrors
+// trt_msvcp120_basic_ostream_print_ulong above with 64-bit formats; the
+// width/padding path (ostream_emit_padded) is shared, so setw() applies.
+extern "C" u64 trt_msvcp120_basic_ostream_print_ulonglong(const trt_msvcp140_env* env, u64 self_va,
+                                                          u64 val) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 err_state = kIoGoodbit;
+  if (ostream_sentry_create(env, off, self_va)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!sb_va) {
+      err_state = kIoBadbit;
+    } else {
+      const i32 fmtfl = env->read_i32(env->user, bios_va + off.ib_fmtfl);
+      const i32 base = fmtfl & kFmtBasefield;
+      const char* fmt = "%llu";
+      if (base == kFmtHex) {
+        if (fmtfl & kFmtShowbase) fmt = (fmtfl & kFmtUppercase) ? "%#llX" : "%#llx";
+        else fmt = (fmtfl & kFmtUppercase) ? "%llX" : "%llx";
+      } else if (base == kFmtOct) {
+        fmt = (fmtfl & kFmtShowbase) ? "%#llo" : "%llo";
+      }
+      char tmp[48];
+      int len = snprintf(tmp, sizeof(tmp), fmt, (unsigned long long)val);
+      if (len < 0) len = 0;
+      err_state = ostream_emit_padded(env, off, bios_va, sb_va, tmp, len, true);
+    }
+  } else {
+    err_state = kIoBadbit;
+  }
+  ostream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, err_state, false);
+  return self_va;
+}
+
 // Wine dlls/msvcp90/ios.c:6898 & locale.c:8436 (num_put_char_do_put_bool @ 42c95e676ec8)
 extern "C" u64 trt_msvcp120_basic_ostream_print_bool(const trt_msvcp140_env* env, u64 self_va,
                                                      bool val) {
@@ -2397,6 +2443,21 @@ extern "C" i32 trt_msvcp140_xtime_diff_to_millis(const trt_msvcp140_env* env, u6
     now_nsec += static_cast<i32>(kCndNanosecPerSec);
   }
   return trt_msvcp140_xtime_diff_to_millis2(t_sec, t_nsec, now_sec, now_nsec);
+}
+
+// run53 (Spider-Man): _Xtime_get_ticks (Wine dlls/msvcp90/misc.c:642 @
+// 42c95e676ec8). Fills the _Timespec64 {i64 sec; i32 nsec;} with the current
+// time and returns it as nanoseconds since the epoch.
+extern "C" i64 trt_msvcp140_xtime_get_ticks(const trt_msvcp140_env* env, u64 xt_va) {
+  if (!env || !xt_va || !env->host_ptr || !env->write_i64 || !env->write_i32) return -1;
+  if (!env->host_ptr(env->user, xt_va, 12u)) return -1;
+  const i64 ns_now = static_cast<i64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+  const i64 now_sec = ns_now / kCndNanosecPerSec;
+  const i32 now_nsec = static_cast<i32>(ns_now % kCndNanosecPerSec);
+  env->write_i64(env->user, xt_va, now_sec);
+  env->write_i32(env->user, xt_va + 8u, now_nsec);
+  return ns_now;
 }
 
 // Wine dlls/msvcp90/misc.c:852-858, msvcp_main.c:175-178 @ 42c95e676ec8 (_Cnd_init_in_situ)

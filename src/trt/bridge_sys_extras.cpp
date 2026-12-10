@@ -2838,6 +2838,15 @@ static i32 TRT_GUEST_ABI cap_capGetDriverDescriptionA(u32, char*, i32, char*,
   return 0;  // FALSE: no capture drivers
 }
 
+// run53 (Spider-Man): faultrep.dll ReportFault — Windows Error Reporting.
+// The game reports a fault and checks the return; there is no WER service on
+// the console, so this is an honest no-op returning TRUE (1).
+static int TRT_STDCALL sysx_ReportFault(void* exception_info, u32 dwMode) {
+  (void)exception_info;
+  (void)dwMode;
+  return 1;  // TRUE: the fault was "reported"
+}
+
 extern "C" int trt_bridge_register_sys_extras(void) {
   static const trt_named_fn k_pwr[] = {
       {"PowerCreateRequest", (void*)&pwr_PowerCreateRequest},
@@ -2855,6 +2864,13 @@ extern "C" int trt_bridge_register_sys_extras(void) {
   };
   trt_module_register("powrprof.dll", TRT_ROUTE_BUILTIN, k_pwr,
                       (int)(sizeof(k_pwr) / sizeof(k_pwr[0])));
+
+  // run53 (Spider-Man): faultrep.dll (ReportFault).
+  static const trt_named_fn k_faultrep[] = {
+      {"ReportFault", (void*)&sysx_ReportFault},
+  };
+  trt_module_register("faultrep.dll", TRT_ROUTE_BUILTIN, k_faultrep,
+                      (int)(sizeof(k_faultrep) / sizeof(k_faultrep[0])));
 
   static const trt_named_fn k_avifil[] = {
       {"AVIFileInit", (void*)&avi_AVIFileInit},

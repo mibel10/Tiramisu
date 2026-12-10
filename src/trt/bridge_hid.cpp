@@ -486,7 +486,8 @@ i32 TRT_GUEST_ABI hid_CM_Locate_DevNodeA(u32* devinst, const char* device_id,
                                           u32 /*flags*/) {
   if (!devinst || !device_id || !device_id[0]) {
     hidlog::line("setupapi: CM_Locate_DevNodeA -> CR_INVALID_DEVINST");
-    return 0x0D;  // CR_INVALID_DEVINST
+    return 0x05;  // CR_INVALID_DEVINST (= CR_INVALID_DEVNODE); 0x0D is
+                  // CR_NO_SUCH_DEVNODE (run53 correction)
   }
   *devinst = hid_devinst_from_id(device_id);
   char _l[160];
@@ -508,14 +509,15 @@ i32 TRT_GUEST_ABI hid_CM_Get_Parent(u32* parent_devinst, u32 devinst,
            "tree on console; caller falls back to the instance ID)",
            devinst);
   hidlog::line(_l);
-  return 0x0E;  // CR_NO_SUCH_DEVNODE
+  return 0x0D;  // CR_NO_SUCH_DEVNODE (run53: was 0x0E, which is
+                  // CR_NO_MORE_LOG_CONF)
 }
 
 i32 TRT_GUEST_ABI hid_CM_Get_Device_IDA(u32 devinst, char* buf, u32 buf_len,
                                          u32 /*flags*/) {
   if (!buf || buf_len == 0) {
-    hidlog::line("setupapi: CM_Get_Device_IDA -> CR_INVALID_BUFFER");
-    return 0x03;  // CR_INVALID_BUFFER (closest CR code)
+    hidlog::line("setupapi: CM_Get_Device_IDA -> CR_INVALID_POINTER");
+    return 0x03;  // CR_INVALID_POINTER (run53: log text fixed; 0x03 was right)
   }
   u32 h = devinst ? devinst : 1u;
   char id[64];
@@ -524,7 +526,7 @@ i32 TRT_GUEST_ABI hid_CM_Get_Device_IDA(u32 devinst, char* buf, u32 buf_len,
     char _l[96];
     snprintf(_l, sizeof(_l), "setupapi: CM_Get_Device_IDA -> CR_BUFFER_SMALL");
     hidlog::line(_l);
-    return 0x03;
+    return 0x1A;  // CR_BUFFER_SMALL (run53: was 0x03 = CR_INVALID_POINTER)
   }
   memcpy(buf, id, strlen(id) + 1);
   char _l[128];
@@ -532,6 +534,34 @@ i32 TRT_GUEST_ABI hid_CM_Get_Device_IDA(u32 devinst, char* buf, u32 buf_len,
            devinst, id);
   hidlog::line(_l);
   return 0;  // CR_SUCCESS
+}
+
+// run53 (Spider-Man): CFGMGR32 — Configuration Manager.
+// CM_MapCrToWin32Err takes TWO args (CONFIGRET cr, DWORD defaultErr); it
+// returns the Win32 error for a config-manager return code, or the default
+// for unmapped codes. Mapping verified against Wine's
+// dlls/cfgmgr32/tests/cfgmgr32.c test_CM_MapCrToWin32Err.
+static u32 TRT_GUEST_ABI hid_CM_MapCrToWin32Err(u32 cr, u32 def) {
+  switch (cr) {
+    case 0x00: return 0;     // CR_SUCCESS -> ERROR_SUCCESS
+    case 0x02: return 8;     // CR_OUT_OF_MEMORY -> ERROR_NOT_ENOUGH_MEMORY
+    case 0x03: return 1784;  // CR_INVALID_POINTER -> ERROR_INVALID_USER_BUFFER
+    case 0x04: return 1004;  // CR_INVALID_FLAG -> ERROR_INVALID_FLAGS
+    case 0x05: return 13;    // CR_INVALID_DEVNODE/DEVINST -> ERROR_INVALID_DATA
+    case 0x0D: return 1168;  // CR_NO_SUCH_DEVNODE/DEVINST -> ERROR_NOT_FOUND
+    case 0x10: return 183;   // CR_ALREADY_SUCH_DEVNODE -> ERROR_ALREADY_EXISTS
+    case 0x1A: return 122;   // CR_BUFFER_SMALL -> ERROR_INSUFFICIENT_BUFFER
+    case 0x1C: return 6;     // CR_NO_REGISTRY_HANDLE -> ERROR_INVALID_HANDLE
+    case 0x1D: return 1015;  // CR_REGISTRY_ERROR -> ERROR_REGISTRY_CORRUPT
+    case 0x24: return 2;     // CR_NO_SUCH_REGISTRY_KEY -> ERROR_FILE_NOT_FOUND
+    case 0x25: return 1168;  // CR_NO_SUCH_VALUE -> ERROR_NOT_FOUND
+    default: return def;
+  }
+}
+static u32 TRT_GUEST_ABI hid_CM_Get_DevNode_PropertyW(u32 dn, u32 prop, u32* ptype, u8* buf, u32* buflen, u32 flags) {
+  (void)dn; (void)prop; (void)ptype; (void)buf; (void)buflen; (void)flags;
+  // No device tree on the console: there is no devnode to query.
+  return 0x0D;  // CR_NO_SUCH_DEVNODE
 }
 
 int trt_bridge_register_hid(void) {
@@ -587,12 +617,28 @@ int trt_bridge_register_hid(void) {
       {"CM_Locate_DevNodeA", (void*)&hid_CM_Locate_DevNodeA},
       {"CM_Get_Parent", (void*)&hid_CM_Get_Parent},
       {"CM_Get_Device_IDA", (void*)&hid_CM_Get_Device_IDA},
+      // run53 (Spider-Man): setupapi.dll forwards CM_Get_DevNode_PropertyW
+      // to cfgmgr32.dll on Windows (Wine setupapi.spec confirms the forward),
+      // so a game linking either DLL resolves. CM_MapCrToWin32Err is NOT a
+      // setupapi export (Cfgmgr32.dll-only per Microsoft + Wine's spec), so
+      // it lives only in the cfgmgr32.dll table below.
+      {"CM_Get_DevNode_PropertyW", (void*)&hid_CM_Get_DevNode_PropertyW},
   };
+
+// run53 (Spider-Man): cfgmgr32.dll table (same functions; cfgmgr32.dll is
+// the canonical home of CM_* on Windows).
+static const trt_named_fn k_cfgmgr32_fns[] = {
+  {"CM_MapCrToWin32Err", (void*)&hid_CM_MapCrToWin32Err},
+  {"CM_Get_DevNode_PropertyW", (void*)&hid_CM_Get_DevNode_PropertyW},
+};
   trt_module_register("hid.dll", TRT_ROUTE_BUILTIN, k_hid_fns,
                       (int)(sizeof(k_hid_fns) / sizeof(k_hid_fns[0])));
   trt_module_register(
       "setupapi.dll", TRT_ROUTE_BUILTIN, k_setupapi_fns,
       (int)(sizeof(k_setupapi_fns) / sizeof(k_setupapi_fns[0])));
+  trt_module_register(
+      "cfgmgr32.dll", TRT_ROUTE_BUILTIN, k_cfgmgr32_fns,
+      (int)(sizeof(k_cfgmgr32_fns) / sizeof(k_cfgmgr32_fns[0])));
   return 0;
 }
 

@@ -59,6 +59,8 @@ void trt_sync_reset_launch_stats(void);
 u32 TRT_STDCALL trt_GetLastError(void);
 void TRT_STDCALL trt_SetLastError(u32 error);
 int trt_bridge_register_nvapi(void);
+int trt_bridge_register_hid(void);
+int trt_bridge_register_sys_extras(void);
 void trt_msvcp140_cnd_thread_exit(void);
 u32 TRT_STDCALL trt_GetCurrentThreadId(void);
 }
@@ -7226,6 +7228,236 @@ static void test_shadow_warrior_worker_arena_lifetime() {
   check(true, "process survived arena teardown with a spinning worker (Shadow Warrior host fault)");
 }
 
+// run53 (Spider-Man Remastered, 0.2.51.0): 46 missing imports, guest_exit
+// code 1 after 8s / 0 presents (exit_caller Spider-Man.exe+0x3685fb9,
+// last_api GetProcAddress). The thread/mutex/once/error set is the fatal
+// core; the locale/iostream half aliases existing implementations. 44 of 46
+// are covered here. Residual gap (documented): time_put _Getcat + put have
+// no facet implementation yet — only the id DATA export is registered.
+static std::atomic<int> g_run53_once_calls{0};
+static u32 TRT_GUEST_ABI run53_once_fn(void*) {
+  g_run53_once_calls.fetch_add(1);
+  return 0;
+}
+static void test_run53_spiderman_imports() {
+  trt_bridge_register_hid();
+  trt_bridge_register_sys_extras();
+  // --- resolve checks: every covered symbol must resolve (not the stub) ---
+  auto mtx_init = resolve_fn<i32(TRT_GUEST_ABI*)(void*, i32)>("msvcp140.dll", "_Mtx_init");
+  auto mtx_init_in_situ = resolve_fn<void(TRT_GUEST_ABI*)(void*, i32)>("msvcp140.dll", "_Mtx_init_in_situ");
+  auto mtx_destroy = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Mtx_destroy");
+  auto mtx_destroy_in_situ = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Mtx_destroy_in_situ");
+  auto mtx_current_owns = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Mtx_current_owns");
+  auto mtx_lock = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Mtx_lock");
+  auto mtx_unlock = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Mtx_unlock");
+  auto cnd_init = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Cnd_init");
+  auto cnd_destroy = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Cnd_destroy");
+  auto thrd_start = resolve_fn<i32(TRT_GUEST_ABI*)(void*, void*, void*)>("msvcp140.dll", "_Thrd_start");
+  auto thrd_detach = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Thrd_detach");
+  auto thrd_hw = resolve_fn<u32(TRT_GUEST_ABI*)()>("msvcp140.dll", "_Thrd_hardware_concurrency");
+  auto thrd_yield = resolve_fn<void(TRT_GUEST_ABI*)()>("msvcp140.dll", "_Thrd_yield");
+  auto thrd_join = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Thrd_join");
+  auto lock_spin = resolve_fn<void(TRT_GUEST_ABI*)()>("msvcp140.dll", "_Lock_shared_ptr_spin_lock");
+  auto unlock_spin = resolve_fn<void(TRT_GUEST_ABI*)()>("msvcp140.dll", "_Unlock_shared_ptr_spin_lock");
+  auto execute_once = resolve_fn<i32(TRT_GUEST_ABI*)(void*, void*, void*)>("msvcp140.dll", "_Execute_once");
+  auto winerror_map = resolve_fn<i32(TRT_GUEST_ABI*)(i32)>("msvcp140.dll", "?_Winerror_map@std@@YAHH@Z");
+  auto winerror_msg = resolve_fn<u32(TRT_GUEST_ABI*)(u32, char*, u32)>("msvcp140.dll", "?_Winerror_message@std@@YAKKPEADK@Z");
+  auto syserror_map = resolve_fn<const char*(TRT_GUEST_ABI*)(i32)>("msvcp140.dll", "?_Syserror_map@std@@YAPEBDH@Z");
+  auto throw_c_error = resolve_fn<void(TRT_GUEST_ABI*)(i32)>("msvcp140.dll", "?_Throw_C_error@std@@YAXH@Z");
+  auto xbad_alloc = resolve_fn<void(TRT_GUEST_ABI*)()>("msvcp140.dll", "?_Xbad_alloc@std@@YAXXZ");
+  auto xtime_ticks = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Xtime_get_ticks");
+  auto loc_new = resolve_fn<void*(TRT_GUEST_ABI*)(const void*)>("msvcp140.dll", "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z");
+  auto loc_addfac = resolve_fn<void(TRT_GUEST_ABI*)(void*, void*, u64)>("msvcp140.dll", "?_Addfac@_Locimp@locale@std@@AEAAXPEAVfacet@23@_K@Z");
+  auto loc_decref = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ");
+  auto loc_incref = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?_Incref@facet@locale@std@@UEAAXXZ");
+  auto uncaught = resolve_fn<bool(TRT_GUEST_ABI*)()>("msvcp140.dll", "?uncaught_exception@std@@YA_NXZ");
+  auto loc_init = resolve_fn<void*(TRT_GUEST_ABI*)(u8)>("msvcp140.dll", "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z");
+  auto loc_id_op = resolve_fn<u64(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "??Bid@locale@std@@QEAA_KXZ");
+  auto codecvt_getcat = resolve_fn<u64(TRT_GUEST_ABI*)(void**, const void*)>("msvcp140.dll", "?_Getcat@?$codecvt@_WDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+  auto codecvt_id = resolve_fn<u64*>("msvcp140.dll", "?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A");
+  auto codecvt_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u64)>("msvcp140.dll", "??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z");
+  auto codecvt_dtor = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ");
+  auto codecvt_in = resolve_fn<i32(TRT_GUEST_ABI*)(void*, void*, const char*, const char*, const char**, wchar_t*, wchar_t*, wchar_t**)>("msvcp140.dll", "?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z");
+  auto codecvt_out = resolve_fn<i32(TRT_GUEST_ABI*)(void*, void*, const wchar_t*, const wchar_t*, const wchar_t**, char*, char*, char**)>("msvcp140.dll", "?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z");
+  auto os_print_uint = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u32)>("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z");
+  auto os_print_ull = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u64)>("msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z");
+  auto is_read_float = resolve_fn<void*(TRT_GUEST_ABI*)(void*, float*)>("msvcp140.dll", "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z");
+  auto yarn_assign = resolve_fn<void*(TRT_GUEST_ABI*)(void*, const char*)>("msvcp140.dll", "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z");
+  auto setw_fn = resolve_fn<void*(TRT_GUEST_ABI*)(void*, i64)>("msvcp140.dll", "?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z");
+  auto ios_getloc = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*)>("msvcp140.dll", "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ");
+  auto time_put_id = resolve_fn<u64*>("msvcp140.dll", "?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A");
+  auto ags_create = resolve_fn<i32(TRT_GUEST_ABI*)(void*, void*, void*, void*, void**, void**, void**)>("amd_ags_x64.dll", "agsDriverExtensionsDX11_CreateDevice");
+  auto ags_destroy = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("amd_ags_x64.dll", "agsDriverExtensionsDX11_DestroyDevice");
+  auto ags_queue = resolve_fn<i32(TRT_GUEST_ABI*)(void*, u32)>("amd_ags_x64.dll", "agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth");
+  auto cm_map = resolve_fn<u32(TRT_GUEST_ABI*)(u32, u32)>("cfgmgr32.dll", "CM_MapCrToWin32Err");
+  // CM_MapCrToWin32Err is Cfgmgr32.dll-only (E21): do NOT resolve it from
+  // setupapi.dll. CM_Get_DevNode_PropertyW IS forwarded by setupapi.dll.
+  auto cm_prop_setupapi = resolve_fn<u32(TRT_GUEST_ABI*)(u32, u32, u32*, u8*, u32*, u32)>("setupapi.dll", "CM_Get_DevNode_PropertyW");
+  auto cm_prop = resolve_fn<u32(TRT_GUEST_ABI*)(u32, u32, u32*, u8*, u32*, u32)>("cfgmgr32.dll", "CM_Get_DevNode_PropertyW");
+  auto report_fault = resolve_fn<i32(TRT_STDCALL*)(void*, u32)>("faultrep.dll", "ReportFault");
+  auto type_hash = resolve_fn<u64(TRT_GUEST_ABI*)(const void*)>("vcruntime140.dll", "__std_type_info_hash");
+  check(mtx_init && mtx_init_in_situ && mtx_destroy && mtx_destroy_in_situ &&
+            mtx_current_owns && mtx_lock && mtx_unlock && cnd_init && cnd_destroy &&
+            thrd_start && thrd_detach && thrd_hw && thrd_yield && thrd_join &&
+            lock_spin && unlock_spin && execute_once && winerror_map && winerror_msg &&
+            syserror_map && throw_c_error && xbad_alloc && xtime_ticks && loc_new &&
+            loc_addfac && loc_decref && loc_incref && uncaught && loc_init && loc_id_op &&
+            codecvt_getcat && codecvt_id && codecvt_ctor && codecvt_dtor && codecvt_in &&
+            codecvt_out && os_print_uint && os_print_ull && is_read_float && yarn_assign &&
+            setw_fn && ios_getloc && time_put_id && ags_create && ags_destroy && ags_queue &&
+            cm_map && cm_prop_setupapi && cm_prop && report_fault && type_hash,
+        "run53 all 44 covered Spider-Man imports resolve (msvcp140/vcruntime/AGS/CFGMGR32/faultrep)");
+  // --- _Mtx_ heap round-trip + _Mtx_current_owns transitions ---
+  if (mtx_init && mtx_lock && mtx_unlock && mtx_current_owns && mtx_destroy) {
+    void* slot = nullptr;
+    check(mtx_init(&slot, 0) == 0 && slot != nullptr, "run53 _Mtx_init allocates a heap mutex");
+    check(mtx_current_owns(slot) == 0, "run53 _Mtx_current_owns false before lock");
+    check(mtx_lock(slot) == 0, "run53 _Mtx_lock on heap mutex");
+    check(mtx_current_owns(slot) == 1, "run53 _Mtx_current_owns true while held");
+    check(mtx_lock(slot) == 0, "run53 _Mtx_lock recurses");
+    check(mtx_unlock(slot) == 0 && mtx_current_owns(slot) == 1, "run53 _Mtx_current_owns still true after one unlock of a recursive lock");
+    check(mtx_unlock(slot) == 0 && mtx_current_owns(slot) == 0, "run53 _Mtx_current_owns false after full unlock");
+    mtx_destroy(&slot);
+    check(slot == nullptr, "run53 _Mtx_destroy nulls the slot");
+  }
+  // --- _Mtx_ in-situ round-trip (stack object, as the game uses it) ---
+  if (mtx_init_in_situ && mtx_destroy_in_situ && mtx_lock && mtx_unlock && mtx_current_owns) {
+    alignas(8) u8 mtx_obj[64]{};
+    mtx_init_in_situ(mtx_obj, 0);
+    check(mtx_lock(mtx_obj) == 0 && mtx_current_owns(mtx_obj) == 1, "run53 _Mtx_init_in_situ + lock + current_owns");
+    check(mtx_unlock(mtx_obj) == 0 && mtx_current_owns(mtx_obj) == 0, "run53 in-situ mutex unlock clears ownership");
+    mtx_destroy_in_situ(mtx_obj);
+  }
+  // --- _Cnd_ heap round-trip ---
+  if (cnd_init && cnd_destroy) {
+    void* slot = nullptr;
+    check(cnd_init(&slot) == 0 && slot != nullptr, "run53 _Cnd_init allocates a heap condition variable");
+    cnd_destroy(&slot);
+    check(slot == nullptr, "run53 _Cnd_destroy nulls the slot");
+  }
+  // --- _Thrd_ : hardware_concurrency, yield, start+join (real thread) ---
+  if (thrd_hw) check(thrd_hw() >= 1, "run53 _Thrd_hardware_concurrency >= 1");
+  if (thrd_yield) { thrd_yield(); check(true, "run53 _Thrd_yield returns"); }
+  if (thrd_start && thrd_join) {
+    static std::atomic<int> g_run53_thr_ran{0};
+    struct run53_thr_fn {
+      static u32 TRT_GUEST_ABI run(void*) {
+        g_run53_thr_ran.store(1);
+        return 0;
+      }
+    };
+    void* thr = nullptr;
+    g_run53_thr_ran.store(0);
+    check(thrd_start(&thr, (void*)&run53_thr_fn::run, nullptr) == 0 && thr != nullptr,
+          "run53 _Thrd_start spawns a thread");
+    if (thr) {
+      check(thrd_join(thr) == 0, "run53 _Thrd_join waits for the started thread");
+      check(g_run53_thr_ran.load() == 1, "run53 _Thrd_start thread ran to completion");
+      thrd_detach(thr);
+    }
+  }
+  // --- spin lock round-trip + _Execute_once (exactly once) ---
+  if (lock_spin && unlock_spin) {
+    lock_spin();
+    unlock_spin();
+    check(true, "run53 shared_ptr spin lock round-trip");
+  }
+  if (execute_once) {
+    struct once_flag53 { void* mtx; i32 done; };
+    once_flag53 flag{nullptr, 0};
+    g_run53_once_calls.store(0);
+    check(execute_once(&flag, (void*)&run53_once_fn, nullptr) == 0, "run53 _Execute_once returns success");
+    check(g_run53_once_calls.load() == 1, "run53 _Execute_once calls the callback once");
+    check(execute_once(&flag, (void*)&run53_once_fn, nullptr) == 0, "run53 _Execute_once second call returns success");
+    check(g_run53_once_calls.load() == 1, "run53 _Execute_once does not call the callback twice");
+  }
+  // --- error maps / messages / xtime ---
+  if (winerror_map) {
+    check(winerror_map(2) == 2 && winerror_map(5) == 13 && winerror_map(8) == 12 &&
+              winerror_map(183) == 17 && winerror_map(206) == 36,
+          "run53 _Winerror_map maps Win32 errors to errc values");
+  }
+  if (syserror_map) {
+    const char* s = syserror_map(2);
+    check(s && s[0] != '\0', "run53 _Syserror_map returns a readable message");
+    check(syserror_map(2) == s, "run53 _Syserror_map caches per errno");
+  }
+  if (winerror_msg) {
+    char buf[64]{};
+    const u32 n = winerror_msg(2, buf, sizeof(buf));
+    check(n > 0 && buf[0] != '\0', "run53 _Winerror_message formats an error message");
+  }
+  if (xtime_ticks) {
+    alignas(8) u8 xt[16]{};
+    const i64 ns = xtime_ticks(xt);
+    i64 sec = 0;
+    i32 nsec = 0;
+    memcpy(&sec, xt, 8);
+    memcpy(&nsec, xt + 8, 4);
+    check(ns > 0 && sec > 0 && nsec >= 0 && nsec < 1000000000 &&
+              ns == sec * 1000000000LL + nsec,
+          "run53 _Xtime_get_ticks fills a sane _Timespec64 and returns nanoseconds");
+  }
+  // --- locale id operator: stable, nonzero, stored in the id object ---
+  if (loc_id_op) {
+    alignas(8) u64 id_obj = 0;
+    const u64 id1 = loc_id_op(&id_obj);
+    const u64 id2 = loc_id_op(&id_obj);
+    check(id1 != 0 && id1 == id2 && id_obj == id1, "run53 locale::id::operator size_t assigns a stable nonzero id");
+  }
+  if (loc_init) check(loc_init(0) != nullptr, "run53 locale::_Init returns the global locale");
+  // --- setw builds a _Smanip{pfunc, 42} ---
+  if (setw_fn) {
+    alignas(8) u8 sm[16]{};
+    void* ret = setw_fn(sm, 42);
+    void* pfunc = nullptr;
+    i64 val = 0;
+    memcpy(&pfunc, sm, 8);
+    memcpy(&val, sm + 8, 8);
+    check(ret == sm && pfunc != nullptr && val == 42, "run53 setw builds _Smanip with the width value");
+  }
+  // --- ios_base::getloc on a null stream: returns ret, zero-filled ---
+  if (ios_getloc) {
+    // A locale object is loc_size == 16 bytes on x64/140 (offsets table in
+    // trt_msvcp140_core.inc); only those 16 are written.
+    alignas(8) u8 loc[16]{};
+    memset(loc, 0xAA, sizeof(loc));
+    void* ret = ios_getloc(nullptr, loc);
+    bool all_zero = true;
+    for (size_t i = 0; i < sizeof(loc); ++i) all_zero &= (loc[i] == 0);
+    check(ret == loc && all_zero, "run53 ios_base::getloc on null returns a zero locale");
+  }
+  // --- AGS DX11 honest stubs return AGS_FAILURE (1) ---
+  if (ags_create && ags_destroy && ags_queue) {
+    check(ags_create(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == 1,
+          "run53 agsDriverExtensionsDX11_CreateDevice returns AGS_FAILURE");
+    check(ags_destroy(nullptr) == 1, "run53 agsDriverExtensionsDX11_DestroyDevice returns AGS_FAILURE");
+    check(ags_queue(nullptr, 0) == 1, "run53 agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth returns AGS_FAILURE");
+  }
+  // --- CFGMGR32: correct codes (w32api cfgmgr32.h / Wine test) ---
+  if (cm_map) {
+    check(cm_map(0, 31) == 0 && cm_map(0x0D, 31) == 1168 && cm_map(0x1A, 31) == 122 &&
+              cm_map(0x77, 99) == 99,
+          "run53 CM_MapCrToWin32Err maps CR codes and returns the default for unknown codes");
+  }
+  if (cm_prop) check(cm_prop(0, 0, nullptr, nullptr, nullptr, 0) == 0x0D,
+                     "run53 CM_Get_DevNode_PropertyW returns CR_NO_SUCH_DEVNODE");
+  // --- faultrep + type_info hash ---
+  if (report_fault) check(report_fault(nullptr, 0) != 0, "run53 ReportFault returns TRUE");
+  if (type_hash) {
+    alignas(8) u8 ti1[16]{};
+    alignas(8) u8 ti2[16]{};
+    memcpy(ti1 + 8, ".?AVH@", 6);
+    memcpy(ti2 + 8, ".?AVI@", 6);
+    const u64 h1 = type_hash(ti1);
+    check(h1 != 0 && type_hash(ti1) == h1 && type_hash(ti2) != h1,
+          "run53 __std_type_info_hash is stable per name and differs per name");
+  }
+  // NOTE (run53 residual gap): time_put _Getcat + put have no facet
+  // implementation in the bridge yet — only the id DATA export above is
+  // registered, so they are deliberately NOT asserted here.
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -7489,6 +7721,7 @@ int main(int argc, char** argv) {
   test_cuphead_watchdog_flag_lifetime();
   test_sorrv52_strftime_high_va();
   test_shadow_warrior_worker_arena_lifetime();
+  test_run53_spiderman_imports();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

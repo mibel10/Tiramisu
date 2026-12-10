@@ -184,6 +184,42 @@ i32 TRT_STDCALL trt_agsSetDisplayMode(void* ctx, i32 displayIndex, i32 width,
   return 1;
 }
 
+// ---- run53 (Spider-Man): AGS DX11 extensions -------------------------------
+// AMD AGS DX11 extensions have the same honest-stub shape as the DX12 ones
+// above: the game must get AGS_FAILURE (1) so it takes its non-AGS path
+// instead of dereferencing a garbage context out of the shared stub thunk.
+// The three names the game imports (a direct count from the telemetry
+// record, not from AMD's headers):
+//   agsDriverExtensionsDX11_CreateDevice, _DestroyDevice, _SetMaxAsyncCompileQueueDepth
+i32 TRT_STDCALL trt_agsDriverExtensionsDX11_CreateDevice(
+    void* agsContext, void* dx11Device, void* dxgiDevice, void* desc,
+    void** outDx11Device, void** outDx11DeviceContext, void** outDx11ImmediateContext) {
+  (void)agsContext; (void)dx11Device; (void)dxgiDevice; (void)desc;
+  (void)outDx11Device; (void)outDx11DeviceContext; (void)outDx11ImmediateContext;
+  static std::atomic<char> once{0};
+  if (!once.exchange(1)) {
+    nvlog("amd_ags: agsDriverExtensionsDX11_CreateDevice -> AGS_FAILURE (1) (honest stub)");
+  }
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX11_DestroyDevice(void* device) {
+  (void)device;
+  static std::atomic<char> once{0};
+  if (!once.exchange(1)) {
+    nvlog("amd_ags: agsDriverExtensionsDX11_DestroyDevice -> AGS_FAILURE (1) (honest stub)");
+  }
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth(
+    void* context, u32 queueDepth) {
+  (void)context; (void)queueDepth;
+  static std::atomic<char> once{0};
+  if (!once.exchange(1)) {
+    nvlog("amd_ags: agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth -> AGS_FAILURE (1) (honest stub)");
+  }
+  return 1;  // AGS_FAILURE
+}
+
 // ---- registration ----------------------------------------------------------
 static const trt_named_fn k_nvapi_fns[] = {
     {"NvAPI_Initialize", (void*)&trt_NvAPI_Initialize},
@@ -234,6 +270,10 @@ int trt_bridge_register_nvapi(void) {
       {"agsInitialize", (void*)&trt_agsInit},
       {"agsDeInitialize", (void*)&trt_agsDeInit},
       {"agsSetDisplayMode", (void*)&trt_agsSetDisplayMode},
+      // run53 (Spider-Man): AGS DX11 extensions (honest AGS_FAILURE stubs).
+      {"agsDriverExtensionsDX11_CreateDevice", (void*)&trt_agsDriverExtensionsDX11_CreateDevice},
+      {"agsDriverExtensionsDX11_DestroyDevice", (void*)&trt_agsDriverExtensionsDX11_DestroyDevice},
+      {"agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth", (void*)&trt_agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth},
   };
   trt_module_register("amd_ags_x64.dll", TRT_ROUTE_BUILTIN, k_amdags_fns,
                       (int)(sizeof(k_amdags_fns) / sizeof(k_amdags_fns[0])));
