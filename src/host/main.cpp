@@ -20,6 +20,7 @@
 #include "cover_art.h"
 #include "game_library.h"
 #include "mod_manager.h"
+#include "everest_install.h"
 #include "usb_storage.h"
 #include "portal_drop.h"
 #include "webxfer.h"
@@ -83,6 +84,7 @@
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.Web.Http.h>
+#include <winrt/Windows.Web.Http.Headers.h>
 
 #include <d2d1_1.h>
 #include <dwrite.h>
@@ -622,8 +624,17 @@ void host_pump() {
   // yield so the UI loop processes messages, XInput, and audio cleanly.
   if (GetCurrentThreadId() != g_ui_tid) {
     check_guest_stop_trap();
-    SwitchToThread();
-    Sleep(1);
+    // Throttle the yield: an unconditional Sleep(1) here taxed every empty
+    // PeekMessageW on the guest render thread (~1ms + a context switch per
+    // frame, and repeated in peek loops). The UI thread runs on its own
+    // core and does not need the guest to sleep; a SwitchToThread at most
+    // every 4 ms keeps it fed without capping the guest.
+    static thread_local ULONGLONG next_yield_ms = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now >= next_yield_ms) {
+      next_yield_ms = now + 4;
+      SwitchToThread();
+    }
     return;
   }
   CoreWindow::GetForCurrentThread()
@@ -1029,6 +1040,8 @@ void log_guest_memory(const char* stage) {
     // shared with this line, not a second ~1s call inside
     // the sample).
     trt_video_set_app_mem_mb(usage / mib);
+    longan::perf_set_ram_mb(static_cast<unsigned>(usage / mib),
+                            static_cast<unsigned>(limit / mib));
     snprintf(line, sizeof(line), "guest memory (%s): app %llu/%llu MiB, %s",
              stage, (unsigned long long)(usage / mib),
              (unsigned long long)(limit / mib), budget);
@@ -1580,6 +1593,19 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
     // MemoryManager::AppMemoryUsage() WinRT call inside
     // log_guest_memory, ~1s per call).
     auto wd_tick_prev = std::chrono::steady_clock::now();
+    auto wd_last_mem = wd_tick_prev - std::chrono::seconds(1);
+    // Overlay CPU% feed: previous cumulative CPU times + core count, so the
+    // 1 Hz samples below become percentages (process % of total capacity,
+    // guest thread % of one core).
+    unsigned wd_cores = 1;
+    {
+      SYSTEM_INFO si{};
+      ::GetSystemInfo(&si);
+      if (si.dwNumberOfProcessors) wd_cores = si.dwNumberOfProcessors;
+    }
+    u64 wd_prev_guest_ms = 0, wd_prev_proc_ms = 0;
+    auto wd_prev_cpu_t = wd_tick_prev;
+    bool wd_cpu_valid = false;
     int wd_tick_n = 0;
     while (!wd_stop->load()) {
       const auto wd_tick_start = std::chrono::steady_clock::now();
@@ -1591,14 +1617,25 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
       ++wd_tick_n;
       try {
         const auto wd_t0 = std::chrono::steady_clock::now();
-        log_guest_memory("watchdog");
+        // Memory query + CPU feed are 1 Hz, not per-tick: AppMemoryUsage()
+        // is itself a ~100ms-class WinRT call, so asking every 10ms tick
+        // saturated this thread for the whole session (the header comment
+        // always intended a 1s cadence). The tick still runs at 10ms so a
+        // missing tick during death stays decisive.
+        const bool wd_do_mem =
+            wd_tick_start - wd_last_mem >= std::chrono::seconds(1);
+        if (wd_do_mem) {
+          wd_last_mem = wd_tick_start;
+          log_guest_memory("watchdog");
+        }
         const auto wd_t1 = std::chrono::steady_clock::now();
         // .219 DIAG (snapshot-only): guest-CPU proof -- feed the guest
         // main-thread CPU time + whole-process CPU time into the gap
         // trace each tick; the dump prints them, so advancing CPU with
         // zero new bridged calls proves the guest is SPINNING (vs
         // dead/blocked). g_guest_thread is the guest main thread.
-        if (g_guest_thread.joinable()) {
+        // Fed at the 1 Hz memory cadence above, not per-tick.
+        if (wd_do_mem && g_guest_thread.joinable()) {
           FILETIME c, e, k, u;
           if (::GetThreadTimes(g_guest_thread.native_handle(), &c, &e, &k,
                                &u)) {
@@ -1617,6 +1654,28 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
                         10000ull;
             }
             gap_trace_set_guest_cpu_ms(guest_ms, proc_ms);
+            {
+              const auto cpu_now = std::chrono::steady_clock::now();
+              const double wall_ms =
+                  std::chrono::duration<double, std::milli>(cpu_now - wd_prev_cpu_t)
+                      .count();
+              if (wd_cpu_valid && wall_ms >= 500.0) {
+                double proc_pct = 0.0, guest_pct = 0.0;
+                if (proc_ms >= wd_prev_proc_ms)
+                  proc_pct = static_cast<double>(proc_ms - wd_prev_proc_ms) /
+                             wall_ms / static_cast<double>(wd_cores) * 100.0;
+                if (guest_ms >= wd_prev_guest_ms)
+                  guest_pct = static_cast<double>(guest_ms - wd_prev_guest_ms) /
+                              wall_ms * 100.0;
+                if (guest_pct > 100.0) guest_pct = 100.0;
+                longan::perf_set_cpu_pct(static_cast<float>(proc_pct),
+                                         static_cast<float>(guest_pct));
+              }
+              wd_prev_guest_ms = guest_ms;
+              wd_prev_proc_ms = proc_ms;
+              wd_prev_cpu_t = cpu_now;
+              wd_cpu_valid = true;
+            }
           }
         }
         const auto wd_t2 = std::chrono::steady_clock::now();
@@ -1649,17 +1708,9 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
                    wd_tick_n, wd_tick_gap_ms, wd_mem_ms, wd_cpu_ms, wd_gap_ms);
           longan::log_line(wl);
         }
-        // .221 DIAG (snapshot-only): periodic step-time sample
-        // -- the .220 verdict only logs SLOW ticks, so the
-        // steady ~100-150ms per-tick cost is invisible.
-        // Sample every 10th tick.
-        if ((wd_tick_n % 10) == 0) {
-          char sl[256];
-          snprintf(sl, sizeof(sl),
-                   "watchdog: step-sample tick #%d gap=%llums steps mem=%llums cpu=%llums gapdump=%llums",
-                   wd_tick_n, wd_tick_gap_ms, wd_mem_ms, wd_cpu_ms, wd_gap_ms);
-          longan::log_line(sl);
-        }
+        // (.221 step-sample logging removed: at a true 10ms tick it fired
+        // ~10 flushed lines/sec for the whole session; the slow-tick log
+        // above still names any step that blocks.)
         // .220 DIAG (snapshot-only): VIDEO-SAMPLE every ~5s wall
         // time -- growth vs baseline for the 3809MB video usage.
         static auto wd_last_video = std::chrono::steady_clock::now();
@@ -2248,7 +2299,8 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   // host can actually do, so the wall is named once here instead of surfacing
   // 400 log lines later inside the engine. The verdict is written back into
   // .tiramisu/profile.json ("preflight") and summarised in one log line.
-  longan::launch_stage_set(longan::launch_stage::wrapping);
+<  longan::launch_stage_set(longan::launch_stage::wrapping);
+  unsigned preflight_blockers = 0;
   {
     trt_host_caps caps{};
     caps.d3d11_device = trt_gpu_host_device_present();
@@ -2261,6 +2313,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     caps.audio_device = 1;
     trt_preflight_report pre{};
     const int blockers = trt_engine_launch_preflight(&synth_prof, &caps, &pre);
+    preflight_blockers = pre.blockers;
     char pl[640];
     if (blockers > 0) {
       snprintf(pl, sizeof(pl), "Preflight: %d blocker(s) - %s", blockers,
@@ -2303,12 +2356,32 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     }
   }
 
+  // The x86_steam verdict is a wall, not a warning: the 32-bit engine has no
+  // completed 32-bit title and the Steam shim is the 64-bit ABI, so entering
+  // it only burns time before a guaranteed failure (CS:GO's shape). Managed
+  // PE32 images are excluded: they run under Mono, not the x86 engine.
+  if (longan::launch_verdict_blocks_x86_steam(preflight_blockers, is_managed)) {
+    r.map_rc = TRT_ERR_PE32_EXECUTION;
+    snprintf(r.detail, sizeof(r.detail),
+             "x86_steam: 32-bit Steam title; the x86 engine has no completed "
+             "32-bit title and the Steam shim here is the 64-bit ABI. CS2 "
+             "(64-bit Source 2) is the realistic alternative.");
+    longan::log_line(r.detail);
+    return r;
+  }
+
   if (is_managed) {
     longan::log_line("trt: managed exe detected, routing to Mono");
     std::vector<std::string> mono_mod_dirs;
     std::string mono_preloader;
     std::string mono_exe = exe_path;
-    if (armed_mods > 0) {
+    // Everest installs directly into the game folder (the Everest tab
+    // extracts main.zip there), so it is not a mod-manager item and
+    // armed_mods stays 0 on a fresh install. Collect the Mono preloader
+    // whenever mods are enabled, not only when a mod overlay was armed;
+    // mod_mgr_collect_mono_config itself returns early for a disabled
+    // master switch or the vanilla profile.
+    if (armed_mods > 0 || longan::trt_settings_mods_enabled()) {
       longan::mod_mgr_collect_mono_config(g_local_state, game_dir, name,
                                           guest_exe, exe_path, &mono_mod_dirs,
                                           &mono_preloader, &mono_exe);
@@ -3465,6 +3538,278 @@ struct tiramisu_host
     return nullptr;
   }
 
+  // ---- Everest tab: on-console Everest installer for Celeste ----
+  std::vector<int> g_everest_game_idx;
+  std::wstring g_everest_result;
+  std::atomic<bool> g_everest_busy{false};
+  std::mutex g_everest_mu;
+  std::wstring g_everest_pending;
+  bool g_everest_pending_fresh = false;
+  std::wstring g_everest_progress;
+  bool g_everest_progress_fresh = false;
+  // The Mono runtime is one-shot: after MiniInstaller runs, Celeste can
+  // only launch from a fresh process. The dashboard turns A into
+  // "restart Tiramisu" until the app restarts.
+  std::atomic<bool> g_everest_restart_ready{false};
+
+  bool everest_http_get(const std::string& url, std::vector<uint8_t>* out) {
+    try {
+      using namespace winrt::Windows::Web::Http;
+      using namespace winrt::Windows::Storage::Streams;
+      HttpClient http;
+      // GitHub's REST API answers 403 to requests without a User-Agent, which
+      // is why the Everest release lookup failed on console. Set one before
+      // the first request; WinRT's HttpClient otherwise sends none.
+      http.DefaultRequestHeaders().UserAgent().TryParseAdd(
+          L"Tiramisu-Everest-Installer/1.0");
+      auto resp =
+          http.GetAsync(winrt::Windows::Foundation::Uri(winrt::to_hstring(url)))
+              .get();
+      if (!resp.IsSuccessStatusCode()) return false;
+      IBuffer buf = resp.Content().ReadAsBufferAsync().get();
+      if (buf.Length() == 0 || buf.Length() > 256ull * 1024 * 1024) return false;
+      DataReader dr = DataReader::FromBuffer(buf);
+      out->resize(buf.Length());
+      dr.ReadBytes(*out);
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+
+  void sync_everest_list() {
+    g_everest_game_idx.clear();
+    std::vector<longan::ui_everest_item> items;
+    for (int i = 0; i < static_cast<int>(g_games.size()); ++i) {
+      const auto& ge = g_games[i];
+      std::string lname = ge.name;
+      for (char& c : lname)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      // Accept a shelf name that says Celeste, or any folder that actually
+      // contains Celeste.exe (renamed/side-loaded copies).
+      if (lname.find("celeste") == std::string::npos &&
+          !longan::everest_has_celeste_exe(ge.dir))
+        continue;
+      longan::ui_everest_item it;
+      it.name = u82ws(ge.name);
+      it.path = u82ws(ge.dir);
+      it.installed = longan::everest_is_installed(ge.dir);
+      if (it.installed) {
+        const std::string ver = longan::everest_version(ge.dir);
+        it.status = ver.empty() ? L"Everest installed"
+                                : L"Everest " + u82ws(ver);
+      } else if (longan::everest_modern_layout(ge.dir)) {
+        it.status = L"Modern .NET Everest — not bootable";
+      } else if (longan::everest_has_installer(ge.dir)) {
+        it.status = L"Ready to install";
+      } else if (longan::everest_payload_present(ge.dir)) {
+        it.status = L"Needs the Mono installer";
+      } else {
+        it.status = L"Not installed";
+      }
+      items.push_back(std::move(it));
+      g_everest_game_idx.push_back(i);
+    }
+    longan::ui_set_everest(std::move(items), longan::ui_everest_selected(),
+                           g_everest_result,
+                           g_everest_restart_ready.load());
+  }
+
+  // A successful MonoMod install leaves the embedded Mono runtime
+  // consumed (Mono cannot re-initialise after cleanup). A fresh process is
+  // required before Celeste can launch, so A becomes "restart Tiramisu".
+  void request_app_restart() {
+    try {
+      using namespace winrt::Windows::ApplicationModel::Core;
+      CoreApplication::RequestRestartAsync(L"Everest install finished");
+      longan::ui_toast(L"Restarting Tiramisu…");
+    } catch (...) {
+      longan::ui_toast(
+          L"Restart Tiramisu manually, then launch Celeste.");
+    }
+  }
+
+  void install_everest_for_ui() {
+    if (!g_everest_busy.load() && g_everest_restart_ready.load()) {
+      request_app_restart();
+      return;
+    }
+    const int sel = longan::ui_everest_selected();
+    if (sel < 0 || sel >= static_cast<int>(g_everest_game_idx.size())) return;
+    install_everest(g_everest_game_idx[sel]);
+  }
+
+  void install_everest(int game_index) {
+    if (g_everest_busy.load()) {
+      longan::ui_toast(L"Everest install already running…");
+      return;
+    }
+    if (g_guest_running.load()) {
+      longan::ui_toast(L"Close the running game before installing Everest.");
+      return;
+    }
+    if (game_index < 0 || game_index >= static_cast<int>(g_games.size())) return;
+    const std::string game_dir = g_games[game_index].dir;
+    const std::string game_name = g_games[game_index].name;
+    const std::string zip_path = g_local_state + "\\everest-main.zip";
+    g_everest_busy.store(true);
+    g_everest_result = L"Downloading Everest…";
+    sync_everest_list();
+    std::thread([this, game_dir, game_name, zip_path]() {
+      auto finish = [this](const std::wstring& msg) {
+        {
+          std::lock_guard<std::mutex> lk(g_everest_mu);
+          g_everest_pending = msg;
+          g_everest_pending_fresh = true;
+        }
+        g_everest_busy.store(false);
+      };
+      auto progress = [this](const std::wstring& msg) {
+        std::lock_guard<std::mutex> lk(g_everest_mu);
+        g_everest_progress = msg;
+        g_everest_progress_fresh = true;
+      };
+
+      // A modern .NET Everest install has already rewritten Celeste.exe into
+      // a native apphost plus Celeste.dll. Running the legacy patcher on that
+      // apphost can never work; refuse before downloading anything.
+      if (longan::everest_modern_layout(game_dir)) {
+        finish(L"Everest: this folder already has the modern .NET layout "
+               L"(Celeste.dll), which this console build can't boot. Restore "
+               L"the original Celeste.exe from orig\\Celeste.exe (or use a "
+               L"fresh install) and delete Celeste.dll, then run the "
+               L"installer again.");
+        return;
+      }
+
+      // A MonoMod crash between deleting Celeste.exe and moving the patched
+      // output into place leaves the game exe missing while orig\Celeste.exe
+      // is still the untouched original. Restore it before downloading so a
+      // retry can proceed; never overwrite an existing exe.
+      if (longan::everest_restore_missing_exe(game_dir))
+        progress(L"Restored Celeste.exe from the orig backup…");
+      if (!longan::everest_has_celeste_exe(game_dir)) {
+        finish(L"Everest: no Celeste.exe in this folder and no orig\\Celeste.exe "
+               L"backup to restore. Reinstall Celeste, then try again.");
+        return;
+      }
+
+      // Pin the last Mono-compatible release. The latest main.zip targets
+      // .NET 8 and its MiniInstaller refuses to run under Mono; downloading
+      // it would extract files that can never be installed here.
+      std::vector<uint8_t> json_bytes;
+      if (!everest_http_get(longan::everest_legacy_release_api_url(),
+                            &json_bytes)) {
+        finish(L"Everest: release lookup failed (network?)");
+        return;
+      }
+      const std::string json(json_bytes.begin(), json_bytes.end());
+      const std::string url = longan::everest_pick_main_zip_url(json);
+      if (url.empty()) {
+        finish(L"Everest: main.zip not found in the pinned release");
+        return;
+      }
+      progress(L"Downloading Everest " +
+               u82ws(longan::kEverestLegacyVersion) + L"…");
+      std::vector<uint8_t> zip_bytes;
+      if (!everest_http_get(url, &zip_bytes)) {
+        finish(L"Everest: download failed");
+        return;
+      }
+      {
+        FILE* f = fopen(zip_path.c_str(), "wb");
+        if (!f) {
+          finish(L"Everest: cannot write temp zip");
+          return;
+        }
+        const size_t w = fwrite(zip_bytes.data(), 1, zip_bytes.size(), f);
+        fclose(f);
+        if (w != zip_bytes.size()) {
+          finish(L"Everest: temp zip write failed");
+          return;
+        }
+      }
+      progress(L"Extracting Everest…");
+      std::string note;
+      const int n = longan::everest_extract_zip(zip_path, game_dir, &note);
+      if (n < 0) {
+        finish(L"Everest: " + u82ws(note));
+        return;
+      }
+      const std::string installer = longan::everest_installer_path(game_dir);
+      if (installer.empty()) {
+        finish(L"Everest: MiniInstaller.exe missing after extraction");
+        return;
+      }
+
+      // Legacy MiniInstaller (net452): patches Celeste.exe in place under
+      // Mono 5+, which is what the embedded Mono 6.8 provides. It writes
+      // orig\Celeste.exe (backup) and miniinstaller-log.txt.
+      progress(L"Installing Everest — patching Celeste (can take a few minutes)…");
+      int exit_code = -1;
+      const int rc = trt_mono_run_tool(
+          installer.c_str(),
+          [](const char* l) { longan::log_line(l); }, nullptr, 0,
+          &exit_code);
+      // Mono is one-shot: from the moment mono_jit_init succeeded, a game
+      // launch (or an installer retry) needs a fresh process. Offer the
+      // restart even when the installer itself failed, or the next attempt
+      // would only hit the "restart Tiramisu" guard.
+      if (trt_mono_runtime_consumed()) g_everest_restart_ready.store(true);
+      const std::wstring restart_hint =
+          trt_mono_runtime_consumed()
+              ? L" Press A to restart Tiramisu, then try again."
+              : L"";
+      if (rc != TRT_OK) {
+        finish(L"Everest installer could not run: " +
+               u82ws(trt_mono_last_error()) + restart_hint);
+        return;
+      }
+      if (exit_code != 0) {
+        finish(L"Everest installer failed (exit " +
+               std::to_wstring(exit_code) +
+               L"). See miniinstaller-log.txt in the game folder." +
+               restart_hint);
+        return;
+      }
+      if (!longan::everest_is_installed(game_dir)) {
+        finish(L"Everest: installer finished but the patched files are "
+               L"missing. See miniinstaller-log.txt." +
+               restart_hint);
+        return;
+      }
+      finish(L"Everest " + u82ws(longan::kEverestLegacyVersion) +
+             L" installed into " + u82ws(game_name) +
+             L". Press A to restart Tiramisu, then launch Celeste.");
+    }).detach();
+  }
+
+  void everest_poll() {
+    std::wstring msg;
+    bool have_msg = false;
+    bool have_progress = false;
+    {
+      std::lock_guard<std::mutex> lk(g_everest_mu);
+      if (g_everest_progress_fresh) {
+        g_everest_result = g_everest_progress;
+        g_everest_progress_fresh = false;
+        have_progress = true;
+      }
+      if (g_everest_pending_fresh) {
+        msg = g_everest_pending;
+        g_everest_pending.clear();
+        g_everest_pending_fresh = false;
+        have_msg = true;
+      }
+    }
+    if (have_msg) {
+      g_everest_result = msg;
+      longan::ui_toast(msg);
+    }
+    if ((have_msg || have_progress) && g_screen == longan::UI_EVEREST)
+      sync_everest_list();
+  }
+
   void sync_tools_list() {
     if (g_tools_view == tools_view::mods_games) {
       longan::ui_set_tools_title(L"Mods — Select Game");
@@ -4183,7 +4528,10 @@ struct tiramisu_host
         dispatch_steam_click(hit);
         break;
       case longan::ui_click_type::run_tool:
-        run_console_tool(hit.index);
+        if (g_screen == longan::UI_EVEREST)
+          install_everest_for_ui();
+        else
+          run_console_tool(hit.index);
         break;
       case longan::ui_click_type::telemetry_opt_in:
         finish_telemetry_prompt(true);
@@ -4711,6 +5059,15 @@ struct tiramisu_host
             g_controller_active.store(false);
           last_native_mouse = native_mouse;
           last_native_key = native_key;
+          // While a guest owns input (no overlay/quick menu), the WinRT +
+          // user32 pointer probes below only need ~60 Hz: they are a
+          // fallback for a silent CoreWindow, and the events themselves
+          // still arrive through ProcessEvents / GameInput at full rate.
+          static ULONGLONG next_pointer_probe_ms = 0;
+          const bool guest_idle = g_guest_running.load() && !g_overlay_open &&
+                                  !g_quick_menu_open;
+          if (!guest_idle || now_input_ms >= next_pointer_probe_ms) {
+            next_pointer_probe_ms = now_input_ms + 16;
           const bool relative_active = relative_pointer_active(now_input_ms);
           const bool native_buttons = g_native_input.mouse_active_recent(300);
           bool core_pointer_recent = longan::pointer_event_recent(
@@ -4802,6 +5159,7 @@ struct tiramisu_host
               }
             }
           }
+          }  // pointer-probe throttle (guest idle)
         }
         if (!g_mouse_mode) {
           int cur_mx = 0, cur_my = 0;
@@ -4907,6 +5265,8 @@ struct tiramisu_host
             longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
           } else if (g_screen == longan::UI_TOOLS) {
             sync_tools_list();
+          } else if (g_screen == longan::UI_EVEREST) {
+            sync_everest_list();
           } else if (g_screen == longan::UI_STEAM) {
             const auto acct = longan::steam_client_account();
             if (!acct.signed_in && !acct.busy && acct.qr_url.empty()) {
@@ -5465,6 +5825,18 @@ struct tiramisu_host
               on_screen_enter(longan::UI_SHELF);
             } else if (!want_back) b_btn = false;
           }
+        } else if (!g_guest_running.load() && g_screen == longan::UI_EVEREST) {
+          // Everest tab: U/D select Celeste install, A install/update, B Home
+          if (step_up) longan::ui_everest_nav_up();
+          if (step_dn) longan::ui_everest_nav_down();
+          if (want_go && !a_btn) {
+            a_btn = true;
+            install_everest_for_ui();
+          } else if (!want_go) a_btn = false;
+          if (want_back && !b_btn) {
+            b_btn = true;
+            on_screen_enter(longan::UI_SHELF);
+          } else if (!want_back) b_btn = false;
         } else if (!g_guest_running.load() && g_screen == longan::UI_TOOLS) {
           // Tools / Transfer / Logs screen: U/D select tool, A run tool,
           // X/Y scroll log up/down, B Home
@@ -5818,6 +6190,20 @@ struct tiramisu_host
           }
           for (const auto& ge : g_games) {
             if (matches_request(ge)) {
+<              // Mono is one-shot and the installer writes Celeste.exe in
+              // place: launching a managed guest now could initialise the
+              // runtime twice or execute a half-patched image.
+              if (g_everest_busy.load()) {
+                longan::log_line(
+                    "launch blocked: Everest install in progress");
+                longan::webxfer_set_launch_result(
+                    want, "blocked: Everest install in progress");
+                longan::ui_toast(
+                    L"Everest is installing. Wait for it to finish, then "
+                    L"restart Tiramisu before launching a game.",
+                    5.0f);
+                break;
+              }
               // The one funnel every launch goes through (shelf Play pill, pad
               // A, overlay switch, Steam install, web dashboard, retry): the
               // loader opens here, on the real launch stage machine.
@@ -6000,14 +6386,17 @@ struct tiramisu_host
         Sleep(4);
         continue;
       }
-      // A launch that has not reached the guest's own code yet is still
+<      // A launch that has not reached the guest's own code yet is still
       // host-only work (synthesize/depot/mapping): keep the dashboard loop
       // drawing the launch loader with the real stage instead of freezing one
       // frame for the whole launch. From "starting" on, the guest owns the
       // swapchain and this loop stays out of it, exactly as before.
+      // 8ms (not 4ms): the preamble above still runs every iteration, and
+      // at 30-60fps a guest no menu can notice 4 extra ms of hotkey/pad
+      // latency, while the host loop wakes half as often on a shared core.
       if (g_guest_running.load() && !g_quick_menu_open &&
           !longan::launch_stage_loader_active()) {
-        Sleep(4);
+        Sleep(8);
         continue;
       }
       if (g_guest_running.load() && g_quick_menu_open) {
@@ -6164,6 +6553,7 @@ struct tiramisu_host
               ? longan::motion::gallery_start(longan::motion::session.draft.effect)
               : -1;
       longan::motion::focused = g_input_focused;
+      if (!g_guest_running.load()) everest_poll();
       longan::swapchain_render_frame(t_sec, g_screen != longan::UI_STEAM);
       longan::ui_render();
       if (longan::swapchain_present()) {
