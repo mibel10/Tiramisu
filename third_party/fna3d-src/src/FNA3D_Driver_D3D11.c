@@ -341,12 +341,14 @@ typedef struct D3D11Renderer /* Cast FNA3D_Renderer* to this! */
 /* TIRAMISU EXTENSION: host-device pre-registration.
  *
  * The host (Tiramisu) calls FNA3D_D3D11_SetHostDevice before the managed
- * game starts. The pointers are borrowed until the first
- * FNA3D_CreateDevice consumes them (one-shot); the host must keep the
- * objects alive until then, or until FNA3D_D3D11_ClearHostDevice is
- * called. At adopt, the renderer AddRefs each object; at destroy it
- * Releases them -- the host's own references keep the objects alive, so
- * FNA3D never destroys the host device/swapchain.
+ * game starts. The registration is persistent: every FNA3D_CreateDevice
+ * adopts the same host objects (a game that recreates its GraphicsDevice
+ * -- e.g. GraphicsDeviceManager.ApplyChanges during startup -- lands on
+ * the host swapchain every time, never on a stock-path swapchain). The
+ * host must keep the objects alive until FNA3D_D3D11_ClearHostDevice is
+ * called (at game exit). At adopt, the renderer AddRefs each object; at
+ * destroy it Releases them -- the host's own references keep the objects
+ * alive, so FNA3D never destroys the host device/swapchain.
  */
 static ID3D11Device *g_hostDevice = NULL;
 static ID3D11DeviceContext *g_hostContext = NULL;
@@ -379,8 +381,11 @@ void FNA3D_D3D11_ClearHostDevice(void)
 	g_hostSwapchain = NULL;
 }
 
-/* One-shot take: copy the pending registration out and clear it.
- * Returns 1 if one was pending, 0 otherwise.
+/* Persistent take: copy the pending registration out WITHOUT clearing
+ * it, so a later FNA3D_CreateDevice adopts the same host device again.
+ * The registration lives until FNA3D_D3D11_ClearHostDevice is called
+ * (trt_fna3d_detach at game exit). Returns 1 if one was pending, 0
+ * otherwise.
  */
 static uint8_t D3D11_INTERNAL_TakeHostDevice(
 	ID3D11Device **device,
@@ -394,7 +399,6 @@ static uint8_t D3D11_INTERNAL_TakeHostDevice(
 	*device = g_hostDevice;
 	*context = g_hostContext;
 	*swapchain = g_hostSwapchain;
-	FNA3D_D3D11_ClearHostDevice();
 	return 1;
 }
 

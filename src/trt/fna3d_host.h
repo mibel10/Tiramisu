@@ -57,16 +57,17 @@ typedef struct trt_fna3d_attach_config {
                                   // must stay valid).
 } trt_fna3d_attach_config;
 
-// Pre-register the host device/swapchain with FNA3D's D3D11 driver. The
-// next FNA3D_CreateDevice (the managed game's stock GraphicsDevice
-// creation) adopts them instead of creating its own; the registration
-// is one-shot and consumed by that creation. Returns TRT_OK, or
-// TRT_ERR_FNA3D on failure (detail in trt_fna3d_last_error()). Fails if
-// already attached: one handoff per game run; detach first.
+// Pre-register the host device/swapchain with FNA3D's D3D11 driver. Every
+// FNA3D_CreateDevice (the managed game's stock GraphicsDevice creation)
+// adopts them instead of creating its own; the registration is persistent
+// across device recreations within the run and is cleared only by
+// trt_fna3d_detach (game exit). Returns TRT_OK, or TRT_ERR_FNA3D on
+// failure (detail in trt_fna3d_last_error()). Fails if already attached:
+// one handoff per game run; detach first.
 int trt_fna3d_attach(const trt_fna3d_attach_config* cfg);
 
-// Clear a pending host-device registration (no-op if already consumed
-// by a device creation or never attached). Does NOT destroy the host
+// Clear a pending host-device registration (no-op if never attached).
+// Does NOT destroy the host
 // device/swapchain, and does NOT release FNA3D's adopted references --
 // those are released by FNA3D_DestroyDevice when the game disposes its
 // GraphicsDevice. Call at game exit. Safe to call when not attached.

@@ -1303,3 +1303,13 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_telemetry_fixes"
 "$out/test_telemetry_fixes"
 
+
+# --- 62. FNA host-device handoff is persistent (Celeste present-path fix):
+#         the D3D11 driver's TakeHostDevice must hand the host device/
+#         swapchain out WITHOUT consuming the registration, so a game that
+#         recreates its GraphicsDevice (ApplyChanges, device reset) lands
+#         on the host swapchain every time instead of falling to the stock
+#         path (garbage-HWND swapchain -> AV). The D3D11 driver is
+#         Windows-only, so the guard parses the real driver source.
+clang++ -std=c++20 -O2 -Wall -no-pie   tests/test_fna3d_host_persist.cpp   -o "$out/test_fna3d_host_persist"
+"$out/test_fna3d_host_persist" third_party/fna3d-src/src/FNA3D_Driver_D3D11.c third_party/fna3d-src/include/FNA3D.h

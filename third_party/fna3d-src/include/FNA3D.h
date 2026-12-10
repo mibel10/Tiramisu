@@ -582,12 +582,13 @@ FNA3DAPI FNA3D_Device* FNA3D_CreateDeviceWithDevice(
 /* TIRAMISU EXTENSION: pre-registers a host D3D11 device/swapchain so a
  * later stock FNA3D_CreateDevice call adopts them instead of creating its
  * own (the managed game needs no code change: its normal GraphicsDevice
- * creation lands here). The registration is one-shot: the first
- * FNA3D_CreateDevice consumes it. The pointers are borrowed until then --
- * the host must keep the objects alive until the device is created or
- * FNA3D_D3D11_ClearHostDevice is called. Returns 1 if the registration
- * was accepted, 0 if the D3D11 driver is not compiled in or the required
- * handles are NULL.
+ * creation lands here). The registration is persistent: EVERY
+ * FNA3D_CreateDevice adopts the same host objects, so a game that
+ * recreates its GraphicsDevice (ApplyChanges, device reset) stays on the
+ * host swapchain. The pointers are borrowed -- the host must keep the
+ * objects alive until FNA3D_D3D11_ClearHostDevice is called (at game
+ * exit). Returns 1 if the registration was accepted, 0 if the D3D11
+ * driver is not compiled in or the required handles are NULL.
  */
 FNA3DAPI uint8_t FNA3D_D3D11_SetHostDevice(
 	void *device,
@@ -596,9 +597,9 @@ FNA3DAPI uint8_t FNA3D_D3D11_SetHostDevice(
 );
 
 /* TIRAMISU EXTENSION: clears a pending host-device registration (no-op
- * if already consumed or never set). Never releases the host objects.
- * Call at game exit, after FNA3D_DestroyDevice has released FNA3D's own
- * references to them.
+ * if never set). Never releases the host objects. Call at game exit,
+ * after FNA3D_DestroyDevice has released FNA3D's own references to
+ * them.
  */
 FNA3DAPI void FNA3D_D3D11_ClearHostDevice(void);
 

@@ -80,9 +80,10 @@ extern "C" int trt_fna3d_attach(const trt_fna3d_attach_config* cfg) {
     g_log = cfg->log;
     FNA3D_HookLogFunctions(fna3d_log_info, fna3d_log_warn, fna3d_log_error);
   }
-  // Pre-register: the next FNA3D_CreateDevice consumes this one-shot
-  // registration and adopts the host objects (AddRef; released, never
-  // destroyed, in FNA3D_DestroyDevice).
+  // Pre-register (persistent): every FNA3D_CreateDevice adopts the host
+  // objects (AddRef; released, never destroyed, in FNA3D_DestroyDevice),
+  // so a game that recreates its GraphicsDevice stays on the host
+  // swapchain. Cleared by trt_fna3d_detach at game exit.
   if (!FNA3D_D3D11_SetHostDevice(cfg->device, cfg->context, cfg->swapchain))
     return fail("FNA3D_D3D11_SetHostDevice rejected the host device "
                 "(no D3D11 driver in this build?)");
