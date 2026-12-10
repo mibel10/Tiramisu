@@ -28,6 +28,8 @@
 #include "bridge_audio.h"
 #include "thunk.h"
 
+#include <atomic>
+#include <chrono>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,12 @@
 // namespace-scope symbols to globals on this toolchain (see bridge_d3dx)
 namespace allog {
 static void line(const char* s) { trt_core_log(s); }
+// First 16 + every 1000th call passes. For per-frame guest entry points
+// (SourcePlay/QueueBuffers) whose log line used to flush to disk per call.
+inline bool limited(std::atomic<unsigned>& counter) {
+  const unsigned v = counter.fetch_add(1, std::memory_order_relaxed);
+  return v < 16 || (v % 1000) == 0;
+}
 }
 #define log_line(s_) allog::line(s_)
 
@@ -258,9 +266,12 @@ void TRT_GUEST_ABI al_GenBuffers(u32 n, u32* out) {
     if (!h) { set_al(AL_OUT_OF_MEMORY); return; }
     out[i] = h;
   }
-  char line[80];
-  snprintf(line, sizeof(line), "openal: GenBuffers(%u)", n);
-  log_line(line);
+  static std::atomic<unsigned> log_n{0};
+  if (allog::limited(log_n)) {
+    char line[80];
+    snprintf(line, sizeof(line), "openal: GenBuffers(%u)", n);
+    log_line(line);
+  }
 }
 void TRT_GUEST_ABI al_DeleteBuffers(u32 n, const u32* hs) {
   (void)n;
@@ -320,9 +331,12 @@ void TRT_GUEST_ABI al_GenSources(u32 n, u32* out) {
     if (!h) { set_al(AL_OUT_OF_MEMORY); return; }
     out[i] = h;
   }
-  char line[80];
-  snprintf(line, sizeof(line), "openal: GenSources(%u)", n);
-  log_line(line);
+  static std::atomic<unsigned> log_n{0};
+  if (allog::limited(log_n)) {
+    char line[80];
+    snprintf(line, sizeof(line), "openal: GenSources(%u)", n);
+    log_line(line);
+  }
 }
 void TRT_GUEST_ABI al_DeleteSources(u32 n, const u32* hs) {
   (void)n;
@@ -398,10 +412,13 @@ void TRT_GUEST_ABI al_SourcePlay(u32 h) {
   al_src* s = src_at(h);
   if (!s) { set_al(AL_INVALID_NAME); return; }
   s->state = AL_PLAYING;
-  char line[80];
-  snprintf(line, sizeof(line), "openal: SourcePlay h%u (queued %u)", h,
-           s->queue_tail - s->queue_head);
-  log_line(line);
+  static std::atomic<unsigned> log_n{0};
+  if (allog::limited(log_n)) {
+    char line[80];
+    snprintf(line, sizeof(line), "openal: SourcePlay h%u (queued %u)", h,
+             s->queue_tail - s->queue_head);
+    log_line(line);
+  }
 }
 void TRT_GUEST_ABI al_SourcePlay_v(u32, const u32*) {}
 void TRT_GUEST_ABI al_SourceStop(u32 h) {
@@ -430,10 +447,13 @@ void TRT_GUEST_ABI al_SourceQueueBuffers(u32 h, u32 n, const u32* hs) {
     s->queue[s->queue_tail % k_queue_max] = hs[i];
     ++s->queue_tail;
   }
-  char line[80];
-  snprintf(line, sizeof(line), "openal: QueueBuffers h%u +%u (total %u)", h, n,
-           s->queue_tail - s->queue_head);
-  log_line(line);
+  static std::atomic<unsigned> log_n{0};
+  if (allog::limited(log_n)) {
+    char line[80];
+    snprintf(line, sizeof(line), "openal: QueueBuffers h%u +%u (total %u)", h, n,
+             s->queue_tail - s->queue_head);
+    log_line(line);
+  }
 }
 void TRT_GUEST_ABI al_SourceUnqueueBuffers(u32 h, u32 n, u32* out) {
   al_src* s = src_at(h);
@@ -498,8 +518,15 @@ void TRT_GUEST_ABI alc_GetIntegerv(void* dev, u32 param, u32 size, u32* out) {
 // here instead of a background thread (deterministic, testable offline).
 u32 TRT_GUEST_ABI trt_openal_pump(u32 max_per_source) {
   if (!g_submit) trt_audio_get_hooks(&g_submit, &g_submit_user);
+  // Time budget: the host pump runs this on the UI thread every loop
+  // iteration. Draining every queued buffer of every source could decode
+  // seconds of audio in one call and stall the UI/mixer; cap at ~2ms and
+  // continue next iteration (the host loop iterates every few ms).
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
   u32 drained = 0;
   for (u32 i = 0; i < k_max_srcs; ++i) {
+    if (drained && std::chrono::steady_clock::now() >= deadline) break;
     al_src* s = &g_srcs[i];
     if (!s->alive || s->state != AL_PLAYING) continue;
     for (u32 k = 0; k < max_per_source; ++k) {

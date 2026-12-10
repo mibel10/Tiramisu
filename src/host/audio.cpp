@@ -20,7 +20,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -47,12 +46,20 @@ struct pcm_slot {
 };
 
 struct voice_stream {
-  std::deque<float> fifo;  // stereo float interleaved @ 48 kHz
+  // Stereo float interleaved @ 48 kHz, contiguous with a consumed-prefix
+  // head index. (Was std::deque with per-sample push/pop: pointer-chasing
+  // chunk allocations on the submit thread and the mixer thread alike.)
+  std::vector<float> fifo;
+  size_t fifo_head = 0;
   float prev_l = 0.0f;
   float prev_r = 0.0f;
   double phase = 0.0;
   u32 idle_ticks = 0;
 };
+
+inline size_t voice_fifo_size(const voice_stream& vs) {
+  return vs.fifo.size() - vs.fifo_head;
+}
 
 IXAudio2* g_xa = nullptr;
 IXAudio2MasteringVoice* g_master = nullptr;
@@ -113,7 +120,7 @@ void push_voice_pcm(u64 voice_id, const void* pcm, u32 bytes, u32 rate,
   if (g_voices.find(voice_id) == g_voices.end() && g_voices.size() >= 64) {
     auto victim = g_voices.begin();
     for (auto it = g_voices.begin(); it != g_voices.end(); ++it) {
-      if (it->second.fifo.size() < victim->second.fifo.size()) victim = it;
+      if (voice_fifo_size(it->second) < voice_fifo_size(victim->second)) victim = it;
     }
     g_voices.erase(victim);
     ++g_dropped;
@@ -121,6 +128,30 @@ void push_voice_pcm(u64 voice_id, const void* pcm, u32 bytes, u32 rate,
 
   voice_stream& vs = g_voices[voice_id];
   vs.idle_ticks = 0;
+
+  // Native-rate fast path: 48 kHz in, 48 kHz out is a straight format
+  // conversion with no interpolation, floor() or double decode (the
+  // generic loop below decodes both neighbours of every output frame).
+  // Covers the common FMOD/XAudio s16 and f32 mono/stereo streams.
+  if (rate == k_mix_rate && vs.phase == 0.0 && channels >= 1 && channels <= 2 &&
+      ((bps == 2 && !is_float) || (bps == 4 && is_float))) {
+    const size_t room_samples = k_max_voice_fifo_samples - voice_fifo_size(vs);
+    const u32 room_frames = static_cast<u32>(room_samples / k_mix_channels);
+    const u32 frames = src_frames < room_frames ? src_frames : room_frames;
+    for (u32 fi = 0; fi < frames; ++fi) {
+      const uint8_t* f = raw + (size_t)fi * stride;
+      const float s0 = read_sample(f, bps, is_float) * volume;
+      float l = s0, r = s0;
+      if (channels == 2) r = read_sample(f + bps, bps, is_float) * volume;
+      vs.fifo.push_back(l);
+      vs.fifo.push_back(r);
+      vs.prev_l = l;
+      vs.prev_r = r;
+    }
+    if (frames < src_frames) ++g_dropped;  // remainder does not fit the FIFO
+    vs.phase = 0.0;
+    return;
+  }
 
   double pos = vs.phase;
   float last_l = vs.prev_l;
@@ -147,16 +178,33 @@ void push_voice_pcm(u64 voice_id, const void* pcm, u32 bytes, u32 rate,
     *out_r = r * volume;
   };
 
+  // One-frame decode cache: consecutive output frames usually re-read the
+  // same source frame as their i1/i0 pair, and sub-48kHz sources re-read the
+  // same frame several times. Keyed by source index, so it is exact.
+  int cached_idx = -1;
+  float cached_l = 0.0f, cached_r = 0.0f;
+  auto decode_cached = [&](u32 fi, float* out_l, float* out_r) {
+    if ((int)fi == cached_idx) {
+      *out_l = cached_l;
+      *out_r = cached_r;
+      return;
+    }
+    decode_frame(fi, out_l, out_r);
+    cached_idx = (int)fi;
+    cached_l = *out_l;
+    cached_r = *out_r;
+  };
+
   while (pos < (double)src_frames) {
     const int i0 = (int)floor(pos);
     const float frac = (float)(pos - (double)i0);
     float l0 = last_l, r0 = last_r;
-    if (i0 >= 0) decode_frame((u32)i0, &l0, &r0);
+    if (i0 >= 0) decode_cached((u32)i0, &l0, &r0);
     const u32 i1 = (u32)(i0 + 1);
     float l1 = l0, r1 = r0;
-    if (i1 < src_frames) decode_frame(i1, &l1, &r1);
+    if (i1 < src_frames) decode_cached(i1, &l1, &r1);
 
-    if (vs.fifo.size() + 2 <= k_max_voice_fifo_samples) {
+    if (voice_fifo_size(vs) + 2 <= k_max_voice_fifo_samples) {
       vs.fifo.push_back(l0 + (l1 - l0) * frac);
       vs.fifo.push_back(r0 + (r1 - r0) * frac);
     } else {
@@ -166,7 +214,7 @@ void push_voice_pcm(u64 voice_id, const void* pcm, u32 bytes, u32 rate,
     pos += step;
   }
 
-  decode_frame(src_frames - 1, &vs.prev_l, &vs.prev_r);
+  decode_cached(src_frames - 1, &vs.prev_l, &vs.prev_r);
   vs.phase = pos - (double)src_frames;
   if (vs.phase < -1.0 || vs.phase >= 1.0) vs.phase = 0.0;
 }
@@ -222,7 +270,7 @@ void mixer_tick() {
     float mix[k_chunk_frames * k_mix_channels] = {};
     for (auto it = g_voices.begin(); it != g_voices.end();) {
       voice_stream& vs = it->second;
-      if (vs.fifo.empty()) {
+      if (voice_fifo_size(vs) == 0) {
         ++vs.idle_ticks;
         if (vs.idle_ticks > 300) {  // 3 seconds idle -> reap stream
           it = g_voices.erase(it);
@@ -233,14 +281,24 @@ void mixer_tick() {
       }
       vs.idle_ticks = 0;
       any_audio = true;
-      const size_t avail = vs.fifo.size();
+      const size_t avail = voice_fifo_size(vs);
       const size_t take =
           avail < (size_t)(k_chunk_frames * k_mix_channels)
               ? avail
               : (size_t)(k_chunk_frames * k_mix_channels);
       for (size_t i = 0; i < take; ++i) {
-        mix[i] += vs.fifo.front();
-        vs.fifo.pop_front();
+        mix[i] += vs.fifo[vs.fifo_head + i];
+      }
+      vs.fifo_head += take;
+      if (vs.fifo_head == vs.fifo.size()) {
+        vs.fifo.clear();
+        vs.fifo_head = 0;
+      } else if (vs.fifo_head >= 65536) {
+        // Amortized compaction: drop the consumed prefix in one memmove
+        // instead of per-sample deque pops.
+        vs.fifo.erase(vs.fifo.begin(),
+                      vs.fifo.begin() + (ptrdiff_t)vs.fifo_head);
+        vs.fifo_head = 0;
       }
       ++it;
     }
