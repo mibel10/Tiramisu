@@ -61,11 +61,26 @@ def read_pe_machine(path):
             e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
             handle.seek(e_lfanew)
             head = handle.read(6)
+            if len(head) < 6 or head[:4] != b"PE\0\0":
+                return None
+            machine = struct.unpack_from("<H", head, 4)[0]
+            # Optional-header magic must match the machine class: PE32
+            # (0x10b) for I386, PE32+ (0x20b) for the 64-bit machines. A
+            # mismatch means a corrupt/crafted header the host loader
+            # would reject, so refuse it here instead of staging it.
+            # Unknown machines are already unsupported; skip the check.
+            expected_magic = {0x014C: 0x010B, 0x8664: 0x020B,
+                              0xAA64: 0x020B, 0xA641: 0x020B,
+                              0x0200: 0x020B}.get(machine)
+            if expected_magic is not None:
+                handle.seek(e_lfanew + 24)
+                raw = handle.read(2)
+                magic = struct.unpack("<H", raw)[0] if len(raw) == 2 else None
+                if magic != expected_magic:
+                    label = MACHINES[machine][0]
+                    return machine, f"{label} (bad optional-header magic)", False
     except OSError:
         return None
-    if len(head) < 6 or head[:4] != b"PE\0\0":
-        return None
-    machine = struct.unpack_from("<H", head, 4)[0]
     label, supported = MACHINES.get(machine, (f"0x{machine:04x}", False))
     return machine, label, supported
 

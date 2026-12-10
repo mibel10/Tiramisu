@@ -22,12 +22,17 @@ sys.path.insert(0, TOOLS)
 import devportal  # noqa: E402
 
 
-def write_pe(path, machine=0x8664):
+def write_pe(path, machine=0x8664, opt_magic=None):
     """A minimal file that passes the header check in game-stage.py."""
     dos = bytearray(64)
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
-    pe = b"PE\0\0" + struct.pack("<H", machine) + b"\0" * 16
+    if opt_magic is None:
+        opt_magic = 0x010B if machine == 0x014C else 0x020B
+    # PE signature (4) + COFF FileHeader (20: machine + 18) puts the
+    # optional-header magic at PE+24, where game-stage.py reads it.
+    pe = (b"PE\0\0" + struct.pack("<H", machine) + b"\0" * 18 +
+          struct.pack("<H", opt_magic) + b"\0" * 8)
     with open(path, "wb") as handle:
         handle.write(bytes(dos) + pe)
 
@@ -71,6 +76,24 @@ class TestGameStage(unittest.TestCase):
         with open(os.path.join(self.tmp, "out", "staging.json"), encoding="utf-8") as f:
             record = json.load(f)
         self.assertEqual(record["machine"], "0x014c")
+
+    def test_refuses_machine_magic_mismatch(self):
+        # x64 machine with a PE32 optional header: refuse at staging
+        # instead of uploading an image the host loader rejects.
+        write_pe(os.path.join(self.game, "bin", "x64", "game.exe"),
+                 0x8664, opt_magic=0x010B)
+        result = self.stage("--exe", "bin/x64/game.exe")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bad optional-header", result.stderr + result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out")))
+
+    def test_refuses_pe32_with_pe32plus_magic(self):
+        write_pe(os.path.join(self.game, "bin", "x64", "game.exe"),
+                 0x014C, opt_magic=0x020B)
+        result = self.stage("--exe", "bin/x64/game.exe")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bad optional-header", result.stderr + result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out")))
 
     def test_refuses_arm64(self):
         write_pe(os.path.join(self.game, "bin", "x64", "game.exe"), 0xAA64)

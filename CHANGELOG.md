@@ -193,6 +193,10 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   cannot launch is never staged and uploaded.
 
 ### Fixed
+- game-stage PE gate: optional-header magic must match the machine class
+  (PE32 `0x10b` vs PE32+ `0x20b`); mismatched images are refused at
+  staging instead of uploading an exe the host loader would reject.
+  Covered by offline stage tests in both mismatch directions.
 - OpenGL pixel formats: Choose/Describe/ChooseARB validate against the
   single advertised format (RGBA32/depth24/stencil8) and fail honestly
   (0 / no formats) for palette or oversize-depth/stencil/color requests
