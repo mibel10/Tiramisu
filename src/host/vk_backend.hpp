@@ -86,6 +86,14 @@ struct buf_rec {
   uint32_t usage = 0;
   uint64_t bytes = 0;
   std::vector<uint8_t> shadow;
+  // Monotonic content version (from g_buf_version_seq): bumped whenever
+  // shadow contents change. CB slice binds key their reuse cache on it, so
+  // an unchanged slice is not re-mapped/re-copied per draw.
+  uint64_t version = 0;
+  // True when shadow was mutated without updating the cb mirror
+  // (buffer-to-buffer copies at dst_off>0): an identical re-sync must not
+  // skip the cb upload while this is set.
+  bool cb_stale = false;
 };
 
 struct img_rec {
@@ -117,6 +125,51 @@ struct vk_state {
   uint32_t push_cb_cap = 0;
   ID3D11Buffer* slice_cbs[14] = {};
   uint32_t slice_cb_caps[14] = {};
+  // Slice-CB reuse cache: which guest buffer slice each slice_cb currently
+  // holds (id+offset+length+content version). A hit skips Map+memcpy.
+  uint64_t slice_cb_src[14] = {};
+  uint32_t slice_cb_off[14] = {};
+  uint32_t slice_cb_len[14] = {};
+  uint64_t slice_cb_ver[14] = {};
+  // hk_draw pipeline-state cache: last values actually set on the context
+  // by the draw replay. Redundant re-sets (the common case when consecutive
+  // draws share a pipeline) are skipped. Cleared at renderpass begin and
+  // at present, where host code touches the same context state.
+  const void* dc_vs = nullptr;
+  bool dc_vs_valid = false;
+  const void* dc_ps = nullptr;
+  bool dc_ps_valid = false;
+  const void* dc_il = nullptr;
+  bool dc_il_valid = false;
+  uint32_t dc_topo = 0xFFFFFFFFu;
+  const void* dc_rs = nullptr;
+  bool dc_rs_valid = false;
+  const void* dc_dss = nullptr;
+  bool dc_dss_valid = false;
+  const void* dc_bs = nullptr;
+  float dc_blend[4] = {};
+  bool dc_bs_valid = false;
+  D3D11_VIEWPORT dc_vp{};
+  bool dc_vp_valid = false;
+  D3D11_RECT dc_sc{};
+  bool dc_sc_valid = false;
+  ID3D11Buffer* dc_vbs[8] = {};
+  UINT dc_strides[8] = {};
+  UINT dc_offs[8] = {};
+  UINT dc_vb_count = 0xFFFFFFFFu;
+  ID3D11Buffer* dc_ib = nullptr;
+  UINT dc_ib_fmt = 0;
+  UINT dc_ib_off = 0xFFFFFFFFu;
+  bool dc_ib_valid = false;
+  void dc_clear() {
+    dc_vs_valid = dc_ps_valid = dc_il_valid = false;
+    dc_topo = 0xFFFFFFFFu;
+    dc_rs_valid = dc_dss_valid = dc_bs_valid = false;
+    dc_vp_valid = dc_sc_valid = dc_ib_valid = false;
+    dc_vb_count = 0xFFFFFFFFu;
+    dc_ib = nullptr;
+    dc_ib_off = 0xFFFFFFFFu;
+  }
   UINT width = 1280;
   UINT height = 720;
 
@@ -127,6 +180,9 @@ struct vk_state {
 };
 
 inline vk_state g_vkrt;
+// Monotonic buffer-content version source (never repeats, so a destroyed
+// and recreated buffer id can never false-hit a stale slice cache entry).
+inline std::atomic<uint64_t> g_buf_version_seq{1};
 
 // .244 DIAG: D3D11 call/ret counters -- which D3D11 call is the main
 // thread parked inside, and which call's count tracks the 4.3GB region
@@ -721,7 +777,9 @@ inline bool ensure_dyn_cb(ID3D11Buffer*& cb, uint32_t& cap, uint32_t want_bytes,
     d3d11_note_last("Map");
     if (SUCCEEDED(g_vkrt.ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
       const uint32_t cp = std::min<uint32_t>(cap, data_bytes);
-      memset(ms.pData, 0, cap);
+      // Zero-fill only the tail the copy does not cover; a full-size copy
+      // already overwrites every byte of the discarded mapping.
+      if (cp < cap) memset(ms.pData, 0, cap);
       memcpy(ms.pData, data, cp);
       ++g_d3d11c.unmap_c;  // .244 DIAG: D3D11 call/ret pair
       d3d11_note_last("Unmap");
@@ -730,6 +788,31 @@ inline bool ensure_dyn_cb(ID3D11Buffer*& cb, uint32_t& cap, uint32_t want_bytes,
     }
     ++g_d3d11c.map_r;
   }
+  return true;
+}
+
+// Slice-CB bind with reuse cache: if the slice buffer already holds exactly
+// this guest buffer slice at this content version, skip the Map/memcpy
+// entirely (previously every CBV slice bind re-mapped DISCARD + memset +
+// copied the whole slice, per draw).
+inline bool ensure_dyn_cb_slice(UINT reg, uint32_t want_bytes, const void* data,
+                                uint32_t data_bytes, uint64_t buf_id,
+                                uint32_t buf_off, uint64_t version) {
+  if (reg >= 14u) return false;
+  const uint32_t aligned = std::max<uint32_t>(16u, (want_bytes + 15u) & ~15u);
+  ID3D11Buffer*& cb = g_vkrt.slice_cbs[reg];
+  uint32_t& cap = g_vkrt.slice_cb_caps[reg];
+  if (cb && cap >= aligned && g_vkrt.slice_cb_src[reg] == buf_id &&
+      g_vkrt.slice_cb_off[reg] == buf_off &&
+      g_vkrt.slice_cb_len[reg] == want_bytes &&
+      g_vkrt.slice_cb_ver[reg] == version) {
+    return true;
+  }
+  if (!ensure_dyn_cb(cb, cap, want_bytes, data, data_bytes)) return false;
+  g_vkrt.slice_cb_src[reg] = buf_id;
+  g_vkrt.slice_cb_off[reg] = buf_off;
+  g_vkrt.slice_cb_len[reg] = want_bytes;
+  g_vkrt.slice_cb_ver[reg] = version;
   return true;
 }
 
@@ -878,8 +961,37 @@ inline u32 hk_sync_buffer(u64 buf_id, u32 usage, const void* data, u64 bytes, vo
   buf_rec& b = g_vkrt.bufs[buf_id];
 
   bool need_realloc = !b.buf || b.bytes < sz || b.usage != usage;
+  // Dirty-range tracking: when the shadow already holds this exact payload,
+  // the re-sync is a no-op (per-frame uniform re-uploads of unchanged data
+  // were previously copied to the GPU and shadow every time). When it
+  // differs, upload only the changed byte range to the plain buffer (the
+  // constant-buffer mirror still needs a whole-buffer update).
+  uint64_t diff_lo = 0, diff_hi = bytes;
+  bool have_diff = false;
+  if (!need_realloc && data && bytes && !b.cb_stale &&
+      b.shadow.size() >= bytes &&
+      memcmp(b.shadow.data(), data, (size_t)bytes) == 0) {
+    return 1;  // identical: GPU copies and shadow already hold it
+  }
+  if (!need_realloc && data && bytes && b.shadow.size() >= bytes) {
+    const uint8_t* s = b.shadow.data();
+    const uint8_t* d = static_cast<const uint8_t*>(data);
+    uint64_t lo = 0;
+    while (lo < bytes && s[lo] == d[lo]) ++lo;
+    if (lo < bytes) {
+      uint64_t hi = bytes;
+      while (hi > lo && s[hi - 1] == d[hi - 1]) --hi;
+      if (hi > lo) {
+        diff_lo = lo;
+        diff_hi = hi;
+        have_diff = true;
+      }
+    }
+  }
   if (need_realloc) {
     free_buf_rec(b);
+    b.version = g_buf_version_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    b.cb_stale = false;
     b.usage = usage;
     b.bytes = sz;
 
@@ -985,10 +1097,17 @@ inline u32 hk_sync_buffer(u64 buf_id, u32 usage, const void* data, u64 bytes, vo
     }
   } else if (data && bytes && g_vkrt.ctx) {
     if (b.buf) {
-      D3D11_BOX box{0, 0, 0, (UINT)std::min<uint64_t>(bytes, b.bytes), 1, 1};
+      // Upload only the changed range when we trimmed one (the CB mirror
+      // below still takes a whole-buffer update, as D3D11 requires).
+      const uint64_t up_off = have_diff ? diff_lo : 0;
+      const uint64_t up_bytes = have_diff ? (diff_hi - diff_lo) : bytes;
+      D3D11_BOX box{(UINT)up_off, 0, 0,
+                    (UINT)std::min<uint64_t>(up_off + up_bytes, b.bytes), 1, 1};
       ++g_d3d11c.upd_c;  // .244 DIAG: D3D11 call/ret pair
       d3d11_note_last("UpdateSubresource");
-      g_vkrt.ctx->UpdateSubresource(b.buf, 0, &box, data, 0, 0);
+      g_vkrt.ctx->UpdateSubresource(
+          b.buf, 0, &box,
+          static_cast<const uint8_t*>(data) + up_off, 0, 0);
       ++g_d3d11c.upd_r;
     }
     if (b.cb && bytes <= 65536ull) {
@@ -1019,7 +1138,15 @@ inline u32 hk_sync_buffer(u64 buf_id, u32 usage, const void* data, u64 bytes, vo
   if (bytes >= (16ull * 1024ull * 1024ull) && g_vkrt.ctx) g_vkrt.ctx->Flush();
   if (data && bytes) {
     if (b.shadow.size() < bytes) b.shadow.resize((size_t)bytes);
-    memcpy(b.shadow.data(), data, (size_t)bytes);
+    if (have_diff) {
+      memcpy(b.shadow.data() + diff_lo,
+             static_cast<const uint8_t*>(data) + diff_lo,
+             (size_t)(diff_hi - diff_lo));
+    } else {
+      memcpy(b.shadow.data(), data, (size_t)bytes);
+    }
+    b.version = g_buf_version_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    b.cb_stale = false;  // uploads above refreshed the cb mirror (if any)
   }
   // .223 DIAG: publish the new buf_live total (bufs mutated
   // above: insert / realloc / usage change).
@@ -1337,6 +1464,7 @@ inline void hk_destroy_image(u64 img_id, void*) {
 
 inline void hk_begin_render_pass(const trt_vk_rp_begin* rp, void*) {
   if (!g_vkrt.initialized || !g_vkrt.ctx || !rp) return;
+  g_vkrt.dc_clear();  // renderpass setup touches viewport/RT state below
 
   ID3D11ShaderResourceView* null_srvs[16] = {};
   ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
@@ -1515,8 +1643,8 @@ inline void bind_descriptor_table(const trt_vk_desc_binding* bindings, u32 count
           u64 avail = (u64)(rec.shadow.size() - b.buf_off);
           u32 want = (u32)std::min<u64>(
               b.buf_range ? b.buf_range : avail, std::min<u64>(avail, 65536ull));
-          if (ensure_dyn_cb(g_vkrt.slice_cbs[reg], g_vkrt.slice_cb_caps[reg], want,
-                            rec.shadow.data() + b.buf_off, want)) {
+          if (ensure_dyn_cb_slice(reg, want, rec.shadow.data() + b.buf_off, want,
+                                  b.buf_id, (uint32_t)b.buf_off, rec.version)) {
             bind_cb(g_vkrt.slice_cbs[reg]);
           }
         }
@@ -1562,39 +1690,70 @@ inline void hk_draw(const trt_vk_draw_cmd* cmd, void*) {
   const pipe_rec& p = pit->second;
   if (!p.vs) return;
 
-  ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-  d3d11_note_last("VSSetShader");
-  g_vkrt.ctx->VSSetShader(p.vs, nullptr, 0);
-  ++g_d3d11c.state_r;
-  ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-  d3d11_note_last("PSSetShader");
-  g_vkrt.ctx->PSSetShader(p.ps, nullptr, 0);
-  ++g_d3d11c.state_r;
-  ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-  d3d11_note_last("IASetInputLayout");
-  g_vkrt.ctx->IASetInputLayout(p.il);
-  ++g_d3d11c.state_r;
-  ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-  d3d11_note_last("IASetPrimitiveTopology");
-  g_vkrt.ctx->IASetPrimitiveTopology(p.topo);
-  ++g_d3d11c.state_r;
-  if (p.rs) {
+  // Pipeline-fixed state is re-set only when it changed since the last
+  // draw (cache cleared at renderpass begin / present). Consecutive draws
+  // sharing a pipeline skip ~10 driver calls each.
+  if (!g_vkrt.dc_vs_valid || g_vkrt.dc_vs != (const void*)p.vs) {
     ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
+    d3d11_note_last("VSSetShader");
+    g_vkrt.ctx->VSSetShader(p.vs, nullptr, 0);
+    ++g_d3d11c.state_r;
+    g_vkrt.dc_vs = (const void*)p.vs;
+    g_vkrt.dc_vs_valid = true;
+  }
+  if (!g_vkrt.dc_ps_valid || g_vkrt.dc_ps != (const void*)p.ps) {
+    ++g_d3d11c.state_c;
+    d3d11_note_last("PSSetShader");
+    g_vkrt.ctx->PSSetShader(p.ps, nullptr, 0);
+    ++g_d3d11c.state_r;
+    g_vkrt.dc_ps = (const void*)p.ps;
+    g_vkrt.dc_ps_valid = true;
+  }
+  if (!g_vkrt.dc_il_valid || g_vkrt.dc_il != (const void*)p.il) {
+    ++g_d3d11c.state_c;
+    d3d11_note_last("IASetInputLayout");
+    g_vkrt.ctx->IASetInputLayout(p.il);
+    ++g_d3d11c.state_r;
+    g_vkrt.dc_il = (const void*)p.il;
+    g_vkrt.dc_il_valid = true;
+  }
+  if (g_vkrt.dc_topo != (uint32_t)p.topo) {
+    ++g_d3d11c.state_c;
+    d3d11_note_last("IASetPrimitiveTopology");
+    g_vkrt.ctx->IASetPrimitiveTopology(p.topo);
+    ++g_d3d11c.state_r;
+    g_vkrt.dc_topo = (uint32_t)p.topo;
+  }
+  if (p.rs && (!g_vkrt.dc_rs_valid || g_vkrt.dc_rs != (const void*)p.rs)) {
+    ++g_d3d11c.state_c;
     d3d11_note_last("RSSetState");
     g_vkrt.ctx->RSSetState(p.rs);
     ++g_d3d11c.state_r;
+    g_vkrt.dc_rs = (const void*)p.rs;
+    g_vkrt.dc_rs_valid = true;
   }
-  if (p.dss) {
-    ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
+  if (p.dss && (!g_vkrt.dc_dss_valid || g_vkrt.dc_dss != (const void*)p.dss)) {
+    ++g_d3d11c.state_c;
     d3d11_note_last("OMSetDepthStencilState");
     g_vkrt.ctx->OMSetDepthStencilState(p.dss, 0);
     ++g_d3d11c.state_r;
+    g_vkrt.dc_dss = (const void*)p.dss;
+    g_vkrt.dc_dss_valid = true;
   }
   if (p.bs) {
-    ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-    d3d11_note_last("OMSetBlendState");
-    g_vkrt.ctx->OMSetBlendState(p.bs, cmd->blend_const, 0xFFFFFFFFu);
-    ++g_d3d11c.state_r;
+    const bool bs_same = g_vkrt.dc_bs_valid &&
+                         g_vkrt.dc_bs == (const void*)p.bs &&
+                         memcmp(g_vkrt.dc_blend, cmd->blend_const,
+                                sizeof(g_vkrt.dc_blend)) == 0;
+    if (!bs_same) {
+      ++g_d3d11c.state_c;
+      d3d11_note_last("OMSetBlendState");
+      g_vkrt.ctx->OMSetBlendState(p.bs, cmd->blend_const, 0xFFFFFFFFu);
+      ++g_d3d11c.state_r;
+      g_vkrt.dc_bs = (const void*)p.bs;
+      memcpy(g_vkrt.dc_blend, cmd->blend_const, sizeof(g_vkrt.dc_blend));
+      g_vkrt.dc_bs_valid = true;
+    }
   }
 
   if (cmd->has_vp && cmd->vp_w > 0.0f && fabsf(cmd->vp_h) > 0.0f) {
@@ -1605,18 +1764,28 @@ inline void hk_draw(const trt_vk_draw_cmd* cmd, void*) {
     vp.Height = fabsf(cmd->vp_h);
     vp.MinDepth = cmd->vp_min_z;
     vp.MaxDepth = cmd->vp_max_z;
-    ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-    d3d11_note_last("RSSetViewports");
-    g_vkrt.ctx->RSSetViewports(1, &vp);
-    ++g_d3d11c.state_r;
+    if (!g_vkrt.dc_vp_valid ||
+        memcmp(&g_vkrt.dc_vp, &vp, sizeof(vp)) != 0) {
+      ++g_d3d11c.state_c;
+      d3d11_note_last("RSSetViewports");
+      g_vkrt.ctx->RSSetViewports(1, &vp);
+      ++g_d3d11c.state_r;
+      g_vkrt.dc_vp = vp;
+      g_vkrt.dc_vp_valid = true;
+    }
   }
   if (cmd->has_sc && cmd->sc_w > 0u && cmd->sc_h > 0u) {
     D3D11_RECT sc{cmd->sc_x, cmd->sc_y,
                   cmd->sc_x + (LONG)cmd->sc_w, cmd->sc_y + (LONG)cmd->sc_h};
-    ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-    d3d11_note_last("RSSetScissorRects");
-    g_vkrt.ctx->RSSetScissorRects(1, &sc);
-    ++g_d3d11c.state_r;
+    if (!g_vkrt.dc_sc_valid ||
+        memcmp(&g_vkrt.dc_sc, &sc, sizeof(sc)) != 0) {
+      ++g_d3d11c.state_c;
+      d3d11_note_last("RSSetScissorRects");
+      g_vkrt.ctx->RSSetScissorRects(1, &sc);
+      ++g_d3d11c.state_r;
+      g_vkrt.dc_sc = sc;
+      g_vkrt.dc_sc_valid = true;
+    }
   }
 
   if (cmd->vb_count > 0) {
@@ -1630,23 +1799,43 @@ inline void hk_draw(const trt_vk_draw_cmd* cmd, void*) {
       strides[i] = p.vb_strides[i];
       offs[i] = (UINT)cmd->vb_offs[i];
     }
-    ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-    d3d11_note_last("IASetVertexBuffers");
-    g_vkrt.ctx->IASetVertexBuffers(0, cnt, vbs, strides, offs);
-    ++g_d3d11c.state_r;
+    bool vb_same = g_vkrt.dc_vb_count == cnt;
+    for (UINT i = 0; vb_same && i < cnt; ++i) {
+      if (g_vkrt.dc_vbs[i] != vbs[i] || g_vkrt.dc_strides[i] != strides[i] ||
+          g_vkrt.dc_offs[i] != offs[i])
+        vb_same = false;
+    }
+    if (!vb_same) {
+      ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
+      d3d11_note_last("IASetVertexBuffers");
+      g_vkrt.ctx->IASetVertexBuffers(0, cnt, vbs, strides, offs);
+      ++g_d3d11c.state_r;
+      g_vkrt.dc_vb_count = cnt;
+      for (UINT i = 0; i < cnt; ++i) {
+        g_vkrt.dc_vbs[i] = vbs[i];
+        g_vkrt.dc_strides[i] = strides[i];
+        g_vkrt.dc_offs[i] = offs[i];
+      }
+    }
   }
 
   if (cmd->indexed) {
     ID3D11Buffer* ib = nullptr;
     auto bit = g_vkrt.bufs.find(cmd->ib_id);
     if (bit != g_vkrt.bufs.end()) ib = bit->second.buf;
-    if (!ib) return;
-    ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
-    d3d11_note_last("IASetIndexBuffer");
-    g_vkrt.ctx->IASetIndexBuffer(
-        ib, cmd->idx_is_u32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
-        (UINT)cmd->ib_off);
-    ++g_d3d11c.state_r;
+    if (!ib) { g_vkrt.dc_ib_valid = false; return; }
+    const UINT ib_fmt = cmd->idx_is_u32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+    if (!g_vkrt.dc_ib_valid || g_vkrt.dc_ib != ib ||
+        g_vkrt.dc_ib_fmt != ib_fmt || g_vkrt.dc_ib_off != (UINT)cmd->ib_off) {
+      ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)
+      d3d11_note_last("IASetIndexBuffer");
+      g_vkrt.ctx->IASetIndexBuffer(ib, (DXGI_FORMAT)ib_fmt, (UINT)cmd->ib_off);
+      ++g_d3d11c.state_r;
+      g_vkrt.dc_ib = ib;
+      g_vkrt.dc_ib_fmt = ib_fmt;
+      g_vkrt.dc_ib_off = (UINT)cmd->ib_off;
+      g_vkrt.dc_ib_valid = true;
+    }
   }
 
   if (cmd->push_data && cmd->push_bytes && cmd->push_reg < 14u) {
@@ -1745,6 +1934,9 @@ inline void hk_copy_buffer(u64 src_buf, u64 dst_buf, u64 src_off, u64 dst_off,
     }
     memcpy(dit->second.shadow.data() + dst_off,
            sit->second.shadow.data() + src_off, (size_t)cp);
+    dit->second.version =
+        g_buf_version_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (dst_off != 0) dit->second.cb_stale = true;  // cb mirror not updated below
     if (dit->second.cb && dst_off == 0) {
       ++g_d3d11c.upd_c;  // .244 DIAG: D3D11 call/ret pair
       d3d11_note_last("UpdateSubresource");
@@ -1823,6 +2015,7 @@ inline void hk_copy_buf_to_img(u64 src_buf, u64 dst_img, u64 buf_off, u32 w,
 }
 
 inline void hk_present(u64, u32, void*) {
+  g_vkrt.dc_clear();  // host cursor/blit work below may touch context state
   if (g_vkrt.swap) {
     longan::draw_guest_pointer();
     ++g_d3d11c.pres_c;  // .244 DIAG: D3D11 call/ret pair (a returned Present = the D3D12 queue drained at least this far)
@@ -1868,6 +2061,10 @@ inline void shutdown() {
       g_vkrt.slice_cbs[i] = nullptr;
     }
     g_vkrt.slice_cb_caps[i] = 0;
+    g_vkrt.slice_cb_src[i] = 0;
+    g_vkrt.slice_cb_off[i] = 0;
+    g_vkrt.slice_cb_len[i] = 0;
+    g_vkrt.slice_cb_ver[i] = 0;
   }
   if (g_vkrt.main_dsv) { g_vkrt.main_dsv->Release(); g_vkrt.main_dsv = nullptr; }
   if (g_vkrt.ds_tex) { g_vkrt.ds_tex->Release(); g_vkrt.ds_tex = nullptr; }
@@ -1957,7 +2154,10 @@ inline void bind(ID3D11Device1* dev, ID3D11DeviceContext1* ctx,
   hk.copy_buffer = &hk_copy_buffer;
   hk.copy_buf_to_img = &hk_copy_buf_to_img;
   hk.present = &hk_present;
-  hk.flush = &hk_flush;  // .245 DIAG: Flush per submit
+  // No per-submit Flush: D3D11 commands recorded on the immediate context
+  // are already ordered, and Present flushes implicitly. The .245
+  // flush-per-submit experiment split every submission at a driver flush.
+  hk.flush = nullptr;
   trt_vk_set_hooks(&hk);
 }
 
