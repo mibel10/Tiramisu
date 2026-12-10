@@ -2700,6 +2700,8 @@ int x86_step(x86_context* ctx) {
             uint32_t* dst = x86_reg_ptr(ctx, modrm_rm(modrm));
             switch (regop) {
                 case 0: { uint32_t r = *dst + imm; x86_update_flags_add(ctx, *dst, imm, r); *dst = r; break; }
+                case 2: { uint32_t cf = (ctx->regs.eflags & X86_CF) ? 1u : 0u; uint32_t r = *dst + imm + cf; x86_update_flags_add(ctx, *dst, imm + cf, r); *dst = r; break; }
+                case 3: { uint32_t cf = (ctx->regs.eflags & X86_CF) ? 1u : 0u; uint32_t r = *dst - imm - cf; x86_update_flags_sub(ctx, *dst, imm + cf, r); *dst = r; break; }
                 case 5: { uint32_t r = *dst - imm; x86_update_flags_sub(ctx, *dst, imm, r); *dst = r; break; }
                 case 7: { x86_update_flags_sub(ctx, *dst, imm, *dst - imm); break; }
                 case 4: { *dst &= imm; x86_update_flags_logic(ctx, *dst); ctx->regs.eflags &= ~(X86_CF | X86_OF); break; }
@@ -2711,6 +2713,8 @@ int x86_step(x86_context* ctx) {
             uint32_t result = dst;
             switch (regop) {
                 case 0: result = dst + imm; x86_update_flags_add(ctx, dst, imm, result); break;
+                case 2: { uint32_t cf = (ctx->regs.eflags & X86_CF) ? 1u : 0u; result = dst + imm + cf; x86_update_flags_add(ctx, dst, imm + cf, result); break; }
+                case 3: { uint32_t cf = (ctx->regs.eflags & X86_CF) ? 1u : 0u; result = dst - imm - cf; x86_update_flags_sub(ctx, dst, imm + cf, result); break; }
                 case 5: result = dst - imm; x86_update_flags_sub(ctx, dst, imm, result); break;
                 case 7: x86_update_flags_sub(ctx, dst, imm, dst - imm); result = dst; break;
                 case 4: result = dst & imm; x86_update_flags_logic(ctx, result); ctx->regs.eflags &= ~(X86_CF | X86_OF); break;
@@ -2947,7 +2951,13 @@ int x86_step(x86_context* ctx) {
                     return -1;
                 }
                 const uint64_t dividend = ((uint64_t)ctx->regs.edx << 32) | ctx->regs.eax;
-                ctx->regs.eax = (uint32_t)(dividend / v);
+                const uint64_t q = dividend / v;
+                if (q > 0xFFFFFFFFull) {
+                    if (ctx->log) ctx->log("x86: DIV quotient overflow");
+                    ctx->running = 0;
+                    return -1;
+                }
+                ctx->regs.eax = (uint32_t)q;
                 ctx->regs.edx = (uint32_t)(dividend % v);
                 break;
             }
@@ -2960,7 +2970,25 @@ int x86_step(x86_context* ctx) {
                 const int64_t dividend = ((int64_t)(int32_t)ctx->regs.edx << 32) |
                                          (uint32_t)ctx->regs.eax;
                 const int32_t divisor = (int32_t)v;
-                ctx->regs.eax = (uint32_t)(dividend / divisor);
+                // Range-check BEFORE dividing: INT64_MIN / -1 is UB, and
+                // any quotient outside int32 must fault, not truncate.
+                int64_t q;
+                if (divisor == -1) {
+                    if (dividend == INT64_MIN) {
+                        if (ctx->log) ctx->log("x86: IDIV quotient overflow");
+                        ctx->running = 0;
+                        return -1;
+                    }
+                    q = -dividend;
+                } else {
+                    q = dividend / divisor;
+                }
+                if (q > INT32_MAX || q < INT32_MIN) {
+                    if (ctx->log) ctx->log("x86: IDIV quotient overflow");
+                    ctx->running = 0;
+                    return -1;
+                }
+                ctx->regs.eax = (uint32_t)q;
                 ctx->regs.edx = (uint32_t)(dividend % divisor);
                 break;
             }
@@ -3561,17 +3589,50 @@ int x86_step(x86_context* ctx) {
         if (!is_reg) { int c = 0; ad = calc_ea(ctx, modrm, &c); ctx->regs.eip += c - 1; }
         const uint8_t v = is_reg ? *r8p(ctx, modrm_rm(modrm)) : x86_mem_read8(ctx, ad);
         uint8_t x = (uint8_t)v;
-        if (count) {
-            count &= 31;
+        const unsigned n = count & 31;
+        if (n) {  // masked count 0: operand and flags untouched
+            const uint32_t cf_in = (ctx->regs.eflags & X86_CF) ? 1u : 0u;
             switch (ext) {
-                case 0: x = (uint8_t)((x << count) | (count ? (x >> (8 - count)) : 0)); break; // ROL
-                case 1: x = (uint8_t)((x >> count) | (count ? (x << (8 - count)) : 0)); break; // ROR
-                case 2: case 3: break; // RCL/RCR approximate as ROL/ROR
-                case 4: case 6: { uint8_t cf = x >> (8 - count); x = (uint8_t)(x << count); ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | ((cf & 1) ? X86_CF : 0); break; }
-                case 5: { uint8_t cf = (x >> (count - 1)) & 1; x = (uint8_t)(x >> count); ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | (cf ? X86_CF : 0); break; }
-                default: { uint8_t cf = (x >> (count - 1)) & 1; x = (uint8_t)((int8_t)x >> count); ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | (cf ? X86_CF : 0); break; }
+                case 0: { // ROL: count modulo 8; CF = LSB of result
+                    unsigned rc = n & 7u;
+                    if (rc) x = (uint8_t)((x << rc) | (x >> (8 - rc)));
+                    ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | ((x & 1u) ? X86_CF : 0);
+                    break; }
+                case 1: { // ROR: count modulo 8; CF = MSB of result
+                    unsigned rc = n & 7u;
+                    if (rc) x = (uint8_t)((x >> rc) | (x << (8 - rc)));
+                    ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | ((x & 0x80u) ? X86_CF : 0);
+                    break; }
+                case 2: case 3: { // RCL/RCR: rotate through carry (9-bit)
+                    unsigned rc = n % 9u;
+                    uint32_t f = (cf_in << 8) | x;
+                    if (rc) {
+                        f = (ext == 2) ? (((f << rc) | (f >> (9 - rc))) & 0x1FFu)
+                                       : (((f >> rc) | (f << (9 - rc))) & 0x1FFu);
+                    }
+                    ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | ((f >> 8) ? X86_CF : 0);
+                    x = (uint8_t)f;
+                    break; }
+                case 4: case 6: { // SHL/SAL
+                    uint8_t cf = (n >= 1 && n <= 8) ? (uint8_t)((x >> (8 - n)) & 1u) : 0;
+                    x = (uint8_t)(n >= 8 ? 0 : (x << n));
+                    ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | (cf ? X86_CF : 0);
+                    flag_szp8(ctx, x);
+                    break; }
+                case 5: { // SHR
+                    uint8_t cf = (n >= 1 && n <= 8) ? (uint8_t)((x >> (n - 1)) & 1u) : 0;
+                    x = (uint8_t)(n >= 8 ? 0 : (x >> n));
+                    ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | (cf ? X86_CF : 0);
+                    flag_szp8(ctx, x);
+                    break; }
+                default: { // SAR
+                    uint8_t cf = (n <= 8) ? (uint8_t)((x >> (n - 1)) & 1u)
+                                          : (uint8_t)((x >> 7) & 1u);
+                    x = (uint8_t)((int8_t)x >> (n >= 31 ? 31 : n));
+                    ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | (cf ? X86_CF : 0);
+                    flag_szp8(ctx, x);
+                    break; }
             }
-            flag_szp8(ctx, x);
         }
         if (is_reg) *r8p(ctx, modrm_rm(modrm)) = x; else x86_mem_write8(ctx, ad, x);
         return 0;
@@ -3588,10 +3649,35 @@ int x86_step(x86_context* ctx) {
             case 0: { uint8_t imm = x86_mem_read8(ctx, ctx->regs.eip++); flag_logic8(ctx, (uint8_t)(v & imm)); break; }
             case 2: { uint8_t r = (uint8_t)~v; if (is_reg) *r8p(ctx, modrm_rm(modrm)) = r; else x86_mem_write8(ctx, ad, r); break; }
             case 3: { uint8_t r = (uint8_t)(0 - v); flag_sub8(ctx, 0, v, 0, (unsigned)(0 - (int)v)); flag_szp8(ctx, r); if (is_reg) *r8p(ctx, modrm_rm(modrm)) = r; else x86_mem_write8(ctx, ad, r); break; }
-            case 4: { uint16_t r = (uint16_t)((uint16_t)ctx->regs.eax * v); ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | (r & 0xFFFF); break; } // MUL
-            case 5: { int16_t r = (int16_t)((int8_t)ctx->regs.eax * (int8_t)v); ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | ((uint16_t)r & 0xFFFF); break; } // IMUL
-            case 6: { if (v) { uint16_t ax = (uint16_t)ctx->regs.eax; ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | (ax / v); } break; } // DIV
-            case 7: { if (v) { int16_t ax = (int16_t)ctx->regs.eax; int16_t q = (int16_t)(ax / (int8_t)v); ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | ((uint16_t)q & 0xFFFF); } break; } // IDIV
+            case 4: { // MUL: AX = AL * v; CF=OF=(AH != 0)
+                uint16_t r = (uint16_t)((uint16_t)(uint8_t)ctx->regs.eax * v);
+                ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | r;
+                ctx->regs.eflags = (ctx->regs.eflags & ~(X86_CF | X86_OF)) |
+                                   ((r >> 8) ? (X86_CF | X86_OF) : 0);
+                break; }
+            case 5: { // IMUL: AX = AL * v (signed); CF=OF=result doesn't fit AL
+                int16_t r = (int16_t)((int8_t)(ctx->regs.eax & 0xFFu) * (int8_t)v);
+                ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | ((uint16_t)r & 0xFFFFu);
+                ctx->regs.eflags = (ctx->regs.eflags & ~(X86_CF | X86_OF)) |
+                                   ((r != (int8_t)r) ? (X86_CF | X86_OF) : 0);
+                break; }
+            case 6: { // DIV: AX / v -> AL=quotient, AH=remainder
+                if (!v) { if (ctx->log) ctx->log("x86: DIV by zero"); ctx->running = 0; return -1; }
+                uint32_t ax = ctx->regs.eax & 0xFFFFu;
+                uint32_t q = ax / v;
+                if (q > 0xFFu) { if (ctx->log) ctx->log("x86: DIV quotient overflow"); ctx->running = 0; return -1; }
+                ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | ((ax % v) << 8) | q;
+                break; }
+            case 7: { // IDIV: AX / v -> AL/AH, signed range faults
+                int32_t dividend = (int16_t)(ctx->regs.eax & 0xFFFFu);
+                int32_t divisor = (int8_t)v;
+                if (!divisor) { if (ctx->log) ctx->log("x86: IDIV by zero"); ctx->running = 0; return -1; }
+                int32_t q = dividend / divisor;
+                if (q > 127 || q < -128) { if (ctx->log) ctx->log("x86: IDIV quotient overflow"); ctx->running = 0; return -1; }
+                int32_t r = dividend % divisor;
+                ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) |
+                                (((uint32_t)r & 0xFFu) << 8) | ((uint32_t)q & 0xFFu);
+                break; }
             default: break;
         }
         return 0;

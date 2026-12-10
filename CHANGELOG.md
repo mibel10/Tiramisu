@@ -234,6 +234,12 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
 - D3D12 `SetEventOnMultipleFenceCompletion` implemented over the fence
   waiter machinery (ALL/ANY shared state, signals exactly once) instead
   of a fake S_OK that hung waiting guests forever.
+- x86_exec arithmetic: DIV/IDIV quotient-overflow and divide-by-zero
+  fault instead of truncating (incl. the INT64_MIN/-1 UB case); 8-bit
+  DIV/IDIV split quotient/remainder into AL/AH with range faults; MUL/
+  IMUL use AL as the operand and set CF/OF; 8-bit rotates mask counts by
+  operand width, RCL/RCR rotate through carry, rotates no longer stamp
+  SZP; group-1 ADC/SBB (0x81) implemented instead of silently no-oping.
 - x86-32 interpreter flags: ADD carry-out now tests bit 31 of the
   carry-generate word (was whole-word and inverted), the full `jcc`
   condition table is implemented (JA/JG were conflated; JO/JNO/JBE/JS/JNS/
