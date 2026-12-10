@@ -133,8 +133,12 @@ fmod_obj g_objs[k_max_objs];
 u32 g_obj_count = 0;
 u32 g_magic_seq = 0xF0D1u;
 
+// Defined with the feeder registry below: reclaims a slot that nothing can
+// still reach. obj_make only calls it when the table is full.
+void* obj_reclaim(u32 type);
+
 void* obj_make(u32 type) {
-  if (g_obj_count >= k_max_objs) return nullptr;
+  if (g_obj_count >= k_max_objs) return obj_reclaim(type);
   fmod_obj& o = g_objs[g_obj_count];
   memset(&o, 0, sizeof(o));
   o.type = type;
@@ -166,11 +170,16 @@ void obj_take(void* h) {
 }
 
 // ---- mixer feed ----
+// Looping channels registered for periodic re-push. Celeste keeps music,
+// ambience and several looping effects alive at once; a full table used to
+// silently stop looping the extras, so leave generous headroom.
+constexpr u32 k_max_feeders = 64;
 struct feeder_ent {
   fmod_channel* ch;
-  u32 rate, channels, bps, is_float;
+  u32 offset_bytes = 0;  // next PCM byte to submit (frame-aligned)
+  std::chrono::steady_clock::time_point next_push{};
 };
-static feeder_ent g_feeders[32];
+static feeder_ent g_feeders[k_max_feeders];
 static u32 g_feeder_count = 0;
 static void* g_feeder_thread = nullptr;
 static volatile int g_feeder_run = 0;
@@ -182,36 +191,71 @@ void feeder_push_once(fmod_channel* fc) {
                          s->channels, s->bps, s->is_float, fc->volume);
 }
 
+// Submit the next ~250ms of a looping sound and advance the channel's
+// offset (wrapping at the end). Caller holds g_ch_mu. Returns the chunk
+// duration in ms (the next-push interval), or 0 when nothing can play.
+// Streaming chunks instead of re-pushing the whole sound: the mixer FIFO
+// caps at 2s, so a whole-sound push of a >4s loop re-converted the first
+// 2s every step and the loop never progressed past it.
+u32 feeder_submit_chunk(fmod_channel* fc, feeder_ent* ent) {
+  fmod_sound* s = fc->snd;
+  if (!s || !s->pcm || !s->pcm_bytes || !s->rate) return 0;
+  const u32 frame_bytes = s->channels * s->bps;
+  if (!frame_bytes) return 0;
+  if (ent->offset_bytes >= s->pcm_bytes) ent->offset_bytes = 0;
+  const u32 frames_to_end = (s->pcm_bytes - ent->offset_bytes) / frame_bytes;
+  u32 chunk_frames = s->rate / 4;  // 250 ms
+  if (!chunk_frames) chunk_frames = 1;
+  const u32 take = frames_to_end < chunk_frames ? frames_to_end : chunk_frames;
+  if (!take) {
+    ent->offset_bytes = 0;
+    return 0;
+  }
+  const u32 bytes = take * frame_bytes;
+  trt_audio_submit_voice(fc->voice_id, s->pcm + ent->offset_bytes, bytes,
+                         s->rate, s->channels, s->bps, s->is_float, fc->volume);
+  ent->offset_bytes += bytes;
+  if (ent->offset_bytes >= s->pcm_bytes) ent->offset_bytes = 0;
+  const u32 ms = static_cast<u32>((u64)take * 1000ull / s->rate);
+  return ms ? ms : 1;
+}
+
 // channel state (playing/paused/volume) is touched by the guest thread AND
 // the feeder thread — measured data race (TSan gate) without this lock.
 static std::mutex g_ch_mu;
 
 void feeder_fn(void) {
   while (g_feeder_run) {
-    int active = 0;
-    unsigned longest_step = 50u;
+    unsigned sleep_ms = 50;
     {  // ONE lock for registry + channel state; NO sleep inside it
-      // (std::mutex is not recursive — and PlaySound must not wait 250ms
-      // behind a sleeping feeder)
       std::lock_guard<std::mutex> lk(g_ch_mu);
+      const auto now = std::chrono::steady_clock::now();
       const u32 feeder_n = g_feeder_count;
       for (u32 i = 0; i < feeder_n; ++i) {
-        fmod_channel* fc = g_feeders[i].ch;
+        feeder_ent* ent = &g_feeders[i];
+        fmod_channel* fc = ent->ch;
         if (!fc || !fc->playing || fc->paused) continue;
         fmod_sound* s = fc->snd;
         if (!s || !s->pcm || !s->loop) continue;
-        // re-push at ~1/2 the sound's duration, bounded to 250ms steps
-        u32 dur_ms = s->length_ms;
-        unsigned step = dur_ms ? (dur_ms / 2u) : 250u;
-        if (step < 30u) step = 30u;
-        if (step > 250u) step = 250u;
-        if (step > longest_step) longest_step = step;
-        feeder_push_once(fc);
-        active = 1;
+        if (ent->next_push > now) {
+          const auto until = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 ent->next_push - now)
+                                 .count();
+          const unsigned u = until < 1 ? 1u : static_cast<unsigned>(until);
+          if (u < sleep_ms) sleep_ms = u;
+          continue;
+        }
+        const u32 chunk_ms = feeder_submit_chunk(fc, ent);
+        if (chunk_ms) {
+          auto due = ent->next_push + std::chrono::milliseconds(chunk_ms);
+          // Late (paused/busy): schedule from now, never burst catch-up.
+          ent->next_push = due > now ? due
+                                     : now + std::chrono::milliseconds(chunk_ms);
+          if (chunk_ms < sleep_ms) sleep_ms = chunk_ms;
+        }
       }
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(active ? longest_step
-                                                                 : 50u));
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
   }
 }
 
@@ -236,6 +280,57 @@ void feeder_drop(fmod_channel* fc) {
     }
 }
 
+// The handle table only grows on the fast path, and the guest FMOD API has
+// no channel release: every PlaySound allocates a CHANNEL. After 1024 the
+// bridge would go permanently silent (Celeste plays far more than that in
+// a session). Real FMOD recycles channels out of a fixed maxchannels pool;
+// do the same, but never reclaim a slot that something can still reach.
+// g_ch_mu serializes this against the feeder thread.
+void* obj_reclaim(u32 type) {
+  std::lock_guard<std::mutex> lk(g_ch_mu);
+  auto in_feeder = [](const fmod_channel* fc) {
+    for (u32 i = 0; i < g_feeder_count; ++i)
+      if (g_feeders[i].ch == fc) return true;
+    return false;
+  };
+  auto take = [&](fmod_obj& o) -> void* {
+    memset(&o, 0, sizeof(o));
+    o.type = type;
+    o.magic = ++g_magic_seq;
+    return &o;
+  };
+  // 1. Retired slots (magic == 0). A sound still referenced by a channel is
+  //    skipped so that channel keeps decoding the sound it started with.
+  for (u32 i = 0; i < g_obj_count; ++i) {
+    fmod_obj& o = g_objs[i];
+    if (o.magic != 0) continue;
+    if (o.type == FM_T_CHANNEL && in_feeder(&o.ch)) continue;
+    if (o.type == FM_T_SOUND) {
+      bool referenced = false;
+      for (u32 j = 0; j < g_obj_count; ++j) {
+        const fmod_obj& c = g_objs[j];
+        if (c.magic != 0 && c.type == FM_T_CHANNEL && c.ch.snd == &o.snd) {
+          referenced = true;
+          break;
+        }
+      }
+      if (referenced) continue;
+    }
+    return take(o);
+  }
+  // 2. Channels whose audio no longer depends on the handle: the feeder
+  //    only re-pushes looping sounds, and a one-shot's PCM is already in
+  //    the mixer FIFO. A looping channel that is still playing is kept.
+  for (u32 i = 0; i < g_obj_count; ++i) {
+    fmod_obj& o = g_objs[i];
+    if (o.magic == 0 || o.type != FM_T_CHANNEL) continue;
+    if (in_feeder(&o.ch)) continue;
+    if (o.ch.playing && o.ch.snd && o.ch.snd->loop) continue;
+    return take(o);
+  }
+  return nullptr;
+}
+
 // ---- WAV decode (RIFF parse) ----
 u32 rd32(const u8* p) { u32 v; memcpy(&v, p, 4); return v; }
 u16 rd16(const u8* p) { u16 v; memcpy(&v, p, 2); return v; }
@@ -252,7 +347,9 @@ int wav_decode(const u8* data, u32 size, fmod_sound* out) {
     const u8* id = data + pos;
     u32 clen = rd32(data + pos + 4);
     pos += 8;
-    if (pos + clen > size) break;
+    // pos <= size here, so this form cannot wrap on a bogus chunk length
+    // (pos + clen as u32 could overflow and pass a malformed RIFF through).
+    if (clen > size - pos) break;
     if (!memcmp(id, "fmt ", 4) && clen >= 16) {
       fmt_tag = rd16(data + pos);
       channels = rd16(data + pos + 2);
@@ -262,9 +359,15 @@ int wav_decode(const u8* data, u32 size, fmod_sound* out) {
       payload = data + pos;
       payload_bytes = clen;
     }
-    pos += clen + (clen & 1u);
+    pos += clen;
+    if ((clen & 1u) && pos < size) ++pos;  // RIFF chunks are word-aligned
   }
   if (!payload || !channels || !rate) return -1;
+  // Float WAV: only 32-bit IEEE. A 64-bit-float payload is rejected on
+  // purpose: the mixer's read_sample() converts 4-byte floats only, so
+  // labelling 8-byte doubles as bps=4/is_float would play them as noise
+  // (the old comment claimed a truncation that never happens). A rejected
+  // variant falls through to the named decoder-pending path instead.
   if (fmt_tag == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) {
     out->pcm = (u8*)payload;
     out->pcm_bytes = payload_bytes;
@@ -272,12 +375,12 @@ int wav_decode(const u8* data, u32 size, fmod_sound* out) {
     out->channels = channels;
     out->bps = bits / 8;
     out->is_float = 0;
-  } else if (fmt_tag == 3 && (bits == 32 || bits == 64)) {
+  } else if (fmt_tag == 3 && bits == 32) {
     out->pcm = (u8*)payload;
     out->pcm_bytes = payload_bytes;
     out->rate = rate;
     out->channels = channels;
-    out->bps = 4;  // f64 truncated to f32 by the mixer's reader
+    out->bps = 4;
     out->is_float = 1;
   } else {
     return -1;  // ADPCM/IEEE-in-wav variants: named by the caller
@@ -320,15 +423,31 @@ int ogg_decode(const u8* data, u32 size, fmod_sound* out) {
   }
   u32 cap_frames = 1u << 16;
   short* pcm = (short*)malloc((size_t)cap_frames * info.channels * sizeof(short));
+  if (!pcm) {
+    stb_vorbis_close(v);
+    return -1;
+  }
   u32 total = 0;
   short frame_buf[8192 * 2];
   int n;
   while ((n = stb_vorbis_get_frame_short_interleaved(v, info.channels,
                                                      frame_buf, 8192 * 2)) > 0) {
-    const u32 need = (total + (u32)n) * info.channels;
-    if (need > cap_frames * (u32)info.channels) {
-      while (need > cap_frames * (u32)info.channels) cap_frames <<= 1;
-      short* np = (short*)realloc(pcm, (size_t)cap_frames * info.channels * sizeof(short));
+    // 64-bit math: a long stream can exceed 2^32 interleaved samples, and
+    // the old u32 product silently wrapped (undersized buffer -> heap
+    // overwrite). Growth is bounded so a corrupt stream cannot spin.
+    const size_t need = ((size_t)total + (size_t)n) * (size_t)info.channels;
+    size_t cap = (size_t)cap_frames * (size_t)info.channels;
+    if (need > cap) {
+      while (need > cap) {
+        if (cap_frames > (1u << 30)) {  // absurd: more than 1G frames
+          free(pcm);
+          stb_vorbis_close(v);
+          return -1;
+        }
+        cap_frames <<= 1;
+        cap = (size_t)cap_frames * (size_t)info.channels;
+      }
+      short* np = (short*)realloc(pcm, cap * sizeof(short));
       if (!np) {
         free(pcm);
         stb_vorbis_close(v);
@@ -336,12 +455,12 @@ int ogg_decode(const u8* data, u32 size, fmod_sound* out) {
       }
       pcm = np;
     }
-    memcpy(pcm + total * info.channels, frame_buf,
-           (size_t)n * info.channels * sizeof(short));
+    memcpy(pcm + (size_t)total * (size_t)info.channels, frame_buf,
+           (size_t)n * (size_t)info.channels * sizeof(short));
     total += (u32)n;
   }
   stb_vorbis_close(v);
-  if (!total) {
+  if (!total || (size_t)total * (size_t)info.channels * 2u > 0xFFFFFFFFu) {
     free(pcm);
     return -1;
   }
@@ -658,6 +777,27 @@ int TRT_GUEST_ABI fmod_System_CreateStream(void* sys, const void* name_or_data,
 int TRT_GUEST_ABI fmod_Sound_Release(void* snd) {
   fmod_obj* o = obj_check(snd, FM_T_SOUND);
   if (!o) return FMOD_ERR_INVALID_HANDLE_;
+  // A channel may still be feeding from this PCM. Stop those channels and
+  // unregister them before the buffer is freed, or the feeder thread would
+  // read freed memory (real FMOD keeps the sound alive until its channels
+  // finish; this bridge has no refcount). g_ch_mu is the same lock the
+  // feeder holds while pushing, so this is race-free.
+  {
+    std::lock_guard<std::mutex> lk(g_ch_mu);
+    for (u32 i = 0; i < g_obj_count; ++i) {
+      fmod_obj& c = g_objs[i];
+      if (c.magic == 0 || c.type != FM_T_CHANNEL || c.ch.snd != &o->snd) continue;
+      c.ch.playing = 0;
+      for (u32 j = 0; j < g_feeder_count;) {
+        if (g_feeders[j].ch != &c.ch) {
+          ++j;
+          continue;
+        }
+        g_feeders[j] = g_feeders[g_feeder_count - 1];
+        --g_feeder_count;
+      }
+    }
+  }
   if (o->snd.alloc_base) free(o->snd.alloc_base);  // the base, never the
   o->snd.alloc_base = nullptr;                     // interior payload pointer
   o->snd.pcm = nullptr;
@@ -705,6 +845,7 @@ int TRT_GUEST_ABI fmod_System_PlaySound(void* sys, void* sound,
   fmod_obj* o = (fmod_obj*)obj_make(FM_T_CHANNEL);
   if (!o) return FMOD_ERR_INVALID_PARAM_;
   fmod_channel* fc = &o->ch;
+  feeder_ent* loop_ent = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_ch_mu);
     fc->snd = &so->snd;
@@ -712,13 +853,28 @@ int TRT_GUEST_ABI fmod_System_PlaySound(void* sys, void* sound,
     fc->paused = paused ? 1 : 0;
     fc->playing = 1;
     fc->voice_id = (u64)(uintptr_t)o * 2654435761ull + 1ull;
-    if (!fc->paused && so->snd.pcm) feeder_push_once(fc);
+    if (so->snd.pcm && so->snd.loop) {
+      // Stream loops in 250ms chunks via the feeder (offset-tracked);
+      // register under this same lock so the feeder thread can never see
+      // a half-initialised entry.
+      if (g_feeder_count < k_max_feeders) {
+        loop_ent = &g_feeders[g_feeder_count++];
+        loop_ent->ch = fc;
+        loop_ent->offset_bytes = 0;
+        loop_ent->next_push = std::chrono::steady_clock::now();
+        if (!fc->paused) {
+          const u32 chunk_ms = feeder_submit_chunk(fc, loop_ent);
+          loop_ent->next_push = std::chrono::steady_clock::now() +
+                                 std::chrono::milliseconds(chunk_ms ? chunk_ms : 250);
+        }
+      } else if (!fc->paused) {
+        feeder_push_once(fc);  // registry full: legacy whole-sound push
+      }
+    } else if (!fc->paused && so->snd.pcm) {
+      feeder_push_once(fc);
+    }
   }
-  if (!paused && so->snd.pcm && so->snd.loop) {
-    { std::lock_guard<std::mutex> lk(g_ch_mu);
-      if (g_feeder_count < 32) g_feeders[g_feeder_count++].ch = fc; }
-    feeder_ensure();
-  }
+  if (loop_ent) feeder_ensure();
   if (so->snd.silent && so->snd.pcm == nullptr) {
     // one named line per silent sound (first play only: snd->silent acts as
     // the flag after the first play)
