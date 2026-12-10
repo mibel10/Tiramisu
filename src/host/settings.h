@@ -61,6 +61,8 @@ struct host_settings {
 
   // ---- performance & tuning ----
   int resolution_scale = 100;          // render resolution %, 50..200
+  bool dynamic_resolution = true;      // scaler may lower the scale under load (floor 35)
+  int present_mode = 0;                // 0=auto (vsync present), 2=paced immediate present
   int frame_rate_cap = 60;             // 0=unlimited, 30, 60, 120
   int memory_budget_mb = 4096;         // guest heap cap, 1024..8192
   int deferred_vmem_threshold_mb = 16; // deferred virtual commit threshold, 1..512
@@ -202,6 +204,7 @@ bool trt_settings_quick_menu_enabled();
 
 // ---- performance/tuning getters (new) ----
 int trt_settings_resolution_scale();   // render resolution %, 50..200
+bool trt_settings_dynamic_resolution();  // scaler may lower it under load
 int trt_settings_frame_rate_cap();     // 0=unlimited, 30, 60, 120
 int trt_settings_memory_budget_mb();   // guest heap cap MB
 bool trt_settings_vsync();

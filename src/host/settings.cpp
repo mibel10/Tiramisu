@@ -5,6 +5,7 @@
 
 #include "../trt/trt.h"
 
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cstdio>
@@ -35,6 +36,34 @@ std::string g_active_user_profile_dir;
 bool g_needs_tfx_fg_enabled = false;
 int g_needs_tfx_fg_depth_code = 2;  // 0=unknown, 1=depth, 2=flow-only
 std::string g_needs_tfx_fg_reason;
+// Lock-free mirrors of the hot scalar settings. Bridge getters on per-draw
+// (TFX tracking), per-present (cap/vsync), per-malloc (memory budget) and
+// per-axis (deadzone) paths used to take g_mu every call; these atomics are
+// republished under g_mu whenever the live settings are rebuilt or a TFX
+// hotkey flips one, so readers never lock.
+std::atomic<int> g_hot_frame_rate_cap{60};
+std::atomic<int> g_hot_vsync{1};
+std::atomic<int> g_hot_resolution_scale{100};
+std::atomic<int> g_hot_dynamic_resolution{1};
+std::atomic<int> g_hot_present_mode{0};
+std::atomic<int> g_hot_memory_budget_mb{4096};
+std::atomic<int> g_hot_deferred_vmem_threshold_mb{16};
+std::atomic<int> g_hot_fsb_decode{0};
+std::atomic<int> g_hot_shader_cache{1};
+std::atomic<int> g_hot_audio_buffer_ms{20};
+std::atomic<int> g_hot_input_deadzone{15};
+std::atomic<int> g_hot_texture_quality{2};
+std::atomic<int> g_hot_tfx_upscale{0};
+std::atomic<int> g_hot_tfx_mode{0};
+std::atomic<int> g_hot_tfx_internal_width{1280};
+std::atomic<int> g_hot_tfx_internal_height{720};
+std::atomic<int> g_hot_tfx_sharpness{80};
+std::atomic<int> g_hot_tfx_disable_depth{0};
+std::atomic<int> g_hot_tfx_disable_hud{0};
+std::atomic<int> g_hot_tfx_disable_camera{0};
+std::atomic<int> g_hot_tfx_frame_gen{0};
+std::atomic<int> g_hot_needs_tfx_fg{0};
+std::atomic<int> g_hot_needs_tfx_depth{2};
 // <LocalState>\cache\shaders, resolved in settings_load(). Read by the bridge
 // through trt_settings_shader_cache_dir() so a translation done in one launch
 // is a hit in the next.
@@ -88,6 +117,35 @@ int tfx_depth_code(const std::string& depth) {
   return 0;
 }
 
+// Caller holds g_mu. Republishes every mirrored scalar from g_live so the
+// lock-free getters below always read the current live values.
+void publish_hot_settings_locked() {
+  const auto rel = std::memory_order_relaxed;
+  g_hot_frame_rate_cap.store(g_live.frame_rate_cap, rel);
+  g_hot_vsync.store(g_live.vsync ? 1 : 0, rel);
+  g_hot_resolution_scale.store(g_live.resolution_scale, rel);
+  g_hot_dynamic_resolution.store(g_live.dynamic_resolution ? 1 : 0, rel);
+  g_hot_present_mode.store(g_live.present_mode, rel);
+  g_hot_memory_budget_mb.store(g_live.memory_budget_mb, rel);
+  g_hot_deferred_vmem_threshold_mb.store(g_live.deferred_vmem_threshold_mb, rel);
+  g_hot_fsb_decode.store(g_live.fsb_decode ? 1 : 0, rel);
+  g_hot_shader_cache.store(g_live.shader_cache ? 1 : 0, rel);
+  g_hot_audio_buffer_ms.store(g_live.audio_buffer_ms, rel);
+  g_hot_input_deadzone.store(g_live.input_deadzone, rel);
+  g_hot_texture_quality.store(g_live.texture_quality, rel);
+  g_hot_tfx_upscale.store(g_live.tfx_upscale ? 1 : 0, rel);
+  g_hot_tfx_mode.store(tfx_mode_code(g_live.tfx_mode), rel);
+  g_hot_tfx_internal_width.store(g_live.tfx_internal_width, rel);
+  g_hot_tfx_internal_height.store(g_live.tfx_internal_height, rel);
+  g_hot_tfx_sharpness.store(g_live.tfx_sharpness, rel);
+  g_hot_tfx_disable_depth.store(g_live.tfx_disable_depth ? 1 : 0, rel);
+  g_hot_tfx_disable_hud.store(g_live.tfx_disable_hud ? 1 : 0, rel);
+  g_hot_tfx_disable_camera.store(g_live.tfx_disable_camera ? 1 : 0, rel);
+  g_hot_tfx_frame_gen.store(tfx_frame_gen_code(g_live.tfx_frame_gen), rel);
+  g_hot_needs_tfx_fg.store(g_needs_tfx_fg_enabled ? 1 : 0, rel);
+  g_hot_needs_tfx_depth.store(g_needs_tfx_fg_depth_code, rel);
+}
+
 // One list drives both dashboard reads and writes, so a visible setting
 // cannot quietly disappear from one side of the HTTP API.
 template <typename T>
@@ -111,7 +169,8 @@ constexpr dashboard_setting<bool> dashboard_flags[] = {
     {"bg_motion", &host_settings::bg_motion},
     {"startup_animation", &host_settings::startup_animation},
     {"tfx_upscale", &host_settings::tfx_upscale},
-    {"record_enabled", &host_settings::record_enabled},
+<    {"record_enabled", &host_settings::record_enabled},
+    {"dynamic_resolution", &host_settings::dynamic_resolution},
 };
 constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"mouse_speed", &host_settings::mouse_speed},
@@ -122,6 +181,7 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"log_lines", &host_settings::log_lines},
     {"frame_rate_cap", &host_settings::frame_rate_cap},
     {"resolution_scale", &host_settings::resolution_scale},
+    {"present_mode", &host_settings::present_mode},
     {"memory_budget_mb", &host_settings::memory_budget_mb},
     {"deferred_vmem_threshold_mb", &host_settings::deferred_vmem_threshold_mb},
     {"input_deadzone", &host_settings::input_deadzone},
@@ -351,7 +411,9 @@ int rebuild_live_settings() {
   g_live = g_base;
   const int needs_keys = g_live.apply_ini(g_needs_ini);
   const int profile_keys = g_live.apply_ini(g_profile_ini);
-  return needs_keys + profile_keys + g_live.apply_ini(g_env_ini);
+  const int applied = needs_keys + profile_keys + g_live.apply_ini(g_env_ini);
+  publish_hot_settings_locked();
+  return applied;
 }
 
 bool write_ini_atomic(const std::string& path, const std::string& text) {
@@ -426,6 +488,9 @@ std::string host_settings::to_ini() const {
            resolution_scale, frame_rate_cap, memory_budget_mb, deferred_vmem_threshold_mb);
   s += buf;
   s += vsync ? "vsync=1\n" : "vsync=0\n";
+  s += dynamic_resolution ? "dynamic_resolution=1\n" : "dynamic_resolution=0\n";
+  snprintf(buf, sizeof(buf), "present_mode=%d\n", present_mode);
+  s += buf;
   s += shader_cache ? "shader_cache=1\n" : "shader_cache=0\n";
   snprintf(buf, sizeof(buf),
            "audio_buffer_ms=%d\ninput_deadzone=%d\ntexture_quality=%d\n",
@@ -532,6 +597,10 @@ int host_settings::apply_ini(const std::string& text) {
       log_lines = clampi(atoi(val.c_str()), 4, 40);
     } else if (key == "resolution_scale") {
       resolution_scale = clampi(atoi(val.c_str()), 50, 200);
+    } else if (key == "dynamic_resolution") {
+      dynamic_resolution = (val == "1" || val == "true");
+    } else if (key == "present_mode") {
+      present_mode = clampi(atoi(val.c_str()), 0, 2);
     } else if (key == "frame_rate_cap") {
       frame_rate_cap = clampi(atoi(val.c_str()), 0, 120);
     } else if (key == "memory_budget_mb") {
@@ -624,7 +693,8 @@ static std::string settings_environment_ini() {
       "mouse_speed",    "wheel_speed",        "pad_vibration",
       "os_major",       "os_minor",           "os_build",
       "win11_personality", "write_watch",     "steam_auth",
-      "fsb_decode",     "crash_report",       "resolution_scale",
+      "fsb_decode",     "crash_report",       "resolution_scale", "dynamic_resolution",
+      "present_mode",
       "frame_rate_cap", "memory_budget_mb",   "deferred_vmem_threshold_mb", "vsync",
       "shader_cache",   "audio_buffer_ms",    "input_deadzone",
       "texture_quality", "log_lines",
@@ -694,7 +764,10 @@ void settings_clear_profile() {
   g_needs_tfx_fg_enabled = false;
   g_needs_tfx_fg_depth_code = 2;
   g_needs_tfx_fg_reason.clear();
-  if (g_profile_ini.empty() && g_needs_ini.empty()) return;
+  if (g_profile_ini.empty() && g_needs_ini.empty()) {
+    publish_hot_settings_locked();
+    return;
+  }
   g_needs_ini.clear();
   g_profile_ini.clear();
   rebuild_live_settings();
@@ -885,6 +958,23 @@ std::string settings_title_preset_ini(uint32_t app_id, const std::string& title_
   if (app_id == 4000 || contains("garry's mod") || contains("gmod")) {
     return "default_input=pad2kbm\n"
            "launch_args=\"-condebug --single-process --no-sandbox\"\n";
+  }
+
+  // 4b. Counter-Strike 2 (Source 2). AppID 730 is shared with the retired
+  //     CS:GO (which this build refuses by name), so the AppID is the
+  //     reliable key: Steam still installs CS2 into the
+  //     "Counter-Strike Global Offensive" folder. Extreme-performance
+  //     profile: 60 fps cap, 50% render scale (~540p internal, upscaled by
+  //     the compositor) with the dynamic scaler free to drop to its 35%
+  //     floor under load, lowest texture tier, pad2kbm. Honest expectation
+  //     on One-family hardware is a 60 target with dips in busy scenes;
+  //     overrides belong in tiramisu.profile.ini.
+  if (app_id == 730 || contains("counter-strike 2") || lower == "cs2") {
+    return "default_input=pad2kbm\n"
+           "frame_rate_cap=60\n"
+           "resolution_scale=50\n"
+           "texture_quality=0\n"
+           "dynamic_resolution=1\n";
   }
 
   // 5. Super Fancy Pants Adventure (AppID 668210, Adobe AIR)
@@ -1395,8 +1485,7 @@ bool trt_settings_quick_menu_enabled() {
 // (bridge_vulkan.cpp calls this through a weak symbol; offline test binaries
 // without this file resolve it to null and keep the cache enabled).
 extern "C" int trt_settings_shader_cache_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.shader_cache ? 1 : 0;
+  return g_hot_shader_cache.load(std::memory_order_relaxed);
 }
 
 // Consumed by bridge_vulkan through a weak symbol (same pattern as the int
@@ -1410,13 +1499,11 @@ extern "C" const char* trt_settings_shader_cache_dir() {
 // symbol: an offline test binary without this file gets the default tier and
 // therefore full quality, so descriptor assertions stay exact.
 extern "C" int trt_settings_texture_quality_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.texture_quality;
+  return g_hot_texture_quality.load(std::memory_order_relaxed);
 }
 
 bool trt_settings_tfx_upscale() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_upscale;
+  return g_hot_tfx_upscale.load(std::memory_order_relaxed) != 0;
 }
 
 std::string trt_settings_tfx_mode() {
@@ -1430,73 +1517,59 @@ std::string trt_settings_tfx_frame_gen() {
 }
 
 int trt_settings_tfx_internal_width() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_internal_width;
+  return g_hot_tfx_internal_width.load(std::memory_order_relaxed);
 }
 
 int trt_settings_tfx_internal_height() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_internal_height;
+  return g_hot_tfx_internal_height.load(std::memory_order_relaxed);
 }
 
 int trt_settings_tfx_sharpness() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_sharpness;
+  return g_hot_tfx_sharpness.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_upscale_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_upscale ? 1 : 0;
+  return g_hot_tfx_upscale.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_mode_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return tfx_mode_code(g_live.tfx_mode);
+  return g_hot_tfx_mode.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_internal_width_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_internal_width;
+  return g_hot_tfx_internal_width.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_internal_height_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_internal_height;
+  return g_hot_tfx_internal_height.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_sharpness_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_sharpness;
+  return g_hot_tfx_sharpness.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_disable_depth_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_disable_depth ? 1 : 0;
+  return g_hot_tfx_disable_depth.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_disable_hud_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_disable_hud ? 1 : 0;
+  return g_hot_tfx_disable_hud.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_disable_camera_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.tfx_disable_camera ? 1 : 0;
+  return g_hot_tfx_disable_camera.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_frame_gen_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return tfx_frame_gen_code(g_live.tfx_frame_gen);
+  return g_hot_tfx_frame_gen.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_profile_fg_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_needs_tfx_fg_enabled ? 1 : 0;
+  return g_hot_needs_tfx_fg.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_tfx_profile_depth_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_needs_tfx_fg_depth_code;
+  return g_hot_needs_tfx_depth.load(std::memory_order_relaxed);
 }
 
 extern "C" const char* trt_settings_tfx_profile_reason_str() {
@@ -1550,6 +1623,7 @@ bool trt_settings_toggle_tfx_upscale() {
     on = !g_live.tfx_upscale;
     g_live.tfx_upscale = on;  // live first: the next presented frame reads it
     g_base.tfx_upscale = on;  // ... and base, so the next session keeps it
+    publish_hot_settings_locked();
   }
   if (!persist_global_settings()) {
     settings_report_failure(
@@ -1565,6 +1639,7 @@ std::string trt_settings_cycle_tfx_mode() {
     mode = tfx_next_mode(g_live.tfx_mode);
     g_live.tfx_mode = mode;
     g_base.tfx_mode = mode;
+    publish_hot_settings_locked();
   }
   if (!persist_global_settings()) {
     settings_report_failure(
@@ -1580,6 +1655,7 @@ std::string trt_settings_cycle_tfx_frame_gen() {
     mode = tfx_next_frame_gen(g_live.tfx_frame_gen);
     g_live.tfx_frame_gen = mode;
     g_base.tfx_frame_gen = mode;
+    publish_hot_settings_locked();
   }
   if (!persist_global_settings()) {
     settings_report_failure(
@@ -1589,38 +1665,39 @@ std::string trt_settings_cycle_tfx_frame_gen() {
 }
 
 extern "C" int trt_settings_frame_rate_cap_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.frame_rate_cap;
+  return g_hot_frame_rate_cap.load(std::memory_order_relaxed);
+}
+
+extern "C" int trt_settings_present_mode_int() {
+  return g_hot_present_mode.load(std::memory_order_relaxed);
 }
 
 extern "C" int trt_settings_vsync_int() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.vsync ? 1 : 0;
+  return g_hot_vsync.load(std::memory_order_relaxed);
 }
 
 int trt_settings_resolution_scale() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.resolution_scale;
+  return g_hot_resolution_scale.load(std::memory_order_relaxed);
+}
+
+bool trt_settings_dynamic_resolution() {
+  return g_hot_dynamic_resolution.load(std::memory_order_relaxed) != 0;
 }
 
 int trt_settings_frame_rate_cap() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.frame_rate_cap;
+  return g_hot_frame_rate_cap.load(std::memory_order_relaxed);
 }
 
 int trt_settings_memory_budget_mb() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.memory_budget_mb;
+  return g_hot_memory_budget_mb.load(std::memory_order_relaxed);
 }
 
 int trt_settings_deferred_vmem_threshold_mb() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.deferred_vmem_threshold_mb;
+  return g_hot_deferred_vmem_threshold_mb.load(std::memory_order_relaxed);
 }
 
 bool trt_settings_fsb_decode() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.fsb_decode;
+  return g_hot_fsb_decode.load(std::memory_order_relaxed) != 0;
 }
 
 bool trt_settings_crash_report() {
@@ -1629,28 +1706,23 @@ bool trt_settings_crash_report() {
 }
 
 bool trt_settings_vsync() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.vsync;
+  return g_hot_vsync.load(std::memory_order_relaxed) != 0;
 }
 
 bool trt_settings_shader_cache() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.shader_cache;
+  return g_hot_shader_cache.load(std::memory_order_relaxed) != 0;
 }
 
 int trt_settings_audio_buffer_ms() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.audio_buffer_ms;
+  return g_hot_audio_buffer_ms.load(std::memory_order_relaxed);
 }
 
 int trt_settings_input_deadzone() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.input_deadzone;
+  return g_hot_input_deadzone.load(std::memory_order_relaxed);
 }
 
 int trt_settings_texture_quality() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  return g_live.texture_quality;
+  return g_hot_texture_quality.load(std::memory_order_relaxed);
 }
 
 std::string trt_settings_mod_profile() {

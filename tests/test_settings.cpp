@@ -312,6 +312,21 @@ int main() {
     CHECK(fac_ini.find("frame_rate_cap=60") != std::string::npos, "Factorio preset sets 60 fps cap");
     CHECK(fac_ini.find("default_input=controller") != std::string::npos, "Factorio preset sets controller");
 
+    // CS2 shares AppID 730 with CS:GO and still installs into the CS:GO
+    // folder, so the preset must resolve by AppID alone.
+    std::string cs2_ini =
+        longan::settings_title_preset_ini(730, "Counter-Strike Global Offensive");
+    CHECK(cs2_ini.find("frame_rate_cap=60") != std::string::npos,
+          "CS2 preset targets a 60 fps cap");
+    CHECK(cs2_ini.find("default_input=pad2kbm") != std::string::npos,
+          "CS2 preset sets pad2kbm");
+    CHECK(cs2_ini.find("resolution_scale=50") != std::string::npos,
+          "CS2 preset renders at 50% scale for the 60 fps target");
+    CHECK(cs2_ini.find("texture_quality=0") != std::string::npos,
+          "CS2 preset uses the lowest texture tier");
+    CHECK(cs2_ini.find("dynamic_resolution=1") != std::string::npos,
+          "CS2 preset enables the dynamic resolution scaler");
+
     std::string got_ini = longan::settings_title_preset_ini(2215430, "Ghost of Tsushima");
     CHECK(got_ini.find("launch_args=\"-nolauncher\"") != std::string::npos, "Ghost of Tsushima preset sets -nolauncher");
     CHECK(got_ini.find("texture_quality=2") != std::string::npos, "Ghost of Tsushima preset sets texture_quality=2");
