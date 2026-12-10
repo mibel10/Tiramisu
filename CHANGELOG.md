@@ -321,6 +321,10 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   - D3D12 ResolveSubresourceRegion: the GCL1 slot is now a validated
     recording handler (full SDK arity; kind-5 payload with region
     geometry + format + resolve mode) instead of a stub-log.
+  - D3D12 render-pass recording: GCL4 Begin/EndRenderPass record into the
+    submission payload (RTV count + first target's handle/clear color,
+    DSV handle/clear depth+stencil, flags); nested begins and unmatched
+    ends fail visibly. Merged on ExecuteBundle, cleared on reset.
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile

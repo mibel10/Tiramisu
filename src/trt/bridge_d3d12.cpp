@@ -1811,6 +1811,26 @@ static_assert(offsetof(d3d12_barrier_t, uav.counter_begin) == 16,
 static_assert(offsetof(d3d12_barrier_t, uav.counter_end) == 20,
               "barrier uav.counter_end offset drift");
 
+// D3D12_RENDER_PASS_RENDER_TARGET_DESC / _DEPTH_STENCIL_DESC (Win64):
+// cpuDescriptor @0, clearValue @8, sizeof 24. The clear-value union holds
+// FLOAT Color[4] (RT) or {FLOAT Depth; UINT8 Stencil} (DS).
+struct d3d12_rp_rt_desc_t {
+  u64 cpu_desc;
+  float clear_color[4];
+};
+struct d3d12_rp_ds_desc_t {
+  u64 cpu_desc;
+  float clear_depth;
+  u32 clear_stencil;  // low byte carries the UINT8 stencil value
+  u8 pad[8];          // clear-value union tail (Color[4] drives the 16)
+};
+static_assert(sizeof(d3d12_rp_rt_desc_t) == 24, "RP RT desc ABI drift");
+static_assert(sizeof(d3d12_rp_ds_desc_t) == 24, "RP DS desc ABI drift");
+static_assert(offsetof(d3d12_rp_ds_desc_t, clear_depth) == 8,
+              "RP DS clear_depth offset drift");
+static_assert(offsetof(d3d12_rp_ds_desc_t, clear_stencil) == 12,
+              "RP DS clear_stencil offset drift");
+
 struct d3d12_cmd_list : com_base {
   u32 type = 0;
   bool closed = false;
@@ -1842,6 +1862,20 @@ struct d3d12_cmd_list : com_base {
     u32 c[2];       // resolve region: width/height
   };
   std::vector<copy_rec> recorded_copies;  // submission replay payload (incl. resolves)
+  struct renderpass_rec {
+    u32 is_begin;
+    u32 num_rtvs;
+    u64 rtv0_handle;
+    float rtv0_clear[4];
+    u32 has_dsv;
+    u64 dsv_handle;
+    float dsv_depth;
+    u32 dsv_stencil;
+    u32 flags;
+  };
+  std::vector<renderpass_rec> recorded_renderpasses;  // submission replay payload
+  u32 rp_depth = 0;
+  u32 rp_begins = 0;
   u32 dispatches = 0;
   u32 clears = 0;
   u32 barriers = 0;
@@ -1911,6 +1945,9 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->recorded_dispatches.clear();
   cl->recorded_clears.clear();
   cl->recorded_copies.clear();
+  cl->recorded_renderpasses.clear();
+  cl->rp_depth = 0;
+  cl->rp_begins = 0;
   cl->bound_heaps.clear();
   cl->root_tables.clear();
   cl->root_cbvs.clear();
@@ -2163,6 +2200,11 @@ void TRT_GUEST_ABI cmd_exec_bundle(void* self, void* bundle) {
                              b->recorded_clears.begin(), b->recorded_clears.end());
   cl->recorded_copies.insert(cl->recorded_copies.end(),
                              b->recorded_copies.begin(), b->recorded_copies.end());
+  cl->recorded_renderpasses.insert(cl->recorded_renderpasses.end(),
+                                   b->recorded_renderpasses.begin(),
+                                   b->recorded_renderpasses.end());
+  cl->rp_depth += b->rp_depth;
+  cl->rp_begins += b->rp_begins;
   cl->draws += b->draws;
   cl->dispatches += b->dispatches;
   cl->clears += b->clears;
@@ -2624,8 +2666,70 @@ void TRT_GUEST_ABI gcl_resolve_subresource_region(void* self, void* dst,
 void TRT_GUEST_ABI gcl_set_view_instance_mask(void*, u32, u32) { gcl_stub_log(5, "SetViewInstanceMask"); }
 void TRT_GUEST_ABI gcl_write_buffer_immediate(void*, u32, const void*, u32, u32) { gcl_stub_log(6, "WriteBufferImmediate"); }
 void TRT_GUEST_ABI gcl_set_protected_resource_session(void*, void*) { gcl_stub_log(7, "SetProtectedResourceSession"); }
-void TRT_GUEST_ABI gcl_begin_render_pass(void*, u32, const void*, const void*, const void*, u32) { gcl_stub_log(8, "BeginRenderPass"); }
-void TRT_GUEST_ABI gcl_end_render_pass(void*) { gcl_stub_log(9, "EndRenderPass"); }
+void TRT_GUEST_ABI gcl_begin_render_pass(void* self, u32 num_rtvs,
+                                         const void* rtvs, const void* dsv,
+                                         u32 flags) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (cl->rp_depth > 0) {
+    view_fail("cl BeginRenderPass",
+              "already inside a render pass on this list (no nesting)");
+    return;
+  }
+  if (num_rtvs > 0 && !rtvs) {
+    view_fail("cl BeginRenderPass",
+              "pRenderTargets is null with NumRenderTargets > 0");
+    return;
+  }
+  if (num_rtvs > 8) {
+    view_fail("cl BeginRenderPass",
+              "NumRenderTargets exceeds the D3D12 maximum of 8");
+    return;
+  }
+  d3d12_cmd_list::renderpass_rec rec{};
+  rec.is_begin = 1;
+  rec.num_rtvs = num_rtvs;
+  rec.flags = flags;
+  if (num_rtvs && rtvs) {
+    const auto* rt = static_cast<const d3d12_rp_rt_desc_t*>(rtvs);
+    rec.rtv0_handle = rt[0].cpu_desc;
+    memcpy(rec.rtv0_clear, rt[0].clear_color, sizeof(rec.rtv0_clear));
+  }
+  if (dsv) {
+    const auto* ds = static_cast<const d3d12_rp_ds_desc_t*>(dsv);
+    rec.has_dsv = 1;
+    rec.dsv_handle = ds->cpu_desc;
+    rec.dsv_depth = ds->clear_depth;
+    rec.dsv_stencil = ds->clear_stencil & 0xFFu;
+  }
+  cl->recorded_renderpasses.push_back(rec);
+  ++cl->rp_depth;
+  ++cl->rp_begins;
+  if (cl->rp_begins <= 20 || cl->rp_begins % 60 == 0) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "d3d12: cl BeginRenderPass recorded (rtvs=%u dsv=%u flags=0x%x "
+             "begins=%u)",
+             num_rtvs, rec.has_dsv, flags, cl->rp_begins);
+    trt_core_log(line);
+  }
+}
+void TRT_GUEST_ABI gcl_end_render_pass(void* self) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (cl->rp_depth == 0) {
+    view_fail("cl EndRenderPass", "no matching BeginRenderPass on this list");
+    return;
+  }
+  --cl->rp_depth;
+  d3d12_cmd_list::renderpass_rec rec{};
+  rec.is_begin = 0;
+  cl->recorded_renderpasses.push_back(rec);
+  if (cl->rp_begins <= 20 || cl->rp_begins % 60 == 0) {
+    char line[96];
+    snprintf(line, sizeof(line),
+             "d3d12: cl EndRenderPass recorded (begins=%u)", cl->rp_begins);
+    trt_core_log(line);
+  }
+}
 void TRT_GUEST_ABI gcl_initialize_meta_command(void*, void*, const void*, const void*, u32) { gcl_stub_log(10, "InitializeMetaCommand"); }
 void TRT_GUEST_ABI gcl_execute_meta_command(void*, void*, const void*, const void*, u32) { gcl_stub_log(11, "ExecuteMetaCommand"); }
 void TRT_GUEST_ABI gcl_build_rtas(void*, const void*, u32, const void*) { gcl_stub_log(12, "BuildRaytracingAccelerationStructure"); }
@@ -2790,6 +2894,7 @@ struct d3d12_submission {
   std::vector<d3d12_cmd_list::dispatch_rec> dispatches;
   std::vector<d3d12_cmd_list::clear_rec> clears;
   std::vector<d3d12_cmd_list::copy_rec> copies;  // incl. resolves (kind 4)
+  std::vector<d3d12_cmd_list::renderpass_rec> renderpasses;
 };
 
 struct d3d12_queue : com_base {
@@ -2839,6 +2944,7 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       sub.dispatches = cl->recorded_dispatches;
       sub.clears = cl->recorded_clears;
       sub.copies = cl->recorded_copies;
+      sub.renderpasses = cl->recorded_renderpasses;
       q->submissions.push_back(std::move(sub));
     }
   }
