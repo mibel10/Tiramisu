@@ -658,11 +658,7 @@ int TRT_STDCALL trt_GetKeyboardState(u8* state) {
   static std::atomic<unsigned> reads{0};
   const unsigned read_no = reads.fetch_add(1, std::memory_order_relaxed);
   if (!state) return 0;
-  memset(state, 0, TRT_MAX_VK);
-  for (int i = 0; i < TRT_MAX_VK; ++i) {
-    const i16 ks = trt_key_sync((u16)i);
-    state[i] = (u8)(((ks < 0) ? 0x80 : 0) | (ks & 0x01));
-  }
+  trt_keyboard_state_snapshot(state);
   if (read_no < 16) {
     char line[128];
     snprintf(line, sizeof(line),

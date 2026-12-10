@@ -374,7 +374,10 @@ bool flush_view_locked(const mapped_view& v, size_t sub_off, size_t len) {
 // is recorded for use-after-evict detection, registry bookkeeping unwinds.
 mapped_view evict_view_locked(size_t idx) {
   const mapped_view mv = g_views[idx];
-  g_views.erase(g_views.begin() + (ptrdiff_t)idx);
+  // Swap-remove: g_views order is never observed (every consumer scans by
+  // pointer or LRU stamp), so eviction need not memmove the tail.
+  if (idx + 1 < g_views.size()) g_views[idx] = std::move(g_views.back());
+  g_views.pop_back();
   if (g_evicted.size() >= 128) g_evicted.erase(g_evicted.begin());
   g_evicted.push_back({(uintptr_t)mv.ptr, mv.bytes, mv.offset,
                        g_map_clock - mv.stamp, false});
@@ -793,12 +796,15 @@ void* TRT_STDCALL trt_MapViewOfFileEx(u64 h, u32 access, u32 off_high,
   ++core->view_refs;
   g_views.push_back(mv);
 
-  char line[192];
-  snprintf(line, sizeof(line),
-           "trt: MapViewOfFile(h=%p off=0x%llx len=%llu) -> %p",
-           (void*)(uintptr_t)h, (unsigned long long)offset,
-           (unsigned long long)req_len, view_ptr);
-  trt_core_log(line);
+  static unsigned long long s_map_logged = 0;
+  if (++s_map_logged <= 64 || (s_map_logged % 1024) == 0) {
+    char line[192];
+    snprintf(line, sizeof(line),
+             "trt: MapViewOfFile(h=%p off=0x%llx len=%llu) -> %p",
+             (void*)(uintptr_t)h, (unsigned long long)offset,
+             (unsigned long long)req_len, view_ptr);
+    trt_core_log(line);
+  }
   trt_SetLastError(0);
   return view_ptr;
 }
@@ -833,7 +839,8 @@ int TRT_STDCALL trt_UnmapViewOfFile(void* view) {
   for (size_t i = 0; i < g_views.size(); ++i) {
     if (g_views[i].ptr == view) {
       const mapped_view mv = g_views[i];
-      g_views.erase(g_views.begin() + (ptrdiff_t)i);
+      if (i + 1 < g_views.size()) g_views[i] = std::move(g_views.back());
+      g_views.pop_back();
       if (mv.flush_on_unmap) flush_view_locked(mv, 0, mv.bytes);
       release_view_charge_locked(mv);
       release_view_backing_locked(mv);
