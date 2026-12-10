@@ -219,6 +219,11 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   host pump (buffer PCM was freed/replaced under the submitting drain);
   `alSourceUnqueueBuffers` now returns the actual processed handles
   instead of zeros.
+- FMOD Studio handles: validation now checks a live-object registry
+  before dereferencing (stale guest handles previously crashed inside
+  the check itself); `bank_free` purges decode-cache entries keyed by
+  the bank pointer before freeing (system-level unload paths skipped
+  the purge, aliasing future banks at the same address).
 - x86-32 interpreter flags: ADD carry-out now tests bit 31 of the
   carry-generate word (was whole-word and inverted), the full `jcc`
   condition table is implemented (JA/JG were conflated; JO/JNO/JBE/JS/JNS/

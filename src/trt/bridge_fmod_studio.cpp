@@ -73,6 +73,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1241,8 +1242,21 @@ bank_data* bank_load(const char* path) {
   return b;
 }
 
+namespace {
+extern std::mutex g_cache_mu;
+void purge_bank_cache_locked(bank_data* b);
+}  // namespace
+
 void bank_free(bank_data* b) {
   if (!b) return;
+  // Decode-cache entries are keyed by this pointer: purge before free or
+  // a future bank allocated at the same address inherits stale decodes.
+  // Lock order sys->mu -> g_cache_mu, matching the bank unload path;
+  // purging twice (callers may have done it) is a no-op.
+  {
+    std::lock_guard<std::mutex> clk(g_cache_mu);
+    purge_bank_cache_locked(b);
+  }
   if (b->f) fclose(b->f);
   delete b;
 }
@@ -1555,8 +1569,24 @@ struct obj_head {
   u32 magic;
   u32 type;
 };
+// Live-object registry: obj_check must never dereference an unvalidated
+// guest handle (a stale handle is a wild deref inside the check itself).
+// Membership is tested under g_studio_live_mu; frees untrack under the
+// same lock before delete, so the magic/type read cannot race a free.
+std::mutex g_studio_live_mu;
+std::unordered_set<void*> g_studio_live;
+void obj_track(void* p) {
+  std::lock_guard<std::mutex> lk(g_studio_live_mu);
+  g_studio_live.insert(p);
+}
+void obj_untrack(void* p) {
+  std::lock_guard<std::mutex> lk(g_studio_live_mu);
+  g_studio_live.erase(p);
+}
 bool obj_check(void* h, u32 type) {
   if (!h) return false;
+  std::lock_guard<std::mutex> lk(g_studio_live_mu);
+  if (g_studio_live.find(h) == g_studio_live.end()) return false;
   obj_head* o = (obj_head*)h;
   return o->magic == 0xF00D1234u && o->type == type;
 }
@@ -1882,6 +1912,7 @@ studio_bus* find_or_create_bus(studio_system* sys, const guid16& g) {
   for (auto* bus : sys->buses)
     if (bus->guid == g) return bus;
   auto* bus = new studio_bus();
+  obj_track(bus);
   bus->sys = sys;
   bus->guid = g;
   bus->path = guid_path(sys, g);
@@ -1902,6 +1933,7 @@ studio_vca* find_or_create_vca(studio_system* sys, const guid16& g) {
   for (auto* vca : sys->vcas)
     if (vca->guid == g) return vca;
   auto* vca = new studio_vca();
+  obj_track(vca);
   vca->sys = sys;
   vca->guid = g;
   vca->path = guid_path(sys, g);
@@ -2338,6 +2370,7 @@ studio_event* find_or_create_event(studio_system* sys, const guid16& g) {
   auto it = owner->event_objs.find(g);
   if (it != owner->event_objs.end()) return it->second;
   auto* ev = new studio_event();
+  obj_track(ev);
   ev->sys = sys;
   ev->bank = owner;
   ev->guid = g;
@@ -2357,6 +2390,7 @@ void free_instance_locked(studio_instance* inst) {
   inst->voices.clear();
   for (auto* p : inst->param_insts) {
     p->head.magic = 0;
+    obj_untrack(p);
     delete p;
   }
   inst->param_insts.clear();
@@ -2367,6 +2401,7 @@ void free_instance_locked(studio_instance* inst) {
   auto& svec = sys->instances;
   svec.erase(std::remove(svec.begin(), svec.end(), inst), svec.end());
   inst->head.magic = 0;
+  obj_untrack(inst);
   delete inst;
 }
 
@@ -2404,6 +2439,7 @@ int trt_fmod_studio_system_create(void** out, u32 header_version) {
   (void)header_version;
   if (!out) return TRT_FMOD_ERR_INVALID_PARAM;
   auto* sys = new studio_system();
+  obj_track(sys);
   void* ll = nullptr;
   if (fmod_System_Create(nullptr, &ll) == 0) sys->low_level = ll;
   *out = sys;
@@ -2443,19 +2479,23 @@ int trt_fmod_studio_system_release(void* h) {
     for (auto* b : sys->banks) {
       for (auto& kv : b->event_objs) {
         kv.second->head.magic = 0;
+        obj_untrack(kv.second);
         delete kv.second;
       }
       bank_free(b->data);
       b->head.magic = 0;
+      obj_untrack(b);
       delete b;
     }
     sys->banks.clear();
     for (auto* bus : sys->buses) {
       bus->head.magic = 0;
+      obj_untrack(bus);
       delete bus;
     }
     for (auto* vca : sys->vcas) {
       vca->head.magic = 0;
+      obj_untrack(vca);
       delete vca;
     }
   }
@@ -2464,6 +2504,7 @@ int trt_fmod_studio_system_release(void* h) {
     fmod_System_Release(sys->low_level);
   }
   sys->head.magic = 0;
+  obj_untrack(sys);
   delete sys;
   return TRT_FMOD_OK;
 }
@@ -2529,10 +2570,12 @@ int trt_fmod_studio_system_unload_all(void* h) {
   for (auto* b : sys->banks) {
     for (auto& kv : b->event_objs) {
       kv.second->head.magic = 0;
+      obj_untrack(kv.second);
       delete kv.second;
     }
     bank_free(b->data);
     b->head.magic = 0;
+    obj_untrack(b);
     delete b;
   }
   sys->banks.clear();
@@ -2604,6 +2647,7 @@ int trt_fmod_studio_load_bank_file(void* h, const char* path, u32 flags,
   bank_data* data = bank_load(path);
   if (!data) return TRT_FMOD_ERR_FILE_NOTFOUND;
   auto* bank = new studio_bank();
+  obj_track(bank);
   bank->sys = sys;
   bank->data = data;
   sys->banks.push_back(bank);
@@ -2627,6 +2671,7 @@ int trt_fmod_studio_bank_unload(void* h) {
   for (auto* inst : doomed) free_instance_locked(inst);
   for (auto& kv : bank->event_objs) {
     kv.second->head.magic = 0;
+    obj_untrack(kv.second);
     auto& evec = sys->events;
     evec.erase(std::remove(evec.begin(), evec.end(), kv.second), evec.end());
     delete kv.second;
@@ -2642,6 +2687,7 @@ int trt_fmod_studio_bank_unload(void* h) {
   auto& bvec = sys->banks;
   bvec.erase(std::remove(bvec.begin(), bvec.end(), bank), bvec.end());
   bank->head.magic = 0;
+  obj_untrack(bank);
   delete bank;
   return TRT_FMOD_OK;
 }
@@ -3049,6 +3095,7 @@ int trt_fmod_studio_event_create_instance(void* h, void** out) {
   if (!out) return TRT_FMOD_ERR_INVALID_PARAM;
   std::lock_guard<std::mutex> lk(ev->sys->mu);
   auto* inst = new studio_instance();
+  obj_track(inst);
   inst->sys = ev->sys;
   inst->event = ev;
   // Seed parameter values from the bank defaults.
@@ -3665,6 +3712,7 @@ int trt_fmod_studio_instance_get_parameter(void* h, const char* name,
   if (!event_param_guid(inst->sys, inst->event, name, &pg))
     return TRT_FMOD_ERR_EVENT_NOTFOUND;
   auto* p = new studio_param_inst();
+  obj_track(p);
   p->inst = inst;
   p->param_guid = pg;
   p->name = name;
@@ -3690,6 +3738,7 @@ int trt_fmod_studio_instance_get_parameter_by_index(void* h, int index,
     if (lit == bank->data->layouts.end()) continue;
     const auto* pn = find_param(inst->sys, lit->second.param);
     auto* p = new studio_param_inst();
+    obj_track(p);
     p->inst = inst;
     p->param_guid = lit->second.param;
     p->name = pn ? pn->name : std::string();
