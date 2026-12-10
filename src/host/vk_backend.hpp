@@ -1929,11 +1929,21 @@ inline void hk_copy_buffer(u64 src_buf, u64 dst_buf, u64 src_off, u64 dst_off,
   }
   if (src_off < sit->second.shadow.size()) {
     u64 cp = std::min<u64>(size, (u64)(sit->second.shadow.size() - src_off));
-    if (dit->second.shadow.size() < dst_off + cp) {
+    // Never trust guest dst_off: clamp the shadow copy to the destination
+    // buffer's declared size (dst_off+cp can wrap for crafted offsets).
+    const u64 dst_cap = dit->second.bytes;
+    if (dst_off >= dst_cap) {
+      cp = 0;
+    } else if (cp > dst_cap - dst_off) {
+      cp = dst_cap - dst_off;
+    }
+    if (cp && dit->second.shadow.size() < dst_off + cp) {
       dit->second.shadow.resize((size_t)(dst_off + cp), 0);
     }
-    memcpy(dit->second.shadow.data() + dst_off,
-           sit->second.shadow.data() + src_off, (size_t)cp);
+    if (cp) {
+      memcpy(dit->second.shadow.data() + dst_off,
+             sit->second.shadow.data() + src_off, (size_t)cp);
+    }
     dit->second.version =
         g_buf_version_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     if (dst_off != 0) dit->second.cb_stale = true;  // cb mirror not updated below
