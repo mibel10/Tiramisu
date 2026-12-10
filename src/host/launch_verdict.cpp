@@ -149,10 +149,12 @@ unsigned flag_from_name(const std::string& name) {
   static const unsigned k_flags[] = {
       TRT_PRE_NOT_A_PE,     TRT_PRE_PAYLOAD_MISSING, TRT_PRE_MANAGED_HOST,
       TRT_PRE_NO_GFX_DEVICE, TRT_PRE_GFX_NOT_EXECUTED, TRT_PRE_NO_COMPOSITOR,
-      TRT_PRE_ANTI_CHEAT,   TRT_PRE_STUB_MODULES,   TRT_PRE_UNMET_NEEDS};
+      TRT_PRE_ANTI_CHEAT,   TRT_PRE_STUB_MODULES,   TRT_PRE_UNMET_NEEDS,
+      TRT_PRE_X86_STEAM};
   static const char* k_names[] = {"not_a_pe",    "payload_missing", "no_managed_host",
                                   "no_gfx_device", "gfx_not_executed", "no_compositor",
-                                  "anti_cheat",  "stub_modules",    "unmet_needs"};
+                                  "anti_cheat",  "stub_modules",    "unmet_needs",
+                                  "x86_steam"};
   for (size_t i = 0; i < sizeof(k_flags) / sizeof(k_flags[0]); ++i) {
     if (name == k_names[i]) return k_flags[i];
   }
@@ -181,9 +183,15 @@ const char* launch_verdict_flag_words(unsigned flag) {
       return "needs parts that are only stubbed in";
     case TRT_PRE_UNMET_NEEDS:
       return "needs a file that isn't here";
+    case TRT_PRE_X86_STEAM:
+      return "is a 32-bit Steam title, which this console build can't run";
     default:
       return nullptr;
   }
+}
+
+bool launch_verdict_blocks_x86_steam(unsigned blockers, bool is_managed) {
+  return !is_managed && (blockers & TRT_PRE_X86_STEAM) != 0;
 }
 
 std::string launch_verdict_reason(unsigned blockers) {

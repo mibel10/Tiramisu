@@ -62,6 +62,7 @@ int main() {
       {TRT_PRE_ANTI_CHEAT, "anti-cheat"},
       {TRT_PRE_STUB_MODULES, "stubbed"},
       {TRT_PRE_UNMET_NEEDS, "file that isn't here"},
+      {TRT_PRE_X86_STEAM, "32-bit Steam"},
   };
   for (const auto& e : k_expected) {
     const char* words = longan::launch_verdict_flag_words(e.flag);
@@ -71,6 +72,16 @@ int main() {
   }
   CHECK(longan::launch_verdict_flag_words(1u << 20) == nullptr,
         "a flag this build does not know has no words");
+
+  // --- x86_steam is a hard refusal only for native x86 images -------------
+  CHECK(longan::launch_verdict_blocks_x86_steam(TRT_PRE_X86_STEAM, false),
+        "x86_steam refuses a native PE32 Steam title (CS:GO shape)");
+  CHECK(!longan::launch_verdict_blocks_x86_steam(TRT_PRE_X86_STEAM, true),
+        "x86_steam never refuses a managed PE32 title (it runs under Mono)");
+  CHECK(!longan::launch_verdict_blocks_x86_steam(TRT_PRE_ANTI_CHEAT, false),
+        "other blockers do not trigger the x86 Steam refusal");
+  CHECK(!longan::launch_verdict_blocks_x86_steam(0, false),
+        "no blockers means no refusal");
 
   // --- the first blocker in bit order is the one shown ---------------------
   CHECK(longan::launch_verdict_reason(TRT_PRE_ANTI_CHEAT) ==

@@ -43,6 +43,12 @@ bool launch_verdict_read(const std::string& game_dir, launch_verdict* out);
 // "Unknown — not checked yet".
 std::string launch_verdict_line(const launch_verdict& v);
 
+// Whether the x86_steam blocker is a hard launch refusal. It is, for a
+// native x86 image: the 32-bit engine has no completed 32-bit title and
+// the Steam shim is the 64-bit ABI. A managed PE32 image is exempt: it
+// runs under Mono, not the x86 engine (the blocker is Steam+PE32 only).
+bool launch_verdict_blocks_x86_steam(unsigned blockers, bool is_managed);
+
 }  // namespace longan
 
 #endif
