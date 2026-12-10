@@ -79,6 +79,50 @@ class TestGameStage(unittest.TestCase):
         self.assertIn("ARM64", result.stderr + result.stdout)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "out")))
 
+    def test_refuses_pe32_steam_by_name(self):
+        # The same shape the host preflight blocks (CS:GO): PE32 plus Steam
+        # files. Staging it would only upload a game that cannot launch.
+        write_pe(os.path.join(self.game, "bin", "x64", "game.exe"), 0x014C)
+        with open(os.path.join(self.game, "steam_api.dll"), "wb") as handle:
+            handle.write(b"fake steam")
+        result = self.stage("--exe", "bin/x64/game.exe")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("x86_steam", result.stderr + result.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out")))
+
+    def test_csgo_refusal_points_at_cs2(self):
+        # CS:GO is the concrete x86_steam case: name the real alternative
+        # instead of leaving the user with a generic arch error.
+        write_pe(os.path.join(self.game, "csgo.exe"), 0x014C)
+        with open(os.path.join(self.game, "steam_api.dll"), "wb") as handle:
+            handle.write(b"fake steam")
+        result = self.stage("--exe", "csgo.exe")
+        self.assertNotEqual(result.returncode, 0)
+        combined = result.stderr + result.stdout
+        self.assertIn("x86_steam", combined)
+        self.assertIn("CS2", combined)
+
+    def test_force_32bit_stages_pe32_steam_with_warning(self):
+        write_pe(os.path.join(self.game, "bin", "x64", "game.exe"), 0x014C)
+        with open(os.path.join(self.game, "steam_api.dll"), "wb") as handle:
+            handle.write(b"fake steam")
+        result = self.stage("--exe", "bin/x64/game.exe", "--force-32bit")
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("WARNING", result.stdout)
+        self.assertIn("x86_steam", result.stdout)
+        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "out")))
+
+    def test_steam_api64_still_stages_pe32_plus(self):
+        # 64-bit Steam titles are not the blocked shape; the x86_steam gate
+        # is scoped to PE32 just like the host preflight.
+        with open(os.path.join(self.game, "steam_api64.dll"), "wb") as handle:
+            handle.write(b"fake steam")
+        result = self.stage("--exe", "bin/x64/game.exe")
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        with open(os.path.join(self.tmp, "out", "staging.json"), encoding="utf-8") as f:
+            record = json.load(f)
+        self.assertEqual(record["machine"], "0x8664")
+
     def test_force_32bit_stages_with_warning(self):
         # Keep the flag wired for scripts; PE32 is now the default, so force
         # applies to the remaining unsupported arch (ARM64).
