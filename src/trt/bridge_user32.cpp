@@ -740,10 +740,12 @@ int TRT_STDCALL trt_RegisterRawInputDevices(const void* devices, u32 count,
   if (size != 16) return 0;  // sizeof(RAWINPUTDEVICE) on x64
   const int ok = trt_raw_register(devices, count) ? 1 : 0;
   static std::atomic<unsigned> registrations{0};
-  if (registrations.fetch_add(1, std::memory_order_relaxed) < 12) {
+  if (ok && devices && registrations.fetch_add(1, std::memory_order_relaxed) < 12) {
     struct rid_log { u16 page; u16 usage; u32 flags; u64 hwnd; };
     const auto* d = static_cast<const rid_log*>(devices);
-    for (u32 i = 0; i < count; ++i) {
+    // trt_raw_register caps count at 8; never read past what it accepted.
+    const u32 shown = count < 8u ? count : 8u;
+    for (u32 i = 0; i < shown; ++i) {
       char line[192];
       snprintf(line, sizeof(line),
                "input: RegisterRawInputDevices count=%u item=%u page=%u usage=%u flags=%08x hwnd=%p result=%d",
