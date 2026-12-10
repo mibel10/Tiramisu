@@ -354,6 +354,8 @@ void release_view_backing_locked(const mapped_view& mv) {
 
 bool flush_view_locked(const mapped_view& v, size_t sub_off, size_t len) {
   if (!v.flush_on_unmap || !v.core || len == 0) return true;
+  if (sub_off >= v.bytes) return true;
+  if (len > v.bytes - sub_off) len = v.bytes - sub_off;
   const u8* src = (const u8*)v.ptr + sub_off;
   const u64 core_off = v.offset + sub_off;
   if (v.core->file_handle) {
@@ -825,7 +827,7 @@ int TRT_STDCALL trt_FlushViewOfFile(void* view, u64 bytes) {
       mv.stamp = ++g_map_clock;  // LRU touch: a flush is active use
       const size_t sub = (size_t)(va - base);
       size_t len = bytes ? (size_t)bytes : (mv.bytes - sub);
-      if (sub + len > mv.bytes) len = mv.bytes - sub;
+      if (len > mv.bytes - sub) len = mv.bytes - sub;
       return flush_view_locked(mv, sub, len) ? 1 : 0;
     }
   }
