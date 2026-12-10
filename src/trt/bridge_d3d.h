@@ -227,6 +227,9 @@ typedef struct trt_gpu_render_stats {
   u32 d3d11_stable_backbuffer;
   u32 d3d11_width, d3d11_height;
   u32 d3d11_sample_count, d3d11_sample_quality;
+  u64 d3d11_shadow_checked;
+  u64 d3d11_shadow_skipped;
+  u32 d3d11_shadow_disabled;
 } trt_gpu_render_stats;
 
 typedef struct trt_gpu_resize_stats {
@@ -253,6 +256,7 @@ int trt_gpu_tfx_is_enabled(void);
 int trt_gpu_tfx_fg_is_active(void);
 void trt_gpu_set_tfx_allocated_bytes(u64 bytes);
 void trt_gpu_report_tfx_timing(float fg_gpu_ms, float guest_gpu_ms);
+float trt_gpu_guest_gpu_ms(void);
 void trt_gpu_set_tfx_forced_headroom(int active, float headroom_ms);
 void trt_gpu_set_tfx_adaptive_cooldown_ms(u32 cooldown_ms);
 void trt_gpu_get_tfx_stats(trt_tfx_stats* stats);

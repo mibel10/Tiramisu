@@ -57,6 +57,9 @@ extern "C" int trt_settings_tfx_profile_depth_int(void) __attribute__((weak));
 extern "C" const char* trt_settings_tfx_profile_reason_str(void) __attribute__((weak));
 extern "C" int trt_settings_frame_rate_cap_int(void) __attribute__((weak));
 extern "C" int trt_settings_vsync_int(void) __attribute__((weak));
+extern "C" int trt_settings_present_mode_int(void) __attribute__((weak));
+// Host swapchain owner: effective render scale after the dynamic scaler.
+extern "C" int trt_host_effective_resolution_scale(void) __attribute__((weak));
 #endif
 extern "C" {
 const void* volatile g_trt_inflight_shader_ptr = nullptr;
@@ -169,6 +172,20 @@ std::atomic<int> g_d3d11_last_present{0};
 std::atomic<u32> g_d3d11_swap_effect{3}, g_d3d11_buffer_count{2};
 std::atomic<u32> g_d3d11_stable_backbuffer{0};
 std::atomic<u32> g_d3d11_sample_count{1}, g_d3d11_sample_quality{0};
+// D3D11 state shadowing (see infra near D3D11DeviceContextProxy): shared
+// per-real-context cache of redundant state sets. Generation bumps every
+// guest present and on ClearState/ExecuteCommandList/SwapDeviceContextState;
+// any path that hands the guest a real device/context disables it outright.
+std::atomic<bool> g_shadow_disabled{false};
+std::atomic<u64> g_shadow_generation{1};
+std::atomic<u64> g_shadow_checked{0};
+std::atomic<u64> g_shadow_skipped{0};
+inline void d3d11_shadow_disable() {
+  g_shadow_disabled.store(true, std::memory_order_relaxed);
+}
+inline void d3d11_shadow_bump_generation() {
+  g_shadow_generation.fetch_add(1, std::memory_order_relaxed);
+}
 
 struct swapchain_sampling {
   u32 count = 1;
@@ -409,6 +426,11 @@ void tfx_bound_map(Map& m) {
 
 void tfx_track_create_tex2d(void* tex, const void* raw_desc) {
   if (!tex || !raw_desc) return;
+  // With TFX off (the default) there is no consumer for these maps; the
+  // draw path lazily inspects DSV/RTV resources on Win32 if TFX is later
+  // enabled. Tracking every creation otherwise costs a mutex + hash insert
+  // per texture/view/state object for the whole session.
+  if (!tfx_tracking_needed()) return;
   const u32* d = static_cast<const u32*>(raw_desc);
   tfx_tex2d_info info{};
   info.width = d[0];
@@ -423,6 +445,7 @@ void tfx_track_create_tex2d(void* tex, const void* raw_desc) {
 
 void tfx_track_create_rtv(void* rtv, void* res, const void* raw_desc) {
   if (!rtv) return;
+  if (!tfx_tracking_needed()) return;
   tfx_rtv_info info{};
   info.resource = res;
   if (raw_desc) info.format = static_cast<const u32*>(raw_desc)[0];
@@ -444,6 +467,7 @@ void tfx_track_create_dsv(void* dsv, void* res, const void* raw_desc,
                           u32 fallback_tex_fmt = 0, u32 fallback_bind = 0,
                           u32 fallback_samples = 1) {
   if (!dsv) return;
+  if (!tfx_tracking_needed()) return;
   tfx_dsv_info info{};
   info.resource = res;
   info.width = fallback_w;
@@ -470,6 +494,7 @@ void tfx_track_create_dsv(void* dsv, void* res, const void* raw_desc,
 
 void tfx_track_create_dss(void* dss, const void* raw_desc) {
   if (!dss || !raw_desc) return;
+  if (!tfx_tracking_needed()) return;
   const u32* d = static_cast<const u32*>(raw_desc);
   tfx_dss_info info{};
   info.depth_enable = (d[0] != 0);
@@ -482,6 +507,7 @@ void tfx_track_create_dss(void* dss, const void* raw_desc) {
 
 void tfx_track_create_blend(void* bs, const void* raw_desc) {
   if (!bs || !raw_desc) return;
+  if (!tfx_tracking_needed()) return;
   const u32* d = static_cast<const u32*>(raw_desc);
   const bool alpha_blend = (d[2] != 0);  // RenderTarget[0].BlendEnable
   std::lock_guard<std::mutex> lk(g_tfx_track_mu);
@@ -491,6 +517,7 @@ void tfx_track_create_blend(void* bs, const void* raw_desc) {
 
 void tfx_track_create_rs(void* rs, const void* raw_desc) {
   if (!rs || !raw_desc) return;
+  if (!tfx_tracking_needed()) return;
   const u32* d = static_cast<const u32*>(raw_desc);
   const bool scissor_en = (d[7] != 0);  // ScissorEnable
   std::lock_guard<std::mutex> lk(g_tfx_track_mu);
@@ -1080,6 +1107,26 @@ int configure_guest_swapchain(u32 width, u32 height, u32 fmt, u32 count,
     height = tfx_res.height;
   }
   const bool tfx_scaled = tfx_cfg.enabled && (width != disp_w || height != disp_h);
+  // Dynamic resolution scaler: shrink the guest's render size by the
+  // effective scale (user scale lowered under load). Skipped under TFX,
+  // which already chooses an internal size, and skipped when the guest
+  // re-applies the size it read back from GetDesc (already scaled), so
+  // repeated ResizeBuffers calls cannot compound the scale. The prepare
+  // blit upscales the result to the host backbuffer.
+  if (!tfx_cfg.enabled && trt_host_effective_resolution_scale) {
+    const int eff_scale = trt_host_effective_resolution_scale();
+    if (eff_scale > 0 && eff_scale != 100) {
+      const u32 cur_w = g_d3d11_width.load(std::memory_order_relaxed);
+      const u32 cur_h = g_d3d11_height.load(std::memory_order_relaxed);
+      const bool already_scaled = !creating && width == cur_w && height == cur_h;
+      if (!already_scaled) {
+        width = static_cast<u32>((u64)width * (u64)eff_scale / 100ull);
+        height = static_cast<u32>((u64)height * (u64)eff_scale / 100ull);
+        if (width < 320) width = 320;
+        if (height < 180) height = 180;
+      }
+    }
+  }
   const u32 effective_count = count ? count : (creating ? 2 : g_d3d11_buffer_count.load());
   const int hr = g_hooks.configure_d3d11_swapchain
       ? g_hooks.configure_d3d11_swapchain(width, height, fmt, effective_count, effect,
@@ -1257,10 +1304,15 @@ int TRT_GUEST_ABI fake_sc_GetDevice(void* self, const void* riid, void** dev) {
   void* slot = real_sc_slot(7);
   if (slot && sc) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
-    return ((fn_t)slot)(sc, riid, dev);
+    const int hr = ((fn_t)slot)(sc, riid, dev);
+    // The guest now holds the REAL device: it can reach the real context
+    // and change state behind the proxies, so shadowing must not skip sets.
+    if (hr == 0 && dev && *dev) d3d11_shadow_disable();
+    return hr;
   }
   if (!dev) return TRT_E_NOINTERFACE;
   *dev = g_sc_is_d3d12 ? g_hooks.d3d12_device : g_hooks.device;
+  if (*dev) d3d11_shadow_disable();  // real device handed out (see above)
   return *dev ? 0 : TRT_E_NOTIMPL;
 }
 trt_tfx_present_desc build_tfx_present_desc(
@@ -1403,16 +1455,68 @@ int invoke_sc_present(void* sc, void* slot, u32 sync, u32 safe_flags,
   return ((fn0_t)slot)(sc, sync, safe_flags);
 }
 
+// Host display refresh in millihertz, queried once from the real swapchain
+// desc (slot 12 = GetDesc; words 2/3 are RefreshRate numerator/denominator).
+// An unspecified rate (0 denominator) means the driver default, 60 Hz.
+std::atomic<u32> g_host_refresh_millihz{0};
+u32 host_refresh_millihz(void* sc) {
+  u32 hz = g_host_refresh_millihz.load(std::memory_order_relaxed);
+  if (hz) return hz;
+  hz = 60000;
+  void* slot = real_sc_slot(12);
+  if (slot && sc) {
+    u32 desc[18] = {};
+    using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
+    const int hr = ((fn_t)slot)(sc, desc);
+    if (hr >= 0 && desc[3]) hz = static_cast<u32>((u64)desc[2] * 1000ull / desc[3]);
+  }
+  g_host_refresh_millihz.store(hz, std::memory_order_relaxed);
+  return hz;
+}
+
 int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
                          const void* present1_params) {
+  // New guest frame: state-shadow entries from earlier frames expire here
+  // (host-side work between presents may have touched the real context).
+  d3d11_shadow_bump_generation();
   const trt_tfx_config tfx_cfg = active_tfx_config();
 
   // Default-off / FG-inactive fast path: byte-for-byte pre-TFX / Phase 0 behavior.
   if (!trt_tfx_fg_active(tfx_cfg)) {
     bool vsync_lead = false;
-    const auto period = guest_pacer_period(sync, &vsync_lead);
+    auto period = guest_pacer_period(sync, &vsync_lead);
     std::chrono::steady_clock::time_point anchor{};
-    const bool pacer_active = (period > std::chrono::nanoseconds::zero());
+    bool pacer_active = (period > std::chrono::nanoseconds::zero());
+    u32 present_sync = sync;
+    bool paced_immediate = false;
+    {
+      const int cap_now =
+          trt_settings_frame_rate_cap_int ? trt_settings_frame_rate_cap_int() : 0;
+      // Cap 30 + vsync on a ~60 Hz display: let DXGI own the pacing with
+      // Present(2) (every second vsync) instead of sleeping to a software
+      // anchor and then blocking in Present(1) at whatever phase the sleep
+      // ended - that double pacing produced 33ms +/- up to a vsync of
+      // judder. Other refresh rates keep the software pacer.
+      if (cap_now == 30 && vsync_lead && !(safe_flags & 1u)) {
+        const u32 hz = host_refresh_millihz(sc);
+        if (hz >= 59000 && hz <= 61000) {
+          present_sync = 2;
+          pacer_active = false;
+        }
+      } else if (cap_now == 60 && vsync_lead && sync >= 1u &&
+                 !(safe_flags & 1u) && trt_settings_present_mode_int &&
+                 trt_settings_present_mode_int() == 2) {
+        // present_mode=2 (per-game A/B): software-pace to the 60 Hz anchor
+        // and Present(0) immediately, trading possible tearing for never
+        // waiting on a second vsync when a frame finishes just late.
+        present_sync = 0;
+        paced_immediate = true;
+        if (!pacer_active) {
+          period = std::chrono::nanoseconds(1000000000LL / 60);
+          pacer_active = true;
+        }
+      }
+    }
     if (pacer_active) {
       const auto now = std::chrono::steady_clock::now();
       std::lock_guard<std::mutex> lock(g_guest_pacer_mu);
@@ -1426,7 +1530,9 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
       g_guest_pacer_cap = cap;
       anchor = g_guest_pacer_anchor;
     }
-    const auto lead = vsync_lead ? std::chrono::milliseconds(2) : std::chrono::milliseconds(0);
+    auto lead = vsync_lead ? std::chrono::milliseconds(2)
+                           : std::chrono::milliseconds(0);
+    if (paced_immediate) lead = std::chrono::milliseconds(0);
 
     g_fg_has_prev.store(false, std::memory_order_release);
     if (tfx_cfg.enabled) {
@@ -1437,7 +1543,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
     if (pacer_active && anchor > std::chrono::steady_clock::time_point{}) {
       guest_pace_until(anchor - lead);
     }
-    const int hr = invoke_sc_present(sc, slot, sync, safe_flags, present1_params);
+    const int hr = invoke_sc_present(sc, slot, present_sync, safe_flags, present1_params);
     record_present(safe_flags, hr);
     return hr;
   }
@@ -2770,6 +2876,180 @@ struct ScopedNativeTls {
   ScopedNativeTls() : saved(trt_enter_native_tls()) {}
   ~ScopedNativeTls() { trt_leave_native_tls(saved); }
 };
+
+// ---- D3D11 state shadowing ----
+// Engines re-set identical pipeline state many times per frame; each set
+// costs a TLS swap plus a driver call. This cache (keyed by the REAL
+// context, because wrap_real_d3d11_context mints a fresh proxy per call)
+// skips a set when the same value was already applied this generation.
+// Safety invariants:
+//  - Generation bumps every guest present (present_d3d11_or_tfx), on
+//    ClearState/ExecuteCommandList/SwapDeviceContextState, so host-side
+//    work between frames (blits, overlay composite) can never stale it.
+//  - Class-instance shader sets (count>0) are never skipped and invalidate
+//    the entry (the slot's real value differs from any cached pointer-only
+//    value).
+//  - If the guest ever obtains a real device/context pointer (swapchain
+//    GetDevice, QI fallback), shadowing disables itself permanently:
+//    bypass sets would otherwise make the cache lie.
+//  - Array state (constant buffers, SRVs, samplers, viewports) is not
+//    shadowed: contents can mutate behind a stable array address.
+struct d3d11_shadow_entry {
+  ID3D11DeviceContext1* real = nullptr;
+  void* vs = nullptr;
+  void* ps = nullptr;
+  void* gs = nullptr;
+  void* hs = nullptr;
+  void* ds = nullptr;
+  void* cs = nullptr;
+  void* input_layout = nullptr;
+  u32 topology = 0xFFFFFFFFu;
+  void* rtvs[8] = {};
+  u32 num_rtvs = 0xFFFFFFFFu;
+  void* dsv = nullptr;
+  bool has_rt = false;
+  void* blend = nullptr;
+  float blend_factor[4] = {};
+  u32 sample_mask = 0;
+  bool has_blend = false;
+  void* dss = nullptr;
+  u32 stencil_ref = 0;
+  bool has_dss = false;
+  void* rs = nullptr;
+  u64 generation = 0;
+};
+std::mutex g_shadow_mu;
+d3d11_shadow_entry g_shadow_entries[4];
+unsigned g_shadow_next = 0;
+
+d3d11_shadow_entry* d3d11_shadow_entry_for(ID3D11DeviceContext1* real) {
+  for (auto& e : g_shadow_entries)
+    if (e.real == real) return &e;
+  auto& e = g_shadow_entries[g_shadow_next];
+  g_shadow_next = (g_shadow_next + 1) % 4;
+  e = d3d11_shadow_entry{};
+  e.real = real;
+  return &e;
+}
+
+void d3d11_shadow_invalidate_ctx(ID3D11DeviceContext1* real) {
+  std::lock_guard<std::mutex> lk(g_shadow_mu);
+  for (auto& e : g_shadow_entries)
+    if (e.real == real) e.generation = 0;
+}
+
+enum d3d11_shadow_slot { SH_VS, SH_PS, SH_GS, SH_HS, SH_DS, SH_CS, SH_IL, SH_RS };
+
+// True when the set is redundant and was skipped (no TLS switch, no call).
+bool d3d11_shadow_skip_ptr(ID3D11DeviceContext1* real, d3d11_shadow_slot slot,
+                           void* value) {
+  if (g_shadow_disabled.load(std::memory_order_relaxed)) return false;
+  std::lock_guard<std::mutex> lk(g_shadow_mu);
+  auto& e = *d3d11_shadow_entry_for(real);
+  ++g_shadow_checked;
+  void** s = nullptr;
+  switch (slot) {
+    case SH_VS: s = &e.vs; break;
+    case SH_PS: s = &e.ps; break;
+    case SH_GS: s = &e.gs; break;
+    case SH_HS: s = &e.hs; break;
+    case SH_DS: s = &e.ds; break;
+    case SH_CS: s = &e.cs; break;
+    case SH_IL: s = &e.input_layout; break;
+    case SH_RS: s = &e.rs; break;
+  }
+  const u64 gen = g_shadow_generation.load(std::memory_order_relaxed);
+  if (e.generation == gen && *s == value) {
+    ++g_shadow_skipped;
+    return true;
+  }
+  *s = value;
+  e.generation = gen;
+  return false;
+}
+
+bool d3d11_shadow_skip_topology(ID3D11DeviceContext1* real, u32 topology) {
+  if (g_shadow_disabled.load(std::memory_order_relaxed)) return false;
+  std::lock_guard<std::mutex> lk(g_shadow_mu);
+  auto& e = *d3d11_shadow_entry_for(real);
+  ++g_shadow_checked;
+  const u64 gen = g_shadow_generation.load(std::memory_order_relaxed);
+  if (e.generation == gen && e.topology == topology) {
+    ++g_shadow_skipped;
+    return true;
+  }
+  e.topology = topology;
+  e.generation = gen;
+  return false;
+}
+
+bool d3d11_shadow_skip_rt(ID3D11DeviceContext1* real, UINT num_rtvs,
+                          ID3D11RenderTargetView* const* rtvs,
+                          ID3D11DepthStencilView* dsv) {
+  if (g_shadow_disabled.load(std::memory_order_relaxed) || num_rtvs > 8)
+    return false;
+  std::lock_guard<std::mutex> lk(g_shadow_mu);
+  auto& e = *d3d11_shadow_entry_for(real);
+  ++g_shadow_checked;
+  const u64 gen = g_shadow_generation.load(std::memory_order_relaxed);
+  if (e.generation == gen && e.has_rt && e.num_rtvs == num_rtvs &&
+      e.dsv == dsv) {
+    bool same = true;
+    for (UINT i = 0; i < num_rtvs; ++i)
+      if (e.rtvs[i] != static_cast<void*>(rtvs ? rtvs[i] : nullptr)) same = false;
+    if (same) {
+      ++g_shadow_skipped;
+      return true;
+    }
+  }
+  e.num_rtvs = num_rtvs;
+  e.dsv = dsv;
+  e.has_rt = true;
+  for (UINT i = 0; i < num_rtvs; ++i)
+    e.rtvs[i] = rtvs ? static_cast<void*>(rtvs[i]) : nullptr;
+  e.generation = gen;
+  return false;
+}
+
+bool d3d11_shadow_skip_blend(ID3D11DeviceContext1* real, void* blend,
+                             const FLOAT* factor, UINT mask) {
+  if (g_shadow_disabled.load(std::memory_order_relaxed)) return false;
+  std::lock_guard<std::mutex> lk(g_shadow_mu);
+  auto& e = *d3d11_shadow_entry_for(real);
+  ++g_shadow_checked;
+  const u64 gen = g_shadow_generation.load(std::memory_order_relaxed);
+  float f[4] = {};
+  if (factor) memcpy(f, factor, sizeof(f));
+  if (e.generation == gen && e.has_blend && e.blend == blend &&
+      e.sample_mask == mask && memcmp(e.blend_factor, f, sizeof(f)) == 0) {
+    ++g_shadow_skipped;
+    return true;
+  }
+  e.blend = blend;
+  memcpy(e.blend_factor, f, sizeof(f));
+  e.sample_mask = mask;
+  e.has_blend = true;
+  e.generation = gen;
+  return false;
+}
+
+bool d3d11_shadow_skip_dss(ID3D11DeviceContext1* real, void* dss, UINT ref) {
+  if (g_shadow_disabled.load(std::memory_order_relaxed)) return false;
+  std::lock_guard<std::mutex> lk(g_shadow_mu);
+  auto& e = *d3d11_shadow_entry_for(real);
+  ++g_shadow_checked;
+  const u64 gen = g_shadow_generation.load(std::memory_order_relaxed);
+  if (e.generation == gen && e.has_dss && e.dss == dss &&
+      e.stencil_ref == ref) {
+    ++g_shadow_skipped;
+    return true;
+  }
+  e.dss = dss;
+  e.stencil_ref = ref;
+  e.has_dss = true;
+  e.generation = gen;
+  return false;
+}
 // Serialize D3D11 shader/layout compilation through Xbox's dxilconv.dll
 // (LLVM 3.7 DXBC->DXIL converter) to avoid concurrent heap corruption, and
 // track the currently compiling shader so a crash inside dxilconv.dll identifies
@@ -2872,7 +3152,13 @@ public:
       *ppv = this;
       return S_OK;
     }
-    return m_real->QueryInterface(riid, ppv);
+    {
+      const HRESULT hr = m_real->QueryInterface(riid, ppv);
+      // A foreign interface pointer bypasses proxy state sets: shadowing
+      // would go stale, so it disables itself from here on.
+      if (SUCCEEDED(hr) && ppv && *ppv) d3d11_shadow_disable();
+      return hr;
+    }
   }
   ULONG STDMETHODCALLTYPE AddRef() override { return m_refs.fetch_add(1, std::memory_order_relaxed) + 1; }
   ULONG STDMETHODCALLTYPE Release() override {
@@ -2901,9 +3187,17 @@ public:
 
   void STDMETHODCALLTYPE VSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->VSSetConstantBuffers(a, b, c); }
   void STDMETHODCALLTYPE PSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->PSSetShaderResources(a, b, c); }
-  void STDMETHODCALLTYPE PSSetShader(ID3D11PixelShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->PSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE PSSetShader(ID3D11PixelShader* a, ID3D11ClassInstance* const* b, UINT c) override {
+    if (c == 0 && d3d11_shadow_skip_ptr(m_real, SH_PS, a)) return;
+    if (c != 0) d3d11_shadow_invalidate_ctx(m_real);
+    ScopedNativeTls tls; m_real->PSSetShader(a, b, c);
+  }
   void STDMETHODCALLTYPE PSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->PSSetSamplers(a, b, c); }
-  void STDMETHODCALLTYPE VSSetShader(ID3D11VertexShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->VSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE VSSetShader(ID3D11VertexShader* a, ID3D11ClassInstance* const* b, UINT c) override {
+    if (c == 0 && d3d11_shadow_skip_ptr(m_real, SH_VS, a)) return;
+    if (c != 0) d3d11_shadow_invalidate_ctx(m_real);
+    ScopedNativeTls tls; m_real->VSSetShader(a, b, c);
+  }
   void STDMETHODCALLTYPE DrawIndexed(UINT a, UINT b, INT c) override {
     ScopedNativeTls tls;
     tfx_track_draw_call(a, true, false);
@@ -2917,7 +3211,10 @@ public:
   HRESULT STDMETHODCALLTYPE Map(ID3D11Resource* a, UINT b, D3D11_MAP c, UINT d, D3D11_MAPPED_SUBRESOURCE* e) override { ScopedNativeTls tls; return m_real->Map(a, b, c, d, e); }
   void STDMETHODCALLTYPE Unmap(ID3D11Resource* a, UINT b) override { ScopedNativeTls tls; m_real->Unmap(a, b); }
   void STDMETHODCALLTYPE PSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->PSSetConstantBuffers(a, b, c); }
-  void STDMETHODCALLTYPE IASetInputLayout(ID3D11InputLayout* a) override { ScopedNativeTls tls; m_real->IASetInputLayout(a); }
+  void STDMETHODCALLTYPE IASetInputLayout(ID3D11InputLayout* a) override {
+    if (d3d11_shadow_skip_ptr(m_real, SH_IL, a)) return;
+    ScopedNativeTls tls; m_real->IASetInputLayout(a);
+  }
   void STDMETHODCALLTYPE IASetVertexBuffers(UINT a, UINT b, ID3D11Buffer* const* c, const UINT* d, const UINT* e) override { ScopedNativeTls tls; m_real->IASetVertexBuffers(a, b, c, d, e); }
   void STDMETHODCALLTYPE IASetIndexBuffer(ID3D11Buffer* a, DXGI_FORMAT b, UINT c) override { ScopedNativeTls tls; m_real->IASetIndexBuffer(a, b, c); }
   void STDMETHODCALLTYPE DrawIndexedInstanced(UINT a, UINT b, UINT c, INT d, UINT e) override {
@@ -2931,10 +3228,15 @@ public:
     m_real->DrawInstanced(a, b, c, d);
   }
   void STDMETHODCALLTYPE GSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->GSSetConstantBuffers(a, b, c); }
-  void STDMETHODCALLTYPE GSSetShader(ID3D11GeometryShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->GSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE GSSetShader(ID3D11GeometryShader* a, ID3D11ClassInstance* const* b, UINT c) override {
+    if (c == 0 && d3d11_shadow_skip_ptr(m_real, SH_GS, a)) return;
+    if (c != 0) d3d11_shadow_invalidate_ctx(m_real);
+    ScopedNativeTls tls; m_real->GSSetShader(a, b, c);
+  }
   void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY a) override {
-    ScopedNativeTls tls;
     tfx_track_ia_set_topology(static_cast<u32>(a));
+    if (d3d11_shadow_skip_topology(m_real, static_cast<u32>(a))) return;
+    ScopedNativeTls tls;
     m_real->IASetPrimitiveTopology(a);
   }
   void STDMETHODCALLTYPE VSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->VSSetShaderResources(a, b, c); }
@@ -2946,23 +3248,27 @@ public:
   void STDMETHODCALLTYPE GSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->GSSetShaderResources(a, b, c); }
   void STDMETHODCALLTYPE GSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->GSSetSamplers(a, b, c); }
   void STDMETHODCALLTYPE OMSetRenderTargets(UINT a, ID3D11RenderTargetView* const* b, ID3D11DepthStencilView* c) override {
-    ScopedNativeTls tls;
     tfx_track_om_set_render_targets(a, reinterpret_cast<void* const*>(b), c);
+    if (d3d11_shadow_skip_rt(m_real, a, b, c)) return;
+    ScopedNativeTls tls;
     m_real->OMSetRenderTargets(a, b, c);
   }
   void STDMETHODCALLTYPE OMSetRenderTargetsAndUnorderedAccessViews(UINT a, ID3D11RenderTargetView* const* b, ID3D11DepthStencilView* c, UINT d, UINT e, ID3D11UnorderedAccessView* const* f, const UINT* g) override {
-    ScopedNativeTls tls;
     tfx_track_om_set_render_targets(a, reinterpret_cast<void* const*>(b), c);
+    d3d11_shadow_invalidate_ctx(m_real);  // UAV part is not shadowed
+    ScopedNativeTls tls;
     m_real->OMSetRenderTargetsAndUnorderedAccessViews(a, b, c, d, e, f, g);
   }
   void STDMETHODCALLTYPE OMSetBlendState(ID3D11BlendState* a, const FLOAT b[4], UINT c) override {
-    ScopedNativeTls tls;
     tfx_track_om_set_blend(a);
+    if (d3d11_shadow_skip_blend(m_real, a, b, c)) return;
+    ScopedNativeTls tls;
     m_real->OMSetBlendState(a, b, c);
   }
   void STDMETHODCALLTYPE OMSetDepthStencilState(ID3D11DepthStencilState* a, UINT b) override {
-    ScopedNativeTls tls;
     tfx_track_om_set_dss(a);
+    if (d3d11_shadow_skip_dss(m_real, a, b)) return;
+    ScopedNativeTls tls;
     m_real->OMSetDepthStencilState(a, b);
   }
   void STDMETHODCALLTYPE SOSetTargets(UINT a, ID3D11Buffer* const* b, const UINT* c) override { ScopedNativeTls tls; m_real->SOSetTargets(a, b, c); }
@@ -2984,8 +3290,9 @@ public:
   void STDMETHODCALLTYPE Dispatch(UINT a, UINT b, UINT c) override { ScopedNativeTls tls; m_real->Dispatch(a, b, c); }
   void STDMETHODCALLTYPE DispatchIndirect(ID3D11Buffer* a, UINT b) override { ScopedNativeTls tls; m_real->DispatchIndirect(a, b); }
   void STDMETHODCALLTYPE RSSetState(ID3D11RasterizerState* a) override {
-    ScopedNativeTls tls;
     tfx_track_rs_set_state(a);
+    if (d3d11_shadow_skip_ptr(m_real, SH_RS, a)) return;
+    ScopedNativeTls tls;
     m_real->RSSetState(a);
   }
   void STDMETHODCALLTYPE RSSetViewports(UINT a, const D3D11_VIEWPORT* b) override {
@@ -3014,18 +3321,34 @@ public:
   void STDMETHODCALLTYPE SetResourceMinLOD(ID3D11Resource* a, FLOAT b) override { ScopedNativeTls tls; m_real->SetResourceMinLOD(a, b); }
   FLOAT STDMETHODCALLTYPE GetResourceMinLOD(ID3D11Resource* a) override { ScopedNativeTls tls; return m_real->GetResourceMinLOD(a); }
   void STDMETHODCALLTYPE ResolveSubresource(ID3D11Resource* a, UINT b, ID3D11Resource* c, UINT d, DXGI_FORMAT e) override { ScopedNativeTls tls; m_real->ResolveSubresource(a, b, c, d, e); }
-  void STDMETHODCALLTYPE ExecuteCommandList(ID3D11CommandList* a, BOOL b) override { ScopedNativeTls tls; m_real->ExecuteCommandList(a, b); }
+  void STDMETHODCALLTYPE ExecuteCommandList(ID3D11CommandList* a, BOOL b) override {
+    ScopedNativeTls tls;
+    m_real->ExecuteCommandList(a, b);
+    d3d11_shadow_bump_generation();  // recorded state replayed behind the cache
+  }
   void STDMETHODCALLTYPE HSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->HSSetShaderResources(a, b, c); }
-  void STDMETHODCALLTYPE HSSetShader(ID3D11HullShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->HSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE HSSetShader(ID3D11HullShader* a, ID3D11ClassInstance* const* b, UINT c) override {
+    if (c == 0 && d3d11_shadow_skip_ptr(m_real, SH_HS, a)) return;
+    if (c != 0) d3d11_shadow_invalidate_ctx(m_real);
+    ScopedNativeTls tls; m_real->HSSetShader(a, b, c);
+  }
   void STDMETHODCALLTYPE HSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->HSSetSamplers(a, b, c); }
   void STDMETHODCALLTYPE HSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->HSSetConstantBuffers(a, b, c); }
   void STDMETHODCALLTYPE DSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->DSSetShaderResources(a, b, c); }
-  void STDMETHODCALLTYPE DSSetShader(ID3D11DomainShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->DSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE DSSetShader(ID3D11DomainShader* a, ID3D11ClassInstance* const* b, UINT c) override {
+    if (c == 0 && d3d11_shadow_skip_ptr(m_real, SH_DS, a)) return;
+    if (c != 0) d3d11_shadow_invalidate_ctx(m_real);
+    ScopedNativeTls tls; m_real->DSSetShader(a, b, c);
+  }
   void STDMETHODCALLTYPE DSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->DSSetSamplers(a, b, c); }
   void STDMETHODCALLTYPE DSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->DSSetConstantBuffers(a, b, c); }
   void STDMETHODCALLTYPE CSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->CSSetShaderResources(a, b, c); }
   void STDMETHODCALLTYPE CSSetUnorderedAccessViews(UINT a, UINT b, ID3D11UnorderedAccessView* const* c, const UINT* d) override { ScopedNativeTls tls; m_real->CSSetUnorderedAccessViews(a, b, c, d); }
-  void STDMETHODCALLTYPE CSSetShader(ID3D11ComputeShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->CSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE CSSetShader(ID3D11ComputeShader* a, ID3D11ClassInstance* const* b, UINT c) override {
+    if (c == 0 && d3d11_shadow_skip_ptr(m_real, SH_CS, a)) return;
+    if (c != 0) d3d11_shadow_invalidate_ctx(m_real);
+    ScopedNativeTls tls; m_real->CSSetShader(a, b, c);
+  }
   void STDMETHODCALLTYPE CSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->CSSetSamplers(a, b, c); }
   void STDMETHODCALLTYPE CSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->CSSetConstantBuffers(a, b, c); }
   void STDMETHODCALLTYPE VSGetConstantBuffers(UINT a, UINT b, ID3D11Buffer** c) override { ScopedNativeTls tls; m_real->VSGetConstantBuffers(a, b, c); }
@@ -3067,9 +3390,12 @@ public:
   void STDMETHODCALLTYPE CSGetSamplers(UINT a, UINT b, ID3D11SamplerState** c) override { ScopedNativeTls tls; m_real->CSGetSamplers(a, b, c); }
   void STDMETHODCALLTYPE CSGetConstantBuffers(UINT a, UINT b, ID3D11Buffer** c) override { ScopedNativeTls tls; m_real->CSGetConstantBuffers(a, b, c); }
   void STDMETHODCALLTYPE ClearState() override {
-    ScopedNativeTls tls;
     tfx_track_clear_context_state();
-    m_real->ClearState();
+    {
+      ScopedNativeTls tls;
+      m_real->ClearState();
+    }
+    d3d11_shadow_bump_generation();
   }
   void STDMETHODCALLTYPE Flush() override { ScopedNativeTls tls; m_real->Flush(); }
   D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE GetType() override { ScopedNativeTls tls; return m_real->GetType(); }
@@ -3092,7 +3418,11 @@ public:
   void STDMETHODCALLTYPE GSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->GSGetConstantBuffers1(a, b, c, d, e); }
   void STDMETHODCALLTYPE PSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->PSGetConstantBuffers1(a, b, c, d, e); }
   void STDMETHODCALLTYPE CSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->CSGetConstantBuffers1(a, b, c, d, e); }
-  void STDMETHODCALLTYPE SwapDeviceContextState(ID3DDeviceContextState* a, ID3DDeviceContextState** b) override { ScopedNativeTls tls; m_real->SwapDeviceContextState(a, b); }
+  void STDMETHODCALLTYPE SwapDeviceContextState(ID3DDeviceContextState* a, ID3DDeviceContextState** b) override {
+    ScopedNativeTls tls;
+    m_real->SwapDeviceContextState(a, b);
+    d3d11_shadow_bump_generation();
+  }
   void STDMETHODCALLTYPE ClearView(ID3D11View* a, const FLOAT b[4], const D3D11_RECT* c, UINT d) override { ScopedNativeTls tls; m_real->ClearView(a, b, c, d); }
   void STDMETHODCALLTYPE DiscardView1(ID3D11View* a, const D3D11_RECT* b, UINT c) override { ScopedNativeTls tls; m_real->DiscardView1(a, b, c); }
 };
@@ -3124,7 +3454,11 @@ public:
       }
       return hr;
     }
-    return m_real->QueryInterface(riid, ppv);
+    {
+      const HRESULT hr = m_real->QueryInterface(riid, ppv);
+      if (SUCCEEDED(hr) && ppv && *ppv) d3d11_shadow_disable();
+      return hr;
+    }
   }
   ULONG STDMETHODCALLTYPE AddRef() override { return m_refs.fetch_add(1, std::memory_order_relaxed) + 1; }
   ULONG STDMETHODCALLTYPE Release() override {
@@ -4394,6 +4728,8 @@ void trt_gpu_reset_render_stats(void) {
   g_d3d11_guest_format = 0;
   g_d3d11_width.store(0);
   g_d3d11_height.store(0);
+  g_shadow_checked.store(0, std::memory_order_relaxed);
+  g_shadow_skipped.store(0, std::memory_order_relaxed);
   g_d3d11_hwnd = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_resize_stats_mutex);
@@ -4480,6 +4816,13 @@ void trt_gpu_report_tfx_timing(float fg_gpu_ms, float guest_gpu_ms) {
   std::lock_guard<std::mutex> lock(g_guest_pacer_mu);
   if (fg_gpu_ms >= 0.0f) g_tfx_reported_fg_ms = fg_gpu_ms;
   if (guest_gpu_ms >= 0.0f) g_tfx_reported_gpu_ms = guest_gpu_ms;
+}
+
+// Last measured guest GPU time (ms), from the timing-query ring the host
+// swapchain polls each present. 0 when no sample has landed yet.
+float trt_gpu_guest_gpu_ms(void) {
+  std::lock_guard<std::mutex> lock(g_guest_pacer_mu);
+  return g_tfx_reported_gpu_ms;
 }
 
 void trt_gpu_set_tfx_forced_headroom(int active, float headroom_ms) {
@@ -4634,6 +4977,10 @@ void trt_gpu_get_render_stats(trt_gpu_render_stats* stats) {
   stats->d3d11_sample_quality = g_d3d11_sample_quality.load(std::memory_order_relaxed);
   stats->d3d11_width = g_d3d11_width.load(std::memory_order_relaxed);
   stats->d3d11_height = g_d3d11_height.load(std::memory_order_relaxed);
+  stats->d3d11_shadow_checked = g_shadow_checked.load(std::memory_order_relaxed);
+  stats->d3d11_shadow_skipped = g_shadow_skipped.load(std::memory_order_relaxed);
+  stats->d3d11_shadow_disabled =
+      g_shadow_disabled.load(std::memory_order_relaxed) ? 1u : 0u;
 }
 
 int trt_bridge_register_d3d(void) {
