@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1349,6 +1350,9 @@ struct d3d12_resource : com_base {
   d3d12_heap_props_t heap_props{};
   u32 heap_flags = 0;
   u64 gpu_va = 0;
+  // Tracked D3D12_RESOURCE_STATES (creation InitialState, updated by every
+  // valid transition barrier). COMMON == 0.
+  u32 cur_state = 0;
   std::vector<u8> backing;
 };
 
@@ -1768,6 +1772,45 @@ struct d3d12_rect_t {
   i32 bottom;
 };
 
+// D3D12_RESOURCE_BARRIER (Win64 ABI): Type @0, union @8, sizeof 32.
+// Parsed by the ResourceBarrier recording path; offsets compiler-pinned.
+struct d3d12_barrier_t {
+  u32 type;  // 0 transition, 1 aliasing, 2 UAV
+  u32 pad;
+  union {
+    struct {
+      void* resource;
+      u32 subresource;
+      u32 state_before;
+      u32 state_after;
+    } transition;
+    struct {
+      void* before;
+      void* after;
+    } aliasing;
+    struct {
+      void* resource;
+      u32 counter_begin;
+      u32 counter_end;
+    } uav;
+  };
+};
+static_assert(sizeof(d3d12_barrier_t) == 32, "D3D12_RESOURCE_BARRIER ABI drift");
+static_assert(offsetof(d3d12_barrier_t, transition.resource) == 8,
+              "barrier transition.resource offset drift");
+static_assert(offsetof(d3d12_barrier_t, transition.subresource) == 16,
+              "barrier transition.subresource offset drift");
+static_assert(offsetof(d3d12_barrier_t, transition.state_before) == 20,
+              "barrier transition.state_before offset drift");
+static_assert(offsetof(d3d12_barrier_t, transition.state_after) == 24,
+              "barrier transition.state_after offset drift");
+static_assert(offsetof(d3d12_barrier_t, aliasing.after) == 16,
+              "barrier aliasing.after offset drift");
+static_assert(offsetof(d3d12_barrier_t, uav.counter_begin) == 16,
+              "barrier uav.counter_begin offset drift");
+static_assert(offsetof(d3d12_barrier_t, uav.counter_end) == 20,
+              "barrier uav.counter_end offset drift");
+
 struct d3d12_cmd_list : com_base {
   u32 type = 0;
   bool closed = false;
@@ -1902,7 +1945,79 @@ void TRT_GUEST_ABI cmd_draw_idx(void* self, u32 count, u32 insts, u32 start_idx,
   trt_core_log(line);
 }
 void TRT_GUEST_ABI cmd_dispatch(void* self, u32, u32, u32) { ++((d3d12_cmd_list*)self)->dispatches; }
-void TRT_GUEST_ABI cmd_barrier(void* self, u32 n, const void*) { ((d3d12_cmd_list*)self)->barriers += n; }
+// Validates and records a ResourceBarrier batch. Structurally invalid
+// barriers (null/non-live resource, unknown Type, buffer subresource != 0,
+// non-COMMON no-op transition) fail VISIBLY via view_fail and are not
+// counted/applied; valid transitions update the resource's tracked state.
+// Returns the number of barriers applied. The guest's StateBefore is
+// trusted (implicit/common-state promotion makes a hard mismatch check
+// unreliable here); StateAfter becomes the tracked state.
+static u32 record_barriers(u32 n, const void* barriers) {
+  if (!n) return 0;
+  if (!barriers) {
+    view_fail("cl ResourceBarrier",
+              "pBarriers is null with NumBarriers > 0");
+    return 0;
+  }
+  const auto* bs = static_cast<const d3d12_barrier_t*>(barriers);
+  u32 ok = 0;
+  for (u32 i = 0; i < n; ++i) {
+    const d3d12_barrier_t& b = bs[i];
+    switch (b.type) {
+      case 0: {  // transition
+        void* res = b.transition.resource;
+        if (!res || !is_live_resource(res)) {
+          view_fail("cl ResourceBarrier",
+                    "transition barrier resource is null or not created by "
+                    "this device");
+          break;
+        }
+        if (b.transition.state_before == b.transition.state_after) {
+          if (b.transition.state_before != 0)
+            view_fail("cl ResourceBarrier",
+                      "transition barrier StateBefore == StateAfter "
+                      "(non-COMMON)");
+          break;  // no-op barrier: nothing transitions
+        }
+        auto* r = (d3d12_resource*)res;
+        if (r->desc.dimension == 1 && b.transition.subresource != 0) {
+          view_fail("cl ResourceBarrier",
+                    "buffer transition barrier Subresource != 0");
+          break;
+        }
+        r->cur_state = b.transition.state_after;
+        ++ok;
+        break;
+      }
+      case 1:  // aliasing
+        if (!is_live_resource(b.aliasing.before) ||
+            !is_live_resource(b.aliasing.after)) {
+          view_fail("cl ResourceBarrier",
+                    "aliasing barrier resource is null or not created by "
+                    "this device");
+          break;
+        }
+        ++ok;
+        break;
+      case 2:  // UAV
+        if (!is_live_resource(b.uav.resource)) {
+          view_fail("cl ResourceBarrier",
+                    "UAV barrier resource is null or not created by this "
+                    "device");
+          break;
+        }
+        ++ok;
+        break;
+      default:
+        view_fail("cl ResourceBarrier", "barrier Type outside 0..2");
+        break;
+    }
+  }
+  return ok;
+}
+void TRT_GUEST_ABI cmd_barrier(void* self, u32 n, const void* barriers) {
+  ((d3d12_cmd_list*)self)->barriers += record_barriers(n, barriers);
+}
 void TRT_GUEST_ABI cmd_clear_rtv(void* self, u64, const void*, u32, const void*) { ++((d3d12_cmd_list*)self)->clears; }
 void TRT_GUEST_ABI cmd_clear_dsv(void* self, u64, u32, float, u8, u32, const void*) { ++((d3d12_cmd_list*)self)->clears; }
 void TRT_GUEST_ABI cmd_ia_set_topo(void* self, u32 topo) {
@@ -2346,7 +2461,11 @@ void TRT_GUEST_ABI gcl_dispatch_rays(void*, const void*, const void*, const void
 void TRT_GUEST_ABI gcl_rs_set_shading_rate(void*, u32, u32) { gcl_stub_log(17, "RSSetShadingRate"); }
 void TRT_GUEST_ABI gcl_rs_set_shading_rate_image(void*, void*) { gcl_stub_log(18, "RSSetShadingRateImage"); }
 void TRT_GUEST_ABI gcl_dispatch_mesh(void*, u32, u32, const void*) { gcl_stub_log(19, "DispatchMesh"); }
-void TRT_GUEST_ABI gcl_barrier(void*, u32, const void*) { gcl_stub_log(20, "Barrier"); }
+void TRT_GUEST_ABI gcl_barrier(void* self, u32 n, const void* barriers) {
+  // Same object/vtbl family as cmd_barrier (slots 60+ extend the base
+  // list): record with the same validation instead of stub-logging.
+  ((d3d12_cmd_list*)self)->barriers += record_barriers(n, barriers);
+}
 void TRT_GUEST_ABI gcl_om_set_front_back_stencil_ref(void*, u32, u32, u32) { gcl_stub_log(21, "OMSetFrontAndBackStencilRef"); }
 void TRT_GUEST_ABI gcl_rs_set_depth_bias(void*, float, float, u32, u32) { gcl_stub_log(22, "RSSetDepthBias"); }
 void TRT_GUEST_ABI gcl_ia_set_index_buffer_strip_cut(void*, u32) { gcl_stub_log(23, "IASetIndexBufferStripCutValue"); }
@@ -3902,13 +4021,14 @@ d3d12_heap_props_t* TRT_GUEST_ABI dev_custom_heap(void*, d3d12_heap_props_t* ret
 
 int TRT_GUEST_ABI dev_create_resource(void* self, const d3d12_heap_props_t* props,
                                       u32 heap_flags, const d3d12_resource_desc_t* desc,
-                                      u32, const void*, const void*, void** out_res) {
+                                      u32 init_state, const void*, const void*, void** out_res) {
   if (!desc || !out_res) return k_e_invalidarg;
   auto* r = new d3d12_resource();
   r->vtbl = g_resource_vtbl;
   r->device = (d3d12_device*)self;
   r->destroy_fn = &resource_destroy;
   r->desc = *desc;
+  r->cur_state = init_state;
   if (props) r->heap_props = *props;
   r->heap_flags = heap_flags;
   const u64 sz = estimate_res_bytes(*desc);
@@ -3948,11 +4068,11 @@ int TRT_GUEST_ABI dev_create_heap1(void* self, const d3d12_heap_desc_t* desc,
 }
 
 int TRT_GUEST_ABI dev_create_placed(void* self, void*, u64,
-                                    const d3d12_resource_desc_t* desc, u32,
+                                    const d3d12_resource_desc_t* desc, u32 init_state,
                                     const void*, const void* riid, void** out_res) {
   d3d12_heap_props_t p{};
   p.type = 1;
-  return dev_create_resource(self, &p, 0, desc, 0, nullptr, riid, out_res);
+  return dev_create_resource(self, &p, 0, desc, init_state, nullptr, riid, out_res);
 }
 
 int TRT_GUEST_ABI dev_unimpl(void*) { return k_e_notimpl; }
@@ -4422,6 +4542,7 @@ int trt_d3d12_offline_backbuffer(u32 buffer_idx, u32 width, u32 height,
   r->desc.format = 87;  // DXGI_FORMAT_B8G8R8A8_UNORM
   r->desc.sample_count = 1;
   r->desc.flags = 1;  // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+  r->cur_state = 0x8000;  // D3D12_RESOURCE_STATE_PRESENT (swapchain start)
   r->gpu_va = g_next_va.fetch_add(0x400000ULL);
   {
     std::lock_guard<std::mutex> lk(g_live_mu);
