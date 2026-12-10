@@ -208,6 +208,13 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
 - Overlay race: both composite paths recheck `g_ctx`/`g_swap` under
   `g_overlay_draw_mu` (the swapchain setter can null them between the
   unlocked fast-path check and lock acquisition).
+- Mem flush bounds: FlushViewOfFile clamp is overflow-safe and
+  flush_view_locked re-clamps against the view size (guest length near
+  SIZE_MAX previously bypassed the clamp).
+- D3D12 ExecuteIndirect: dedicated handler (was aliased to DrawInstanced
+  with garbage counts) validates signature/argument buffer and replays
+  DRAW_ARGUMENTS from mapped backing when present; command signatures
+  now register in the live set. Draw logging is sampled like Dispatch.
 - x86-32 interpreter flags: ADD carry-out now tests bit 31 of the
   carry-generate word (was whole-word and inverted), the full `jcc`
   condition table is implemented (JA/JG were conflated; JO/JNO/JBE/JS/JNS/
