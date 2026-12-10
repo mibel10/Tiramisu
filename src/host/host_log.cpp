@@ -34,12 +34,21 @@ constexpr unsigned k_ring_max = 200;
 // file, 2 backups = at most 24 MB of log on disk.
 std::timed_mutex g_file_mu;  // timed: log_line try_lock diagnoses H2
 long long g_bytes_written = 0;
+// Flush batching: fflush per line cost a syscall + SSD flush for every
+// diagnostic line (watchdog, bridge logs). Lines are now flushed every 16
+// lines or 100 ms, whichever comes first; rotation and close flush via
+// fclose, and the allocation-free trace writer still flushes its own
+// critical fault lines immediately.
+unsigned g_unflushed_lines = 0;
+std::chrono::steady_clock::time_point g_last_flush{};
 constexpr long long k_log_max_bytes = 8ll * 1024 * 1024;
 
 // Rotate the log file. Caller must hold g_file_mu. Closes the current
 // file, shifts .1 -> .2 and .log -> .1, opens a fresh .log.
 void rotate_locked() {
   if (g_log) { fclose(g_log); g_log = nullptr; }
+  g_unflushed_lines = 0;
+  g_last_flush = std::chrono::steady_clock::now();
   const std::string base = g_local_state + "\\tiramisu.log";
   remove((base + ".2").c_str());
   rename((base + ".1").c_str(), (base + ".2").c_str());
@@ -80,6 +89,8 @@ std::string log_open(const std::string& package_path) {
     if (g_log) fclose(g_log);
     g_log = fopen(path.c_str(), "a");
     g_bytes_written = 0;
+    g_unflushed_lines = 0;
+    g_last_flush = std::chrono::steady_clock::now();
     if (g_log) {
       // seed the counter from the existing file size so a log that
       // already grew past the cap rotates at open instead of growing
@@ -111,7 +122,16 @@ void log_line(const char* line) {
   if (!g_log) return;
   fputs(line, g_log);
   fputc('\n', g_log);
-  fflush(g_log);
+  ++g_unflushed_lines;
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (g_unflushed_lines >= 16 ||
+        now - g_last_flush >= std::chrono::milliseconds(100)) {
+      fflush(g_log);
+      g_unflushed_lines = 0;
+      g_last_flush = now;
+    }
+  }
   g_bytes_written += (long long)strlen(line) + 1;
   if (g_bytes_written >= k_log_max_bytes) rotate_locked();
 }
@@ -155,6 +175,7 @@ void log_close() {
   if (g_log) fclose(g_log);
   g_log = nullptr;
   g_bytes_written = 0;
+  g_unflushed_lines = 0;
   trt_trace_close();
 }
 
