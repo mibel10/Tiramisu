@@ -1927,6 +1927,9 @@ struct d3d12_cmd_list : com_base {
   u32 shading_rate = 0;
   u32 shading_combiner_ps = 0;
   u32 shading_combiner_cs = 0;
+  u32 sample_pos_samples = 0;
+  u32 sample_pos_pixels = 0;
+  float sample_pos[16][2] = {};
   void* bound_pso = nullptr;
   void* gfx_rootsig = nullptr;
   void* comp_rootsig = nullptr;
@@ -1993,6 +1996,9 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->shading_rate = 0;
   cl->shading_combiner_ps = 0;
   cl->shading_combiner_cs = 0;
+  cl->sample_pos_samples = 0;
+  cl->sample_pos_pixels = 0;
+  memset(cl->sample_pos, 0, sizeof(cl->sample_pos));
   cl->bound_pso = pso;
   cl->gfx_rootsig = nullptr;
   cl->comp_rootsig = nullptr;
@@ -2717,7 +2723,40 @@ void TRT_GUEST_ABI gcl_om_set_depth_bounds(void* self, float min_depth,
   cl->depth_bounds_min = min_depth;
   cl->depth_bounds_max = max_depth;
 }
-void TRT_GUEST_ABI gcl_set_sample_positions(void*, u32, u32, const void*, const void*) { gcl_stub_log(3, "SetSamplePositions"); }
+void TRT_GUEST_ABI gcl_set_sample_positions(void* self, u32 num_samples,
+                                            u32 num_pixels,
+                                            const void* positions) {
+  auto* cl = (d3d12_cmd_list*)self;
+  const bool samples_ok = num_samples == 1 || num_samples == 2 ||
+                          num_samples == 4 || num_samples == 8 ||
+                          num_samples == 16;
+  if (!samples_ok) {
+    view_fail("cl SetSamplePositions",
+              "NumSamplesPerPixel outside {1,2,4,8,16}");
+    return;
+  }
+  if (!num_pixels) {
+    view_fail("cl SetSamplePositions", "NumPixels is 0");
+    return;
+  }
+  if (!positions) {
+    view_fail("cl SetSamplePositions", "pSamplePositions is null");
+    return;
+  }
+  const u64 total = (u64)num_samples * num_pixels;
+  if (total > 1024) {
+    view_fail("cl SetSamplePositions",
+              "NumSamplesPerPixel*NumPixels exceeds the recording cap "
+              "(1024)");
+    return;
+  }
+  cl->sample_pos_samples = num_samples;
+  cl->sample_pos_pixels = num_pixels;
+  memset(cl->sample_pos, 0, sizeof(cl->sample_pos));
+  const u64 copy_n64 = total < 16 ? total : 16;
+  memcpy(cl->sample_pos, positions,
+         (size_t)copy_n64 * sizeof(cl->sample_pos[0]));
+}
 void TRT_GUEST_ABI gcl_resolve_subresource_region(void* self, void* dst,
                                                   u32 dst_sub, u32 dst_x,
                                                   u32 dst_y, void* src,
@@ -3047,6 +3086,9 @@ struct d3d12_submission {
   u32 shading_rate = 0;
   u32 shading_combiner_ps = 0;
   u32 shading_combiner_cs = 0;
+  u32 sample_pos_samples = 0;
+  u32 sample_pos_pixels = 0;
+  float sample_pos[16][2] = {};
   std::vector<d3d12_cmd_list::draw_rec> draws;
   std::vector<d3d12_cmd_list::dispatch_rec> dispatches;
   std::vector<d3d12_cmd_list::clear_rec> clears;
@@ -3109,6 +3151,9 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       sub.shading_rate = cl->shading_rate;
       sub.shading_combiner_ps = cl->shading_combiner_ps;
       sub.shading_combiner_cs = cl->shading_combiner_cs;
+      sub.sample_pos_samples = cl->sample_pos_samples;
+      sub.sample_pos_pixels = cl->sample_pos_pixels;
+      memcpy(sub.sample_pos, cl->sample_pos, sizeof(sub.sample_pos));
       sub.draws = cl->recorded_draws;
       sub.dispatches = cl->recorded_dispatches;
       sub.clears = cl->recorded_clears;

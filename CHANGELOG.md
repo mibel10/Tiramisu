@@ -337,6 +337,9 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
     core signature, safe across SDK revisions) and
     `WriteBufferImmediate` (SDK-verified `{GPU VA, value}` params +
     optional modes) record into the submission payload as kinds 6–8.
+  - D3D12 SetSamplePositions: validated recording handler (sample-count
+    ∈ {1,2,4,8,16}, nonzero pixels, non-null positions, sanity cap);
+    first 16 positions snapshot into submissions.
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile
