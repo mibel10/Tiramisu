@@ -193,6 +193,9 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   cannot launch is never staged and uploaded.
 
 ### Fixed
+- OpenGL honesty: `wglCopyContext` and `wglUseFontBitmapsA/W` no longer
+  fake success; they return FALSE with a named log line so guests take a
+  fallback path instead of using state/font lists that were never created.
 - Celeste / FNA overlay stability: `src/host/swapchain.cpp` now actually
   enables `ID3D10Multithread::SetMultithreadProtected(TRUE)` on the shared
   D3D11 immediate context. It previously passed `FALSE` (the driver default)

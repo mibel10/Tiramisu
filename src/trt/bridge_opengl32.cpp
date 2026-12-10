@@ -1714,9 +1714,21 @@ int TRT_GUEST_ABI trt_wglShareLists(void* ctx1, void* ctx2) {
   return 1;
 }
 
-int TRT_GUEST_ABI trt_wglCopyContext(void*, void*, u32) { return 1; }
-int TRT_GUEST_ABI trt_wglUseFontBitmapsA(void*, u32, u32, u32) { return 1; }
-int TRT_GUEST_ABI trt_wglUseFontBitmapsW(void*, u32, u32, u32) { return 1; }
+// No state is copied and no font display lists are built by this backend;
+// returning failure lets the guest take its fallback path instead of
+// rendering with state/text that was never created.
+int TRT_GUEST_ABI trt_wglCopyContext(void*, void*, u32) {
+  opengl_log("opengl32: wglCopyContext -> FALSE (state copy not implemented)");
+  return 0;
+}
+int TRT_GUEST_ABI trt_wglUseFontBitmapsA(void*, u32, u32, u32) {
+  opengl_log("opengl32: wglUseFontBitmapsA -> FALSE (font bitmaps not implemented)");
+  return 0;
+}
+int TRT_GUEST_ABI trt_wglUseFontBitmapsW(void*, u32, u32, u32) {
+  opengl_log("opengl32: wglUseFontBitmapsW -> FALSE (font bitmaps not implemented)");
+  return 0;
+}
 int TRT_GUEST_ABI trt_wglSwapLayerBuffers(void* hdc, u32) {
   return trt_wgl_swap_buffers(hdc);
 }
