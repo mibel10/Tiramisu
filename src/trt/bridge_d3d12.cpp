@@ -1819,6 +1819,17 @@ struct d3d12_cmd_list : com_base {
   std::vector<draw_rec> recorded_draws;  // submission replay payload
   struct dispatch_rec { u32 gx, gy, gz; };
   std::vector<dispatch_rec> recorded_dispatches;  // submission replay payload
+  struct clear_rec {
+    u32 is_dsv;
+    u64 handle;
+    float rgba[4];       // RTV clear color (zero for DSV)
+    u32 flags;           // DSV clear flags (unused for RTV)
+    float depth;         // DSV depth (unused for RTV)
+    u8 stencil;          // DSV stencil (unused for RTV)
+    u32 num_rects;
+    i32 rect0[4];        // first rect {left,top,right,bottom}, if any
+  };
+  std::vector<clear_rec> recorded_clears;  // submission replay payload
   u32 dispatches = 0;
   u32 clears = 0;
   u32 barriers = 0;
@@ -1886,6 +1897,7 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->copies = cl->resolves = 0;
   cl->recorded_draws.clear();
   cl->recorded_dispatches.clear();
+  cl->recorded_clears.clear();
   cl->bound_heaps.clear();
   cl->root_tables.clear();
   cl->root_cbvs.clear();
@@ -2035,8 +2047,48 @@ static u32 record_barriers(u32 n, const void* barriers) {
 void TRT_GUEST_ABI cmd_barrier(void* self, u32 n, const void* barriers) {
   ((d3d12_cmd_list*)self)->barriers += record_barriers(n, barriers);
 }
-void TRT_GUEST_ABI cmd_clear_rtv(void* self, u64, const void*, u32, const void*) { ++((d3d12_cmd_list*)self)->clears; }
-void TRT_GUEST_ABI cmd_clear_dsv(void* self, u64, u32, float, u8, u32, const void*) { ++((d3d12_cmd_list*)self)->clears; }
+void TRT_GUEST_ABI cmd_clear_rtv(void* self, u64 handle, const void* color,
+                                 u32 num_rects, const void* rects) {
+  auto* cl = (d3d12_cmd_list*)self;
+  ++cl->clears;
+  d3d12_cmd_list::clear_rec rec{};
+  rec.is_dsv = 0;
+  rec.handle = handle;
+  rec.num_rects = num_rects;
+  if (color) memcpy(rec.rgba, color, sizeof(rec.rgba));
+  if (rects && num_rects) memcpy(rec.rect0, rects, sizeof(rec.rect0));
+  cl->recorded_clears.push_back(rec);
+  if (cl->clears <= 20 || cl->clears % 60 == 0) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "d3d12: cl ClearRenderTargetView(handle=0x%llx) recorded "
+             "(clears=%u)",
+             (unsigned long long)handle, cl->clears);
+    trt_core_log(line);
+  }
+}
+void TRT_GUEST_ABI cmd_clear_dsv(void* self, u64 handle, u32 flags, float depth,
+                                 u8 stencil, u32 num_rects, const void* rects) {
+  auto* cl = (d3d12_cmd_list*)self;
+  ++cl->clears;
+  d3d12_cmd_list::clear_rec rec{};
+  rec.is_dsv = 1;
+  rec.handle = handle;
+  rec.flags = flags;
+  rec.depth = depth;
+  rec.stencil = stencil;
+  rec.num_rects = num_rects;
+  if (rects && num_rects) memcpy(rec.rect0, rects, sizeof(rec.rect0));
+  cl->recorded_clears.push_back(rec);
+  if (cl->clears <= 20 || cl->clears % 60 == 0) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "d3d12: cl ClearDepthStencilView(handle=0x%llx flags=0x%x) "
+             "recorded (clears=%u)",
+             (unsigned long long)handle, flags, cl->clears);
+    trt_core_log(line);
+  }
+}
 void TRT_GUEST_ABI cmd_ia_set_topo(void* self, u32 topo) {
   ((d3d12_cmd_list*)self)->topology = topo;
 }
@@ -2630,6 +2682,7 @@ struct d3d12_submission {
   u32 topology = 0;
   std::vector<d3d12_cmd_list::draw_rec> draws;
   std::vector<d3d12_cmd_list::dispatch_rec> dispatches;
+  std::vector<d3d12_cmd_list::clear_rec> clears;
 };
 
 struct d3d12_queue : com_base {
@@ -2677,6 +2730,7 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       sub.topology = cl->topology;
       sub.draws = cl->recorded_draws;
       sub.dispatches = cl->recorded_dispatches;
+      sub.clears = cl->recorded_clears;
       q->submissions.push_back(std::move(sub));
     }
   }

@@ -306,6 +306,10 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
     fail-visible log), and Reset/ClearState now clear the recorded
     draw/dispatch payloads (previously stale draws survived a reset and
     would replay on re-execution).
+  - D3D12 clear recording parity: `ClearRenderTargetView` /
+    `ClearDepthStencilView` record handle/color-or-flags/depth/stencil/
+    rect count + first rect into the submission replay payload (sampled
+    log), cleared on reset like draws/dispatches.
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile
