@@ -200,6 +200,11 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   CF and set OF on overflow, and TEST r/m32 (0x85) no longer routes
   through the 8-bit ALU path. Covered by 9 new hand-encoded tests in
   `tests/test_x86_32.cpp` (all fail against the previous interpreter).
+- x86-32 interpreter 8-bit flags: byte-width CF/OF/SF/PF for the ALU
+  group (SF was bit 31 of a zero-extended byte, CF/OF never set), and
+  ADC/SBB now honor carry/borrow-in instead of plain ADD/SUB. Covered by
+  7 new hand-encoded tests (6 fail against the previous interpreter; the
+  PF case is a regression guard for the earlier parity fix).
 - game-stage PE gate: optional-header magic must match the machine class
   (PE32 `0x10b` vs PE32+ `0x20b`); mismatched images are refused at
   staging instead of uploading an exe the host loader would reject.

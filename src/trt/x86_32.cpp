@@ -132,6 +132,32 @@ void set_sub_flags(trt_x86_ctx* c, u32 a, u32 b, u32 r) {
   else c->eflags &= ~OF;
 }
 
+// 8-bit flag widths: SF is bit 7 of the byte result (not bit 31), OF and
+// CF follow the byte operands. ADC/SBB pass the full sum/difference so
+// carry/borrow-out falls out of the width check.
+void set_logic_flags8(trt_x86_ctx* c, u8 v) {
+  c->eflags &= ~(ZF | SF | OF | CF | PF);
+  if (!v) c->eflags |= ZF;
+  if (v & 0x80u) c->eflags |= SF;
+  u32 p = v;
+  p ^= p >> 4;
+  p ^= p >> 2;
+  p ^= p >> 1;
+  if (!(p & 1u)) c->eflags |= PF;
+}
+void set_add_flags8(trt_x86_ctx* c, u32 a, u32 b, u32 sum) {
+  const u8 r = (u8)sum;
+  set_logic_flags8(c, r);
+  if (sum > 0xFFu) c->eflags |= CF;
+  if ((~(a ^ b) & (a ^ r) & 0x80u)) c->eflags |= OF;
+}
+void set_sub_flags8(trt_x86_ctx* c, u32 a, u32 b, u32 diff) {
+  const u8 r = (u8)diff;
+  set_logic_flags8(c, r);
+  if (a < b) c->eflags |= CF;
+  if ((a ^ b) & (a ^ r) & 0x80u) c->eflags |= OF;
+}
+
 u8 get_reg8(trt_x86_ctx* c, int i) {
   const u8* p = (const u8*)&c->r[i & 3];
   return (i & 4) ? p[1] : p[0];
@@ -330,29 +356,31 @@ int trt_x86_run(trt_x86_ctx* c, u64 max_instructions) {
         u8 a = read_rm8(d, m), b = get_reg8(c, m.reg), r = 0;
         if (d.fault) { g_last_opcode = op; g_last_fault_va = op_va; c->stop_code = op_va; return 2; }
         switch (op) {
-          case 0x00: r = a + b; write_rm8(d, m, r); break;
-          case 0x02: r = b + a; set_reg8(c, m.reg, r); break;
-          case 0x08: r = a | b; write_rm8(d, m, r); break;
-          case 0x0a: r = b | a; set_reg8(c, m.reg, r); break;
-          case 0x10: r = a + b; write_rm8(d, m, r); break;
-          case 0x12: r = b + a; set_reg8(c, m.reg, r); break;
-          case 0x18: r = a - b; write_rm8(d, m, r); break;
-          case 0x1a: r = b - a; set_reg8(c, m.reg, r); break;
-          case 0x20: r = a & b; write_rm8(d, m, r); break;
-          case 0x22: r = b & a; set_reg8(c, m.reg, r); break;
-          case 0x28: r = a - b; write_rm8(d, m, r); break;
-          case 0x2a: r = b - a; set_reg8(c, m.reg, r); break;
-          case 0x30: r = a ^ b; write_rm8(d, m, r); break;
-          case 0x32: r = b ^ a; set_reg8(c, m.reg, r); break;
-          case 0x38: r = a - b; break;
-          case 0x3a: r = b - a; break;
-          case 0x84: r = a & b; break;
-          case 0x85: r = a & b; break;
+          case 0x00: r = (u8)(a + b); write_rm8(d, m, r); set_add_flags8(c, a, b, (u32)a + b); break;
+          case 0x02: r = (u8)(b + a); set_reg8(c, m.reg, r); set_add_flags8(c, b, a, (u32)b + a); break;
+          case 0x08: r = a | b; write_rm8(d, m, r); set_logic_flags8(c, r); break;
+          case 0x0a: r = b | a; set_reg8(c, m.reg, r); set_logic_flags8(c, r); break;
+          case 0x10: { u32 cf = (c->eflags & CF) ? 1u : 0u; u32 t = (u32)a + b + cf;
+                       r = (u8)t; write_rm8(d, m, r); set_add_flags8(c, a, b, t); break; }
+          case 0x12: { u32 cf = (c->eflags & CF) ? 1u : 0u; u32 t = (u32)b + a + cf;
+                       r = (u8)t; set_reg8(c, m.reg, r); set_add_flags8(c, b, a, t); break; }
+          case 0x18: { u32 cf = (c->eflags & CF) ? 1u : 0u; u32 t = (u32)a - b - cf;
+                       r = (u8)t; write_rm8(d, m, r); set_sub_flags8(c, a, b + cf, t); break; }
+          case 0x1a: { u32 cf = (c->eflags & CF) ? 1u : 0u; u32 t = (u32)b - a - cf;
+                       r = (u8)t; set_reg8(c, m.reg, r); set_sub_flags8(c, b, a + cf, t); break; }
+          case 0x20: r = a & b; write_rm8(d, m, r); set_logic_flags8(c, r); break;
+          case 0x22: r = b & a; set_reg8(c, m.reg, r); set_logic_flags8(c, r); break;
+          case 0x28: r = (u8)(a - b); write_rm8(d, m, r); set_sub_flags8(c, a, b, (u32)a - b); break;
+          case 0x2a: r = (u8)(b - a); set_reg8(c, m.reg, r); set_sub_flags8(c, b, a, (u32)b - a); break;
+          case 0x30: r = a ^ b; write_rm8(d, m, r); set_logic_flags8(c, r); break;
+          case 0x32: r = b ^ a; set_reg8(c, m.reg, r); set_logic_flags8(c, r); break;
+          case 0x38: set_sub_flags8(c, a, b, (u32)a - b); break;
+          case 0x3a: set_sub_flags8(c, b, a, (u32)b - a); break;
+          case 0x84: set_logic_flags8(c, (u8)(a & b)); break;
           case 0x88: write_rm8(d, m, b); break;
           case 0x8a: set_reg8(c, m.reg, a); break;
           case 0xc6: r = d.byte(); write_rm8(d, m, r); break;
         }
-        if (op != 0x88 && op != 0x8a && op != 0xc6) set_logic_flags(c, r);
         if (d.fault) { g_last_opcode = op; g_last_fault_va = op_va; c->stop_code = op_va; return 2; }
         break;
       }

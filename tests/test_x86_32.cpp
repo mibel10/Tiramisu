@@ -210,6 +210,69 @@ int main() {
           "dec set OF at INT_MIN (jo taken)");
   }
 
+  // 8-bit ADD carry: mov al,0xff; mov bl,1; mov ecx,0; add al,bl; jb taken.
+  {
+    u8 code[] = {0xb0,0xff, 0xb3,0x01, 0xb9,0,0,0,0, 0x00,0xd8,
+                 0x72,0x06, 0xb9,0xee,0xee,0xee,0xee, 0xf4, 0xb9,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xc000);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_ECX] == 1,
+          "8-bit add set CF (jb taken)");
+  }
+  // 8-bit ADD sign: 0x7f + 1 = 0x80 sets SF (bit 7), JS taken.
+  {
+    u8 code[] = {0xb0,0x7f, 0xb3,0x01, 0xb9,0,0,0,0, 0x00,0xd8,
+                 0x78,0x06, 0xb9,0xee,0xee,0xee,0xee, 0xf4, 0xb9,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xc100);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_ECX] == 1,
+          "8-bit add set SF (js taken)");
+  }
+  // 8-bit CMP overflow: 0x80 - 1 sets OF, JO taken.
+  {
+    u8 code[] = {0xb0,0x80, 0xb3,0x01, 0xb9,0,0,0,0, 0x38,0xd8,
+                 0x70,0x06, 0xb9,0xee,0xee,0xee,0xee, 0xf4, 0xb9,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xc200);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_ECX] == 1,
+          "8-bit cmp set OF (jo taken)");
+  }
+  // ADC r8 honors carry-in: preset CF=1 via 32-bit overflow, then
+  // mov al,0xff; mov bl,0; adc al,bl -> al=0, CF=1 (JB taken).
+  {
+    u8 code[] = {0xb8,0xff,0xff,0xff,0xff, 0xb9,0,0,0,0, 0x83,0xc0,0x01,
+                 0xb0,0xff, 0xb3,0x00, 0x10,0xd8,
+                 0x72,0x06, 0xb9,0xee,0xee,0xee,0xee, 0xf4, 0xb9,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xc300);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_ECX] == 1 &&
+          (c.r[X86_EAX] & 0xff) == 0,
+          "adc r8 consumed carry-in and set CF");
+  }
+  // SBB r8 honors borrow-in: preset CF=1, then mov al,0; mov bl,0;
+  // sbb al,bl -> al=0xff, CF=1 (JB taken).
+  {
+    u8 code[] = {0xb8,0xff,0xff,0xff,0xff, 0xb9,0,0,0,0, 0x83,0xc0,0x01,
+                 0xb0,0x00, 0xb3,0x00, 0x18,0xd8,
+                 0x72,0x06, 0xb9,0xee,0xee,0xee,0xee, 0xf4, 0xb9,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xc400);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_ECX] == 1 &&
+          (c.r[X86_EAX] & 0xff) == 0xff,
+          "sbb r8 consumed borrow-in and set CF");
+  }
+  // SUB r8 borrow: 0 - 1 sets CF, JB taken.
+  {
+    u8 code[] = {0xb0,0x00, 0xb3,0x01, 0xb9,0,0,0,0, 0x28,0xd8,
+                 0x72,0x06, 0xb9,0xee,0xee,0xee,0xee, 0xf4, 0xb9,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xc500);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_ECX] == 1,
+          "8-bit sub set CF (jb taken)");
+  }
+  // AND r8 parity: 3 & 3 = 3 (even parity) sets PF, JP taken.
+  {
+    u8 code[] = {0xb0,0x03, 0xb3,0x03, 0xb9,0,0,0,0, 0x20,0xd8,
+                 0x7a,0x06, 0xb9,0xee,0xee,0xee,0xee, 0xf4, 0xb9,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xc600);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_ECX] == 1,
+          "8-bit and set PF (jp taken)");
+  }
+
   printf("  result: %s\n", fails ? "FAIL" : "ALL PASS");
   return fails ? 1 : 0;
 }
