@@ -72,6 +72,27 @@ guest_shader_input_probe swapchain_guest_shader_input_probe();
 void swapchain_reset_guest_draw_probe();
 guest_draw_probe swapchain_guest_draw_probe();
 
+// Compact live-perf snapshot for the overlay/dashboard (swapchain.cpp).
+// CPU/RAM are published at 1 Hz by the watchdog in main.cpp; GPU is the
+// timing-query guest GPU ms as a % of the frame budget.
+struct perf_overlay_stats {
+  float fps = 0.0f;
+  float frame_ms = 0.0f;
+  float low1_fps = 0.0f;
+  float cpu_pct = 0.0f;        // whole process, % of total core capacity
+  float guest_cpu_pct = 0.0f;  // guest main thread, % of one core
+  float gpu_pct = 0.0f;
+  float gpu_ms = 0.0f;
+  unsigned ram_used_mb = 0;
+  unsigned ram_limit_mb = 0;
+  int res_scale = 100;         // effective (dynamic) scale in effect
+  bool dyn_active = false;     // scaler currently below the user scale
+};
+perf_overlay_stats swapchain_perf_stats();
+void perf_record_present();
+void perf_set_cpu_pct(float cpu_pct, float guest_cpu_pct);
+void perf_set_ram_mb(unsigned ram_used_mb, unsigned ram_limit_mb);
+
 bool swapchain_present();
 void swapchain_shutdown();
 

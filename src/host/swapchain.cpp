@@ -34,6 +34,7 @@
 #include "record_encoder.h"
 #include "dashboard_motion_gpu.h"
 #include "dashboard_presentation.h"
+#include "perf_stats.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -106,6 +107,19 @@ std::atomic<int> g_shader_input_result{0};
 std::atomic<unsigned> g_bc3_samples{0}, g_bc3_nontransparent_lit_peak{0};
 std::atomic<int> g_surface_probe_result{0};
 unsigned g_surface_probe_interval = 0;
+// Live perf state: frame meter + dynamic resolution scaler. Written from
+// the guest present thread (perf_record_present) and read by the UI thread
+// (swapchain_perf_stats); g_perf_mu serializes the pair.
+perf_frame_meter g_perf_meter;
+dynamic_resolution_scaler g_dyn_scaler;
+std::mutex g_perf_mu;
+bool g_perf_initialized = false;
+std::atomic<bool> g_perf_dyn_enabled{true};
+std::atomic<int> g_perf_eff_scale{100};
+std::atomic<float> g_perf_cpu_pct{0.0f};
+std::atomic<float> g_perf_guest_cpu_pct{0.0f};
+std::atomic<unsigned> g_perf_ram_mb{0};
+std::atomic<unsigned> g_perf_ram_limit_mb{0};
 winrt::com_ptr<IDXGIFactory2> g_factory;
 winrt::com_ptr<IDXGIFactory6> g_factory6;
 winrt::com_ptr<ID3D12Device> g_d3d12_device;
@@ -2499,11 +2513,16 @@ void TRT_GUEST_ABI composite_overlay() {
 
 void TRT_GUEST_ABI prepare_d3d11_present() {
   if (!g_swap || !g_ctx || !g_device) return;
+<  perf_record_present();
   // The first guest frame is the launch loader's success: the game has the
   // screen. Idempotent, so every later present is a cheap load. Presentation
   // only -- nothing about the launch waits for it.
   longan::launch_stage_complete();
   end_guest_draw_sample();
+  // Guest GPU timing for the overlay: close+poll last frame's sample here,
+  // open the next one below (brackets one guest frame between presents).
+  close_guest_gpu_timing_sample();
+  poll_tfx_timing_ring();
   winrt::com_ptr<ID3D11Texture2D> back;
   if (SUCCEEDED(g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), back.put_void()))) {
     ID3D11Texture2D* present_source = nullptr;
@@ -2532,11 +2551,18 @@ void TRT_GUEST_ABI prepare_d3d11_present() {
   }
   draw_guest_pointer();
   begin_guest_draw_sample();
+  // GPU timing sample 1-in-8 presents: the disjoint/timestamp queries are
+  // cheap but not free, and the overlay only needs a representative
+  // guest-GPU-ms value. Close+poll above still runs every present, so a
+  // sampled frame is measured over exactly one frame interval.
+  static unsigned s_gpu_timing_frames = 0;
+  if ((s_gpu_timing_frames++ % 8) == 0) open_guest_gpu_timing_sample();
 }
 
 int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
   if (!desc || !g_swap || !g_ctx || !g_device) return (int)E_FAIL;
   if (!ensure_d3d11_tfx_pipe()) return (int)E_FAIL;
+  perf_record_present();
   end_guest_draw_sample();
 
   winrt::com_ptr<ID3D11Texture2D> back;
@@ -3181,6 +3207,86 @@ void swapchain_reset_guest_draw_probe() {
   g_shader_input_format.store(0);
   g_shader_input_result.store(0);
   g_surface_probe_interval = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_perf_mu);
+    g_perf_meter.reset();
+    g_perf_dyn_enabled.store(trt_settings_dynamic_resolution(),
+                             std::memory_order_relaxed);
+    g_dyn_scaler.reset(trt_settings_resolution_scale(), GetTickCount64());
+    g_perf_eff_scale.store(g_dyn_scaler.effective_scale(),
+                           std::memory_order_relaxed);
+    g_perf_initialized = true;
+  }
+}
+
+// Feed one guest present into the perf meter and the dynamic resolution
+// scaler. Called from the present hooks (prepare/upscale paths) on the
+// guest presenting thread; the lock is uncontended in practice and the
+// work is a ring write plus an EMA.
+void perf_record_present() {
+  const uint64_t now = GetTickCount64();
+  std::lock_guard<std::mutex> lock(g_perf_mu);
+  if (!g_perf_initialized) {
+    g_perf_dyn_enabled.store(trt_settings_dynamic_resolution(),
+                             std::memory_order_relaxed);
+    g_dyn_scaler.reset(trt_settings_resolution_scale(), now);
+    g_perf_eff_scale.store(g_dyn_scaler.effective_scale(),
+                           std::memory_order_relaxed);
+    g_perf_initialized = true;
+  }
+  g_perf_meter.record(now);
+  if (!g_perf_dyn_enabled.load(std::memory_order_relaxed)) return;
+  const int cap = trt_settings_frame_rate_cap();
+  const double budget_ms = cap > 0 ? 1000.0 / cap : 1000.0 / 60.0;
+  if (g_dyn_scaler.update(g_perf_meter.ema_ms(), budget_ms, now)) {
+    g_perf_eff_scale.store(g_dyn_scaler.effective_scale(),
+                           std::memory_order_relaxed);
+  }
+}
+
+void perf_set_cpu_pct(float cpu_pct, float guest_cpu_pct) {
+  g_perf_cpu_pct.store(cpu_pct, std::memory_order_relaxed);
+  g_perf_guest_cpu_pct.store(guest_cpu_pct, std::memory_order_relaxed);
+}
+
+void perf_set_ram_mb(unsigned ram_used_mb, unsigned ram_limit_mb) {
+  g_perf_ram_mb.store(ram_used_mb, std::memory_order_relaxed);
+  g_perf_ram_limit_mb.store(ram_limit_mb, std::memory_order_relaxed);
+}
+
+// Effective render scale for swapchain creation: the user's resolution_scale
+// lowered by the dynamic scaler while it is active. Consumed host-side by
+// swapchain_create and guest-side (weak extern "C") by the D3D11 bridge when
+// the guest (re)creates its swapchain.
+extern "C" int trt_host_effective_resolution_scale() {
+  const int user = trt_settings_resolution_scale();
+  if (!g_perf_dyn_enabled.load(std::memory_order_relaxed)) return user;
+  const int dyn = g_perf_eff_scale.load(std::memory_order_relaxed);
+  return dyn < user ? dyn : user;
+}
+
+perf_overlay_stats swapchain_perf_stats() {
+  perf_overlay_stats out{};
+  {
+    std::lock_guard<std::mutex> lock(g_perf_mu);
+    const auto s = g_perf_meter.snapshot(GetTickCount64());
+    out.fps = static_cast<float>(s.fps);
+    out.frame_ms = static_cast<float>(s.frame_ms);
+    out.low1_fps = static_cast<float>(s.low1_fps);
+    out.dyn_active = g_perf_dyn_enabled.load(std::memory_order_relaxed) &&
+                     g_dyn_scaler.active();
+  }
+  out.cpu_pct = g_perf_cpu_pct.load(std::memory_order_relaxed);
+  out.guest_cpu_pct = g_perf_guest_cpu_pct.load(std::memory_order_relaxed);
+  out.ram_used_mb = g_perf_ram_mb.load(std::memory_order_relaxed);
+  out.ram_limit_mb = g_perf_ram_limit_mb.load(std::memory_order_relaxed);
+  out.gpu_ms = trt_gpu_guest_gpu_ms();
+  if (out.frame_ms > 0.0f && out.gpu_ms > 0.0f) {
+    out.gpu_pct = out.gpu_ms / out.frame_ms * 100.0f;
+    if (out.gpu_pct > 100.0f) out.gpu_pct = 100.0f;
+  }
+  out.res_scale = trt_host_effective_resolution_scale();
+  return out;
 }
 
 guest_target_binding_stats swapchain_guest_target_bindings() {
@@ -3231,7 +3337,8 @@ swapchain_result swapchain_create(winrt::Windows::UI::Core::CoreWindow const& w)
   auto bounds = w.Bounds();
   // Settings knob: resolution_scale (%) renders below native size and lets
   // DXGI scale up — the main GPU headroom lever on Series S-class targets.
-  const int scale = trt_settings_resolution_scale();
+  // The dynamic scaler may lower it further under load (see perf_stats.h).
+  const int scale = trt_host_effective_resolution_scale();
   g_w = (unsigned)bounds.Width;
   g_h = (unsigned)bounds.Height;
   if (scale > 0 && scale != 100) {
@@ -3313,10 +3420,30 @@ swapchain_result swapchain_create(winrt::Windows::UI::Core::CoreWindow const& w)
   // overlay's main-loop fallback composite. D3D11 immediate contexts
   // are not thread-safe by default -- concurrent calls corrupt driver
   // state (the overlay-over-Celeste deaths). Multithread protection
-  // serializes context calls at the driver level.
-  if (auto mt = g_ctx.try_as<ID3D10Multithread>()) {
-    mt->SetMultithreadProtected(FALSE); // explicitly off: left at the driver default
-    log_line("graphics: D3D11 immediate context multithread-protected");
+  // serializes context calls at the driver level, so it must be ON.
+  // This used to call SetMultithreadProtected(FALSE) (the driver
+  // default) and then log that protection was active: the exact race
+  // it documents stayed in place on every FNA title.
+  // ID3D10Multithread is implemented by the device; some drivers also
+  // expose it on the immediate context. Query the device first: a
+  // context-only QI may return null, which would silently leave the
+  // overlay/guest/UI race in place even though the code "enabled" it.
+  winrt::com_ptr<ID3D10Multithread> mt;
+  if (g_device) mt = g_device.try_as<ID3D10Multithread>();
+  if (!mt && g_ctx) mt = g_ctx.try_as<ID3D10Multithread>();
+  if (mt) {
+    const HRESULT mt_hr = mt->SetMultithreadProtected(TRUE);
+    if (SUCCEEDED(mt_hr)) {
+      log_line("graphics: D3D11 immediate context multithread-protected");
+    } else {
+      char mtb[128];
+      snprintf(mtb, sizeof(mtb),
+               "graphics: D3D11 multithread protection FAILED (hr=0x%08x)",
+               static_cast<unsigned>(mt_hr));
+      log_line(mtb);
+    }
+  } else {
+    log_line("graphics: no ID3D10Multithread on device or context");
   }
   // Video-memory baseline at boot: is the 3.8GB video usage seen in
   // TEX-OOM-DIAG (ultrapool) a driver/system reservation, or game-
