@@ -217,7 +217,12 @@ enum trt_preflight_blocker {
   TRT_PRE_NO_COMPOSITOR = 1u << 5,    // pixels cannot reach a window
   TRT_PRE_ANTI_CHEAT = 1u << 6,       // EAC / BattlEye imported
   TRT_PRE_STUB_MODULES = 1u << 7,     // graphics/audio imports serviced by stubs
-  TRT_PRE_UNMET_NEEDS = 1u << 8      // runtime hints with no candidate provider
+  TRT_PRE_UNMET_NEEDS = 1u << 8,     // runtime hints with no candidate provider
+  // 32-bit guest that also needs Steam. The x86 engine has no completed
+  // 32-bit title, and the synthesized Steam shim is the 64-bit ABI; the two
+  // walls compound, so the verdict names them instead of reporting "no known
+  // blocker" (CS:GO's shape).
+  TRT_PRE_X86_STEAM = 1u << 9
 };
 
 struct trt_preflight_report {

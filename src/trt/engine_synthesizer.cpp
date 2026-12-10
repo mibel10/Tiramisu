@@ -1089,27 +1089,90 @@ const char* trt_audio_middleware_name(trt_audio_middleware a) {
   }
 uint32_t trt_steam_read_appid(const char* game_dir) {
   if (!game_dir || !game_dir[0]) return 0;
-  std::ifstream file(path_join(game_dir, "steam_appid.txt"), std::ios::binary);
-  char bytes[64];
-  file.read(bytes, sizeof(bytes));
-  if (!file.eof() || file.bad()) return 0;
-  const auto length = static_cast<size_t>(file.gcount());
-  size_t start = 0;
-  size_t end = length;
-  while (start < end && std::isspace(static_cast<unsigned char>(bytes[start]))) ++start;
-  while (end > start && std::isspace(static_cast<unsigned char>(bytes[end - 1]))) --end;
-  if (end == start || end - start > 10) return 0;
-  uint64_t value = 0;
-  while (start < end) {
-    const char digit = bytes[start++];
-    if (digit < '0' || digit > '9') return 0;
-    value = value * 10 + static_cast<unsigned>(digit - '0');
-  }
 
-  // Older releases wrote Spacewar's AppID for unrelated games. A legacy
-  // sidecar alone cannot distinguish that placeholder from a real install.
-  constexpr uint32_t kLegacyPlaceholderAppId = 480;
-  if (value == kLegacyPlaceholderAppId || value > UINT32_MAX) return 0;
+  // A Steam sidecar is either a bare AppID (steam_appid.txt) or key=value
+  // lines (steam.inf: "appID=730"). Steam installs normally have only the
+  // latter, in the game's mod folder - so CS2/CS:GO never got an AppID from
+  // steam_appid.txt alone. steam_appid.txt stays first: it is the explicit
+  // override developers drop next to the exe.
+  uint64_t value = 0;
+  bool found = false;
+  static const char* const k_sidecars[] = {
+      "steam_appid.txt", "steam.inf", "csgo/steam.inf", "game/csgo/steam.inf"};
+  for (const char* rel : k_sidecars) {
+    const std::string path = path_join(game_dir, rel);
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) continue;
+    char bytes[4096];
+    file.read(bytes, sizeof(bytes) - 1);
+    const auto length = static_cast<size_t>(file.gcount());
+    bytes[length] = 0;
+
+    // Bare number form.
+    size_t start = 0;
+    size_t end = length;
+    while (start < end && std::isspace(static_cast<unsigned char>(bytes[start]))) ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(bytes[end - 1]))) --end;
+    bool all_digits = end > start && end - start <= 10;
+    for (size_t i = start; all_digits && i < end; ++i)
+      if (bytes[i] < '0' || bytes[i] > '9') all_digits = false;
+    size_t vstart = start;
+    size_t vend = end;
+    if (!all_digits) {
+      // key=value form: find a line whose key is appID (case-insensitive).
+      bool key_found = false;
+      for (size_t line_start = 0; line_start < length && !key_found;) {
+        size_t line_end = line_start;
+        while (line_end < length && bytes[line_end] != '\n') ++line_end;
+        const char* eq = nullptr;
+        for (size_t i = line_start; i < line_end; ++i)
+          if (bytes[i] == '=') { eq = bytes + i; break; }
+        if (eq) {
+          size_t kend = static_cast<size_t>(eq - bytes);
+          while (kend > line_start &&
+                 std::isspace(static_cast<unsigned char>(bytes[kend - 1]))) --kend;
+          const size_t klen = kend - line_start;
+          const char* key = bytes + line_start;
+          auto ieq = [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) ==
+                   std::tolower(static_cast<unsigned char>(b));
+          };
+          const bool is_appid = klen == 5 && ieq(key[0], 'a') && ieq(key[1], 'p') &&
+                                ieq(key[2], 'p') && ieq(key[3], 'i') &&
+                                ieq(key[4], 'd');
+          if (is_appid) {
+            vstart = static_cast<size_t>(eq - bytes) + 1;
+            vend = line_end;
+            while (vstart < vend &&
+                   std::isspace(static_cast<unsigned char>(bytes[vstart]))) ++vstart;
+            while (vend > vstart &&
+                   std::isspace(static_cast<unsigned char>(bytes[vend - 1]))) --vend;
+            key_found = true;
+          }
+        }
+        line_start = line_end + 1;
+      }
+      if (!key_found) continue;
+    }
+    if (vend == vstart || vend - vstart > 10) continue;
+    uint64_t parsed = 0;
+    bool ok = true;
+    for (size_t i = vstart; i < vend; ++i) {
+      const char digit = bytes[i];
+      if (digit < '0' || digit > '9') { ok = false; break; }
+      parsed = parsed * 10 + static_cast<unsigned>(digit - '0');
+    }
+    // Older releases wrote Spacewar's AppID for unrelated games. A legacy
+    // sidecar alone cannot distinguish that placeholder from a real install,
+    // so it does not stop the search - a real steam.inf can still follow.
+    constexpr uint32_t kLegacyPlaceholderAppId = 480;
+    if (ok && parsed != kLegacyPlaceholderAppId && parsed <= UINT32_MAX) {
+      value = parsed;
+      found = true;
+      break;
+    }
+  }
+  if (!found) return 0;
   return static_cast<uint32_t>(value);
 }
 
@@ -1181,6 +1244,10 @@ static bool select_guest_executable(const std::string& base_dir,
                                cand.rel_path.find("bin\\win64") != std::string::npos)) {
       cand.score += 200;
     }
+    // CS2 (Source 2) keeps the client at game/bin/win64/cs2.exe: three levels
+    // deep, where the depth penalty would otherwise let a shallow helper exe
+    // outscore it. The name is unique to the Counter-Strike client.
+    if (stem_low == "cs2") cand.score += 200;
     if (stem_low == "factorio" && (cand.rel_path.find("bin/x64") != std::string::npos ||
                                    cand.rel_path.find("bin\\x64") != std::string::npos)) {
       cand.score += 200;
@@ -1440,6 +1507,15 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
                          aid == 70 || aid == 220 || aid == 400 || aid == 4000 ||
                          stem_lower == "hl" || stem_lower == "hl2" || stem_lower == "gmod" ||
                          (have_sig && sig.source);
+  // Source 2 (CS2, Dota 2, HL:Alyx, Deadlock) shares Source's VPK + tier0
+  // markers but dropped D3D9 entirely (D3D11 / Vulkan / D3D12 only), and it
+  // has no `-game <mod>` / GoldSrc dsound surface. engine2.dll is the
+  // definitive file; cs2.exe names the Counter-Strike case even when the
+  // binary sits outside a `bin\win64` layout.
+  const bool is_source2 =
+      mod_is("engine2.dll") || file_suffix("engine2.dll") ||
+      file_suffix("rendersystemdx11.dll") || file_suffix("materialsystem2.dll") ||
+      stem_lower == "cs2";
 
   const bool is_cry = mod_prefix("crysystem") || mod_prefix("cryrender") ||
                       file_suffix("crysystem.dll") || (have_sig && sig.cryengine);
@@ -1531,7 +1607,9 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     else if (imp_d9) out_profile->preferred_gfx = TRT_GFX_D3D9;
     else if (imp_gl) out_profile->preferred_gfx = TRT_GFX_OPENGL;
   } else if (out_profile->engine_type == TRT_ENGINE_SOURCE) {
-    out_profile->preferred_gfx = TRT_GFX_D3D9;
+    // Source 2 has no D3D9 renderer; forcing it there selects a backend the
+    // engine never loads (CS2). Source 1 keeps its D3D9 default.
+    out_profile->preferred_gfx = is_source2 ? TRT_GFX_D3D11 : TRT_GFX_D3D9;
   } else if (aid == 4121170 || lower_str(game_name).find("scratch creek") != std::string::npos) {
     out_profile->preferred_gfx = TRT_GFX_D3D12;
   } else if (aid == 2215430 || aid == 1817070 ||
@@ -1675,16 +1753,23 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
             "cstrike", "tf", "left4dead", "left4dead2", "portal2", "dod", "dods", "bms", "hl1"
         };
         std::string found_mod;
-        for (const char* m : kSourceMods) {
-          if (dir_exists(path_join(base_dir, m))) {
-            found_mod = m;
-            break;
+        // Source 2 has no `-game <mod>` directory scheme (CS2 uses game/csgo
+        // internally); passing it only confuses its launch parser.
+        if (!is_source2) {
+          for (const char* m : kSourceMods) {
+            if (dir_exists(path_join(base_dir, m))) {
+              found_mod = m;
+              break;
+            }
           }
         }
         if (!found_mod.empty()) {
           out_profile->cmdline_args.push_back("-game");
           out_profile->cmdline_args.push_back(found_mod);
         }
+        // Source 2 on Windows renders through D3D11; force it so the Vulkan
+        // path (no console driver) is never selected first.
+        if (is_source2) out_profile->cmdline_args.push_back("-dx11");
         out_profile->cmdline_args.push_back("-condebug");
         out_profile->cmdline_args.push_back("-novid");
       }
@@ -1823,7 +1908,7 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   if (has_steam_client) add_shim("steamclient64.dll", "bridge_steam");
   if (mod_is("mss64.dll") || file_suffix("mss64.dll")) add_shim("mss64.dll", "bridge_miles");
   if (is_managed) add_shim("mscoree.dll", "mono_host");
-  if (out_profile->engine_type == TRT_ENGINE_SOURCE ||
+  if ((out_profile->engine_type == TRT_ENGINE_SOURCE && !is_source2) ||
       out_profile->engine_type == TRT_ENGINE_ADOBE_AIR) {
     add_shim("dsound.dll", "bridge_dsound");
   }
@@ -2189,6 +2274,7 @@ extern "C" const char* trt_preflight_blocker_name(unsigned flag) {
     case TRT_PRE_ANTI_CHEAT: return "anti_cheat";
     case TRT_PRE_UNMET_NEEDS: return "unmet_needs";
     case TRT_PRE_STUB_MODULES: return "stub_modules";
+    case TRT_PRE_X86_STEAM: return "x86_steam";
     default: return "unknown";
   }
 }
@@ -2297,8 +2383,20 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
           "no compositor: frames are drawn offscreen and no window appears");
   }
   if (!c->audio_device) note("no audio endpoint: the title runs silent (not fatal)");
-  if (prof->is_pe32)
+  if (prof->is_pe32 && prof->has_steam && !prof->is_managed) {
+    // CS:GO's shape: a 32-bit Steam title. The x86 engine has never completed
+    // a real 32-bit title, and the synthesized Steam shim is the 64-bit ABI
+    // (steam_api64.dll), so the title cannot authenticate or launch even if
+    // the interpreter gets it far. Name both walls instead of reporting
+    // "no known blocker". Managed PE32 is exempt: it runs under Mono (64-bit)
+    // and its Steam P/Invokes resolve against the host shim - Celeste itself
+    // is that shape.
+    block(TRT_PRE_X86_STEAM,
+          "32-bit Steam title: the x86 engine has no completed 32-bit title "
+          "and the Steam shim here is the 64-bit ABI, so Steam auth cannot run");
+  } else if (prof->is_pe32 && !prof->is_managed) {
     note("PE32: runs on the x86 engine, whose 3D surface is the translated path only");
+  }
 
   // 5. Anti-cheat and known stub routes. A missing route can still resolve
   //    through the guest's own DLLs or an available host provider.

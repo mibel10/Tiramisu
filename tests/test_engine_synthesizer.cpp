@@ -77,7 +77,8 @@ void make_fake_file(const std::string& path, const std::string& content) {
 void make_pe_with_imports(const std::string& path, uint16_t magic,
                           const std::vector<std::string>& modules,
                           uint32_t raw_ptr = 0x400,
-                          const char* delay_module = nullptr) {
+                          const char* delay_module = nullptr,
+                          bool managed = false) {
   const bool pe32 = (magic == 0x10b);
   const uint32_t name_rva = 0x1050;
   std::vector<unsigned char> buf(0x600, 0);
@@ -139,6 +140,14 @@ void make_pe_with_imports(const std::string& path, uint16_t magic,
     memcpy(&buf[0x500], &delay, sizeof(delay));
     CHECK(strlen(delay_module) < 0x80, "delay import fits in the fixture");
     memcpy(&buf[0x580], delay_module, strlen(delay_module));
+  }
+
+  if (managed) {
+    // CLR runtime header (COM descriptor): the scanner treats a nonzero RVA
+    // as managed - the shape of Celeste.exe.
+    const uint32_t clr_rva = 0x1200, clr_size = 0x48;
+    memcpy(&buf[dirs + TRT_PE_DIR_COM_DESCRIPTOR * 8], &clr_rva, 4);
+    memcpy(&buf[dirs + TRT_PE_DIR_COM_DESCRIPTOR * 8 + 4], &clr_size, 4);
   }
 
   FILE* f = fopen(path.c_str(), "wb");
@@ -848,6 +857,84 @@ int main() {
           "profile.json records payload completeness");
   }
 
+  printf("== 32-bit Steam title is blocked by name (CS:GO shape) ==\n");
+  {
+    const std::string steam32_dir = "tests/out/test_synth_x86_steam";
+    mkdir(steam32_dir.c_str(), 0755);
+    make_pe_with_imports(steam32_dir + "/SteamGame32.exe", 0x10b,
+                         {"d3d11.dll", "steam_api.dll"});
+    trt_engine_profile steam32;
+    CHECK(trt_synthesize_engine(steam32_dir.c_str(), "SteamGame32.exe", &steam32),
+          "synthesized the 32-bit Steam fixture");
+    CHECK(steam32.is_pe32 && steam32.has_steam,
+          "fixture is PE32 and flagged as Steam");
+    trt_host_caps full{};
+    full.d3d11_device = 1;
+    full.d3d12_device = 1;
+    full.mono_host = 1;
+    full.compositor = 1;
+    full.audio_device = 1;
+    trt_preflight_report steam32_rep;
+    CHECK(trt_engine_launch_preflight(&steam32, &full, &steam32_rep) > 0 &&
+              !steam32_rep.runnable &&
+              (steam32_rep.blockers & TRT_PRE_X86_STEAM),
+          "preflight blocks a 32-bit Steam title even with every host cap");
+    bool names_x86_steam = false;
+    for (const auto& l : steam32_rep.lines)
+      if (l.find("x86_steam") != std::string::npos) names_x86_steam = true;
+    CHECK(names_x86_steam, "the blocker line names x86_steam");
+
+    // CS:GO's actual shape: the Steam DLL sits in bin\, not next to the
+    // exe, and csgo.exe need not import it by name. The recursive disk
+    // scan must still flag it, or the named refusal would never fire.
+    const std::string csgo_dir = "tests/out/test_synth_x86_steam_bin";
+    mkdir(csgo_dir.c_str(), 0755);
+    mkdir((csgo_dir + "/bin").c_str(), 0755);
+    make_pe_with_imports(csgo_dir + "/csgo.exe", 0x10b, {"d3d11.dll"});
+    make_fake_file(csgo_dir + "/bin/steam_api.dll", "fake steam");
+    trt_engine_profile csgo;
+    CHECK(trt_synthesize_engine(csgo_dir.c_str(), "csgo.exe", &csgo),
+          "synthesized the CS:GO-shaped fixture");
+    CHECK(csgo.is_pe32 && csgo.has_steam,
+          "bin\\steam_api.dll on disk still flags Steam");
+    trt_preflight_report csgo_rep;
+    CHECK(trt_engine_launch_preflight(&csgo, &full, &csgo_rep) > 0 &&
+              !csgo_rep.runnable &&
+              (csgo_rep.blockers & TRT_PRE_X86_STEAM),
+          "CS:GO's bin\\steam_api.dll layout is blocked by name");
+
+    // Managed PE32 + Steam (Celeste's own shape) runs under Mono, so the
+    // x86 Steam wall must not apply to it.
+    const std::string msteam_dir = "tests/out/test_synth_managed_steam32";
+    mkdir(msteam_dir.c_str(), 0755);
+    make_pe_with_imports(msteam_dir + "/ManagedSteam32.exe", 0x10b,
+                         {"mscoree.dll", "steam_api.dll"}, 0x400, nullptr, true);
+    trt_engine_profile msteam;
+    CHECK(trt_synthesize_engine(msteam_dir.c_str(), "ManagedSteam32.exe", &msteam),
+          "synthesized the managed PE32 Steam fixture");
+    CHECK(msteam.is_pe32 && msteam.is_managed && msteam.has_steam,
+          "fixture is managed PE32 with Steam");
+    trt_preflight_report msteam_rep;
+    trt_engine_launch_preflight(&msteam, &full, &msteam_rep);
+    CHECK((msteam_rep.blockers & TRT_PRE_X86_STEAM) == 0,
+          "managed PE32 Steam title is not refused as x86_steam");
+
+    // A plain PE32 title keeps only the advisory note: the new blocker must
+    // never swallow the experimental x86 path for non-Steam 32-bit games.
+    const std::string plain32_dir = "tests/out/test_synth_x86_plain";
+    mkdir(plain32_dir.c_str(), 0755);
+    make_pe_with_imports(plain32_dir + "/PlainGame32.exe", 0x10b, {"d3d11.dll"});
+    trt_engine_profile plain32;
+    CHECK(trt_synthesize_engine(plain32_dir.c_str(), "PlainGame32.exe", &plain32),
+          "synthesized a plain 32-bit fixture");
+    trt_preflight_report plain32_rep;
+    CHECK(trt_engine_launch_preflight(&plain32, &full, &plain32_rep) == 0 &&
+              plain32_rep.runnable,
+          "a plain 32-bit title still launches through the x86 engine");
+    CHECK((plain32_rep.blockers & TRT_PRE_X86_STEAM) == 0,
+          "plain 32-bit fixture carries no x86_steam blocker");
+  }
+
   printf("== 16. Screen Synthesis & Engine User Settings ==\n");
   {
     // Unreal: args carry the size, and the engine's own settings file does too
@@ -1288,6 +1375,38 @@ int main() {
     CHECK(has_shim(prof_sfpa.synthetic_shims, "dsound.dll:bridge_dsound") &&
           has_shim(prof_sfpa.synthetic_shims, "winmm.dll:bridge_winmm"),
           "SFPA receives dsound and winmm shims");
+
+    // F2. Counter-Strike 2 (AppID 730, Source 2, PE64): the CS:GO successor.
+    // Source 2 must not inherit Source 1's D3D9 preference, -game switch or
+    // dsound shim - it has no D3D9 renderer and no GoldSrc audio surface.
+    // The layout is the real one (game/bin/win64/cs2.exe) with a shallow
+    // helper exe that must not be mistaken for the client.
+    const std::string cs2_root = "tests/out/fixture_cs2";
+    std::filesystem::remove_all(cs2_root);
+    std::filesystem::create_directories(cs2_root + "/game/bin/win64");
+    std::filesystem::create_directories(cs2_root + "/tools");
+    make_pe_with_imports(cs2_root + "/game/bin/win64/cs2.exe", 0x20b,
+                         {"tier0.dll", "vstdlib.dll", "d3d11.dll"});
+    make_pe_with_imports(cs2_root + "/tools/vpk.exe", 0x20b, {"kernel32.dll"});
+    make_fake_file(cs2_root + "/game/bin/win64/engine2.dll", "fake source2 engine");
+    make_fake_file(cs2_root + "/game/csgo/steam.inf",
+                   "ClientVersion=2000\nServerVersion=2000\n"
+                   "PatchVersion=1.40.0.0\nProductName=csgo\nappID=730\n");
+    trt_engine_profile prof_cs2{};
+    CHECK(trt_synthesize_engine(cs2_root.c_str(), nullptr, &prof_cs2), "synthesize CS2");
+    CHECK(prof_cs2.steam_appid == 730,
+          "CS2 AppID comes from game/csgo/steam.inf (Steam installs have no steam_appid.txt)");
+    CHECK(prof_cs2.main_exe_rel == "game/bin/win64/cs2.exe",
+          "CS2 selects the deep win64 client, not a shallow helper");
+    CHECK(prof_cs2.engine_type == TRT_ENGINE_SOURCE, "CS2 classifies as TRT_ENGINE_SOURCE");
+    CHECK(prof_cs2.preferred_gfx == TRT_GFX_D3D11,
+          "Source 2 prefers D3D11, not Source 1's D3D9");
+    CHECK(!has_arg(prof_cs2.cmdline_args, "-game"),
+          "Source 2 receives no Source 1 -game switch");
+    CHECK(!has_shim(prof_cs2.synthetic_shims, "dsound.dll:bridge_dsound"),
+          "Source 2 receives no dsound shim");
+    CHECK(has_arg(prof_cs2.cmdline_args, "-dx11"),
+          "Source 2 forces the D3D11 renderer");
 
     // H. 20XX (AppID 322110, Adobe AIR / Flash wrapper)
     const std::string xx_root = "tests/out/fixture_20xx";
