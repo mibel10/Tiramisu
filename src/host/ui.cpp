@@ -6838,7 +6838,9 @@ void ui_set_swapchain(void* swapchain_v) {
 void ui_overlay_composite() {
   if (!g_overlay.open || !g_ctx || !g_swap) return;
   std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
-  if (!g_overlay.open) return;
+  // ui_set_swapchain takes the same lock and may have nulled g_swap/g_ctx
+  // since the unlocked fast-path check above; recheck under the lock.
+  if (!g_overlay.open || !g_ctx || !g_swap) return;
   overlay_draw_locked();
 }
 
@@ -6847,7 +6849,7 @@ void ui_overlay_composite_fallback() {
   if (!g_overlay.open || !g_ctx || !g_swap) return;
   if (GetTickCount64() - g_overlay_last_draw_ms < 66) return;
   std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
-  if (!g_overlay.open) return;
+  if (!g_overlay.open || !g_ctx || !g_swap) return;
   if (GetTickCount64() - g_overlay_last_draw_ms < 66) return;
   overlay_draw_locked();
 }
