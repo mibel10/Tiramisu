@@ -8968,6 +8968,35 @@ u32 gap_trace_launch_tail(trt_launch_api_entry* entries, u32 capacity, u64* call
 void gap_trace_record(const char* name) {
   if (!name) return;
   const u32 tid = trt_GetCurrentThreadId();
+  // Per-thread repeat collapse: the hot callers (QPC, GetTickCount64,
+  // PeekMessageW, XInputGetState) fire thousands of times per second, and
+  // the old code took g_gap_mu on every one. A thread-local 8-entry cache
+  // absorbs up to 63 consecutive repeats of the same API before one
+  // sampled record reaches the locked ring; the dump's sequence/repeat
+  // counts stay representative, and ordering across threads was never
+  // meaningful at this granularity (diagnostics only).
+  struct local_slot {
+    const char* name = nullptr;
+    unsigned pending = 0;
+  };
+  static thread_local local_slot slots[8];
+  static thread_local unsigned next_slot = 0;
+  local_slot* slot = nullptr;
+  for (auto& s : slots) {
+    if (s.name == name) {
+      slot = &s;
+      break;
+    }
+  }
+  if (slot) {
+    if (++slot->pending < 64) return;
+    slot->pending = 0;
+  } else {
+    slot = &slots[next_slot];
+    next_slot = (next_slot + 1) % 8;
+    slot->name = name;
+    slot->pending = 0;
+  }
   std::lock_guard<std::mutex> lk(g_gap_mu);
   if (g_gap_seq > 0) {
     const int last = (g_gap_ring_head + k_gap_ring_n - 1) % k_gap_ring_n;

@@ -2917,10 +2917,14 @@ static u32 wait_single_impl(u64 handle, u32 ms, bool alertable, void* guest_ret)
     {
       static unsigned long long s_fast_n = 0;
       ++s_fast_n;
-      // .228 DIAG: hoist the ret/fn computation out of the
-      // sampling if (below) so the census SPIN-LAST + the
-      // main-IP sampler see EVERY fast wait, not just the
-      // sampled ones.
+      // FPS: all of the retaddr/.pdata/census work below used to run on
+      // EVERY ready wait while holding g_obj_mu (a binary search plus a
+      // 16-entry scan plus a clock read per wait). It is diagnostics, so it
+      // is sampled now: first 32 + every 1000th. A tight spin still
+      // produces ~1000 samples/s, and spin_note_fast_wait still arms the
+      // sampler at the first sampled wait.
+      const bool sampled = s_fast_n <= 32 || (s_fast_n % 1000) == 0;
+      if (sampled) {
       u64 ret_off = 0;
       const u64 retaddr =
           ret_in_guest_image((u64)(uintptr_t)guest_ret)
@@ -2936,20 +2940,12 @@ static u32 wait_single_impl(u64 handle, u32 ms, bool alertable, void* guest_ret)
       }
       u64 fn_off = 0, fn_len = 0;
       spin_fn_range(retaddr, &fn_off, &fn_len);
-      // .226 DIAG: count every fast wait per handle (census
-      // SPIN-SUMMARY), not just the sampled ones.
+      // Census counts sampled fast waits (see gate above).
       spin_tab_count(handle, (unsigned)o->kind, ret_off, fn_off,
                      s_fast_n);
-      // .228 DIAG: arm the main-IP sampler (see
-      // spin_main_ip_sampler): record the spinning tid +
-      // the last-fast-wait timestamp on EVERY fast wait;
-      // the sampler fires only after this tid goes silent
-      // post-worker-exit.
       spin_note_fast_wait(my_tid);
-      if (s_fast_n <= 32 || (s_fast_n % 100) == 0) {
-        // .225 DIAG: spin return address (ret_off/fn_off now
-        // hoisted above spin_tab_count by .228, so the census
-        // sees every fast wait, not just the sampled ones).
+      {
+        // .225 DIAG: spin return address.
         // .226 DIAG: enclosing .pdata function of the spin call
         // site (runtime data only) + the wait timeout, so an
         // INFINITE always-ready wait reads differently from a
@@ -2970,6 +2966,7 @@ static u32 wait_single_impl(u64 handle, u32 ms, bool alertable, void* guest_ret)
         // .226 DIAG: live post-wake line once per woken worker.
         maybe_log_post_wake();
       }
+      }  // sampled fast-wait diagnostics
     }
     return abandoned ? k_wait_abandoned : 0u;
   }
@@ -4111,7 +4108,9 @@ u32 TRT_STDCALL trt_ResumeThread(u64 thread) {
       trt_core_log(rl);
     }
   }
-  if (prev_count == 1) ::Sleep(500);  // .205: 100ms insufficient (.204) -- worker does zero allocs after entering routine, needs more init time (or is blocked; 500ms distinguishes)
+  // No post-resume sleep: ResumeThread returns to the caller immediately
+  // (Win32 semantics). The old .205 500ms sleep stalled whichever guest
+  // thread resumed a worker, per call, for half a second.
   return prev_count;
 #else
   std::lock_guard<std::mutex> lk(g_obj_mu);
@@ -4475,7 +4474,7 @@ u64 TRT_STDCALL trt_OpenEventA(u32 access, int inherit, const char* name) {
 
 int TRT_STDCALL trt_SetEvent(u64 handle) {
   gap_trace_record("SetEvent");
-  std::lock_guard<std::mutex> lk(g_obj_mu);
+  std::unique_lock<std::mutex> lk(g_obj_mu);
   sync_object* o = object_for_locked(handle);
   if (!o || o->kind != OBJ_EVENT) {
     trt_SetLastError(6);  // ERROR_INVALID_HANDLE
@@ -4488,6 +4487,11 @@ int TRT_STDCALL trt_SetEvent(u64 handle) {
   // thread parked in WaitForSingleObject on this event.
   o->last_set_tid = current_tid();
   ++o->set_count;
+  // The sampled SetEvent log line is formatted here but emitted after the
+  // unlock below: trt_core_log can flush to disk, and doing that while
+  // holding g_obj_mu stalls every waiter in the process.
+  char set_log_line[192] = {};
+  bool have_set_log = false;
   {
     // .208 diagnostic: log event signals (first 64 + every
     // 256th, so death-phase sets stay visible; .221 adds the
@@ -4495,11 +4499,11 @@ int TRT_STDCALL trt_SetEvent(u64 handle) {
     static unsigned s_set_event_logged = 0;
     ++s_set_event_logged;
     if (s_set_event_logged <= 64 || (s_set_event_logged % 256) == 0) {
-      char el[192];
-      snprintf(el, sizeof(el), "sync: SetEvent handle=%llx tid=%u sets=%llu",
+      snprintf(set_log_line, sizeof(set_log_line),
+               "sync: SetEvent handle=%llx tid=%u sets=%llu",
                (unsigned long long)handle, o->last_set_tid,
                (unsigned long long)o->set_count);
-      trt_core_log(el);
+      have_set_log = true;
     }
     // .225 DIAG: a set of a watched start event (expect none for
     // the start handle) + gate-trace record of the creator
@@ -4519,6 +4523,8 @@ int TRT_STDCALL trt_SetEvent(u64 handle) {
       gate_ring_record(o->last_set_tid, 2, handle, (u32)o->kind);
   }
   g_sync_cv.notify_all();
+  lk.unlock();
+  if (have_set_log) trt_core_log(set_log_line);
   return 1;
 }
 
