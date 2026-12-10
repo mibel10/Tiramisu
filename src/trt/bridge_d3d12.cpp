@@ -1930,6 +1930,7 @@ struct d3d12_cmd_list : com_base {
   u32 sample_pos_samples = 0;
   u32 sample_pos_pixels = 0;
   float sample_pos[16][2] = {};
+  void* shading_rate_image = nullptr;
   void* bound_pso = nullptr;
   void* gfx_rootsig = nullptr;
   void* comp_rootsig = nullptr;
@@ -1998,6 +1999,7 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->shading_combiner_cs = 0;
   cl->sample_pos_samples = 0;
   cl->sample_pos_pixels = 0;
+  cl->shading_rate_image = nullptr;
   memset(cl->sample_pos, 0, sizeof(cl->sample_pos));
   cl->bound_pso = pso;
   cl->gfx_rootsig = nullptr;
@@ -2908,7 +2910,15 @@ void TRT_GUEST_ABI gcl_rs_set_shading_rate(void* self, u32 rate,
     cl->shading_combiner_cs = c[1];
   }
 }
-void TRT_GUEST_ABI gcl_rs_set_shading_rate_image(void*, void*) { gcl_stub_log(18, "RSSetShadingRateImage"); }
+void TRT_GUEST_ABI gcl_rs_set_shading_rate_image(void* self, void* image) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (image && !is_live_resource(image)) {
+    view_fail("cl RSSetShadingRateImage",
+              "shading rate image was not created by this device");
+    return;
+  }
+  cl->shading_rate_image = image;  // null disables image-based rate (valid)
+}
 void TRT_GUEST_ABI gcl_dispatch_mesh(void*, u32, u32, const void*) { gcl_stub_log(19, "DispatchMesh"); }
 void TRT_GUEST_ABI gcl_barrier(void* self, u32 n, const void* barriers) {
   // Same object/vtbl family as cmd_barrier (slots 60+ extend the base
@@ -3089,6 +3099,7 @@ struct d3d12_submission {
   u32 sample_pos_samples = 0;
   u32 sample_pos_pixels = 0;
   float sample_pos[16][2] = {};
+  void* shading_rate_image = nullptr;
   std::vector<d3d12_cmd_list::draw_rec> draws;
   std::vector<d3d12_cmd_list::dispatch_rec> dispatches;
   std::vector<d3d12_cmd_list::clear_rec> clears;
@@ -3154,6 +3165,7 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       sub.sample_pos_samples = cl->sample_pos_samples;
       sub.sample_pos_pixels = cl->sample_pos_pixels;
       memcpy(sub.sample_pos, cl->sample_pos, sizeof(sub.sample_pos));
+      sub.shading_rate_image = cl->shading_rate_image;
       sub.draws = cl->recorded_draws;
       sub.dispatches = cl->recorded_dispatches;
       sub.clears = cl->recorded_clears;
