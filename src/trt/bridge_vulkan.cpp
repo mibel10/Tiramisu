@@ -230,6 +230,7 @@ static void vk_logf(const char* fmt, ...) {
 
 static constexpr i32 VK_SUCCESS_V = 0;
 [[maybe_unused]] static constexpr i32 VK_NOT_READY_V = 1;
+static constexpr i32 VK_TIMEOUT_V = 2;
 static constexpr i32 VK_EVENT_SET_V = 3;
 static constexpr i32 VK_EVENT_RESET_V = 4;
 static constexpr i32 VK_INCOMPLETE_V = 5;
@@ -531,6 +532,11 @@ struct vk_desc_set_layout_support { u32 sType; void* pNext; u32 supported; };
 struct vk_sem_type_ci { u32 sType; const void* pNext; u32 semaphoreType; u64 initialValue; };
 struct vk_sem_wait_info { u32 sType; const void* pNext; u32 flags; u32 semaphoreCount; const u64* pSemaphores; const u64* pValues; };
 struct vk_sem_signal_info { u32 sType; const void* pNext; u64 semaphore; u64 value; };
+struct vk_semaphore_submit_info {
+  u32 sType; const void* pNext; u64 semaphore; u64 value; u64 stageMask;
+};
+static_assert(sizeof(vk_semaphore_submit_info) == 40,
+              "VkSemaphoreSubmitInfo ABI drift");
 struct vk_buf_dev_addr_info { u32 sType; const void* pNext; u64 buffer; };
 struct vk_cb_submit_info { u32 sType; const void* pNext; void* commandBuffer; u32 deviceMask; };
 struct vk_submit_info2 {
@@ -1806,9 +1812,15 @@ i32 TRT_GUEST_ABI trt_vkGetSwapchainImagesKHR(void* dev_v, u64 sc, u32* pCount, 
 }
 i32 TRT_GUEST_ABI trt_vkAcquireNextImageKHR(void* dev_v, u64 sc, u64, u64, u64, u32* pIdx) {
   gap_trace_record("vkAcquireNextImageKHR");
-  // .216 DIAG: frame-loop trace -- log every acquire with tid.
-  vk_logf("vulkan: vkAcquireNextImageKHR ENTRY tid=%u sc=%llu",
-          trt_GetCurrentThreadId(), (unsigned long long)sc);
+  // Frame-loop trace, sampled: two log lines (each a flushed file write
+  // under/around g_vk_mu) per acquire was pure overhead at 60fps.
+  static std::atomic<unsigned long long> s_acq_logged{0};
+  const unsigned long long acq_no =
+      s_acq_logged.fetch_add(1, std::memory_order_relaxed);
+  const bool acq_sample = acq_no < 16 || (acq_no % 600) == 0;
+  if (acq_sample)
+    vk_logf("vulkan: vkAcquireNextImageKHR ENTRY tid=%u sc=%llu",
+            trt_GetCurrentThreadId(), (unsigned long long)sc);
   std::lock_guard<std::mutex> lk(g_vk_mu);
   vk_device_obj* d = dev_from(dev_v);
   if (!d || !d->swapchains.count(sc) || !pIdx) {
@@ -1819,8 +1831,9 @@ i32 TRT_GUEST_ABI trt_vkAcquireNextImageKHR(void* dev_v, u64 sc, u64, u64, u64, 
   auto& s = d->swapchains[sc];
   *pIdx = s.next_img % (u32)s.images.size();
   s.next_img++;
-  vk_logf("vulkan: vkAcquireNextImageKHR rc=%d idx=%u tid=%u",
-          VK_SUCCESS_V, *pIdx, trt_GetCurrentThreadId());
+  if (acq_sample)
+    vk_logf("vulkan: vkAcquireNextImageKHR rc=%d idx=%u tid=%u",
+            VK_SUCCESS_V, *pIdx, trt_GetCurrentThreadId());
   return VK_SUCCESS_V;
 }
 i32 TRT_GUEST_ABI trt_vkQueuePresentKHR(void*, const vk_present_info* pi) {
@@ -1840,12 +1853,14 @@ i32 TRT_GUEST_ABI trt_vkQueuePresentKHR(void*, const vk_present_info* pi) {
   g_vk_presents.fetch_add(1, std::memory_order_relaxed);
   if (s_presents == 1) trt_video_sample_log();
   gap_trace_record("vkQueuePresentKHR");
-  // .216 DIAG: log EVERY present with tid (was first 10 + every 60th).
-  vk_logf("vulkan: vkQueuePresentKHR frame=%llu sc=%llu idx=%u tid=%u",
-          (unsigned long long)s_presents,
-          (unsigned long long)((pi && pi->swapchainCount && pi->pSwapchains) ? pi->pSwapchains[0] : 0),
-          (pi && pi->swapchainCount && pi->pImageIndices) ? pi->pImageIndices[0] : 0u,
-          trt_GetCurrentThreadId());
+  // Sampled present log (first 16 + every 600th): logging every present
+  // under g_vk_mu flushed to disk 60+ times a second.
+  if (s_presents <= 16 || (s_presents % 600) == 0)
+    vk_logf("vulkan: vkQueuePresentKHR frame=%llu sc=%llu idx=%u tid=%u",
+            (unsigned long long)s_presents,
+            (unsigned long long)((pi && pi->swapchainCount && pi->pSwapchains) ? pi->pSwapchains[0] : 0),
+            (pi && pi->swapchainCount && pi->pImageIndices) ? pi->pImageIndices[0] : 0u,
+            trt_GetCurrentThreadId());
   if (pi && pi->swapchainCount > 0 && pi->pSwapchains && g_vk_hooks_set && g_vk_hooks.present) {
     u32 idx = pi->pImageIndices ? pi->pImageIndices[0] : 0;
     g_vk_hooks.present(pi->pSwapchains[0], idx, g_vk_hooks.user);
@@ -2649,8 +2664,18 @@ void TRT_GUEST_ABI trt_vkDestroyFence(void* dev_v, u64 f, const void*) {
   std::lock_guard<std::mutex> lk(g_vk_mu);
   if (vk_device_obj* d = dev_from(dev_v)) d->fences.erase(f);
 }
-i32 TRT_GUEST_ABI trt_vkResetFences(void*, u32, const u64*) { return VK_SUCCESS_V; }
-i32 TRT_GUEST_ABI trt_vkWaitForFences(void*, u32 cnt, const u64*, u32, u64) {
+i32 TRT_GUEST_ABI trt_vkResetFences(void* dev_v, u32 cnt, const u64* fences) {
+  std::lock_guard<std::mutex> lk(g_vk_mu);
+  vk_device_obj* d = dev_from(dev_v);
+  if (!d || !fences) return VK_SUCCESS_V;
+  for (u32 i = 0; i < cnt; ++i) {
+    auto it = d->fences.find(fences[i]);
+    if (it != d->fences.end()) it->second = false;
+  }
+  return VK_SUCCESS_V;
+}
+i32 TRT_GUEST_ABI trt_vkWaitForFences(void* dev_v, u32 cnt, const u64* fences,
+                                      u32 wait_all, u64) {
   gap_trace_record("vkWaitForFences");
   // .216 DIAG: frame-loop trace -- fence waits are the other half of the
   // present loop (acquire -> submit -> wait -> present).
@@ -2660,9 +2685,28 @@ i32 TRT_GUEST_ABI trt_vkWaitForFences(void*, u32 cnt, const u64*, u32, u64) {
     vk_logf("vulkan: vkWaitForFences ENTRY tid=%u count=%u",
             trt_GetCurrentThreadId(), cnt);
   }
-  return VK_SUCCESS_V;
+  // Submits execute synchronously (replay), so a fence is signaled iff a
+  // submit with it has completed; there is no pending GPU work to block
+  // on. Unsignaled here means "not yet submitted" — report TIMEOUT rather
+  // than lying (the old always-SUCCESS hid reset-without-submit bugs).
+  std::lock_guard<std::mutex> lk(g_vk_mu);
+  vk_device_obj* d = dev_from(dev_v);
+  if (!d || !fences) return VK_SUCCESS_V;
+  for (u32 i = 0; i < cnt; ++i) {
+    auto it = d->fences.find(fences[i]);
+    const bool signaled = it != d->fences.end() && it->second;
+    if (wait_all && !signaled) return VK_TIMEOUT_V;
+    if (!wait_all && signaled) return VK_SUCCESS_V;
+  }
+  return wait_all ? VK_SUCCESS_V : VK_TIMEOUT_V;
 }
-i32 TRT_GUEST_ABI trt_vkGetFenceStatus(void*, u64) { return VK_SUCCESS_V; }
+i32 TRT_GUEST_ABI trt_vkGetFenceStatus(void* dev_v, u64 f) {
+  std::lock_guard<std::mutex> lk(g_vk_mu);
+  vk_device_obj* d = dev_from(dev_v);
+  if (!d) return VK_NOT_READY_V;
+  auto it = d->fences.find(f);
+  return (it != d->fences.end() && it->second) ? VK_SUCCESS_V : VK_NOT_READY_V;
+}
 i32 TRT_GUEST_ABI trt_vkCreateSemaphore(void* dev_v, const vk_sem_type_ci* ci, const void*, u64* pS) {
   std::lock_guard<std::mutex> lk(g_vk_mu);
   vk_device_obj* d = dev_from(dev_v);
@@ -3119,7 +3163,7 @@ void TRT_GUEST_ABI trt_vkCmdExecuteCommands(void* cb_v, u32 cnt, void* const* pC
   }
 }
 
-i32 TRT_GUEST_ABI trt_vkQueueSubmit(void* q_v, u32 cnt, const vk_submit_info* subs, u64) {
+i32 TRT_GUEST_ABI trt_vkQueueSubmit(void* q_v, u32 cnt, const vk_submit_info* subs, u64 fence) {
   gap_trace_record("vkQueueSubmit");
   // .216 DIAG: frame-loop trace (first 20 + every 60th).
   static u64 s_submits = 0;
@@ -3143,9 +3187,10 @@ i32 TRT_GUEST_ABI trt_vkQueueSubmit(void* q_v, u32 cnt, const vk_submit_info* su
   // Flush, so D3D12 work was only submitted on Present). Under
   // g_vk_mu, like the submit translation above.
   if (g_vk_hooks_set && g_vk_hooks.flush) g_vk_hooks.flush(g_vk_hooks.user);
+  if (fence && d->fences.count(fence)) d->fences[fence] = true;  // synchronous replay: done
   return VK_SUCCESS_V;
 }
-i32 TRT_GUEST_ABI trt_vkQueueSubmit2(void* q_v, u32 cnt, const vk_submit_info2* subs, u64) {
+i32 TRT_GUEST_ABI trt_vkQueueSubmit2(void* q_v, u32 cnt, const vk_submit_info2* subs, u64 fence) {
   // .216 DIAG: frame-loop trace (first 20 + every 60th).
   static u64 s_submits2 = 0;
   const u64 n = ++s_submits2;
@@ -3166,6 +3211,20 @@ i32 TRT_GUEST_ABI trt_vkQueueSubmit2(void* q_v, u32 cnt, const vk_submit_info2* 
   }
   // .245 EXPERIMENT: Flush per submit (see trt_vkQueueSubmit).
   if (g_vk_hooks_set && g_vk_hooks.flush) g_vk_hooks.flush(g_vk_hooks.user);
+  // Timeline semaphore signals: record the signaled values (waits are
+  // inherently satisfied by synchronous in-order replay).
+  if (subs) {
+    for (u32 i = 0; i < cnt; ++i) {
+      const auto* sig =
+          static_cast<const vk_semaphore_submit_info*>(subs[i].pSignalSemaphoreInfos);
+      for (u32 j = 0; j < subs[i].signalSemaphoreInfoCount && sig; ++j) {
+        auto it = d->semaphores.find(sig[j].semaphore);
+        if (it != d->semaphores.end() && sig[j].value > it->second)
+          it->second = sig[j].value;
+      }
+    }
+  }
+  if (fence && d->fences.count(fence)) d->fences[fence] = true;
   return VK_SUCCESS_V;
 }
 
