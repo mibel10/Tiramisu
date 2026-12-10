@@ -28,6 +28,7 @@
 #include "tfx_hotkey.h"
 #include "crash_report.h"
 #include "launch_failure.h"
+#include "launch_stage.h"
 #include "telemetry.h"
 #include "runtime_depot_source.h"
 #include "update_check.h"
@@ -1509,6 +1510,7 @@ static void report_guest_fault(const guest_fault_snapshot& fault) {
 // natively via Windows .pdata while still catching truly unhandled faults.
 int call_guest_seh(trt_image* img, u64* out_rc, DWORD* out_ex) {
   guest_fault_snapshot fault{};
+  longan::launch_stage_set(longan::launch_stage::starting);
   __try {
     if (img->tls_callback_count) {
       checkpoint_phase(longan::launch_phase::native_tls);
@@ -1778,6 +1780,10 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   gap_trace_begin_launch();
   longan::telemetry_begin_session(name, exe);
   checkpoint_phase(longan::launch_phase::preparing);
+  // Real launch-stage reporting for the loader: this call is a no-op unless a
+  // clicked launch (launch_stage_begin) is in flight, so the selftest and any
+  // non-shelf caller never puts a loader on screen.
+  longan::launch_stage_set(longan::launch_stage::pulling);
   g_worker_fault_recorded.store(false);
   longan::launch_worker_fault_write(g_local_state, {});
   longan::launch_fault_detail_write(g_local_state, {});
@@ -2213,6 +2219,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
            name.c_str(), trt_graphics_api_name(synth_prof.preferred_gfx),
            trt_audio_middleware_name(synth_prof.preferred_audio));
   set_guest_status(status_synth);
+  longan::launch_stage_set(longan::launch_stage::building);
   trt_autonomous_provision_runtime(&be, &synth_prof);
 
   const size_t exe_sl = exe_path.find_last_of("/\\");
@@ -2241,6 +2248,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   // host can actually do, so the wall is named once here instead of surfacing
   // 400 log lines later inside the engine. The verdict is written back into
   // .tiramisu/profile.json ("preflight") and summarised in one log line.
+  longan::launch_stage_set(longan::launch_stage::wrapping);
   {
     trt_host_caps caps{};
     caps.d3d11_device = trt_gpu_host_device_present();
@@ -2348,6 +2356,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     FNA3D_PrepareWindowAttributes();
     trt_trace("TRACE PrepareWindowAttributes ok");
     checkpoint_phase(longan::launch_phase::managed_runtime);
+    longan::launch_stage_set(longan::launch_stage::starting);
     r.map_rc = trt_mono_run(&mcfg, nullptr, 0, nullptr);
     if (r.map_rc != TRT_OK) {
       strncpy(r.detail, trt_mono_last_error(), sizeof(r.detail) - 1);
@@ -3340,7 +3349,8 @@ struct tiramisu_host
         launch_name = g_games.back().name;
       }
       g_pending_launch = {launch_name, it.install_dir, install.executable};
-      longan::ui_sfx_launch();
+      // The launch chime is the loader's opening cue (launch_stage.h), fired
+      // once when the loader actually opens, so every entry point sounds the same.
       longan::ui_toast(L"Launching " + u82ws(launch_name) + L"…", 3.0f);
     } else if (!it.downloading) {
       if (!longan::steam_client_account().signed_in) {
@@ -3721,6 +3731,10 @@ struct tiramisu_host
           // The existing launch funnel: the dispatch below consumes
           // g_pending_launch once the current guest has exited.
           g_pending_launch = {name, {}, {}};
+          // Feedback now, not when the pending request is consumed: with a
+          // guest still up the handoff waits for it to stop.
+          longan::launch_stage_begin();
+          longan::ui_launch_loader_show(u82ws(name), name);
           request_guest_stop();
         }
         break;
@@ -3788,6 +3802,10 @@ struct tiramisu_host
   void retry_failed_launch() {
     const std::string name = g_last_failure.game;
     if (name.empty()) return;
+    // The loader is holding the failed stage; the retry restarts it from the
+    // first stage on the next handoff.
+    longan::ui_launch_loader_hide();
+    longan::launch_stage_reset();
     for (const auto& gm : g_games) {
       if (_stricmp(gm.name.c_str(), name.c_str()) != 0) continue;
       if (gm.is_external && !gm.win32_readable && !gm.usb_id.empty()) {
@@ -3797,7 +3815,6 @@ struct tiramisu_host
       break;
     }
     g_pending_launch = {name, {}, {}};
-    longan::ui_sfx_launch();
     longan::ui_toast(L"Launching " + u82ws(name) + L"…", 3.0f);
     longan::ui_launch_failure_clear();
   }
@@ -3914,7 +3931,6 @@ struct tiramisu_host
             longan::usb_storage::start_install_by_id(gm.usb_id, gm.name);
           } else {
             g_pending_launch = {gm.name, {}, {}};
-            longan::ui_sfx_launch();
             longan::ui_toast(L"Launching " + u82ws(gm.name) + L"…", 3.0f);
           }
         }
@@ -4028,6 +4044,8 @@ struct tiramisu_host
         break;
       case longan::ui_click_type::launch_dismiss:
         longan::ui_launch_failure_dismiss();
+        longan::ui_launch_loader_hide();
+        longan::launch_stage_reset();
         break;
       case longan::ui_click_type::crash_log_close:
         longan::ui_crash_log_hide();
@@ -4979,6 +4997,10 @@ struct tiramisu_host
         if (!guest_was_running && !reportable_game.empty()) {
           const auto issue = g_launch_issue_code.exchange(-1);
           if (issue != -1) {
+            // The loader holds the failed stage (and stays up) so the user can
+            // see it was launching and exactly where it stopped.
+            longan::launch_stage_fail(static_cast<uint32_t>(issue));
+            longan::ui_launch_loader_show(u82ws(reportable_game), reportable_game);
             // The toast above showed the raw line for 3.6 s; leave the card
             // behind so the failure is still readable once it fades.
             std::string detail = get_guest_status();
@@ -4991,6 +5013,12 @@ struct tiramisu_host
             snprintf(result, sizeof(result), "Code 0x%08x", static_cast<unsigned>(issue));
             longan::ui_feedback_show_failure(reportable_game, result,
                                              longan::telemetry_session_report_id());
+            reportable_game.clear();
+          } else {
+            // A clean end: the loader did its job and must not come back over
+            // the dashboard when the player leaves the game.
+            longan::ui_launch_loader_hide();
+            longan::launch_stage_reset();
             reportable_game.clear();
           }
         }
@@ -5111,6 +5139,37 @@ struct tiramisu_host
           }
           x_btn = want_x;
           y_btn = want_st;
+        } else if (!g_guest_running.load() && longan::ui_launch_loader_visible()) {
+          // The launch loader owns the screen. A stopped loader offers the same
+          // actions as the failure card; a running one swallows input so the
+          // shelf underneath cannot act behind it.
+          if (longan::ui_launch_loader_failed()) {
+            if (want_go && !a_btn) {
+              a_btn = true;
+              retry_failed_launch();
+            } else if (!want_go) {
+              a_btn = false;
+            }
+            if (want_x && !x_btn) {
+              x_btn = true;
+              open_failure_log();
+            } else if (!want_x) {
+              x_btn = false;
+            }
+            if (want_back && !b_btn) {
+              b_btn = true;
+              longan::ui_launch_failure_dismiss();
+              longan::ui_launch_loader_hide();
+              longan::launch_stage_reset();
+            } else if (!want_back) {
+              b_btn = false;
+            }
+          } else {
+            a_btn = want_go;
+            b_btn = want_back;
+            x_btn = want_x;
+          }
+          y_btn = want_st;
         } else if (!g_guest_running.load() && g_screen == longan::UI_SHELF) {
           // Home screen: Left/Right (or Up/Down) moves across Continue Playing cards,
           // A launches (or opens Tools if empty), X cycles exe, Y jumps to Tools/Transfer.
@@ -5130,7 +5189,6 @@ struct tiramisu_host
                 longan::usb_storage::start_install_by_id(gm.usb_id, gm.name);
               } else {
                 g_pending_launch = {gm.name, {}, {}};
-                longan::ui_sfx_launch();
                 longan::ui_toast(L"Launching " + u82ws(gm.name) + L"…", 3.0f);
               }
             } else if (!g_setup_active && g_games.empty()) {
@@ -5224,7 +5282,6 @@ struct tiramisu_host
                   longan::usb_storage::start_install_by_id(gm.usb_id, gm.name);
                 } else {
                   g_pending_launch = {gm.name, {}, {}};
-                  longan::ui_sfx_launch();
                   longan::ui_toast(L"Launching " + u82ws(gm.name) + L"…", 3.0f);
                 }
               }
@@ -5600,6 +5657,11 @@ struct tiramisu_host
           }
           for (const auto& ge : g_games) {
             if (matches_request(ge)) {
+              // The one funnel every launch goes through (shelf Play pill, pad
+              // A, overlay switch, Steam install, web dashboard, retry): the
+              // loader opens here, on the real launch stage machine.
+              longan::launch_stage_begin();
+              longan::ui_launch_loader_show(u82ws(want), want);
               // The previous guest thread may still be unwinding after
               // run_game returned (the running flag clears in the lambda's
               // tail, so this join normally returns at once) — but never
@@ -5757,7 +5819,13 @@ struct tiramisu_host
         Sleep(4);
         continue;
       }
-      if (g_guest_running.load() && !g_quick_menu_open) {
+      // A launch that has not reached the guest's own code yet is still
+      // host-only work (synthesize/depot/mapping): keep the dashboard loop
+      // drawing the launch loader with the real stage instead of freezing one
+      // frame for the whole launch. From "starting" on, the guest owns the
+      // swapchain and this loop stays out of it, exactly as before.
+      if (g_guest_running.load() && !g_quick_menu_open &&
+          !longan::launch_stage_loader_active()) {
         Sleep(4);
         continue;
       }

@@ -13,6 +13,7 @@
 #include "boot_anim.h"
 #include "cover_art.h"
 #include "launch_failure.h"
+#include "launch_stage.h"
 #include "launch_verdict.h"
 #include "settings.h"
 #include "steam_client.h"
@@ -59,6 +60,11 @@ thread_local bool t_host_draw = false;
 bool g_last_gen_ui = false;
 winrt::com_ptr<ID2D1PathGeometry> g_wifi_arcs;
 winrt::com_ptr<ID2D1LinearGradientBrush> g_specular_rim, g_cover_scrim, g_ambient_scrim;
+// Launch loader: full-bleed art scrims, the title wash, and the two bar fill
+// gradients (accent when launching, red when it stopped).
+winrt::com_ptr<ID2D1LinearGradientBrush> g_loader_scrim_lr, g_loader_scrim_bt,
+    g_loader_scrim_top, g_loader_wash, g_loader_fill, g_loader_fill_danger,
+    g_loader_shimmer;
 
 // Brushes
 ID2D1SolidColorBrush* g_br_white = nullptr;     // #FFFFFF crisp pure white
@@ -298,6 +304,19 @@ struct launch_failure_card_state {
   bool host_fault = false;
 };
 launch_failure_card_state g_launch_card;
+
+// Full-screen launch loader (see launch_stage.h). The launch path is the only
+// writer of the stage machine; this is the presentation layer over it: the
+// title and shelf art, the real stage in plain words, and a stage-based bar.
+struct launch_loader_state {
+  bool visible = false;
+  std::wstring title;
+  std::string art_key;          // shelf art key (the game name, as the shelf uses)
+  launch_stage_snapshot seen;   // last snapshot drawn: drives the audio cues
+  float entrance = 0.0f;        // 0 -> 1 over the opening animation
+  float shown_progress = 0.0f;  // smoothed bar fill, eased toward the real stage
+};
+launch_loader_state g_loader;
 
 // Pre-launch verdict badge for the selected game (see launch_verdict.h). The
 // shelf presenter reads it once per selection and pushes the finished
@@ -4152,6 +4171,294 @@ void draw_launch_failure_card() {
 }
 
 // ============================================================================
+// FULL-SCREEN LAUNCH LOADER (title + art + real stage + launching bar)
+// ============================================================================
+
+struct launch_loader_layout {
+  float pad_x, content_w;
+  float eyebrow_y, title_y, title_h;
+  float stage_y, stage_h;
+  float bar_x, bar_y, bar_w, bar_h;
+  float dots_y;
+  float detail_y;
+  float button_y, button_h;
+  float retry_x, retry_w, log_x, log_w;
+  float close_x, close_y, close_s;
+  float hint_y;
+};
+
+launch_loader_layout get_launch_loader_layout() {
+  launch_loader_layout l{};
+  l.pad_x = std::max(sx(76.0f), g_w * 0.052f);
+  l.content_w = std::min(sx(820.0f), g_w - 2.0f * l.pad_x);
+  l.eyebrow_y = g_h - sy(344.0f);
+  l.title_y = g_h - sy(322.0f);
+  l.title_h = sy(74.0f);
+  l.stage_y = g_h - sy(232.0f);
+  l.stage_h = sy(38.0f);
+  l.bar_x = l.pad_x;
+  l.bar_w = std::min(sx(640.0f), l.content_w);
+  l.bar_h = std::max(sc(6.0f), sy(6.5f));
+  l.bar_y = g_h - sy(182.0f);
+  l.dots_y = l.bar_y + sy(24.0f);
+  l.detail_y = g_h - sy(150.0f);
+  l.button_h = sy(42.0f);
+  l.button_y = g_h - sy(92.0f);
+  l.retry_w = sx(156.0f);
+  l.retry_x = l.pad_x;
+  l.log_w = sx(168.0f);
+  l.log_x = l.retry_x + l.retry_w + sx(14.0f);
+  l.close_s = sc(32.0f);
+  l.close_x = g_w - l.close_s - sx(44.0f);
+  l.close_y = sy(36.0f);
+  l.hint_y = g_h - sy(38.0f);
+  return l;
+}
+
+// The launch loader. Drawn over the dashboard every frame of the launch, so
+// the stage line and the bar move with the real stage machine; it never
+// delays the launch (nothing here is on the launch thread).
+void draw_launch_loader() {
+  if (!g_loader.visible || !g_ctx) return;
+  const launch_stage_snapshot snapshot = launch_stage_get();
+  const bool failed = snapshot.state == launch_stage_state::failed;
+
+  // Audio trigger wiring: a real transition in the stage machine is the only
+  // thing that fires these (no timers, no fake events).
+  const launch_cue cue = launch_cue_for(g_loader.seen, snapshot);
+  if (cue == launch_cue::launch_start) ui_sfx_launch();
+  else if (cue == launch_cue::stage_advance) ui_sfx_stage();
+  else if (cue == launch_cue::error) ui_sfx_error();
+  g_loader.seen = snapshot;
+
+  const float dt = std::max(0.0001f, motion::delta);
+  g_loader.entrance = std::min(1.0f, g_loader.entrance + dt / 0.42f);
+  const float target = launch_stage_progress(snapshot);
+  g_loader.shown_progress +=
+      (target - g_loader.shown_progress) *
+      std::min(1.0f, dt * (failed ? 9.0f : 3.2f));
+  const float reveal = ease_out_quart(g_loader.entrance);
+  const float art_alpha = ease_out_quart(std::clamp(g_loader.entrance / 0.7f, 0.0f, 1.0f));
+
+  const launch_loader_layout l = get_launch_loader_layout();
+  const D2D1_COLOR_F accent = g_br_accent
+      ? g_br_accent->GetColor()
+      : D2D1::ColorF(0.875f, 0.812f, 0.788f, 1.0f);
+  winrt::com_ptr<ID2D1SolidColorBrush> danger;
+  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f),
+                               danger.put());
+  winrt::com_ptr<ID2D1SolidColorBrush> accent_br;
+  g_ctx->CreateSolidColorBrush(accent, accent_br.put());
+  winrt::com_ptr<ID2D1SolidColorBrush> dim_bg;
+  g_ctx->CreateSolidColorBrush(
+      D2D1::ColorF(0.043f, 0.047f, 0.063f, 0.94f * reveal), dim_bg.put());
+
+  // --- full-bleed art, dark-graded so the title always reads ----------------
+  if (dim_bg)
+    g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), dim_bg.get());
+  ID2D1Bitmap* art = get_hero_bitmap(g_loader.art_key);
+  if (!art) art = get_cover_bitmap(g_loader.art_key);
+  if (art) {
+    draw_clipped_cover(art, 0.0f, 0.0f, g_w, g_h, 0.0f, art_alpha * 0.94f);
+    const D2D1_GRADIENT_STOP lr[3] = {
+        {0.0f, D2D1::ColorF(0.031f, 0.035f, 0.051f, 0.93f)},
+        {0.52f, D2D1::ColorF(0.031f, 0.035f, 0.051f, 0.58f)},
+        {1.0f, D2D1::ColorF(0.031f, 0.035f, 0.051f, 0.10f)}};
+    if (auto* b = position_gradient(g_loader_scrim_lr, lr, {0.0f, 0.0f}, {g_w, 0.0f}))
+      g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), b);
+    const D2D1_GRADIENT_STOP bt[3] = {
+        {0.0f, D2D1::ColorF(0.031f, 0.035f, 0.051f, 0.94f)},
+        {0.46f, D2D1::ColorF(0.031f, 0.035f, 0.051f, 0.30f)},
+        {1.0f, D2D1::ColorF(0.031f, 0.035f, 0.051f, 0.02f)}};
+    if (auto* b = position_gradient(g_loader_scrim_bt, bt, {0.0f, g_h}, {0.0f, 0.0f}))
+      g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), b);
+    const D2D1_GRADIENT_STOP top[2] = {
+        {0.0f, D2D1::ColorF(0.031f, 0.035f, 0.051f, 0.55f)},
+        {1.0f, D2D1::ColorF(0.031f, 0.035f, 0.051f, 0.0f)}};
+    if (auto* b = position_gradient(g_loader_scrim_top, top, {0.0f, 0.0f},
+                                    {0.0f, g_h * 0.22f}))
+      g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h * 0.22f), b);
+  } else {
+    // No art for this game: a clean dark panel with an accent wash, never a
+    // broken image or an empty frame.
+    const D2D1_GRADIENT_STOP wash[3] = {
+        {0.0f, D2D1::ColorF(accent.r, accent.g, accent.b, 0.14f)},
+        {0.45f, D2D1::ColorF(accent.r, accent.g, accent.b, 0.04f)},
+        {1.0f, D2D1::ColorF(accent.r, accent.g, accent.b, 0.0f)}};
+    if (auto* b = position_gradient(g_loader_wash, wash, {l.pad_x * 0.4f, g_h},
+                                    {g_w * 0.9f, g_h * 0.35f}))
+      g_ctx->FillRectangle(D2D1::RectF(0.0f, g_h * 0.35f, g_w, g_h), b);
+    if (accent_br)
+      fill_rrect(l.pad_x, l.eyebrow_y + sy(9.0f), sy(22.0f), std::max(sc(2.0f), sy(2.0f)),
+                 sc(1.0f), accent_br.get());
+  }
+
+  // --- content: opening animation (rise + settle), title block + bar --------
+  anim_scope enter(std::max(g_loader.entrance, 0.001f) * 0.42f, 0.0f, 0.42f, 0.0f,
+                   sy(20.0f), 0.986f, g_w * 0.5f, g_h * 0.78f);
+  if (!enter.visible) return;
+  const float text_x = l.pad_x;
+  const float text_w = l.content_w;
+
+  text_out_line(g_f_small, text_x + sy(30.0f), l.eyebrow_y, text_w, sy(20.0f),
+                failed ? L"LAUNCH FAILED" : L"NOW LAUNCHING",
+                failed && danger ? danger.get() : accent_br ? accent_br.get() : g_br_accent);
+  if (accent_br && !failed)
+    fill_rrect(text_x, l.eyebrow_y + sy(9.0f), sy(22.0f), std::max(sc(2.0f), sy(2.0f)),
+               sc(1.0f), accent_br.get());
+
+  IDWriteTextFormat* title_fmt = g_f_hero;
+  if (g_loader.title.size() > 16) title_fmt = g_f_hero_md;
+  text_out_line(title_fmt, text_x, l.title_y, text_w, l.title_h,
+                g_loader.title.c_str(), g_br_white,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                true);
+
+  // The real stage, in plain words, with a live status dot.
+  const char* stage_line = failed ? launch_stage_stopped_line(snapshot.stage)
+                                  : launch_stage_line(snapshot.stage);
+  const std::wstring stage_text = utf8_to_wstring(stage_line);
+  const float pulse = failed ? 1.0f : 0.55f + 0.45f * std::sin(g_anim_time * 5.2f);
+  winrt::com_ptr<ID2D1SolidColorBrush> dot;
+  if (failed && danger) {
+    g_ctx->CreateSolidColorBrush(D2D1::ColorF(danger->GetColor().r, danger->GetColor().g,
+                                              danger->GetColor().b, 1.0f), dot.put());
+  } else {
+    g_ctx->CreateSolidColorBrush(D2D1::ColorF(accent.r, accent.g, accent.b, pulse),
+                                 dot.put());
+  }
+  if (dot) {
+    const float r = sc(5.0f) * (failed ? 1.0f : 0.82f + 0.18f * pulse);
+    g_ctx->FillEllipse(D2D1::Ellipse({text_x + r, l.stage_y + l.stage_h * 0.5f}, r, r),
+                       dot.get());
+  }
+  text_out_line(g_f_h2, text_x + sy(26.0f), l.stage_y, text_w - sx(150.0f), l.stage_h,
+                stage_text.c_str(), g_br_white,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  wchar_t counter[40];
+  if (failed) {
+    swprintf(counter, 40, L"STOPPED AT STAGE %d OF %d",
+             static_cast<int>(snapshot.stage) + 1, static_cast<int>(launch_stage::count));
+  } else {
+    swprintf(counter, 40, L"STAGE %d OF %d", static_cast<int>(snapshot.stage) + 1,
+             static_cast<int>(launch_stage::count));
+  }
+  text_out_line(g_f_small, text_x, l.stage_y, text_w, l.stage_h, counter,
+                failed && danger ? danger.get() : g_br_dim,
+                DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  // --- the LAUNCHING bar: stage boundaries, never a timer -------------------
+  const float fill_w = std::clamp(g_loader.shown_progress, 0.0f, 1.0f) * l.bar_w;
+  ID2D1Brush* bar_color = failed && danger ? danger.get() : accent_br ? accent_br.get() : g_br_accent;
+  fill_rrect(l.bar_x, l.bar_y, l.bar_w, l.bar_h, l.bar_h * 0.5f, g_br_pill_bg);
+  stroke_rrect(l.bar_x, l.bar_y, l.bar_w, l.bar_h, l.bar_h * 0.5f, g_br_border_hi,
+               std::max(1.0f, sc(0.8f)));
+  if (fill_w > 1.0f) {
+    const D2D1_GRADIENT_STOP fill_stops[2] = {
+        {0.0f, D2D1::ColorF(failed ? 0.62f : accent.r * 0.78f,
+                            failed ? 0.16f : accent.g * 0.78f,
+                            failed ? 0.18f : accent.b * 0.78f, 0.95f)},
+        {1.0f, D2D1::ColorF(failed ? 0.898f : accent.r, failed ? 0.282f : accent.g,
+                            failed ? 0.302f : accent.b, 1.0f)}};
+    auto& grad = failed ? g_loader_fill_danger : g_loader_fill;
+    if (auto* b = position_gradient(grad, fill_stops, {l.bar_x, l.bar_y},
+                                    {l.bar_x + l.bar_w, l.bar_y}))
+      fill_rrect(l.bar_x, l.bar_y, fill_w, l.bar_h, l.bar_h * 0.5f, b);
+    else
+      fill_rrect(l.bar_x, l.bar_y, fill_w, l.bar_h, l.bar_h * 0.5f, bar_color);
+    // A soft travelling sheen says "working" without pretending to be progress.
+    if (!failed && fill_w > sc(48.0f)) {
+      const float sheen_w = std::min(fill_w * 0.55f, sx(96.0f));
+      const float phase = std::fmod(g_anim_time * 0.55f, 1.0f);
+      const float sheen_x = l.bar_x + (fill_w - sheen_w) * phase;
+      const D2D1_GRADIENT_STOP sheen_stops[3] = {
+          {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
+          {0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f)},
+          {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)}};
+      if (auto* b = position_gradient(g_loader_shimmer, sheen_stops,
+                                      {sheen_x, l.bar_y}, {sheen_x + sheen_w, l.bar_y}))
+        fill_rrect(sheen_x, l.bar_y, sheen_w, l.bar_h, l.bar_h * 0.5f, b);
+    }
+    // Leading cap: a small bright head on the fill.
+    if (dot) {
+      const float cr = l.bar_h * 0.95f;
+      g_ctx->FillEllipse(D2D1::Ellipse({l.bar_x + fill_w, l.bar_y + l.bar_h * 0.5f}, cr, cr),
+                         dot.get());
+    }
+  }
+  // Stage ticks under the bar: one per real stage.
+  const int stage_count = static_cast<int>(launch_stage::count);
+  const int current = static_cast<int>(snapshot.stage);
+  for (int i = 0; i < stage_count; ++i) {
+    const float cx = l.bar_x + l.bar_w * ((static_cast<float>(i) + 0.5f) /
+                                          static_cast<float>(stage_count));
+    const bool done = snapshot.state == launch_stage_state::completed || i < current;
+    const bool active = i == current && snapshot.state != launch_stage_state::completed;
+    if (done && accent_br) {
+      g_ctx->FillEllipse(D2D1::Ellipse({cx, l.dots_y}, sc(3.2f), sc(3.2f)), accent_br.get());
+    } else if (active && dot) {
+      g_ctx->FillEllipse(D2D1::Ellipse({cx, l.dots_y}, sc(3.8f), sc(3.8f)), dot.get());
+    } else {
+      g_ctx->DrawEllipse(D2D1::Ellipse({cx, l.dots_y}, sc(3.0f), sc(3.0f)),
+                         g_br_border_hi, std::max(1.0f, sc(0.9f)));
+    }
+  }
+
+  // --- below the bar -------------------------------------------------------
+  if (failed) {
+    launch_failure f;
+    f.game = g_launch_card.game;
+    f.detail = g_launch_card.detail;
+    f.code = snapshot.code != 0 ? snapshot.code : g_launch_card.code;
+    f.host_fault = g_launch_card.host_fault;
+    const std::wstring what = utf8_to_wstring(launch_failure_explanation(f));
+    const std::wstring advice = utf8_to_wstring(launch_failure_advice(f));
+    const std::wstring code_line = utf8_to_wstring(launch_failure_code_line(f));
+    text_out_line(g_f_body, text_x, l.detail_y, text_w, sy(26.0f), what.c_str(),
+                  g_br_white);
+    text_out_line(g_f_small, text_x, l.detail_y + sy(24.0f), text_w, sy(22.0f),
+                  advice.c_str(), g_br_sub);
+    text_out_line(g_f_mono, text_x, l.detail_y + sy(46.0f), text_w, sy(20.0f),
+                  code_line.c_str(), g_br_dim);
+
+    draw_primary_control(l.retry_x, l.button_y, l.retry_w, l.button_h);
+    text_out(g_f_nav, l.retry_x, l.button_y, l.retry_w, l.button_h, L"Retry", g_br_ink,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    fill_rrect(l.log_x, l.button_y, l.log_w, l.button_h, sc(7.0f), g_br_glass2);
+    stroke_rrect(l.log_x, l.button_y, l.log_w, l.button_h, sc(7.0f), g_br_border_hi, sc(1.1f));
+    text_out(g_f_nav, l.log_x, l.button_y, l.log_w, l.button_h, L"View log", g_br_white,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    fill_rrect(l.close_x, l.close_y, l.close_s, l.close_s, l.close_s * 0.5f, g_br_pill_bg);
+    text_out(g_f_small, l.close_x, l.close_y, l.close_s, l.close_s, L"×", g_br_sub,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // The same actions the failure card offers, reachable from the pad.
+    if (g_controller_active) {
+      const float br = sc(9.0f);
+      draw_xbox_btn(text_x + br, l.hint_y + br * 0.5f, br, L'A', g_br_xbox_a);
+      text_out_line(g_f_small, text_x + br * 2.6f, l.hint_y, text_w, sy(20.0f), L"Retry",
+                    g_br_sub);
+      const float x2 = text_x + sx(96.0f);
+      draw_xbox_btn(x2 + br, l.hint_y + br * 0.5f, br, L'X', g_br_xbox_x);
+      text_out_line(g_f_small, x2 + br * 2.6f, l.hint_y, text_w, sy(20.0f), L"View log",
+                    g_br_sub);
+      const float x3 = x2 + sx(158.0f);
+      draw_xbox_btn(x3 + br, l.hint_y + br * 0.5f, br, L'B', g_br_xbox_b);
+      text_out_line(g_f_small, x3 + br * 2.6f, l.hint_y, text_w, sy(20.0f), L"Dismiss",
+                    g_br_sub);
+    } else {
+      text_out_line(g_f_small, text_x, l.hint_y, text_w, sy(20.0f),
+                    L"A Retry    ·    X View log    ·    B Dismiss", g_br_dim);
+    }
+  } else {
+    text_out_line(g_f_small, text_x, l.detail_y, text_w, sy(22.0f),
+                  L"The game takes the screen as soon as it draws its first frame.",
+                  g_br_dim);
+  }
+
+}
+
+// ============================================================================
 // CRASH REPORT VIEWER (the card's View log)
 // ============================================================================
 
@@ -4277,6 +4584,34 @@ bool ui_launch_failure_take_dismissed() {
   const bool was = g_launch_card.dismissed;
   g_launch_card.dismissed = false;
   return was;
+}
+
+// ---- full-screen launch loader -------------------------------------------
+// main.cpp shows it the moment a launch is requested; the stage machine is the
+// only thing that moves its line and bar, and it holds the failed stage until
+// the user retries, reads the log, or dismisses it.
+void ui_launch_loader_show(const std::wstring& title, const std::string& art_key) {
+  const launch_stage_snapshot snapshot = launch_stage_get();
+  const bool already_open = g_loader.visible && g_loader.title == title;
+  // A fresh opening animates in from the first stage; a loader returning with
+  // its failure re-animates onto the frozen stage. `seen` is NOT reset here:
+  // the audio cue must fire on the real transition the stage machine made, not
+  // on a redraw of the same state (a re-shown failure stays silent).
+  if (!already_open || snapshot.state == launch_stage_state::failed) {
+    g_loader.entrance = 0.0f;
+    g_loader.shown_progress = launch_stage_progress(snapshot);
+  }
+  g_loader.visible = true;
+  g_loader.title = title;
+  g_loader.art_key = art_key;
+}
+
+void ui_launch_loader_hide() { g_loader.visible = false; }
+
+bool ui_launch_loader_visible() { return g_loader.visible; }
+
+bool ui_launch_loader_failed() {
+  return g_loader.visible && launch_stage_get().state == launch_stage_state::failed;
 }
 
 void ui_crash_log_show(std::wstring title, std::vector<std::wstring> lines) {
@@ -5162,6 +5497,8 @@ void ui_shutdown() {
   g_dissolve_atlas = nullptr;
   g_dashboard_text.clear();
   g_specular_rim = g_cover_scrim = g_ambient_scrim = nullptr;
+  g_loader_scrim_lr = g_loader_scrim_bt = g_loader_scrim_top = nullptr;
+  g_loader_wash = g_loader_fill = g_loader_fill_danger = g_loader_shimmer = nullptr;
   g_wifi_arcs = nullptr;
   rel(g_br_white); rel(g_br_accent); rel(g_br_accent2); rel(g_br_ink);
   rel(g_br_sub); rel(g_br_dim); rel(g_br_glass); rel(g_br_glass2);
@@ -5381,6 +5718,21 @@ ui_click ui_hit_test(int x, int y) {
     if (hits(l.close_x, l.close_y, l.close_s, l.close_s) ||
         !hits(l.x, l.y, l.w, l.h)) {
       ui_crash_log_hide();
+    }
+    return {ui_click_type::none, 0};
+  }
+  // The launch loader owns the screen while a launch is in flight. A click on
+  // it can only reach the failure actions once it stopped; while it runs, the
+  // click is swallowed so a shelf action cannot fire underneath it.
+  if (g_loader.visible) {
+    const launch_loader_layout ll = get_launch_loader_layout();
+    if (launch_stage_get().state == launch_stage_state::failed) {
+      if (hits(ll.close_x, ll.close_y, ll.close_s, ll.close_s))
+        return {ui_click_type::launch_dismiss, 0};
+      if (hits(ll.retry_x, ll.button_y, ll.retry_w, ll.button_h))
+        return {ui_click_type::launch_retry, 0};
+      if (hits(ll.log_x, ll.button_y, ll.log_w, ll.button_h))
+        return {ui_click_type::launch_view_log, 0};
     }
     return {ui_click_type::none, 0};
   }
@@ -6341,6 +6693,7 @@ void ui_render() {
         }
         draw_launch_failure_card();
         draw_toast_overlay();
+        draw_launch_loader();
         if (g_telemetry_modal) draw_telemetry_modal();
         if (g_update_modal) draw_update_modal();
         if (ui_feedback_visible()) draw_feedback();

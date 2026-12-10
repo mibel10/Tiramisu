@@ -109,6 +109,18 @@ inline void ui_sfx_launch() {
   ui_sfx_detail::emit_chord(0.280, 523.25, 783.99, 1046.50, 0.22f);
 }
 
+// Soft two-note rise when the launch loader confirms one real stage is done.
+// Quiter and shorter than the confirm chime: it can fire a few times in a row.
+inline void ui_sfx_stage() {
+  ui_sfx_detail::emit_tone(0.072, 640.0, 900.0, 1.0, 0.004, 6.4, 0.10f);
+}
+
+// Distinct low descending tone when a launch stops on a stage. Clearly the
+// negative sound of the set, without being a klaxon.
+inline void ui_sfx_error() {
+  ui_sfx_detail::emit_tone(0.230, 300.0, 150.0, 1.5, 0.003, 3.6, 0.18f);
+}
+
 // Subtle low confirmation tone for delete/uninstall
 inline void ui_sfx_delete() {
   ui_sfx_detail::emit_tone(0.110, 330.0, 220.0, 1.5, 0.004, 5.0, 0.16f);

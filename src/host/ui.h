@@ -125,6 +125,15 @@ void ui_launch_failure_clear();  // next launch: hide, do not record a dismissal
 bool ui_launch_failure_visible();
 bool ui_launch_failure_take_dismissed();
 
+// Full-screen launch loader: the game's title and shelf art, the real launch
+// stage in plain words (launch_stage.h), and a stage-based LAUNCHING bar. Shown
+// the moment a launch is requested; holds on the failed stage with the failure
+// card's actions (Retry / View log / dismiss) instead of vanishing.
+void ui_launch_loader_show(const std::wstring& title, const std::string& art_key);
+void ui_launch_loader_hide();
+bool ui_launch_loader_visible();
+bool ui_launch_loader_failed();
+
 // Full-screen crash report reader the card's View log button opens.
 void ui_crash_log_show(std::wstring title, std::vector<std::wstring> lines);
 void ui_crash_log_hide();

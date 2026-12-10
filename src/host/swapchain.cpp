@@ -9,6 +9,7 @@
 #include "cursor_art.h"
 #include "console_detect.h"
 #include "host_log.h"
+#include "launch_stage.h"
 #include "d3d9_backend.hpp"
 #include "gl_backend.hpp"
 #include "vk_backend.hpp"
@@ -2497,6 +2498,10 @@ void TRT_GUEST_ABI composite_overlay() {
 
 void TRT_GUEST_ABI prepare_d3d11_present() {
   if (!g_swap || !g_ctx || !g_device) return;
+  // The first guest frame is the launch loader's success: the game has the
+  // screen. Idempotent, so every later present is a cheap load. Presentation
+  // only -- nothing about the launch waits for it.
+  longan::launch_stage_complete();
   end_guest_draw_sample();
   winrt::com_ptr<ID3D11Texture2D> back;
   if (SUCCEEDED(g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), back.put_void()))) {

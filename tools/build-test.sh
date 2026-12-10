@@ -1130,6 +1130,16 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_launch_failure"
 "$out/test_launch_failure"
 
+# --- 49a2. Launch loader stage machine: the real launch stages advance in
+#          order and never backwards, a failure freezes the bar at the failed
+#          stage with the stopped line, a first frame completes and dismisses
+#          it, and the loader's audio-trigger wiring fires exactly one cue
+#          (launch / stage / error) per real transition ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_launch_stage.cpp src/host/launch_stage.cpp \
+  -o "$out/test_launch_stage"
+"$out/test_launch_stage"
+
 # --- 49aa. Pre-launch verdict badge: every blocker flag in plain words, the
 #           first blocker shown, and the "preflight" verdict read back out of
 #           <game_dir>/.tiramisu/profile.json exactly as launch writes it ---
