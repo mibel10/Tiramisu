@@ -1830,6 +1830,17 @@ struct d3d12_cmd_list : com_base {
     i32 rect0[4];        // first rect {left,top,right,bottom}, if any
   };
   std::vector<clear_rec> recorded_clears;  // submission replay payload
+  struct copy_rec {
+    u32 kind;  // 0 buffer region, 1 texture region, 2 resource, 3 tiles, 4 resolve
+    void* dst;
+    void* src;
+    u64 dst_off;    // buffer: dst offset; tiles: buffer offset; else 0
+    u64 src_off;    // buffer: src offset; texture placed-footprint offset
+    u64 num_bytes;  // buffer region byte count; else 0
+    u32 a[4];       // texregion: dst xyz+type; resolve: dstsub/srcsub/format
+    u32 b[4];       // texregion: src type/dst sub/src sub/box-present
+  };
+  std::vector<copy_rec> recorded_copies;  // submission replay payload (incl. resolves)
   u32 dispatches = 0;
   u32 clears = 0;
   u32 barriers = 0;
@@ -1898,6 +1909,7 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->recorded_draws.clear();
   cl->recorded_dispatches.clear();
   cl->recorded_clears.clear();
+  cl->recorded_copies.clear();
   cl->bound_heaps.clear();
   cl->root_tables.clear();
   cl->root_cbvs.clear();
@@ -2148,10 +2160,14 @@ void TRT_GUEST_ABI cmd_exec_bundle(void* self, void* bundle) {
                                  b->recorded_dispatches.end());
   cl->recorded_clears.insert(cl->recorded_clears.end(),
                              b->recorded_clears.begin(), b->recorded_clears.end());
+  cl->recorded_copies.insert(cl->recorded_copies.end(),
+                             b->recorded_copies.begin(), b->recorded_copies.end());
   cl->draws += b->draws;
   cl->dispatches += b->dispatches;
   cl->clears += b->clears;
   cl->barriers += b->barriers;
+  cl->copies += b->copies;
+  cl->resolves += b->resolves;
   if (cl->bundles_executed <= 20 || cl->bundles_executed % 60 == 0) {
     char line[160];
     snprintf(line, sizeof(line),
@@ -2296,6 +2312,8 @@ void TRT_GUEST_ABI cmd_copy_buffer_region(void* self, void* dst, u64 dst_off,
     return;
   }
   ++cl->copies;
+  cl->recorded_copies.push_back({0, dst, src, dst_off, src_off, num,
+                                 {0, 0, 0, 0}, {0, 0, 0, 0}});
   char line[160];
   snprintf(line, sizeof(line),
            "d3d12: cl CopyBufferRegion recorded (dst 0x%llx+%llu <- src "
@@ -2351,6 +2369,18 @@ void TRT_GUEST_ABI cmd_copy_texture_region(void* self,
     return;
   }
   ++cl->copies;
+  {
+    // payload @16: subresource (type 0) or placed-footprint offset (type 1)
+    u32 dst_sub = 0, src_sub = 0;
+    u64 src_fp_off = 0;
+    if (dst->type == 0) memcpy(&dst_sub, dst->payload, sizeof(dst_sub));
+    if (src->type == 0) memcpy(&src_sub, src->payload, sizeof(src_sub));
+    if (src->type == 1) memcpy(&src_fp_off, src->payload, sizeof(src_fp_off));
+    cl->recorded_copies.push_back(
+        {1, dst->p_resource, src->p_resource, 0, src_fp_off, 0,
+         {dst_x, dst_y, dst_z, dst->type},
+         {src->type, dst_sub, src_sub, src_box ? 1u : 0u}});
+  }
   char line[160];
   snprintf(line, sizeof(line),
            "d3d12: cl CopyTextureRegion recorded (dst 0x%llx @%u,%u,%u <- src "
@@ -2377,6 +2407,7 @@ void TRT_GUEST_ABI cmd_copy_resource(void* self, void* dst, void* src) {
     return;
   }
   ++cl->copies;
+  cl->recorded_copies.push_back({2, dst, src, 0, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}});
   char line[128];
   snprintf(line, sizeof(line),
            "d3d12: cl CopyResource recorded (dst 0x%llx <- src 0x%llx)",
@@ -2405,6 +2436,8 @@ void TRT_GUEST_ABI cmd_copy_tiles(void* self, void* tiled,
     return;
   }
   ++cl->copies;
+  cl->recorded_copies.push_back({3, tiled, buffer, buf_off, 0, 0,
+                                 {flags, 0, 0, 0}, {0, 0, 0, 0}});
   char line[160];
   snprintf(line, sizeof(line),
            "d3d12: cl CopyTiles recorded (tiled 0x%llx <- buffer 0x%llx+%llu "
@@ -2437,6 +2470,8 @@ void TRT_GUEST_ABI cmd_resolve_subresource(void* self, void* dst, u32 dst_sub,
     return;
   }
   ++cl->resolves;
+  cl->recorded_copies.push_back({4, dst, src, 0, 0, 0,
+                                 {dst_sub, src_sub, format, 0}, {0, 0, 0, 0}});
   char line[128];
   snprintf(line, sizeof(line),
            "d3d12: cl ResolveSubresource recorded (dst 0x%llx sub %u <- src "
@@ -2714,6 +2749,7 @@ struct d3d12_submission {
   std::vector<d3d12_cmd_list::draw_rec> draws;
   std::vector<d3d12_cmd_list::dispatch_rec> dispatches;
   std::vector<d3d12_cmd_list::clear_rec> clears;
+  std::vector<d3d12_cmd_list::copy_rec> copies;  // incl. resolves (kind 4)
 };
 
 struct d3d12_queue : com_base {
@@ -2762,6 +2798,7 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       sub.draws = cl->recorded_draws;
       sub.dispatches = cl->recorded_dispatches;
       sub.clears = cl->recorded_clears;
+      sub.copies = cl->recorded_copies;
       q->submissions.push_back(std::move(sub));
     }
   }

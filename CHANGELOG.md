@@ -314,6 +314,10 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
     recorded draws/dispatches/clears into the parent list's replay stream
     (with counters) instead of only counting the call; a list executing
     itself as a bundle fails visibly.
+  - D3D12 copy/resolve recording: buffer/texture/resource/tile copies and
+    subresource resolves record into the submission replay payload
+    (kind-tagged; texture regions keep dst xyz/types/subresources/box
+    presence), merged on ExecuteBundle and cleared on reset.
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile
