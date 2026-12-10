@@ -325,6 +325,11 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
     submission payload (RTV count + first target's handle/clear color,
     DSV handle/clear depth+stencil, flags); nested begins and unmatched
     ends fail visibly. Merged on ExecuteBundle, cleared on reset.
+  - D3D12 GCL state setters: `OMSetFrontAndBackStencilRef`,
+    `RSSetDepthBias`, and `IASetIndexBufferStripCutValue` now record into
+    list state (with correct SDK arities) and snapshot into submissions
+    like topology; bundle *state* is not merged into the parent (payload
+    only), matching the existing ExecuteBundle scope.
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile

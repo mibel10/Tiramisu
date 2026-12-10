@@ -1905,6 +1905,12 @@ struct d3d12_cmd_list : com_base {
   d3d12_rect_t scissor0{};
   float blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   u32 stencil_ref = 0;
+  u32 front_stencil_ref = 0;
+  u32 back_stencil_ref = 0;
+  i32 depth_bias = 0;
+  float depth_bias_clamp = 0.0f;
+  float slope_scaled_depth_bias = 0.0f;
+  u32 ib_strip_cut = 0;
   void* bound_pso = nullptr;
   void* gfx_rootsig = nullptr;
   void* comp_rootsig = nullptr;
@@ -1958,6 +1964,12 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->scissor0 = {};
   cl->blend_factor[0] = cl->blend_factor[1] = cl->blend_factor[2] = cl->blend_factor[3] = 1.0f;
   cl->stencil_ref = 0;
+  cl->front_stencil_ref = 0;
+  cl->back_stencil_ref = 0;
+  cl->depth_bias = 0;
+  cl->depth_bias_clamp = 0.0f;
+  cl->slope_scaled_depth_bias = 0.0f;
+  cl->ib_strip_cut = 0;
   cl->bound_pso = pso;
   cl->gfx_rootsig = nullptr;
   cl->comp_rootsig = nullptr;
@@ -2745,9 +2757,23 @@ void TRT_GUEST_ABI gcl_barrier(void* self, u32 n, const void* barriers) {
   // list): record with the same validation instead of stub-logging.
   ((d3d12_cmd_list*)self)->barriers += record_barriers(n, barriers);
 }
-void TRT_GUEST_ABI gcl_om_set_front_back_stencil_ref(void*, u32, u32, u32) { gcl_stub_log(21, "OMSetFrontAndBackStencilRef"); }
-void TRT_GUEST_ABI gcl_rs_set_depth_bias(void*, float, float, u32, u32) { gcl_stub_log(22, "RSSetDepthBias"); }
-void TRT_GUEST_ABI gcl_ia_set_index_buffer_strip_cut(void*, u32) { gcl_stub_log(23, "IASetIndexBufferStripCutValue"); }
+void TRT_GUEST_ABI gcl_om_set_front_back_stencil_ref(void* self, u32 front,
+                                                     u32 back) {
+  auto* cl = (d3d12_cmd_list*)self;
+  cl->front_stencil_ref = front;
+  cl->back_stencil_ref = back;
+}
+void TRT_GUEST_ABI gcl_rs_set_depth_bias(void* self, i32 depth_bias,
+                                         float depth_bias_clamp,
+                                         float slope_scaled_depth_bias) {
+  auto* cl = (d3d12_cmd_list*)self;
+  cl->depth_bias = depth_bias;
+  cl->depth_bias_clamp = depth_bias_clamp;
+  cl->slope_scaled_depth_bias = slope_scaled_depth_bias;
+}
+void TRT_GUEST_ABI gcl_ia_set_index_buffer_strip_cut(void* self, u32 value) {
+  ((d3d12_cmd_list*)self)->ib_strip_cut = value;
+}
 
 // BUG-6 QI chain: IUnknown + Object + DeviceChild + CommandList +
 // GraphicsCommandList base + versions 1-9 (vtbl covers all 84 slots).
@@ -2890,6 +2916,12 @@ static_assert(sizeof(g_cmdlist_vtbl) / sizeof(g_cmdlist_vtbl[0]) == 84,
 // enforces it at registration time.
 struct d3d12_submission {
   u32 topology = 0;
+  u32 front_stencil_ref = 0;
+  u32 back_stencil_ref = 0;
+  i32 depth_bias = 0;
+  float depth_bias_clamp = 0.0f;
+  float slope_scaled_depth_bias = 0.0f;
+  u32 ib_strip_cut = 0;
   std::vector<d3d12_cmd_list::draw_rec> draws;
   std::vector<d3d12_cmd_list::dispatch_rec> dispatches;
   std::vector<d3d12_cmd_list::clear_rec> clears;
@@ -2940,6 +2972,12 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       d3d12_submission sub;
       auto* cl = (d3d12_cmd_list*)lists[i];
       sub.topology = cl->topology;
+      sub.front_stencil_ref = cl->front_stencil_ref;
+      sub.back_stencil_ref = cl->back_stencil_ref;
+      sub.depth_bias = cl->depth_bias;
+      sub.depth_bias_clamp = cl->depth_bias_clamp;
+      sub.slope_scaled_depth_bias = cl->slope_scaled_depth_bias;
+      sub.ib_strip_cut = cl->ib_strip_cut;
       sub.draws = cl->recorded_draws;
       sub.dispatches = cl->recorded_dispatches;
       sub.clears = cl->recorded_clears;
