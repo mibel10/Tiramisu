@@ -652,9 +652,18 @@ void* TRT_GUEST_ABI bink_BinkBufferOpen(void* wnd, unsigned w, unsigned h, unsig
   buf->WindowWidth = rw;
   buf->WindowHeight = rh;
   buf->SurfaceType = 3;  // BINKSURFACE32
-  buf->BufferPitch = static_cast<int>(rw * 4u);
+  // Compute the pitch/size in 64-bit: rw*4 in u32 wraps for huge guest
+  // dimensions, handing back a tiny allocation the guest overruns.
+  const unsigned long long pitch64 = (unsigned long long)rw * 4ull;
+  const unsigned long long total64 = pitch64 * rh;
+  if (pitch64 > 0x7FFFFFFFull || total64 > (512ull << 20)) {
+    free(buf);
+    log_line("bink: BinkBufferOpen rejected oversize frame buffer");
+    return nullptr;
+  }
+  buf->BufferPitch = static_cast<int>(pitch64);
   buf->Flags = flags;
-  buf->buffer_size = static_cast<size_t>(buf->BufferPitch) * rh;
+  buf->buffer_size = static_cast<size_t>(total64);
   buf->allocated_buffer = calloc(1, buf->buffer_size);
   buf->Buffer = buf->allocated_buffer;
   buf->wnd = wnd;

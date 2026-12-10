@@ -193,6 +193,13 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   cannot launch is never staged and uploaded.
 
 ### Fixed
+- Audit round (overflow/logic): game-stage refuses `--out` ancestors of
+  the source (rmtree data-loss guard); PE header walks use wrap-safe
+  bounds (mod manager, Vulkan push constants, Bink frame buffers, vk
+  shadow copies, raw-input registration log); `strtol` clamps to guest
+  32-bit long with ERANGE; x86 MOVZX/MOVSX register form extracts only
+  the low byte/word. Each fix carries its own commit; executable tests
+  cover game-stage (15/15) and the x86 interpreter.
 - x86-32 interpreter flags: ADD carry-out now tests bit 31 of the
   carry-generate word (was whole-word and inverted), the full `jcc`
   condition table is implemented (JA/JG were conflated; JO/JNO/JBE/JS/JNS/
