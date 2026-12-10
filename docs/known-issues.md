@@ -28,11 +28,68 @@ not a guess. Rows are removed only when verified fixed on-device or in the gate.
   confirms `fsb_decode=1` cleanly on-device. See `src/trt/bridge_fmod_studio.cpp`.
 - **Factorio — untested on console.** Named target for 60 UPS + audio; not yet run.
   No `proof.json` exists for it.
+- **CS:GO — cannot run on this runtime; now refused by name.** `csgo.exe`
+  is PE32, 32-bit native compat is dead (`docs/03-evidence.md:81`), the x86
+  JIT has no completed 32-bit title, and the synthesized Steam shim is the
+  64-bit ABI while CS:GO also needs Steam DRM/VAC. Preflight now sets
+  `TRT_PRE_X86_STEAM` for a native PE32 image with Steam files, the shelf
+  badge says the title "is a 32-bit Steam title, which this console build
+  can't run", and `profile.json` records `x86_steam`. Managed PE32 titles
+  (Celeste's own shape) are exempt: they run under 64-bit Mono and resolve
+  Steam P/Invokes against the host shim. Plain PE32 titles keep the
+  experimental path. CS2 (64-bit Source 2) is the realistic alternative.
 - **No per-run `proof.json` for legacy titles.** RACCOIN / Celeste / God of War
   evidence is flat legacy artifacts (`docs/proof/*.png/mp4/webp`), not the new
   structured `docs/proof/<name>/proof.json` format.
 
 ## Recently added (this session)
+- **Celeste / FNA overlay stability (`src/host/swapchain.cpp`)** — the shared
+  D3D11 immediate context was created with `SetMultithreadProtected(FALSE)`
+  even though its own comment documented the overlay-over-Celeste deaths as
+  the reason to serialize UI, guest and overlay submissions. It now enables
+  driver-level protection (`TRUE`) and logs the real HRESULT on failure.
+  Compile-verified on the MSVC/UWP host; console re-proof pending.
+- **Everest installer tab (`src/host/everest_install.{h,cpp}`, `ui.{h,cpp}`,
+  `main.cpp`, `src/trt/mono_host.{h,cpp}`)** — on-console Everest
+  download *and install* for Celeste. Everest moved MiniInstaller to
+  .NET 7/8 at `stable-1.4465.0`, and that installer refuses Mono
+  ("MiniInstaller is unable to run under mono!"); the tab therefore pins
+  `stable-1.4436.0` (net452), downloads its `main.zip`, extracts it, and
+  runs `MiniInstaller.exe` under the embedded Mono 6.8 with the game
+  folder as CWD. The legacy installer patches `Celeste.exe` in place and
+  backs the original up to `orig\`; success is verified by that applied
+  layout, not by the download alone. Mono is one-shot per process, so the
+  tab asks for a Tiramisu restart (`CoreApplication::RequestRestartAsync`)
+  before Celeste launches; a failed installer run keeps the offer because
+  the runtime is consumed from `mono_jit_init` onward. A bare
+  `MiniInstaller.exe` is no longer reported as "installed", and the modern
+  .NET rewrite (`Celeste.dll`) is labelled not bootable and refused before
+  download instead of being patched. The release-asset lookup accepts
+  GitHub's pretty-printed JSON (a space after `"browser_download_url":`);
+  the old minified-only match found no asset on the real API response, so
+  the tab could never download anything. Install detection also requires
+  the patched `Celeste.exe` to differ from `orig\\Celeste.exe`, because
+  `Backup()` copies the exe before MonoMod runs and an aborted install
+  otherwise looks identical to a finished one. A missing `Celeste.exe` is
+  restored from that backup before the installer runs (never overwriting an
+  existing exe), so a crash between MonoMod's delete and move can simply be
+  retried. Extraction is console-safe: existing `FNA.dll` / `FNA3D.dll` /
+  `FAudio.dll` / `SDL2.dll` / `libtheorafile.dll` are kept (the host's
+  FNA3D handoff is built against the game's stack) and macOS/Linux natives
+  are skipped, while the installer payload and loader are refreshed.
+  Offline suite
+  `tests/test_everest_install.cpp` (55 checks, in the gate) covers the
+  pinned URL, real pretty-printed asset JSON, legacy payload extraction,
+  applied/not-installed detection (including the copy-only state),
+  modern-layout refusal, zip-slip refusal, wrapper unwrapping, console-safe
+  extraction, version parsing, and mod-manager classification. On-console
+  install/boot pending.
+- **Named `x86_steam` verdict (`src/trt/engine_synthesizer.{h,cpp}`,
+  `src/host/launch_verdict.cpp`)** — a PE32 title with Steam files is
+  blocked by name instead of reporting "no known blocker", mapped to plain
+  words on the shelf badge and to `profile.json` blocker codes. Regression
+  coverage in `tests/test_engine_synthesizer.cpp` (PE32+Steam blocked with
+  full caps; plain PE32 still runnable) and `tests/test_launch_verdict.cpp`.
 - **x86 ABI conformance (`tests/abi-gaps.baseline` -> 0 gaps)** — pinned signatures across `cryptui`, `dhcpcsvc`, `directxmath`, `msvfw32`, `ncrypt`, `powrprof`, `shell32`, `xaudio2`, `xinput`, `comctl32`, and `criware`, plus corrected `steam_api` Breakpad/MiniDump arities (`x86_bridge.cpp`).
 - **Universal Xbox Mod Manager (`src/host/mod_manager.{h,cpp}`, `mod_manager_vfs.cpp`, `webxfer.cpp`, `web_upload_page.h`, `ui.cpp`, `main.cpp`)** — vanilla-safe per-game mod storage with multi-mod stacking (`MAX_MOD_OVERLAYS=64`) across `Z:` and disc `D:`, `.shim-removed` tombstones, priority ordering + overlap conflict detection, named profiles (`default`/`vanilla`/custom), ZIP & chunked large-ZIP LAN upload, USB `.zip`/folder mod import, Unreal `~mods` auto-mapping, PE64/PE32 `.asi` + proxy `version.dll` loading, and Mono/Doorstop assembly preload hooks (`src/trt/mono_host.cpp`).
 - **Media Foundation Audio & Steam Breakpad (`src/trt/bridge_mf.cpp`, `bridge_steam.cpp`)** — `IMFSourceReader` decodes audio buffers to PCM `IMFSample`s with real `MF_PD_DURATION` and seeking; `SteamAPI_SetTryCatchCallbacks` / `UseBreakpadCrashHandler` / `WriteMiniDump` store Breakpad state and invoke callbacks / dump logs.
@@ -142,16 +199,25 @@ not a guess. Rows are removed only when verified fixed on-device or in the gate.
   misleading D3D11 badge. Tiramisu does not bypass platform or DRM checks.
 - **D3D12 execution beyond the triangle gate.** Device/queue/list/PSO/draw/fence/present
   gate passes (`test_d3d12_triangle`); real game draw paths (descriptor tables,
-  compute, barriers) and hardware execution remain unverified.
+  compute, barriers) and hardware execution remain unverified. The remaining
+  `E_NOTIMPL` device surface is genuinely hard features (reserved resources,
+  shared handles, pipeline libraries, protected sessions, lifetime trackers,
+  meta commands, state objects, shader-cache sessions) — returning fake
+  objects there would be worse than failing visibly, so they stay named.
+  Barriers are validated on recording (byte-exact parse; null/non-live
+  resources, unknown types, buffer subresource != 0, and non-COMMON no-op
+  transitions fail visibly and are not applied) and each resource tracks
+  its current state from creation InitialState through transitions.
 - **Video decode** — unimplemented (Bink stubs added; real decode still missing).
 - **VFS case sensitivity** — FIXED: `trt_vfs_resolve_case_insensitive()` walks path components case-insensitively as a fallback when exact path doesn't exist. Fast path (exact match) unchanged for performance.
 - **Universal stub fallback** — NEW: unknown DLLs and missing symbols now auto-register as STUB (fail-visible, returns 0) instead of failing the import table. Games boot instead of crashing on missing exports. Calls are logged as STUB for visibility.
 - **Real Bink video decode** — proprietary RAD Game Tools codec; built-in fallback skips cutscenes cleanly with frame progression (no soft-locks). Cutscene video frames remain unavailable without a game-shipped native DLL.
 - **D3D12 game draw paths** — the triangle/presentation gate passes, but real game draw paths (descriptor tables, compute, barriers) remain untested.
+- **Vulkan fence/submit semantics** — fences now have real state: reset clears, status reports signaled only after a submit with that fence completes, waits honor all/any and report `VK_TIMEOUT` instead of always succeeding (submits replay synchronously, so there is no pending GPU work to block on; timeline semaphore signal values from `vkQueueSubmit2` are recorded). The draw replay caches pipeline state per frame (invalidated at renderpass begin and present) instead of re-setting every state slot per draw. Remaining gaps: semaphore waits are synchronous-order only (no true GPU-timeline waits), and descriptor uploads still copy whole slices on first bind after a content change.
 - **ARM64 / non-x86 guest archs** — not feasible today (same wall as game-stage; x86-32 JIT is in the tree and gated).
 - **Wwise audio** — built-in `.bnk` (`BKHD`/`DIDX`/`DATA`/`HIRC` sounds & containers) + `.wem` PCM/ADPCM/embedded-Ogg Vorbis decode & RTPC volume are gated offline; custom stripped-header Wwise Vorbis codebooks and DSP effects still need native `AkSoundEngine.dll` or further codec work.
 - **Crash reporting network POST** — setting toggle + local crash.log writing implemented. Network POST requires maintainer endpoint setup (see docs/crash-reporting-plan.md). Local payload shape is exercised offline via `tools/crash_report_preview.py`.
-- **MinGW-compiled games** — low API coverage (e.g. botw-native 41.9%) due to GCC CRT function names not in bridge tables.
+- **MinGW-compiled games** - low API coverage (e.g. botw-native 41.9%) due to GCC CRT function names not in bridge tables. The startup-critical names are now bound (`__main`, `_commit`, `_initialize_narrow_environment`, `_configure_narrow_argv`, `__get_errno`, `_set_invalid_parameter_handler`/`_invalid_parameter`); broader GCC CRT helper coverage remains.
 - **Performance profiling** — no baseline measurements exist; needs real hardware.
 - **Miles audio** — built-in `mss32.dll`/`miles.dll` decodes WAV/MP3/Ogg buffers and streams into the host mixer and reports completion cleanly (offline-gated); proprietary MSS compressed banks still prefer a game-shipped native DLL.
 - **Kernel anti-cheat (EasyAntiCheat/BattlEye/Vanguard)** — unsupported by contract. Tiramisu does not bypass anti-cheat or DRM; a title that requires them is Tier X, not a work item.

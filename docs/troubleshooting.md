@@ -19,6 +19,20 @@
   the mixer as 16-bit — full-scale noise, reading past the submitted buffer.
   If audio is still wrong on the next release, file an issue with the console
   log.
+- **Celeste crashes during gameplay or when the overlay opens** — fixed in
+  this fork: `swapchain.cpp` shares one D3D11 immediate context between the
+  launcher UI thread, the FNA guest thread and the overlay composite, but
+  called `SetMultithreadProtected(FALSE)` and then logged that protection was
+  active. It now enables driver-level serialization (`TRUE`) and logs a real
+  failure instead of claiming success. Compile-verified with the MSVC/UWP
+  host; console re-proof is still pending. If it still crashes, send
+  `LocalState\tiramisu.log` (see `docs/celeste-stability.md`).
+- **Everest install fails or Celeste stops booting after it** — check
+  `miniinstaller-log.txt` in Celeste's folder. A missing `Celeste.exe` is
+  restored from `orig\Celeste.exe` automatically on the next attempt; for
+  any other failure copy `orig\Celeste.exe` back over `Celeste.exe`, delete
+  a `Celeste.dll` left by a modern .NET attempt, and restart Tiramisu (Mono
+  is one-shot). See `docs/everest-xbox-fork.md`.
 - **Crash on launch** — check the local log (always written). Named refusal
   messages in the log point at the failing bridge; file an issue with the log
   excerpt (no PII).

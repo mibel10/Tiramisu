@@ -177,7 +177,11 @@ the corpus and maps+seals+boots.
 **Experimental:** 32-bit x86 (PE32) executes through the in-tree x86-32 JIT and
 is staged by `tools/game-stage.py`, but it is not a supported target until a
 real 32-bit title produces a console completion artifact. The old licensing
-decision block no longer applies.
+decision block no longer applies. A 32-bit title that also ships Steam files
+is refused by name (`TRT_PRE_X86_STEAM`, code `x86_steam`): the synthesized
+Steam shim is the 64-bit ABI, so Steam auth cannot run there (CS:GO's shape).
+CS:GO additionally needs Steam DRM/VAC, so CS2 (64-bit Source 2) is the
+realistic alternative. Plain PE32 titles keep the experimental path.
 
 ## How to add a game
 1. Drop the game folder into `corpus-local/<name>/`

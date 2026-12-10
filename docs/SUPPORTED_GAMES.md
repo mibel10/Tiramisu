@@ -24,7 +24,7 @@
 | Game | Status | Notes |
 |------|--------|-------|
 | RACCOIN | Tier S [XBOX] — fully playable | Menu + full run (Round 8/15); 7.2 s capture |
-| Celeste v1.4.0.0 | Tier S [XBOX] — playable | Title, menu, Chapter 1 gameplay. Audio is broken on the released build (loud noise, then the app crashes) — fixed on main, ships in v0.2.46.0. |
+| Celeste v1.4.0.0 | Tier S [XBOX] — playable | Title, menu, Chapter 1 gameplay. Audio is broken on the released build (loud noise, then the app crashes) — fixed on main, ships in v0.2.46.0. This fork also fixes the shared-D3D11-context race that killed Celeste when the overlay opened (compile-verified, console re-proof pending). |
 | Cuphead | Tier S [XBOX] — playable | Menu, tutorial, overworld, Forest Follies at 1280×720 |
 | Ultra Pool | Tier A | Full lifecycle, exits cleanly |
 | God of War (PC) | Tier A (renders) | Opening forest across four boots; menu/gameplay not yet reached |
@@ -72,7 +72,7 @@ These have a config preset applied automatically on detection. A preset is not a
 
 ## Excluded / not supported
 
-- PE32 (x86-32) titles — experimental via the in-tree JIT; no console completion artifact yet.
+- PE32 (x86-32) titles — experimental via the in-tree JIT; no console completion artifact yet. A 32-bit title that also ships Steam files (`steam_api.dll` / `steam_api64.dll`) is refused by name (`x86_steam`) because the Steam shim here is the 64-bit ABI; CS:GO is that shape and also needs Steam DRM/VAC, so CS2 (64-bit Source 2) is the realistic alternative. The CS2 profile targets 60 fps at a 50% render scale (dynamic scaler floor 35%) with the lowest texture tier, and maps the pad to keyboard/mouse; Source 2 stays on D3D11 and gets no Source 1 launch switches.
 - ARM64 guests, kernel anti-cheat (EasyAntiCheat/BattlEye), Xbox GDK/GameOS packages.
 - Heavy desktop productivity suites (After Effects, DaVinci Resolve).
 

@@ -125,6 +125,22 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
 ## [Unreleased]
 
 ### Added
+- Compat scoreboard (`tools/compat-scoreboard.py`, wired into
+  `tools/build-test.sh`): parses `docs/SUPPORTED_GAMES.md` into measured
+  tier counts (currently 8 verified: S=3, A=2, C=3), preset count, and
+  exclusion count, with `--json`/`--check` modes and unit tests. This is
+  the coverage denominator for the compatibility roadmap.
+- Vulkan backend sync/bind dirty tracking (`src/host/vk_backend.hpp`):
+  buffer re-syncs with identical content now skip the GPU upload and
+  shadow copy entirely; changed uploads trim to the differing byte range
+  for plain buffers; CB slice binds reuse the slice buffer when the guest
+  buffer slice is unchanged (monotonic content versions, incl.
+  buffer-to-buffer copies) instead of Map+memset+memcpy per draw; the
+  dynamic-CB Map path skips the full memset when the copy fills the buffer.
+- MinGW CRT startup surface in the msvcrt bridge: `__main`, `_commit`,
+  `_initialize_narrow_environment`, `_configure_narrow_argv`,
+  `__get_errno`, and `_set_invalid_parameter_handler`/`_invalid_parameter`
+  (registered in both CRT tables; 372 → 379 exported names).
 - Offline console pipeline rehearsal: `tests/py_tools/fake_portal.py` (TLS, CSRF,
   basic auth) + `tests/py_tools/test_console_e2e.py` (install → upload →
   rerun-skip → launch → proof, plus error paths).
@@ -140,8 +156,181 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   `tiramisu.profile.ini`), pushed from `main.cpp` via `trt_fsb5_set_console_decode`.
 - `game-stage.py --set KEY=VALUE` for per-game ini + `settings` in `staging.json`.
 - `docs/known-issues.md`, `docs/troubleshooting.md`, `docs/crash-reporting-plan.md`.
+- Everest tab: an on-console installer for Celeste's Everest mod loader
+  (`src/host/everest_install.cpp`, `ui.cpp`, `main.cpp`). It pins
+  `stable-1.4436.0`, the last release whose MiniInstaller targets .NET
+  Framework 4.5.2 and accepts Mono 5+; releases from `stable-1.4465.0`
+  target .NET 7/8 and refuse Mono by design. The tab downloads `main.zip`,
+  extracts it into the game folder, runs `MiniInstaller.exe` under the
+  embedded Mono 6.8 (`trt_mono_run_tool`, no FNA backend), verifies the
+  applied legacy layout (`orig\Celeste.exe` + `Celeste.Mod.mm.dll`), and
+  asks for a Tiramisu restart because Mono is one-shot per process.
+  Offline `tests/test_everest_install.cpp` (55 checks) wired into the gate.
+- Everest download now parses GitHub's pretty-printed release JSON: the
+  asset lookup matched the minified spelling only (`"browser_download_url":"`)
+  and found nothing in the real API response, so the on-console tab could
+  never resolve `main.zip`. It now skips whitespace around the colon.
+- Everest install refuses the modern .NET layout (`Celeste.dll`, which the
+  console host cannot boot) before downloading, and the dashboard labels it
+  "Modern .NET Everest — not bootable" instead of reporting an install.
+  Root `Everest.dll`/`everest.yaml` markers left by that rewrite no longer
+  make the folder look bootable.
+- Everest extraction is now console-safe: macOS/Linux natives (`.dylib`,
+  `lib*.so*`) are skipped, and an existing `FNA.dll` / `FNA3D.dll` /
+  `FAudio.dll` / `SDL2.dll` / `libtheorafile.dll` is kept. The host hands
+  its D3D11 device to the FNA3D compiled into Tiramisu, so replacing those
+  with the desktop bundle could break rendering/audio. The installer
+  payload and loader are always refreshed from the pinned zip, so a stale
+  payload from a different Everest release is never run.
+- The CS:GO stage refusal now names CS2: `x86_steam` still blocks the
+  32-bit Steam shape, and `csgo.exe` additionally explains that Steam
+  DRM/VAC is not implemented and CS2 is the 64-bit Source 2 title to use.
+- Named preflight blocker `x86_steam` (`TRT_PRE_X86_STEAM`): 32-bit title plus
+  Steam files is refused with a plain-words reason instead of reporting
+  "no known blocker" (CS:GO's shape). `launch_verdict.cpp` maps it to the
+  shelf badge and `profile.json` blocker codes. `tools/game-stage.py` refuses
+  the same shape before copying (unless `--force-32bit`), so a title that
+  cannot launch is never staged and uploaded.
 
 ### Fixed
+- Celeste / FNA overlay stability: `src/host/swapchain.cpp` now actually
+  enables `ID3D10Multithread::SetMultithreadProtected(TRUE)` on the shared
+  D3D11 immediate context. It previously passed `FALSE` (the driver default)
+  and then logged that protection was on, leaving the UI/guest/overlay
+  context race in place.
+- Everest downloads: the release lookup sent no `User-Agent`, which GitHub's
+  REST API answers with 403. The request now identifies itself as
+  `Tiramisu-Everest-Installer/1.0` before the first GET.
+- Everest installs now reach the Mono preloader on a fresh install: the
+  launch path only collected `mod_mgr_collect_mono_config` when a
+  Tiramisu mod overlay was armed, so a freshly installed Everest (which
+  lives in the game folder, not the mod store) was skipped. Collection is
+  now gated on `armed_mods > 0 || mods enabled`, and the collector still
+  returns early for the vanilla profile.
+- A managed tool run now consumes the embedded Mono runtime explicitly:
+  a second `trt_mono_run` in the same process fails with "restart
+  Tiramisu" instead of re-initialising Mono after cleanup. A failed
+  installer run keeps the restart offer too, since Mono is consumed from
+  the moment `mono_jit_init` succeeds, so a retry needs a fresh process.
+- Everest tab finds Celeste by its `Celeste.exe` as well as by its shelf
+  name, so side-loaded or renamed copies are installable.
+- Everest install detection now requires the patched `Celeste.exe` to
+  differ from `orig\\Celeste.exe`. MiniInstaller's `Backup()` copies the
+  exe before MonoMod runs, so a failed install left the same three files
+  and was reported as a working Everest install (launching vanilla or
+  half-patched Celeste).
+- Everest install restores a missing `Celeste.exe` from `orig\\Celeste.exe`
+  before downloading. MonoMod deletes and replaces the exe, so a crash in
+  that window stranded the game with no exe and the installer refusing to
+  start; an existing exe is never overwritten, and a folder with neither
+  fails with a clear message instead of downloading a payload it cannot use.
+- Everest install and game launch are now mutually exclusive: launching
+  any game is blocked while the installer is working, and installing is
+  refused while a guest is running. Mono is one-shot and the installer
+  rewrites `Celeste.exe` in place, so overlapping the two could initialise
+  the runtime twice or execute a half-patched image.
+- Source 2 titles (CS2) no longer inherit Source 1's renderer and launch
+  surface: `engine2.dll` / `cs2.exe` classify as Source 2, which stays on
+  D3D11 instead of the D3D9 preference Source 1 gets, and it no longer
+  receives the Source 1 `-game <mod>` switch or the GoldSrc `dsound` shim.
+  CS2 has no D3D9 renderer, so the old choice selected a backend it never
+  loads.
+- Steam AppID detection now also reads `steam.inf` (`appID=`), so a normal
+  Steam install - which has no `steam_appid.txt` - gets its real AppID
+  instead of 0 (CS2/CS:GO: `game/csgo/steam.inf`). A bare
+  `steam_appid.txt` still wins, and Spacewar's 480 placeholder no longer
+  shadows a real `steam.inf`.
+- CS2's client exe (`game/bin/win64/cs2.exe`) is pinned in executable
+  scoring, so a shallow helper exe in the same install cannot be chosen as
+  the main binary.
+- CS2 console profile (extreme): a 60 fps cap target, a 50% render scale
+  (~540p internal, compositor-upscaled) with the dynamic scaler free to
+  drop to its 35% floor under load, lowest texture tier, and
+  pad-to-keyboard input, keyed on AppID 730 (Steam still installs CS2 into
+  the "Counter-Strike Global Offensive" folder). Source 2 also receives
+  `-dx11`, so it stays on the D3D11 renderer the host provides instead of
+  probing Vulkan first. A 30 fps lock remains available per game via
+  `tiramisu.profile.ini` (`frame_rate_cap=30`, `resolution_scale=67`).
+- Dynamic resolution scaler + detailed perf overlay: a rolling frame-time
+  meter (average FPS and 1% low from the last 1024 presents) now drives an
+  effective render scale that steps down fast under sustained load (floor
+  35%, after a 3 s warm-up) and recovers slowly toward the user's
+  `resolution_scale` with headroom. It applies at swapchain creation and
+  whenever the guest (re)creates or resizes its swapchain
+  (double-scaling on read-back sizes is guarded). Disable with
+  `dynamic_resolution=0`. A per-game `present_mode=2` selects paced
+  immediate presents at a 60 fps cap for on-console A/B testing against
+  the default vsync present. The dashboard sysinfo pill and the
+  in-game overlay header now also show CPU, GPU time, RAM used/limit, 1%
+  low, and the effective resolution (with a `DYN` marker while scaled).
+- FPS pass (host + bridges, from a full hot-path audit):
+  - At a 30 fps cap with vsync on a ~60 Hz display, D3D11 presents now use
+    `Present(2)` and skip the software pacer sleep, instead of sleeping to
+    an unaligned anchor and then blocking in `Present(1)` (33 ms ± a vsync
+    of judder).
+  - The guest thread no longer sleeps 1 ms on every empty `PeekMessageW`
+    (throttled `SwitchToThread`, max every 4 ms), and the host loop sleeps
+    8 ms instead of 4 ms while a guest runs with no menu open.
+  - The watchdog asks WinRT for memory/CPU times at 1 Hz instead of every
+    10 ms tick, and log lines flush every 16 lines / 100 ms instead of per
+    line.
+  - Hot settings getters (frame cap, vsync, TFX switches, memory budget,
+    deadzone, texture quality) are lock-free atomic mirrors, republished
+    whenever live settings rebuild - no more settings mutex per draw,
+    present, malloc or stick axis.
+  - TFX creation tracking is gated on TFX actually being enabled (no
+    mutex + hash insert per texture/view/state while it is off).
+  - D3D11 state shadowing: redundant pipeline-state sets on the bridge
+    proxies are skipped when identical to the value already applied this
+    frame (shared per-real-context cache; generation expires every
+    present and on `ClearState`/`ExecuteCommandList`/
+    `SwapDeviceContextState`; class-instance sets never skip; the cache
+    disables itself if the guest ever receives a real device/context
+    pointer). Checked/skipped counts are exposed in render stats.
+  - Vulkan fence semantics + draw state cache: fences have real
+    reset/signaled state (signaled on submit completion, `VK_TIMEOUT`
+    instead of always-success, timeline semaphore values recorded), and
+    the vk draw replay no longer re-sets unchanged pipeline state per
+    draw (cache cleared at renderpass begin/present).
+  - D3D12 barrier validation: `ResourceBarrier` (and the GCL7 `Barrier`
+    slot) now parse the byte-exact barrier structs instead of only
+    counting them — null/non-live resources, unknown types, buffer
+    subresource != 0, and non-COMMON no-op transitions fail visibly and
+    are not applied; valid transitions update per-resource tracked state
+    (seeded from creation InitialState).
+  - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
+    requested version/profile instead of ignoring the list, fails visibly
+    (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile
+    masks, and reports the requested profile via
+    `GL_CONTEXT_PROFILE_MASK`.
+  - Gap-trace records collapse per thread (64 repeats absorbed lock-free)
+    instead of taking the global trace mutex on every QPC/tick/Peek;
+    scheduler fast-wait diagnostics sample instead of running a .pdata
+    search under the sync lock on every ready wait; the sampled SetEvent
+    log now happens after the unlock; `ResumeThread` no longer sleeps
+    500 ms per call.
+  - Audio mixer: contiguous FIFO instead of per-sample deque push/pop, a
+    one-frame decode cache, and a native-48 kHz fast path with no
+    interpolation.
+  - FMOD looping channels now stream in 250 ms chunks with per-channel
+    offsets instead of re-pushing the whole sound (which also capped
+    loops longer than ~4 s at their first 2 s through the mixer FIFO).
+  - OpenAL pump is time-budgeted (~2 ms per call); OpenAL/Vulkan/MapView
+    per-call logs are sampled; the Vulkan backend no longer flushes the
+    D3D11 context per submit; FNA pad/mouse state and the Win32 keyboard
+    state are read as single locked snapshots.
+- FMOD bridge decode hardening (`src/trt/bridge_fmod.cpp`): the OGG
+  decoder grew its buffer with 32-bit products that can wrap on a long
+  stream (undersized allocation, heap overwrite) and never checked the
+  first allocation. WAV chunk lengths could overflow the RIFF bounds
+  check, and 64-bit-float WAVs were labelled 32-bit float even though the
+  mixer only converts 4-byte floats, so they played as noise; they are
+  now rejected into the named decoder-pending path.
+- A managed tool run now keeps the Mono runtime initialised when Main
+  returns (`trt_mono_config.keep_runtime`): the host restarts after an
+  Everest install anyway, and tearing down MiniInstaller's large managed
+  graph can fault after the patch is already on disk. The one-shot guard
+  still refuses a second managed run in the same process.
 - `console.py` now prints `ERROR: …` on connect failure instead of a traceback.
 - `devportal.py` misleading 401 message corrected.
 
