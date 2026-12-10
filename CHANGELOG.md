@@ -301,6 +301,11 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
     subresource != 0, and non-COMMON no-op transitions fail visibly and
     are not applied; valid transitions update per-resource tracked state
     (seeded from creation InitialState).
+  - D3D12 dispatch recording parity: `Dispatch` now records its group
+    counts into the submission replay payload like draws do (sampled
+    fail-visible log), and Reset/ClearState now clear the recorded
+    draw/dispatch payloads (previously stale draws survived a reset and
+    would replay on re-execution).
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile

@@ -1817,6 +1817,8 @@ struct d3d12_cmd_list : com_base {
   u32 draws = 0;
   struct draw_rec { u32 verts, insts, sv, siv; u32 is_indexed; i32 base_vertex; };
   std::vector<draw_rec> recorded_draws;  // submission replay payload
+  struct dispatch_rec { u32 gx, gy, gz; };
+  std::vector<dispatch_rec> recorded_dispatches;  // submission replay payload
   u32 dispatches = 0;
   u32 clears = 0;
   u32 barriers = 0;
@@ -1882,6 +1884,8 @@ int TRT_GUEST_ABI cmd_close(void* self) {
 static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->draws = cl->dispatches = cl->clears = cl->barriers = 0;
   cl->copies = cl->resolves = 0;
+  cl->recorded_draws.clear();
+  cl->recorded_dispatches.clear();
   cl->bound_heaps.clear();
   cl->root_tables.clear();
   cl->root_cbvs.clear();
@@ -1944,7 +1948,20 @@ void TRT_GUEST_ABI cmd_draw_idx(void* self, u32 count, u32 insts, u32 start_idx,
            count, insts, start_idx, base_vert, start_inst, cl->draws);
   trt_core_log(line);
 }
-void TRT_GUEST_ABI cmd_dispatch(void* self, u32, u32, u32) { ++((d3d12_cmd_list*)self)->dispatches; }
+void TRT_GUEST_ABI cmd_dispatch(void* self, u32 gx, u32 gy, u32 gz) {
+  auto* cl = (d3d12_cmd_list*)self;
+  ++cl->dispatches;
+  cl->recorded_dispatches.push_back({gx, gy, gz});
+  // Sampled fail-visible line, parity with the draw recording above
+  // (sampled because compute dispatches can be per-frame storms).
+  if (cl->dispatches <= 20 || cl->dispatches % 60 == 0) {
+    char line[96];
+    snprintf(line, sizeof(line),
+             "d3d12: cl Dispatch(%u,%u,%u) recorded (dispatches=%u)",
+             gx, gy, gz, cl->dispatches);
+    trt_core_log(line);
+  }
+}
 // Validates and records a ResourceBarrier batch. Structurally invalid
 // barriers (null/non-live resource, unknown Type, buffer subresource != 0,
 // non-COMMON no-op transition) fail VISIBLY via view_fail and are not
@@ -2612,6 +2629,7 @@ static_assert(sizeof(g_cmdlist_vtbl) / sizeof(g_cmdlist_vtbl[0]) == 84,
 struct d3d12_submission {
   u32 topology = 0;
   std::vector<d3d12_cmd_list::draw_rec> draws;
+  std::vector<d3d12_cmd_list::dispatch_rec> dispatches;
 };
 
 struct d3d12_queue : com_base {
@@ -2658,6 +2676,7 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       auto* cl = (d3d12_cmd_list*)lists[i];
       sub.topology = cl->topology;
       sub.draws = cl->recorded_draws;
+      sub.dispatches = cl->recorded_dispatches;
       q->submissions.push_back(std::move(sub));
     }
   }
