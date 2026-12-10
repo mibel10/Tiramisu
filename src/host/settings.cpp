@@ -169,7 +169,7 @@ constexpr dashboard_setting<bool> dashboard_flags[] = {
     {"bg_motion", &host_settings::bg_motion},
     {"startup_animation", &host_settings::startup_animation},
     {"tfx_upscale", &host_settings::tfx_upscale},
-<    {"record_enabled", &host_settings::record_enabled},
+    {"record_enabled", &host_settings::record_enabled},
     {"dynamic_resolution", &host_settings::dynamic_resolution},
 };
 constexpr dashboard_setting<int> dashboard_numbers[] = {

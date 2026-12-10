@@ -2299,7 +2299,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   // host can actually do, so the wall is named once here instead of surfacing
   // 400 log lines later inside the engine. The verdict is written back into
   // .tiramisu/profile.json ("preflight") and summarised in one log line.
-<  longan::launch_stage_set(longan::launch_stage::wrapping);
+  longan::launch_stage_set(longan::launch_stage::wrapping);
   unsigned preflight_blockers = 0;
   {
     trt_host_caps caps{};
@@ -6190,7 +6190,7 @@ struct tiramisu_host
           }
           for (const auto& ge : g_games) {
             if (matches_request(ge)) {
-<              // Mono is one-shot and the installer writes Celeste.exe in
+              // Mono is one-shot and the installer writes Celeste.exe in
               // place: launching a managed guest now could initialise the
               // runtime twice or execute a half-patched image.
               if (g_everest_busy.load()) {
@@ -6386,7 +6386,7 @@ struct tiramisu_host
         Sleep(4);
         continue;
       }
-<      // A launch that has not reached the guest's own code yet is still
+      // A launch that has not reached the guest's own code yet is still
       // host-only work (synthesize/depot/mapping): keep the dashboard loop
       // drawing the launch loader with the real stage instead of freezing one
       // frame for the whole launch. From "starting" on, the guest owns the

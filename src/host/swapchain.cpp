@@ -2513,7 +2513,7 @@ void TRT_GUEST_ABI composite_overlay() {
 
 void TRT_GUEST_ABI prepare_d3d11_present() {
   if (!g_swap || !g_ctx || !g_device) return;
-<  perf_record_present();
+  perf_record_present();
   // The first guest frame is the launch loader's success: the game has the
   // screen. Idempotent, so every later present is a cheap load. Presentation
   // only -- nothing about the launch waits for it.
