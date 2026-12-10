@@ -28,7 +28,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <memory>
 #include <stddef.h>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace {
@@ -109,7 +111,12 @@ struct BinkInstance {
 
 constexpr unsigned int k_bink_magic = 0x42494E4Bu;  // 'BINK'
 std::mutex g_bink_mu;
-std::unordered_set<BinkInstance*> g_bink_live;
+// Shared ownership: as_bink hands out refs under the lock and BinkClose
+// only unregisters, so a concurrent close can never free an instance a
+// caller is still using (the deleter releases + frees at the last ref).
+std::unordered_map<BinkInstance*, std::shared_ptr<BinkInstance>> g_bink_live;
+
+static void bink_release_instance(BinkInstance* inst);
 
 BinkInstance* alloc_bink_instance(unsigned flags) {
   auto* inst = static_cast<BinkInstance*>(calloc(1, sizeof(BinkInstance)));
@@ -129,8 +136,14 @@ BinkInstance* alloc_bink_instance(unsigned flags) {
   for (int i = 0; i < 16; ++i) inst->volume[i] = 32768;
   for (int i = 0; i < 8; ++i) inst->speaker_volumes[i] = 32768;
   inst->speaker_count = 2;
-  std::lock_guard<std::mutex> lk(g_bink_mu);
-  g_bink_live.insert(inst);
+  std::shared_ptr<BinkInstance> owned(inst, [](BinkInstance* p) {
+    bink_release_instance(p);
+    free(p);
+  });
+  {
+    std::lock_guard<std::mutex> lk(g_bink_mu);
+    g_bink_live.emplace(inst, owned);
+  }
   return inst;
 }
 
@@ -260,13 +273,13 @@ static BinkInstance* bink_open_named(const char* name, unsigned flags) {
   return inst;
 }
 
-BinkInstance* as_bink(void* p) {
+std::shared_ptr<BinkInstance> as_bink(void* p) {
   if (!p) return nullptr;
   std::lock_guard<std::mutex> lk(g_bink_mu);
-  auto* inst = static_cast<BinkInstance*>(p);
-  if (g_bink_live.find(inst) == g_bink_live.end() || inst->magic != k_bink_magic)
+  auto it = g_bink_live.find(static_cast<BinkInstance*>(p));
+  if (it == g_bink_live.end() || it->second->magic != k_bink_magic)
     return nullptr;
-  return inst;
+  return it->second;
 }
 
 }  // namespace
@@ -288,35 +301,30 @@ void* TRT_GUEST_ABI bink_BinkOpenDirect(const char* name, unsigned flags) {
 
 int TRT_GUEST_ABI bink_BinkClose(void* bnk) {
   if (!bnk) return 0;
-  BinkInstance* inst = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_bink_mu);
-    auto* cand = static_cast<BinkInstance*>(bnk);
-    auto it = g_bink_live.find(cand);
+    auto it = g_bink_live.find(static_cast<BinkInstance*>(bnk));
     if (it != g_bink_live.end()) {
-      inst = cand;
-      inst->magic = 0;
-      g_bink_live.erase(it);
+      it->second->magic = 0;  // later lookups fail; live refs stay valid
+      g_bink_live.erase(it);  // deleter frees at the last reference
     }
   }
-  bink_release_instance(inst);
-  free(inst);
   return 0;
 }
 
 int TRT_GUEST_ABI bink_BinkDoFrame(void* bnk) {
-  if (auto* inst = as_bink(bnk)) {
+  if (auto inst = as_bink(bnk)) {
     inst->hdr.LastFrameNum = inst->hdr.FrameNum;
   }
   return 0;
 }
 
 int TRT_GUEST_ABI bink_BinkNextFrame(void* bnk) {
-  if (auto* inst = as_bink(bnk)) {
+  if (auto inst = as_bink(bnk)) {
     if (!inst->paused && inst->hdr.FrameNum < inst->hdr.Frames) {
       ++inst->hdr.FrameNum;
     }
-    bink_restart_frame_clock(inst);
+    bink_restart_frame_clock(inst.get());
   }
   return 0;
 }
@@ -326,7 +334,7 @@ int TRT_GUEST_ABI bink_BinkNextFrame(void* bnk) {
 // with no readable movie (or a paused one) is always ready, so an unreadable
 // cutscene can never stall the title.
 int TRT_GUEST_ABI bink_BinkWait(void* bnk) {
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   if (!inst || !inst->fp || inst->paused) return 0;
   if (inst->hdr.FrameNum >= inst->hdr.Frames) return 0;  // last frame is ready
   if (inst->next_frame_ns == 0) return 0;
@@ -337,7 +345,7 @@ void TRT_GUEST_ABI bink_BinkGetRects(void* bnk, void* rects) {
   if (!rects) return;
   auto* out = static_cast<BinkRects*>(rects);
   memset(out, 0, sizeof(*out));
-  if (auto* inst = as_bink(bnk)) {
+  if (auto inst = as_bink(bnk)) {
     out->FrameNum = inst->hdr.FrameNum;
     out->Rects[0].right = static_cast<int>(inst->hdr.Width);
     out->Rects[0].bottom = static_cast<int>(inst->hdr.Height);
@@ -372,26 +380,26 @@ unsigned TRT_GUEST_ABI bink_BinkGetError(void) { return 0; }
 // but a track the title muted must not later read back as full volume from the
 // bridge's own bookkeeping either.
 int TRT_GUEST_ABI bink_BinkSetVolume(void* bnk, int track, int volume) {
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   if (!inst || track < 0 || track >= 16) return 0;
   inst->volume[track] = volume;
   return 1;
 }
 int TRT_GUEST_ABI bink_BinkSetPan(void* bnk, int track, int pan) {
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   if (!inst || track < 0 || track >= 16) return 0;
   inst->pan[track] = pan;
   return 1;
 }
 int TRT_GUEST_ABI bink_BinkSetMixBins(void* bnk, int track, unsigned* bins, int nbins) {
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   if (!inst || track < 0 || track >= 16) return 0;
   (void)bins;
   inst->mix_bins = nbins > 0 ? static_cast<unsigned int>(nbins) : 0;
   return 1;
 }
 int TRT_GUEST_ABI bink_BinkSetMixBinVolumes(void* bnk, int track, unsigned* bins, int* volumes, int nbins) {
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   if (!inst || track < 0 || track >= 16) return 0;
   (void)bins; (void)volumes;
   inst->mix_bins = nbins > 0 ? static_cast<unsigned int>(nbins) : 0;
@@ -399,20 +407,20 @@ int TRT_GUEST_ABI bink_BinkSetMixBinVolumes(void* bnk, int track, unsigned* bins
 }
 
 int TRT_GUEST_ABI bink_BinkPause(void* bnk, int pause) {
-  if (auto* inst = as_bink(bnk)) {
+  if (auto inst = as_bink(bnk)) {
     const int was_paused = inst->paused;
     inst->paused = pause ? 1 : 0;
     // Resuming starts a fresh frame period; otherwise the paused wall time
     // would count as elapsed and the first frame after the pause would be
     // released immediately.
-    if (was_paused && !inst->paused) bink_restart_frame_clock(inst);
+    if (was_paused && !inst->paused) bink_restart_frame_clock(inst.get());
     return inst->paused;
   }
   return 0;
 }
 
 unsigned TRT_GUEST_ABI bink_BinkGetFrameNum(void* bnk) {
-  if (auto* inst = as_bink(bnk)) return inst->hdr.FrameNum;
+  if (auto inst = as_bink(bnk)) return inst->hdr.FrameNum;
   return 1;
 }
 
@@ -421,7 +429,7 @@ unsigned TRT_GUEST_ABI bink_BinkGetKeyFrame(void* bnk) { (void)bnk; return 1; }
 // A paused movie must not be advanced by the cutscene driver: the bridge
 // answers from the handle's own pause state instead of always saying "skip".
 int TRT_GUEST_ABI bink_BinkShouldSkip(void* bnk) {
-  if (auto* inst = as_bink(bnk)) return inst->paused ? 0 : 1;
+  if (auto inst = as_bink(bnk)) return inst->paused ? 0 : 1;
   return 1;
 }
 
@@ -445,7 +453,7 @@ unsigned TRT_GUEST_ABI bink_BinkGetRealtime(void* bnk, void* rt) {
 
 int TRT_GUEST_ABI bink_BinkGoto(void* bnk, unsigned frame, int flags) {
   (void)flags;
-  if (auto* inst = as_bink(bnk)) {
+  if (auto inst = as_bink(bnk)) {
     // Frame numbers are 1-based on the handle; frame 0 would break the
     // invariant (and read back as frame 0 from BinkGetFrameNum).
     unsigned target = frame;
@@ -469,26 +477,26 @@ int TRT_GUEST_ABI bink_BinkGetSummary(void* bnk, void* summary) {
 // was registered with is the one BinkFreeFrameBuffers/BinkClose releases and
 // the one a frame would be presented into.
 void TRT_GUEST_ABI bink_BinkRegisterFrameBuffers(void* bnk, void* fb) {
-  if (auto* inst = as_bink(bnk)) inst->registered_buffers = fb;
+  if (auto inst = as_bink(bnk)) inst->registered_buffers = fb;
 }
 int TRT_GUEST_ABI bink_BinkSetSoundTrack(void* bnk, int track) {
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   if (!inst) return 0;
   if (track < 0 || track >= 16) return 0;
   inst->track = track;
   return 1;
 }
 int TRT_GUEST_ABI bink_BinkSetVideoOnOff(void* bnk, int onoff) {
-  if (auto* inst = as_bink(bnk)) inst->video_on = onoff ? 1 : 0;
+  if (auto inst = as_bink(bnk)) inst->video_on = onoff ? 1 : 0;
   return 1;
 }
 int TRT_GUEST_ABI bink_BinkSetSoundOnOff(void* bnk, int onoff) {
-  if (auto* inst = as_bink(bnk)) inst->sound_on = onoff ? 1 : 0;
+  if (auto inst = as_bink(bnk)) inst->sound_on = onoff ? 1 : 0;
   return 1;
 }
 void* TRT_GUEST_ABI bink_BinkAllocateFrameBuffers(void* bnk, void* fb) {
   (void)fb;
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   const unsigned w = (inst && inst->hdr.Width) ? inst->hdr.Width : 1920u;
   const unsigned h = (inst && inst->hdr.Height) ? inst->hdr.Height : 1080u;
   size_t sz = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
@@ -505,7 +513,7 @@ void* TRT_GUEST_ABI bink_BinkAllocateFrameBuffers(void* bnk, void* fb) {
   return out;
 }
 void TRT_GUEST_ABI bink_BinkFreeFrameBuffers(void* bnk) {
-  if (auto* inst = as_bink(bnk)) {
+  if (auto inst = as_bink(bnk)) {
     if (inst->frame_buffers) {
       if (g_bink_free) g_bink_free(inst->frame_buffers);
       else free(inst->frame_buffers);
@@ -542,7 +550,7 @@ void* TRT_GUEST_ABI bink_BinkOpenXAudio2(void* param) {
   return &g_bink_xaudio;
 }
 int TRT_GUEST_ABI bink_BinkControlBackgroundIO(void* bnk, unsigned control) {
-  if (auto* inst = as_bink(bnk)) {
+  if (auto inst = as_bink(bnk)) {
     inst->background_io = control ? 1 : 0;
     return 1;
   }
@@ -555,14 +563,14 @@ void TRT_GUEST_ABI bink_BinkSetFrameRate(unsigned rate, unsigned div) {
 
 int TRT_GUEST_ABI bink_BinkDoFrameAsyncMulti(void* bnk, unsigned int flags, void* out) {
   (void)flags; (void)out;
-  if (auto* inst = as_bink(bnk)) inst->async_frame_pending = 1;
+  if (auto inst = as_bink(bnk)) inst->async_frame_pending = 1;
   return bink_BinkDoFrame(bnk);
 }
 // The decode is instantaneous here (there is no decoder to wait for), so the
 // wait completes the pending work, exactly one frame at a time.
 int TRT_GUEST_ABI bink_BinkDoFrameAsyncWait(void* bnk, unsigned int max_wait) {
   (void)max_wait;
-  if (auto* inst = as_bink(bnk)) inst->async_frame_pending = 0;
+  if (auto inst = as_bink(bnk)) inst->async_frame_pending = 0;
   return 0;
 }
 int TRT_GUEST_ABI bink_BinkGetFrameBuffersInfo(void* bnk, void* fb_set) {
@@ -607,7 +615,7 @@ void TRT_GUEST_ABI bink_BinkSetMemory(void* alloc_fn, void* free_fn) {
 }
 int TRT_GUEST_ABI bink_BinkSetSpeakerVolumes(void* bnk, int track, int* vols, int num_vols, unsigned int flags) {
   (void)flags;
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   if (!inst || track < 0 || track >= 16) return 0;
   int n = num_vols < 0 ? 0 : (num_vols > 8 ? 8 : num_vols);
   for (int i = 0; i < n; ++i) inst->speaker_volumes[i] = vols ? vols[i] : 0;
@@ -723,7 +731,7 @@ int TRT_GUEST_ABI bink_BinkBufferUnlock(void* buf_ptr) {
 int trt_bink_snapshot_state(void* bnk, trt_bink_snapshot* out) {
   if (!out) return 0;
   memset(out, 0, sizeof(*out));
-  auto* inst = as_bink(bnk);
+  auto inst = as_bink(bnk);
   if (!inst) return 0;
   out->width = inst->hdr.Width;
   out->height = inst->hdr.Height;

@@ -224,6 +224,16 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   the check itself); `bank_free` purges decode-cache entries keyed by
   the bank pointer before freeing (system-level unload paths skipped
   the purge, aliasing future banks at the same address).
+- Bink handles: shared ownership (registry holds a ref; open calls hand
+  out refs) so `BinkClose` can never free an instance still in use.
+- Vulkan sync honesty: `vkWaitSemaphores` compares timeline values
+  (TIMEOUT when unreached, like fences); acquire tracks per-image
+  acquired state (zero-timeout NOT_READY when all in flight), signals
+  the acquire fence/semaphore, and present releases images with
+  truthful per-swapchain results.
+- D3D12 `SetEventOnMultipleFenceCompletion` implemented over the fence
+  waiter machinery (ALL/ANY shared state, signals exactly once) instead
+  of a fake S_OK that hung waiting guests forever.
 - x86-32 interpreter flags: ADD carry-out now tests bit 31 of the
   carry-generate word (was whole-word and inverted), the full `jcc`
   condition table is implemented (JA/JG were conflated; JO/JNO/JBE/JS/JNS/
