@@ -318,6 +318,9 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
     subresource resolves record into the submission replay payload
     (kind-tagged; texture regions keep dst xyz/types/subresources/box
     presence), merged on ExecuteBundle and cleared on reset.
+  - D3D12 ResolveSubresourceRegion: the GCL1 slot is now a validated
+    recording handler (full SDK arity; kind-5 payload with region
+    geometry + format + resolve mode) instead of a stub-log.
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile

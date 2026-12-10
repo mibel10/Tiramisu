@@ -1831,7 +1831,7 @@ struct d3d12_cmd_list : com_base {
   };
   std::vector<clear_rec> recorded_clears;  // submission replay payload
   struct copy_rec {
-    u32 kind;  // 0 buffer region, 1 texture region, 2 resource, 3 tiles, 4 resolve
+    u32 kind;  // 0 buffer, 1 texregion, 2 resource, 3 tiles, 4 resolve, 5 resolve region
     void* dst;
     void* src;
     u64 dst_off;    // buffer: dst offset; tiles: buffer offset; else 0
@@ -1839,6 +1839,7 @@ struct d3d12_cmd_list : com_base {
     u64 num_bytes;  // buffer region byte count; else 0
     u32 a[4];       // texregion: dst xyz+type; resolve: dstsub/srcsub/format
     u32 b[4];       // texregion: src type/dst sub/src sub/box-present
+    u32 c[2];       // resolve region: width/height
   };
   std::vector<copy_rec> recorded_copies;  // submission replay payload (incl. resolves)
   u32 dispatches = 0;
@@ -2313,7 +2314,7 @@ void TRT_GUEST_ABI cmd_copy_buffer_region(void* self, void* dst, u64 dst_off,
   }
   ++cl->copies;
   cl->recorded_copies.push_back({0, dst, src, dst_off, src_off, num,
-                                 {0, 0, 0, 0}, {0, 0, 0, 0}});
+                                 {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0}});
   char line[160];
   snprintf(line, sizeof(line),
            "d3d12: cl CopyBufferRegion recorded (dst 0x%llx+%llu <- src "
@@ -2379,7 +2380,7 @@ void TRT_GUEST_ABI cmd_copy_texture_region(void* self,
     cl->recorded_copies.push_back(
         {1, dst->p_resource, src->p_resource, 0, src_fp_off, 0,
          {dst_x, dst_y, dst_z, dst->type},
-         {src->type, dst_sub, src_sub, src_box ? 1u : 0u}});
+         {src->type, dst_sub, src_sub, src_box ? 1u : 0u}, {0, 0}});
   }
   char line[160];
   snprintf(line, sizeof(line),
@@ -2407,7 +2408,7 @@ void TRT_GUEST_ABI cmd_copy_resource(void* self, void* dst, void* src) {
     return;
   }
   ++cl->copies;
-  cl->recorded_copies.push_back({2, dst, src, 0, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}});
+  cl->recorded_copies.push_back({2, dst, src, 0, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0}});
   char line[128];
   snprintf(line, sizeof(line),
            "d3d12: cl CopyResource recorded (dst 0x%llx <- src 0x%llx)",
@@ -2437,7 +2438,7 @@ void TRT_GUEST_ABI cmd_copy_tiles(void* self, void* tiled,
   }
   ++cl->copies;
   cl->recorded_copies.push_back({3, tiled, buffer, buf_off, 0, 0,
-                                 {flags, 0, 0, 0}, {0, 0, 0, 0}});
+                                 {flags, 0, 0, 0}, {0, 0, 0, 0}, {0, 0}});
   char line[160];
   snprintf(line, sizeof(line),
            "d3d12: cl CopyTiles recorded (tiled 0x%llx <- buffer 0x%llx+%llu "
@@ -2471,7 +2472,7 @@ void TRT_GUEST_ABI cmd_resolve_subresource(void* self, void* dst, u32 dst_sub,
   }
   ++cl->resolves;
   cl->recorded_copies.push_back({4, dst, src, 0, 0, 0,
-                                 {dst_sub, src_sub, format, 0}, {0, 0, 0, 0}});
+                                 {dst_sub, src_sub, format, 0}, {0, 0, 0, 0}, {0, 0}});
   char line[128];
   snprintf(line, sizeof(line),
            "d3d12: cl ResolveSubresource recorded (dst 0x%llx sub %u <- src "
@@ -2580,7 +2581,46 @@ void TRT_GUEST_ABI gcl_atomic_copy_uint(void*, void*, u32, u64, const void*, u32
 void TRT_GUEST_ABI gcl_atomic_copy_uint64(void*, void*, u32, u64, const void*, u32, u32, u32) { gcl_stub_log(1, "AtomicCopyBufferUINT64"); }
 void TRT_GUEST_ABI gcl_om_set_depth_bounds(void*, float, float, float) { gcl_stub_log(2, "OMSetDepthBounds"); }
 void TRT_GUEST_ABI gcl_set_sample_positions(void*, u32, u32, const void*, const void*) { gcl_stub_log(3, "SetSamplePositions"); }
-void TRT_GUEST_ABI gcl_resolve_subresource_region(void*, void*, u32, u32, void*, u32, u32, u32, u32, u32) { gcl_stub_log(4, "ResolveSubresourceRegion"); }
+void TRT_GUEST_ABI gcl_resolve_subresource_region(void* self, void* dst,
+                                                  u32 dst_sub, u32 dst_x,
+                                                  u32 dst_y, void* src,
+                                                  u32 src_sub, u32 src_x,
+                                                  u32 src_y, u32 width,
+                                                  u32 height, u32 format,
+                                                  u32 mode) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (!dst || !src) {
+    view_fail("cl ResolveSubresourceRegion",
+              !dst ? "pDstResource is null" : "pSrcResource is null");
+    return;
+  }
+  if (!is_live_resource(dst) || !is_live_resource(src)) {
+    char reason[128];
+    snprintf(reason, sizeof(reason),
+             "resource 0x%llx was not created by this device",
+             (unsigned long long)(uintptr_t)(!is_live_resource(dst) ? dst : src));
+    view_fail("cl ResolveSubresourceRegion", reason);
+    return;
+  }
+  if (format == 0) {
+    view_fail("cl ResolveSubresourceRegion",
+              "Format is DXGI_FORMAT_UNKNOWN (resolve needs a typed format)");
+    return;
+  }
+  ++cl->resolves;
+  cl->recorded_copies.push_back({5, dst, src, 0, 0, 0,
+                                 {dst_sub, src_sub, format, mode},
+                                 {dst_x, dst_y, src_x, src_y},
+                                 {width, height}});
+  char line[192];
+  snprintf(line, sizeof(line),
+           "d3d12: cl ResolveSubresourceRegion recorded (dst 0x%llx sub %u "
+           "@%u,%u <- src 0x%llx sub %u @%u,%u %ux%u format %u mode %u)",
+           (unsigned long long)(uintptr_t)dst, dst_sub, dst_x, dst_y,
+           (unsigned long long)(uintptr_t)src, src_sub, src_x, src_y, width,
+           height, format, mode);
+  d3d12_log_once(5, line);
+}
 void TRT_GUEST_ABI gcl_set_view_instance_mask(void*, u32, u32) { gcl_stub_log(5, "SetViewInstanceMask"); }
 void TRT_GUEST_ABI gcl_write_buffer_immediate(void*, u32, const void*, u32, u32) { gcl_stub_log(6, "WriteBufferImmediate"); }
 void TRT_GUEST_ABI gcl_set_protected_resource_session(void*, void*) { gcl_stub_log(7, "SetProtectedResourceSession"); }
