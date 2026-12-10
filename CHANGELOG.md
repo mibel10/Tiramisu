@@ -330,6 +330,9 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
     list state (with correct SDK arities) and snapshot into submissions
     like topology; bundle *state* is not merged into the parent (payload
     only), matching the existing ExecuteBundle scope.
+  - D3D12 GCL setters round 2: `OMSetDepthBounds`, `SetViewInstanceMask`,
+    and `RSSetShadingRate` record into list state with submission
+    snapshots (correct arities; null shading combiners = pass-through).
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile

@@ -1911,6 +1911,12 @@ struct d3d12_cmd_list : com_base {
   float depth_bias_clamp = 0.0f;
   float slope_scaled_depth_bias = 0.0f;
   u32 ib_strip_cut = 0;
+  float depth_bounds_min = 0.0f;
+  float depth_bounds_max = 1.0f;
+  u32 view_instance_mask = 0xFFFFFFFFu;
+  u32 shading_rate = 0;
+  u32 shading_combiner_ps = 0;
+  u32 shading_combiner_cs = 0;
   void* bound_pso = nullptr;
   void* gfx_rootsig = nullptr;
   void* comp_rootsig = nullptr;
@@ -1970,6 +1976,12 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->depth_bias_clamp = 0.0f;
   cl->slope_scaled_depth_bias = 0.0f;
   cl->ib_strip_cut = 0;
+  cl->depth_bounds_min = 0.0f;
+  cl->depth_bounds_max = 1.0f;
+  cl->view_instance_mask = 0xFFFFFFFFu;
+  cl->shading_rate = 0;
+  cl->shading_combiner_ps = 0;
+  cl->shading_combiner_cs = 0;
   cl->bound_pso = pso;
   cl->gfx_rootsig = nullptr;
   cl->comp_rootsig = nullptr;
@@ -2633,7 +2645,12 @@ void TRT_GUEST_ABI cmd_set_graphics_root_cbv(void* self, u32 slot, u64 va) {
 // ABI-correct arities verified against the xwin SDK d3d12.h vtbl declarations.
 void TRT_GUEST_ABI gcl_atomic_copy_uint(void*, void*, u32, u64, const void*, u32, u32, u32) { gcl_stub_log(0, "AtomicCopyBufferUINT"); }
 void TRT_GUEST_ABI gcl_atomic_copy_uint64(void*, void*, u32, u64, const void*, u32, u32, u32) { gcl_stub_log(1, "AtomicCopyBufferUINT64"); }
-void TRT_GUEST_ABI gcl_om_set_depth_bounds(void*, float, float, float) { gcl_stub_log(2, "OMSetDepthBounds"); }
+void TRT_GUEST_ABI gcl_om_set_depth_bounds(void* self, float min_depth,
+                                           float max_depth) {
+  auto* cl = (d3d12_cmd_list*)self;
+  cl->depth_bounds_min = min_depth;
+  cl->depth_bounds_max = max_depth;
+}
 void TRT_GUEST_ABI gcl_set_sample_positions(void*, u32, u32, const void*, const void*) { gcl_stub_log(3, "SetSamplePositions"); }
 void TRT_GUEST_ABI gcl_resolve_subresource_region(void* self, void* dst,
                                                   u32 dst_sub, u32 dst_x,
@@ -2675,7 +2692,9 @@ void TRT_GUEST_ABI gcl_resolve_subresource_region(void* self, void* dst,
            height, format, mode);
   d3d12_log_once(5, line);
 }
-void TRT_GUEST_ABI gcl_set_view_instance_mask(void*, u32, u32) { gcl_stub_log(5, "SetViewInstanceMask"); }
+void TRT_GUEST_ABI gcl_set_view_instance_mask(void* self, u32 mask) {
+  ((d3d12_cmd_list*)self)->view_instance_mask = mask;
+}
 void TRT_GUEST_ABI gcl_write_buffer_immediate(void*, u32, const void*, u32, u32) { gcl_stub_log(6, "WriteBufferImmediate"); }
 void TRT_GUEST_ABI gcl_set_protected_resource_session(void*, void*) { gcl_stub_log(7, "SetProtectedResourceSession"); }
 void TRT_GUEST_ABI gcl_begin_render_pass(void* self, u32 num_rtvs,
@@ -2749,7 +2768,19 @@ void TRT_GUEST_ABI gcl_emit_rtas_postbuild(void*, const void*, u32, void*) { gcl
 void TRT_GUEST_ABI gcl_copy_rtas(void*, void*, void*, void*) { gcl_stub_log(14, "CopyRaytracingAccelerationStructure"); }
 void TRT_GUEST_ABI gcl_set_pipeline_state1(void*, void*) { gcl_stub_log(15, "SetPipelineState1"); }
 void TRT_GUEST_ABI gcl_dispatch_rays(void*, const void*, const void*, const void*) { gcl_stub_log(16, "DispatchRays"); }
-void TRT_GUEST_ABI gcl_rs_set_shading_rate(void*, u32, u32) { gcl_stub_log(17, "RSSetShadingRate"); }
+void TRT_GUEST_ABI gcl_rs_set_shading_rate(void* self, u32 rate,
+                                           const void* combiners) {
+  auto* cl = (d3d12_cmd_list*)self;
+  cl->shading_rate = rate;
+  // Null combiners means PASS_THROUGH/PASS_THROUGH per spec.
+  cl->shading_combiner_ps = 0;
+  cl->shading_combiner_cs = 0;
+  if (combiners) {
+    const u32* c = static_cast<const u32*>(combiners);
+    cl->shading_combiner_ps = c[0];
+    cl->shading_combiner_cs = c[1];
+  }
+}
 void TRT_GUEST_ABI gcl_rs_set_shading_rate_image(void*, void*) { gcl_stub_log(18, "RSSetShadingRateImage"); }
 void TRT_GUEST_ABI gcl_dispatch_mesh(void*, u32, u32, const void*) { gcl_stub_log(19, "DispatchMesh"); }
 void TRT_GUEST_ABI gcl_barrier(void* self, u32 n, const void* barriers) {
@@ -2922,6 +2953,12 @@ struct d3d12_submission {
   float depth_bias_clamp = 0.0f;
   float slope_scaled_depth_bias = 0.0f;
   u32 ib_strip_cut = 0;
+  float depth_bounds_min = 0.0f;
+  float depth_bounds_max = 1.0f;
+  u32 view_instance_mask = 0xFFFFFFFFu;
+  u32 shading_rate = 0;
+  u32 shading_combiner_ps = 0;
+  u32 shading_combiner_cs = 0;
   std::vector<d3d12_cmd_list::draw_rec> draws;
   std::vector<d3d12_cmd_list::dispatch_rec> dispatches;
   std::vector<d3d12_cmd_list::clear_rec> clears;
@@ -2978,6 +3015,12 @@ void TRT_GUEST_ABI queue_exec_lists(void* self, u32 count, void* const* lists) {
       sub.depth_bias_clamp = cl->depth_bias_clamp;
       sub.slope_scaled_depth_bias = cl->slope_scaled_depth_bias;
       sub.ib_strip_cut = cl->ib_strip_cut;
+      sub.depth_bounds_min = cl->depth_bounds_min;
+      sub.depth_bounds_max = cl->depth_bounds_max;
+      sub.view_instance_mask = cl->view_instance_mask;
+      sub.shading_rate = cl->shading_rate;
+      sub.shading_combiner_ps = cl->shading_combiner_ps;
+      sub.shading_combiner_cs = cl->shading_combiner_cs;
       sub.draws = cl->recorded_draws;
       sub.dispatches = cl->recorded_dispatches;
       sub.clears = cl->recorded_clears;
