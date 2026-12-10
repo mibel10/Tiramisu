@@ -193,6 +193,10 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   cannot launch is never staged and uploaded.
 
 ### Fixed
+- OpenGL pixel formats: Choose/Describe/ChooseARB validate against the
+  single advertised format (RGBA32/depth24/stencil8) and fail honestly
+  (0 / no formats) for palette or oversize-depth/stencil/color requests
+  instead of always returning format 1. Tokens verified against wglext.h.
 - BinkGetRects: fills BINKRECTS (current frame number + full-frame rect
   from the parsed header, zero alpha rects) instead of leaving the
   caller's struct untouched.

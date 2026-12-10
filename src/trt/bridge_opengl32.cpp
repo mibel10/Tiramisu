@@ -1738,7 +1738,18 @@ int TRT_GUEST_ABI trt_wglSwapBuffers(void* hdc) {
   return trt_wgl_swap_buffers(hdc);
 }
 
-int TRT_GUEST_ABI trt_wglChoosePixelFormat(void*, const void*) { return 1; }
+int TRT_GUEST_ABI trt_wglChoosePixelFormat(void*, const void* ppfd) {
+  // Exactly one format exists (RGBA32/depth24/stencil8, see
+  // DescribePixelFormat): requests it cannot satisfy fail honestly
+  // instead of always matching format 1.
+  if (!ppfd) return 1;
+  const u8* p = (const u8*)ppfd;
+  if (p[8] != 0) return 0;    // iPixelType != PFD_TYPE_RGBA (palette)
+  if (p[9] > 32) return 0;    // cColorBits
+  if (p[23] > 24) return 0;   // cDepthBits
+  if (p[24] > 8) return 0;    // cStencilBits
+  return 1;
+}
 int TRT_GUEST_ABI trt_wglSetPixelFormat(void* hdc, int fmt, const void*) {
   std::lock_guard<std::mutex> lk(g_gl_mu);
   g_pixel_formats[hdc] = fmt ? fmt : 1;
@@ -1749,8 +1760,10 @@ int TRT_GUEST_ABI trt_wglGetPixelFormat(void* hdc) {
   auto it = g_pixel_formats.find(hdc);
   return (it != g_pixel_formats.end()) ? it->second : 1;
 }
-int TRT_GUEST_ABI trt_wglDescribePixelFormat(void*, int, u32 bytes, void* ppfd) {
-  if (ppfd && bytes >= 40) {
+int TRT_GUEST_ABI trt_wglDescribePixelFormat(void*, int fmt, u32 bytes, void* ppfd) {
+  if (!ppfd) return 1;  // count query: exactly one format exists
+  if (fmt != 1 || bytes < 40) return 0;
+  {
     memset(ppfd, 0, bytes);
     u8* p = (u8*)ppfd;
     *(u16*)(p + 0) = 40;
@@ -1772,9 +1785,25 @@ const char* TRT_GUEST_ABI trt_wglGetExtensionsStringEXT(void) {
   return trt_wglGetExtensionsStringARB(nullptr);
 }
 
-int TRT_GUEST_ABI trt_wglChoosePixelFormatARB(void*, const int*, const float*,
+int TRT_GUEST_ABI trt_wglChoosePixelFormatARB(void*, const int* attribs, const float*,
                                               u32 max_fmts, int* formats,
                                               u32* num_formats) {
+  // Single-format backend (tokens verified against wglext.h): reject
+  // only requests format 1 cannot satisfy.
+  bool match = true;
+  if (attribs) {
+    for (int i = 0; attribs[i] != 0; i += 2) {
+      const int name = attribs[i], value = attribs[i + 1];
+      if (name == 0x2013 && value == 0x202C) match = false;       // PIXEL_TYPE = COLORINDEX
+      else if (name == 0x2014 && value > 32) match = false;      // COLOR_BITS
+      else if (name == 0x2022 && value > 24) match = false;      // DEPTH_BITS
+      else if (name == 0x2023 && value > 8) match = false;       // STENCIL_BITS
+    }
+  }
+  if (!match) {
+    if (num_formats) *num_formats = 0;
+    return 0;
+  }
   if (num_formats) *num_formats = 1;
   if (formats && max_fmts > 0) formats[0] = 1;
   return 1;
