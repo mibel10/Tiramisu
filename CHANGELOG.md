@@ -333,6 +333,10 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   - D3D12 GCL setters round 2: `OMSetDepthBounds`, `SetViewInstanceMask`,
     and `RSSetShadingRate` record into list state with submission
     snapshots (correct arities; null shading combiners = pass-through).
+  - D3D12 atomics + immediate writes: `AtomicCopyBufferUINT/64` (4-arg
+    core signature, safe across SDK revisions) and
+    `WriteBufferImmediate` (SDK-verified `{GPU VA, value}` params +
+    optional modes) record into the submission payload as kinds 6–8.
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile

@@ -1831,6 +1831,15 @@ static_assert(offsetof(d3d12_rp_ds_desc_t, clear_depth) == 8,
 static_assert(offsetof(d3d12_rp_ds_desc_t, clear_stencil) == 12,
               "RP DS clear_stencil offset drift");
 
+// D3D12_WRITEBUFFERIMMEDIATE_PARAMETER (16): Dest GPU VA @0, Value @8.
+struct d3d12_wbi_param_t {
+  u64 dest_va;
+  u32 value;
+  u32 pad;
+};
+static_assert(sizeof(d3d12_wbi_param_t) == 16, "WBI parameter ABI drift");
+static_assert(offsetof(d3d12_wbi_param_t, value) == 8, "WBI value offset drift");
+
 struct d3d12_cmd_list : com_base {
   u32 type = 0;
   bool closed = false;
@@ -1851,7 +1860,7 @@ struct d3d12_cmd_list : com_base {
   };
   std::vector<clear_rec> recorded_clears;  // submission replay payload
   struct copy_rec {
-    u32 kind;  // 0 buffer, 1 texregion, 2 resource, 3 tiles, 4 resolve, 5 resolve region
+    u32 kind;  // 0 buffer, 1 texregion, 2 resource, 3 tiles, 4 resolve, 5 resolve region, 6 atomic32, 7 atomic64, 8 wbi
     void* dst;
     void* src;
     u64 dst_off;    // buffer: dst offset; tiles: buffer offset; else 0
@@ -1880,6 +1889,7 @@ struct d3d12_cmd_list : com_base {
   u32 clears = 0;
   u32 barriers = 0;
   u32 copies = 0;
+  u32 imm_writes = 0;
   u32 resolves = 0;
   // SetDescriptorHeaps: the heaps currently bound to the list (replaced on
   // every call, like the real API).
@@ -1953,6 +1963,7 @@ int TRT_GUEST_ABI cmd_close(void* self) {
 static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->draws = cl->dispatches = cl->clears = cl->barriers = 0;
   cl->copies = cl->resolves = 0;
+  cl->imm_writes = 0;
   cl->recorded_draws.clear();
   cl->recorded_dispatches.clear();
   cl->recorded_clears.clear();
@@ -2234,6 +2245,7 @@ void TRT_GUEST_ABI cmd_exec_bundle(void* self, void* bundle) {
   cl->clears += b->clears;
   cl->barriers += b->barriers;
   cl->copies += b->copies;
+  cl->imm_writes += b->imm_writes;
   cl->resolves += b->resolves;
   if (cl->bundles_executed <= 20 || cl->bundles_executed % 60 == 0) {
     char line[160];
@@ -2643,8 +2655,62 @@ void TRT_GUEST_ABI cmd_set_graphics_root_cbv(void* self, u32 slot, u64 va) {
 
 // ---- ID3D12GraphicsCommandList1..9 versioned slots (60-83) ----------------
 // ABI-correct arities verified against the xwin SDK d3d12.h vtbl declarations.
-void TRT_GUEST_ABI gcl_atomic_copy_uint(void*, void*, u32, u64, const void*, u32, u32, u32) { gcl_stub_log(0, "AtomicCopyBufferUINT"); }
-void TRT_GUEST_ABI gcl_atomic_copy_uint64(void*, void*, u32, u64, const void*, u32, u32, u32) { gcl_stub_log(1, "AtomicCopyBufferUINT64"); }
+void TRT_GUEST_ABI gcl_atomic_copy_uint(void* self, void* dst, u64 dst_off,
+                                        void* src, u64 src_off) {
+  // Newer SDKs append dependency params; declaring the 4-arg core is safe
+  // for both (extra caller args are ignored on Win64).
+  auto* cl = (d3d12_cmd_list*)self;
+  if (!dst || !src) {
+    view_fail("cl AtomicCopyBufferUINT",
+              !dst ? "pDstBuffer is null" : "pSrcBuffer is null");
+    return;
+  }
+  if (!is_live_resource(dst) || !is_live_resource(src)) {
+    char reason[128];
+    snprintf(reason, sizeof(reason),
+             "resource 0x%llx was not created by this device",
+             (unsigned long long)(uintptr_t)(!is_live_resource(dst) ? dst : src));
+    view_fail("cl AtomicCopyBufferUINT", reason);
+    return;
+  }
+  ++cl->copies;
+  cl->recorded_copies.push_back({6, dst, src, dst_off, src_off, 4,
+                                 {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0}});
+  char line[160];
+  snprintf(line, sizeof(line),
+           "d3d12: cl AtomicCopyBufferUINT recorded (dst 0x%llx+%llu <- src "
+           "0x%llx+%llu)",
+           (unsigned long long)(uintptr_t)dst, (unsigned long long)dst_off,
+           (unsigned long long)(uintptr_t)src, (unsigned long long)src_off);
+  d3d12_log_once(6, line);
+}
+void TRT_GUEST_ABI gcl_atomic_copy_uint64(void* self, void* dst, u64 dst_off,
+                                          void* src, u64 src_off) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (!dst || !src) {
+    view_fail("cl AtomicCopyBufferUINT64",
+              !dst ? "pDstBuffer is null" : "pSrcBuffer is null");
+    return;
+  }
+  if (!is_live_resource(dst) || !is_live_resource(src)) {
+    char reason[128];
+    snprintf(reason, sizeof(reason),
+             "resource 0x%llx was not created by this device",
+             (unsigned long long)(uintptr_t)(!is_live_resource(dst) ? dst : src));
+    view_fail("cl AtomicCopyBufferUINT64", reason);
+    return;
+  }
+  ++cl->copies;
+  cl->recorded_copies.push_back({7, dst, src, dst_off, src_off, 8,
+                                 {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0}});
+  char line[160];
+  snprintf(line, sizeof(line),
+           "d3d12: cl AtomicCopyBufferUINT64 recorded (dst 0x%llx+%llu <- src "
+           "0x%llx+%llu)",
+           (unsigned long long)(uintptr_t)dst, (unsigned long long)dst_off,
+           (unsigned long long)(uintptr_t)src, (unsigned long long)src_off);
+  d3d12_log_once(7, line);
+}
 void TRT_GUEST_ABI gcl_om_set_depth_bounds(void* self, float min_depth,
                                            float max_depth) {
   auto* cl = (d3d12_cmd_list*)self;
@@ -2695,7 +2761,29 @@ void TRT_GUEST_ABI gcl_resolve_subresource_region(void* self, void* dst,
 void TRT_GUEST_ABI gcl_set_view_instance_mask(void* self, u32 mask) {
   ((d3d12_cmd_list*)self)->view_instance_mask = mask;
 }
-void TRT_GUEST_ABI gcl_write_buffer_immediate(void*, u32, const void*, u32, u32) { gcl_stub_log(6, "WriteBufferImmediate"); }
+void TRT_GUEST_ABI gcl_write_buffer_immediate(void* self, u32 count,
+                                              const void* params,
+                                              const void* modes) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (!count || !params) {
+    view_fail("cl WriteBufferImmediate",
+              !count ? "Count is 0" : "pParams is null with Count > 0");
+    return;
+  }
+  const auto* ps = static_cast<const d3d12_wbi_param_t*>(params);
+  const u32* ms = static_cast<const u32*>(modes);
+  for (u32 i = 0; i < count; ++i) {
+    ++cl->imm_writes;
+    cl->recorded_copies.push_back(
+        {8, nullptr, nullptr, ps[i].dest_va, 0, 0,
+         {ps[i].value, ms ? ms[i] : 0u, 0, 0}, {0, 0, 0, 0}, {0, 0}});
+  }
+  char line[128];
+  snprintf(line, sizeof(line),
+           "d3d12: cl WriteBufferImmediate recorded (%u entr%s)",
+           count, count == 1 ? "y" : "ies");
+  d3d12_log_once(8, line);
+}
 void TRT_GUEST_ABI gcl_set_protected_resource_session(void*, void*) { gcl_stub_log(7, "SetProtectedResourceSession"); }
 void TRT_GUEST_ABI gcl_begin_render_pass(void* self, u32 num_rtvs,
                                          const void* rtvs, const void* dsv,
