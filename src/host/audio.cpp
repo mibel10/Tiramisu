@@ -307,28 +307,28 @@ void mixer_tick() {
     g_src->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
     if (!any_audio && st.BuffersQueued > 0) return;
 
-    // Wait on busy slots safely vs XAudio2 queued count
+    // Slot lifetime: XAudio2 finishes buffers in submission order, so the
+    // first (submitted - BuffersQueued) sequence numbers have completed.
+    // A slot's pcm storage is reusable only once its own submit_seq is at
+    // or below that threshold; anything else is still queued/playing and
+    // its buffer is still referenced by the voice.
+    const u64 completed =
+        (g_seq >= st.BuffersQueued) ? (g_seq - st.BuffersQueued) : 0;
     int pick = -1;
-    u64 oldest = ~0ull;
-    int steal = -1;
     for (int i = 0; i < k_slots; ++i) {
-      if (g_slots[i].busy && st.BuffersQueued < (UINT32)k_slots) {
+      if (g_slots[i].busy && g_slots[i].submit_seq <= completed) {
         g_slots[i].busy = false;
       }
       if (!g_slots[i].busy && pick < 0) pick = i;
-      if (g_slots[i].busy && g_slots[i].submit_seq < oldest) {
-        oldest = g_slots[i].submit_seq;
-        steal = i;
-      }
-    }
-    if (pick < 0) {
-      if (steal < 0) return;
-      g_slots[steal].busy = false;
-      pick = steal;
-      ++g_dropped;
     }
 
     if (!any_audio) return;
+    if (pick < 0) {
+      // Every slot is genuinely in flight: drop this tick rather than
+      // reuse a live buffer's storage underneath the voice.
+      ++g_dropped;
+      return;
+    }
 
     const u32 out_bytes = k_chunk_frames * k_mix_channels * sizeof(int16_t);
     pcm_slot& s = g_slots[pick];

@@ -200,6 +200,14 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   32-bit long with ERANGE; x86 MOVZX/MOVSX register form extracts only
   the low byte/word. Each fix carries its own commit; executable tests
   cover game-stage (15/15) and the x86 interpreter.
+- Audio slots: mixer slot reuse now follows XAudio2 FIFO completion
+  (submit-sequence threshold from BuffersQueued) instead of freeing every
+  slot whenever fewer than 8 buffers were queued; when all slots are
+  genuinely in flight the tick is dropped rather than reusing a live
+  buffer's storage.
+- Overlay race: both composite paths recheck `g_ctx`/`g_swap` under
+  `g_overlay_draw_mu` (the swapchain setter can null them between the
+  unlocked fast-path check and lock acquisition).
 - x86-32 interpreter flags: ADD carry-out now tests bit 31 of the
   carry-generate word (was whole-word and inverted), the full `jcc`
   condition table is implemented (JA/JG were conflated; JO/JNO/JBE/JS/JNS/
