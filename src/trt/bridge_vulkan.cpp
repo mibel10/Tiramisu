@@ -614,6 +614,7 @@ struct vk_swapchain_obj {
   u32 w = 1280, h = 720;
   u32 fmt = 44; // B8G8R8A8_UNORM
   std::vector<u64> images;
+  std::vector<char> img_acquired;  // per-image acquired state (acquire/present)
   u32 next_img = 0;
 };
 
@@ -1810,7 +1811,8 @@ i32 TRT_GUEST_ABI trt_vkGetSwapchainImagesKHR(void* dev_v, u64 sc, u32* pCount, 
   if (pCount) *pCount = cp;
   return VK_SUCCESS_V;
 }
-i32 TRT_GUEST_ABI trt_vkAcquireNextImageKHR(void* dev_v, u64 sc, u64, u64, u64, u32* pIdx) {
+i32 TRT_GUEST_ABI trt_vkAcquireNextImageKHR(void* dev_v, u64 sc, u64 timeout,
+                                            u64 sem, u64 fence, u32* pIdx) {
   gap_trace_record("vkAcquireNextImageKHR");
   // Frame-loop trace, sampled: two log lines (each a flushed file write
   // under/around g_vk_mu) per acquire was pure overhead at 60fps.
@@ -1829,14 +1831,32 @@ i32 TRT_GUEST_ABI trt_vkAcquireNextImageKHR(void* dev_v, u64 sc, u64, u64, u64, 
     return VK_ERROR_INITIALIZATION_FAILED_V;
   }
   auto& s = d->swapchains[sc];
-  *pIdx = s.next_img % (u32)s.images.size();
-  s.next_img++;
+  const u32 n = (u32)s.images.size();
+  if (!n) return VK_NOT_READY_V;
+  if (s.img_acquired.size() != n) s.img_acquired.assign(n, 0);
+  u32 pick = n;
+  for (u32 k = 0; k < n; ++k) {
+    const u32 cand = (s.next_img + k) % n;
+    if (!s.img_acquired[cand]) { pick = cand; break; }
+  }
+  if (pick == n) {
+    // Every image is still acquired (in flight). A zero timeout reports
+    // NOT_READY honestly; a blocking acquire in this synchronous model
+    // wraps to the next image, as the old round-robin did.
+    if (timeout == 0) return VK_NOT_READY_V;
+    pick = s.next_img % n;
+  }
+  s.img_acquired[pick] = 1;
+  s.next_img = pick + 1;
+  *pIdx = pick;
+  if (fence && d->fences.count(fence)) d->fences[fence] = true;
+  if (sem && d->semaphores.count(sem)) d->semaphores[sem] = 1;
   if (acq_sample)
     vk_logf("vulkan: vkAcquireNextImageKHR rc=%d idx=%u tid=%u",
             VK_SUCCESS_V, *pIdx, trt_GetCurrentThreadId());
   return VK_SUCCESS_V;
 }
-i32 TRT_GUEST_ABI trt_vkQueuePresentKHR(void*, const vk_present_info* pi) {
+i32 TRT_GUEST_ABI trt_vkQueuePresentKHR(void* dev_v, const vk_present_info* pi) {
   std::lock_guard<std::mutex> lk(g_vk_mu);
   static u64 s_presents = 0;
   ++s_presents;
@@ -1861,10 +1881,22 @@ i32 TRT_GUEST_ABI trt_vkQueuePresentKHR(void*, const vk_present_info* pi) {
             (unsigned long long)((pi && pi->swapchainCount && pi->pSwapchains) ? pi->pSwapchains[0] : 0),
             (pi && pi->swapchainCount && pi->pImageIndices) ? pi->pImageIndices[0] : 0u,
             trt_GetCurrentThreadId());
-  if (pi && pi->swapchainCount > 0 && pi->pSwapchains && g_vk_hooks_set && g_vk_hooks.present) {
-    u32 idx = pi->pImageIndices ? pi->pImageIndices[0] : 0;
-    g_vk_hooks.present(pi->pSwapchains[0], idx, g_vk_hooks.user);
-    if (pi->pResults) for (u32 i = 0; i < pi->swapchainCount; ++i) pi->pResults[i] = VK_SUCCESS_V;
+  if (pi && pi->swapchainCount > 0 && pi->pSwapchains) {
+    vk_device_obj* d = dev_from(dev_v);
+    for (u32 i = 0; i < pi->swapchainCount; ++i) {
+      const u32 idx = pi->pImageIndices ? pi->pImageIndices[i] : 0;
+      if (d && d->swapchains.count(pi->pSwapchains[i])) {
+        auto& sw = d->swapchains[pi->pSwapchains[i]];
+        if (idx < sw.img_acquired.size()) sw.img_acquired[idx] = 0;
+      }
+      // Only the first swapchain reaches the host present hook; report
+      // the rest truthfully instead of fake-succeeding every entry.
+      if (i == 0 && g_vk_hooks_set && g_vk_hooks.present)
+        g_vk_hooks.present(pi->pSwapchains[0], idx, g_vk_hooks.user);
+      if (pi->pResults)
+        pi->pResults[i] = (i == 0) ? VK_SUCCESS_V
+                                   : VK_ERROR_INITIALIZATION_FAILED_V;
+    }
   }
   return VK_SUCCESS_V;
 }
@@ -2733,7 +2765,27 @@ i32 TRT_GUEST_ABI trt_vkGetSemaphoreCounterValue(void* dev_v, u64 s, u64* pVal) 
   if (pVal) *pVal = (d && d->semaphores.count(s)) ? d->semaphores[s] : 0;
   return VK_SUCCESS_V;
 }
-i32 TRT_GUEST_ABI trt_vkWaitSemaphores(void*, const vk_sem_wait_info*, u64) { return VK_SUCCESS_V; }
+i32 TRT_GUEST_ABI trt_vkWaitSemaphores(void* dev_v, const vk_sem_wait_info* info,
+                                       u64) {
+  // Synchronous-order semantics mirror trt_vkWaitForFences: semaphore
+  // values advance only via already-recorded signals, so an unreached
+  // value is a genuine TIMEOUT, never a fake success.
+  if (!info || !info->pSemaphores || !info->pValues)
+    return VK_SUCCESS_V;
+  std::lock_guard<std::mutex> lk(g_vk_mu);
+  vk_device_obj* d = dev_from(dev_v);
+  if (!d) return VK_SUCCESS_V;
+  const bool wait_all = (info->flags & 1u) == 0;  // flags bit0 = WAIT_ANY
+  for (u32 i = 0; i < info->semaphoreCount; ++i) {
+    const u64 cur = d->semaphores.count(info->pSemaphores[i])
+                        ? d->semaphores[info->pSemaphores[i]]
+                        : 0;
+    const bool reached = cur >= info->pValues[i];
+    if (wait_all && !reached) return VK_TIMEOUT_V;
+    if (!wait_all && reached) return VK_SUCCESS_V;
+  }
+  return wait_all ? VK_SUCCESS_V : VK_TIMEOUT_V;
+}
 i32 TRT_GUEST_ABI trt_vkSignalSemaphore(void* dev_v, const vk_sem_signal_info* si) {
   std::lock_guard<std::mutex> lk(g_vk_mu);
   if (vk_device_obj* d = dev_from(dev_v); d && si) d->semaphores[si->semaphore] = si->value;
