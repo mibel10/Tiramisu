@@ -2973,7 +2973,7 @@ void TRT_GUEST_ABI trt_vkCmdPushDescriptorSetKHR(void* cb_v, u32 bp, u64,
   ((vk_cmdbuf_obj*)cb_v)->ops.push_back(std::move(op));
 }
 void TRT_GUEST_ABI trt_vkCmdPushConstants(void* cb_v, u64, u32, u32 off, u32 sz, const void* pVals) {
-  if (!cb_v || !pVals || off + sz > 256u) return;
+  if (!cb_v || !pVals || sz > 256u || off > 256u - sz) return;
   std::lock_guard<std::mutex> lk(g_vk_mu);
   vk_cmd_op op{}; op.kind = vk_cmd_op::OP_PUSH_CONST; op.push_off = off; op.push_sz = sz;
   memcpy(op.push_bytes, pVals, sz);
