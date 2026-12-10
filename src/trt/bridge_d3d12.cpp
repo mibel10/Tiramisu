@@ -8,6 +8,7 @@
 #include "thunk.h"
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <stddef.h>
 #include <stdint.h>
@@ -1159,9 +1160,31 @@ int rs_serialize(const void* desc, u32 version, bool versioned, void** out_blob,
 }
 
 // ---- ID3D12Fence -----------------------------------------------------------
+// Shared state for SetEventOnMultipleFenceCompletion: one waiter per
+// fence decrements (ALL) or fires once (ANY); the event is set exactly
+// once, when the last required fence completes.
+struct multi_fence_wait {
+  std::atomic<u32> remaining;
+  std::atomic<bool> fired{false};
+  bool any_wait = false;
+  u64 event_handle = 0;
+  multi_fence_wait(u32 n, bool any_f, u64 ev)
+      : remaining(n), any_wait(any_f), event_handle(ev) {}
+  void hit() {
+    bool fire = false;
+    if (any_wait) {
+      fire = !fired.exchange(true);
+    } else {
+      fire = (--remaining == 0) && !fired.exchange(true);
+    }
+    if (fire && event_handle) trt_SetEvent(event_handle);
+  }
+};
+
 struct fence_waiter {
   u64 target;
   u64 event_handle;
+  std::shared_ptr<multi_fence_wait> multi;
 };
 
 struct d3d12_fence : com_base {
@@ -1183,7 +1206,11 @@ void fence_notify(d3d12_fence* f, u64 value) {
     auto it = f->waiters.begin();
     while (it != f->waiters.end()) {
       if (it->target <= cur) {
-        if (it->event_handle) ready.push_back(it->event_handle);
+        if (it->multi) {
+          it->multi->hit();
+        } else if (it->event_handle) {
+          ready.push_back(it->event_handle);
+        }
         it = f->waiters.erase(it);
       } else {
         ++it;
@@ -1217,6 +1244,37 @@ int TRT_GUEST_ABI fence_set_event(void* self, u64 value, void* hEvent) {
 
 int TRT_GUEST_ABI fence_signal(void* self, u64 value) {
   fence_notify((d3d12_fence*)self, value);
+  return k_s_ok;
+}
+
+// ID3D12Device::SetEventOnMultipleFenceCompletion(Flags: FALSE=wait ALL,
+// TRUE=wait ANY). Registers one waiter per fence on shared state; the
+// event is signaled by fence_notify when the condition completes (or
+// immediately for already-completed fences). Previously this slot was a
+// fake S_OK that never signaled anything - guests hung forever.
+int TRT_GUEST_ABI dev_set_event_on_multiple(void* self, void* const* fences,
+                                            const u64* values, u32 count,
+                                            u32 any_flag, void* h_event) {
+  (void)self;
+  if (!fences || !values || !h_event || !count) return k_e_invalidarg;
+  for (u32 i = 0; i < count; ++i)
+    if (!fences[i]) return k_e_invalidarg;
+  const u64 ev = (u64)(uintptr_t)h_event;
+  auto multi =
+      std::make_shared<multi_fence_wait>(count, any_flag != 0, ev);
+  for (u32 i = 0; i < count; ++i) {
+    auto* f = (d3d12_fence*)fences[i];
+    if (f->completed.load() >= values[i]) {
+      multi->hit();
+      continue;
+    }
+    std::lock_guard<std::mutex> lk(f->mu);
+    if (f->completed.load() >= values[i]) {
+      multi->hit();
+    } else {
+      f->waiters.push_back({values[i], ev, multi});
+    }
+  }
   return k_s_ok;
 }
 
@@ -4859,7 +4917,7 @@ const void* g_device_vtbl[76] = {
     (const void*)&dev_view_noop,        // 42 GetResourceTiling
     (const void*)&dev_get_luid,         // 43 GetAdapterLuid
     (const void*)&dev_unimpl,           // 44 CreatePipelineLibrary
-    (const void*)&dev_ok,               // 45 SetEventOnMultipleFenceCompletion
+    (const void*)&dev_set_event_on_multiple,               // 45 SetEventOnMultipleFenceCompletion
     (const void*)&dev_ok,               // 46 SetResidencyPriority
     (const void*)&dev_create_pso_stream,  // 47 CreatePipelineState
     (const void*)&dev_unimpl,           // 48 OpenExistingHeapFromAddress
