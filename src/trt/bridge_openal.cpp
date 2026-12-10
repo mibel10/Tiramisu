@@ -30,6 +30,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +102,9 @@ struct al_buf {
 };
 al_buf g_bufs[k_max_bufs];
 u32 g_buf_next = 0;
+// Serializes guest-thread API calls against the host-thread pump: buffer
+// PCM and source queues are shared mutable state with no other sync.
+std::mutex g_al_mu;
 
 // handles are 1-based; 0 = AL invalid name
 u32 buf_alloc() {
@@ -192,6 +196,7 @@ extern "C" void trt_audio_get_hooks(void (**submit)(const void*, u32, u32, u32,
                                     void** user);
 
 // drain ONE buffer from a playing source: submit its PCM, mark processed.
+// Caller must hold g_al_mu (the pump does, per source).
 // Returns 1 when something drained.
 int src_drain_one(al_src* s) {
   if (s->queue_head == s->queue_tail) return 0;
@@ -260,6 +265,7 @@ void TRT_GUEST_ABI al_DopplerFactor(float) {}
 
 // ---- buffers ----
 void TRT_GUEST_ABI al_GenBuffers(u32 n, u32* out) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   if (!out) { set_al(AL_INVALID_VALUE); return; }
   for (u32 i = 0; i < n; ++i) {
     const u32 h = buf_alloc();
@@ -275,12 +281,17 @@ void TRT_GUEST_ABI al_GenBuffers(u32 n, u32* out) {
 }
 void TRT_GUEST_ABI al_DeleteBuffers(u32 n, const u32* hs) {
   (void)n;
+  std::lock_guard<std::mutex> lk(g_al_mu);
   if (!hs) { set_al(AL_INVALID_VALUE); return; }
   for (u32 i = 0; i < n; ++i) buf_free(hs[i]);
 }
-u8 TRT_GUEST_ABI al_IsBuffer(u32 h) { return buf_at(h) ? AL_TRUE : AL_FALSE; }
+u8 TRT_GUEST_ABI al_IsBuffer(u32 h) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
+  return buf_at(h) ? AL_TRUE : AL_FALSE;
+}
 void TRT_GUEST_ABI al_BufferData(u32 h, u32 fmt, const void* data,
                               u32 bytes, u32 rate) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_buf* b = buf_at(h);
   if (!b) { set_al(AL_INVALID_NAME); return; }
   if (!data || !bytes || !rate) {
@@ -312,6 +323,7 @@ void TRT_GUEST_ABI al_BufferData(u32 h, u32 fmt, const void* data,
   b->rate = rate;
 }
 void TRT_GUEST_ABI al_GetBufferi(u32 h, u32 param, u32* out) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   const al_buf* b = buf_at(h);
   if (!b || !out) { set_al(AL_INVALID_NAME); return; }
   switch (param) {
@@ -325,6 +337,7 @@ void TRT_GUEST_ABI al_GetBufferi(u32 h, u32 param, u32* out) {
 
 // ---- sources ----
 void TRT_GUEST_ABI al_GenSources(u32 n, u32* out) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   if (!out) { set_al(AL_INVALID_VALUE); return; }
   for (u32 i = 0; i < n; ++i) {
     const u32 h = src_alloc();
@@ -340,12 +353,17 @@ void TRT_GUEST_ABI al_GenSources(u32 n, u32* out) {
 }
 void TRT_GUEST_ABI al_DeleteSources(u32 n, const u32* hs) {
   (void)n;
+  std::lock_guard<std::mutex> lk(g_al_mu);
   if (!hs) { set_al(AL_INVALID_VALUE); return; }
   for (u32 i = 0; i < n; ++i) src_free(hs[i]);
 }
-u8 TRT_GUEST_ABI al_IsSource(u32 h) { return src_at(h) ? AL_TRUE : AL_FALSE; }
+u8 TRT_GUEST_ABI al_IsSource(u32 h) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
+  return src_at(h) ? AL_TRUE : AL_FALSE;
+}
 
 void TRT_GUEST_ABI al_Sourcei(u32 h, u32 param, u32 value) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s) { set_al(AL_INVALID_NAME); return; }
   switch (param) {
@@ -364,6 +382,7 @@ void TRT_GUEST_ABI al_Sourcei(u32 h, u32 param, u32 value) {
   }
 }
 void TRT_GUEST_ABI al_GetSourcei(u32 h, u32 param, u32* out) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s || !out) { set_al(AL_INVALID_NAME); return; }
   switch (param) {
@@ -382,6 +401,7 @@ void TRT_GUEST_ABI al_GetSourcei(u32 h, u32 param, u32* out) {
   }
 }
 void TRT_GUEST_ABI al_Sourcef(u32 h, u32 param, float value) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s) { set_al(AL_INVALID_NAME); return; }
   switch (param) {
@@ -391,6 +411,7 @@ void TRT_GUEST_ABI al_Sourcef(u32 h, u32 param, float value) {
   }
 }
 void TRT_GUEST_ABI al_GetSourcef(u32 h, u32 param, float* out) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s || !out) { set_al(AL_INVALID_NAME); return; }
   switch (param) {
@@ -400,6 +421,7 @@ void TRT_GUEST_ABI al_GetSourcef(u32 h, u32 param, float* out) {
   }
 }
 void TRT_GUEST_ABI al_Source3f(u32 h, u32 param, float a, float b, float c) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s) { set_al(AL_INVALID_NAME); return; }
   if (param == AL_POSITION) {
@@ -409,6 +431,7 @@ void TRT_GUEST_ABI al_Source3f(u32 h, u32 param, float a, float b, float c) {
   }
 }
 void TRT_GUEST_ABI al_SourcePlay(u32 h) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s) { set_al(AL_INVALID_NAME); return; }
   s->state = AL_PLAYING;
@@ -422,12 +445,14 @@ void TRT_GUEST_ABI al_SourcePlay(u32 h) {
 }
 void TRT_GUEST_ABI al_SourcePlay_v(u32, const u32*) {}
 void TRT_GUEST_ABI al_SourceStop(u32 h) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s) { set_al(AL_INVALID_NAME); return; }
   s->state = AL_STOPPED;
 }
 void TRT_GUEST_ABI al_SourceStop_v(u32, const u32*) {}
 void TRT_GUEST_ABI al_SourcePause(u32 h) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s) { set_al(AL_INVALID_NAME); return; }
   s->state = AL_PAUSED;
@@ -436,6 +461,7 @@ void TRT_GUEST_ABI al_SourcePause_v(u32, const u32*) {}
 
 // the streaming heart: queue/unqueue
 void TRT_GUEST_ABI al_SourceQueueBuffers(u32 h, u32 n, const u32* hs) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s || !hs) { set_al(AL_INVALID_NAME); return; }
   for (u32 i = 0; i < n; ++i) {
@@ -456,6 +482,7 @@ void TRT_GUEST_ABI al_SourceQueueBuffers(u32 h, u32 n, const u32* hs) {
   }
 }
 void TRT_GUEST_ABI al_SourceUnqueueBuffers(u32 h, u32 n, u32* out) {
+  std::lock_guard<std::mutex> lk(g_al_mu);
   al_src* s = src_at(h);
   if (!s) { set_al(AL_INVALID_NAME); return; }
   if (!out) { set_al(AL_INVALID_VALUE); return; }
@@ -464,7 +491,12 @@ void TRT_GUEST_ABI al_SourceUnqueueBuffers(u32 h, u32 n, u32* out) {
     set_al(AL_INVALID_VALUE);
     return;
   }
-  for (u32 i = 0; i < n; ++i) out[i] = 0;  // handles already retired
+  // Hand back the actual processed handles (oldest first): they live in
+  // the ring segment [queue_head - processed, queue_head).
+  for (u32 i = 0; i < n; ++i) {
+    const u32 idx = s->queue_head - s->processed + i;
+    out[i] = s->queue[idx % k_queue_max];
+  }
   s->processed -= n;
 }
 
@@ -527,6 +559,9 @@ u32 TRT_GUEST_ABI trt_openal_pump(u32 max_per_source) {
   u32 drained = 0;
   for (u32 i = 0; i < k_max_srcs; ++i) {
     if (drained && std::chrono::steady_clock::now() >= deadline) break;
+    // Per-source lock: the drain (PCM submit) and the queue/state updates
+    // below must not race guest-thread API calls on the same source.
+    std::lock_guard<std::mutex> lk(g_al_mu);
     al_src* s = &g_srcs[i];
     if (!s->alive || s->state != AL_PLAYING) continue;
     for (u32 k = 0; k < max_per_source; ++k) {

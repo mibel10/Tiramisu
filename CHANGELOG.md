@@ -215,6 +215,10 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   with garbage counts) validates signature/argument buffer and replays
   DRAW_ARGUMENTS from mapped backing when present; command signatures
   now register in the live set. Draw logging is sampled like Dispatch.
+- OpenAL threading: one mutex serializes guest API calls against the
+  host pump (buffer PCM was freed/replaced under the submitting drain);
+  `alSourceUnqueueBuffers` now returns the actual processed handles
+  instead of zeros.
 - x86-32 interpreter flags: ADD carry-out now tests bit 31 of the
   carry-generate word (was whole-word and inverted), the full `jcc`
   condition table is implemented (JA/JG were conflated; JO/JNO/JBE/JS/JNS/
