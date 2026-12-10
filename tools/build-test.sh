@@ -249,6 +249,11 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   "$out/wx_miniz.o" "$out/wx_miniz_tdef.o" "$out/wx_miniz_tinfl.o" "$out/wx_miniz_zip.o" \
   "$out/libtrt.a" -lpthread -o "$out/test_mod_overlay"
 "$out/test_mod_overlay"
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_everest_install.cpp src/host/everest_install.cpp src/host/mod_manager.cpp \
+  "$out/wx_miniz.o" "$out/wx_miniz_tdef.o" "$out/wx_miniz_tinfl.o" "$out/wx_miniz_zip.o" \
+  -lpthread -o "$out/test_everest_install"
+"$out/test_everest_install"
 bash tests/test_cycle_loader.sh
 
 # --- 8. the graphics bridge: the guest's D3D11 calls must reach the host's GPU ---
@@ -884,6 +889,15 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_dashboard_motion.cpp -o "$out/test_dashboard_motion"
 "$out/test_dashboard_motion"
+
+# Perf frame meter + dynamic resolution scaler (header-only arithmetic).
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_perf_stats.cpp -o "$out/test_perf_stats"
+"$out/test_perf_stats"
+
+# Compat scoreboard: measured coverage from SUPPORTED_GAMES.md (Phase 6
+# evidence tooling; fails if the measured table stops parsing).
+python3 tools/compat-scoreboard.py --check >/dev/null
 
 # --- 35. PE resource directory: .rsrc walk + FindResource/LoadResource/
 #         LockResource/SizeofResource/LoadStringW/EnumResourceNamesW ---
