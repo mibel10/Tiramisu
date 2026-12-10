@@ -9,7 +9,9 @@ What it does, and why each part exists:
     modified; nothing is downloaded or bundled);
   * finds the launch exe; PE32 (x86-32) is staged and marked for the JIT
     (the host runs it through the x86 interpreter/JIT), and ARM64 is the
-    remaining unsupported guest arch;
+    remaining unsupported guest arch. A PE32 title that ships Steam SDK
+    files is refused by name (`x86_steam`) because the host refuses that
+    shape at launch too; `--force-32bit` stages it anyway;
   * writes `tiramisu_args.txt` next to the exe - the host reads it on launch
     and feeds the lines to the guest's command line (this is how a game that
     needs `--load-game save.zip` gets its arguments);
@@ -41,6 +43,12 @@ MACHINES = {
 }
 
 SKIP_DIRS = {".git", "__pycache__", ".svn", "node_modules"}
+
+# The same files the host's engine synthesizer treats as Steam evidence
+# (`has_steam` in src/trt/engine_synthesizer.cpp). A 32-bit title that ships
+# one of these is refused by name at launch (`x86_steam`), so staging it
+# would only upload a game that cannot start.
+STEAM_FILES = {"steam_api.dll", "steam_api64.dll", "steamclient64.dll"}
 
 
 def read_pe_machine(path):
@@ -77,6 +85,21 @@ def find_exes(root, max_depth=4):
                 found.append((depth, os.path.relpath(path, root), path))
     found.sort(key=lambda item: (item[0], item[1]))
     return [(rel, path) for _, rel, path in found]
+
+
+def find_steam_files(root, max_depth=4):
+    """Steam SDK files under the game folder, as the host detects them."""
+    found = []
+    base_depth = root.rstrip(os.sep).count(os.sep)
+    for here, dirs, files in os.walk(root):
+        depth = here.count(os.sep) - base_depth
+        if depth >= max_depth:
+            dirs[:] = []
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(files):
+            if name.lower() in STEAM_FILES:
+                found.append(os.path.join(here, name))
+    return found
 
 
 def copy_tree(src, dst, excludes, log=print):
@@ -122,7 +145,9 @@ def main(argv=None):
     parser.add_argument("--exclude", action="append", default=[],
                         help="substring of paths to skip (repeatable)")
     parser.add_argument("--force-32bit", action="store_true",
-                        help="stage anyway when the exe is ARM64 or another unsupported arch")
+                        help="stage anyway when the exe is ARM64, another "
+                             "unsupported arch, or a 32-bit Steam title "
+                             "(x86_steam)")
     parser.add_argument("--set", action="append", default=[],
                         metavar="KEY=VALUE",
                         help="per-game host setting, e.g. fsb_decode=1 "
@@ -170,6 +195,24 @@ def main(argv=None):
             sys.exit(message)
         print("WARNING: " + message.split("ERROR: ", 1)[1])
 
+    if machine == 0x014C:
+        steam = find_steam_files(source)
+        if steam:
+            rel = os.path.relpath(steam[0], source)
+            hint = ""
+            if os.path.basename(exe_rel).lower() == "csgo.exe":
+                hint = (" CS:GO additionally needs Steam DRM/VAC, which this "
+                        "runtime does not implement; CS2 is the 64-bit "
+                        "Source 2 title to use here.")
+            message = (f"ERROR: x86_steam: {exe_rel} is a 32-bit Steam title "
+                       f"(found {rel}), which this console build can't run - "
+                       f"the x86 engine has no completed 32-bit title and the "
+                       f"Steam shim here is the 64-bit ABI.{hint} Nothing is "
+                       f"staged.")
+            if not args.force_32bit:
+                sys.exit(message)
+            print("WARNING: " + message.split("ERROR: ", 1)[1])
+
     if args.dry_run:
         print("dry run: nothing copied")
         return 0
@@ -212,7 +255,7 @@ def main(argv=None):
         "source": source,
         "staged": out,
         "name": os.path.basename(out),
-        "exe": exe_rel.replace(os.sep, "\\"),
+        "exe": exe_rel.replace("/", "\\"),
         "machine": f"0x{machine:04x}",
         "machine_label": label,
         "exe_sha256": sha256_of(exe_out),
