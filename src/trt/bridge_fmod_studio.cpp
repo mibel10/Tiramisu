@@ -1476,6 +1476,25 @@ std::deque<cache_key> g_cache_order;
 size_t g_cache_bytes = 0;
 const size_t k_pcm_cache_cap = 512ull * 1024ull * 1024ull;
 
+// Drop every cached decode belonging to one bank. Caller holds g_cache_mu.
+// Required before a bank_data is freed: the cache key is the raw bank
+// pointer, so a later bank allocated at the same address could otherwise be
+// served the old bank's PCM.
+void purge_bank_cache_locked(bank_data* b) {
+  for (auto it = g_pcm_cache.begin(); it != g_pcm_cache.end();) {
+    if (it->first.bank == b) {
+      g_cache_bytes -= it->second->pcm.size() * sizeof(short);
+      it = g_pcm_cache.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  g_cache_order.erase(
+      std::remove_if(g_cache_order.begin(), g_cache_order.end(),
+                     [&](const cache_key& k) { return k.bank == b; }),
+      g_cache_order.end());
+}
+
 std::shared_ptr<decoded_sample> get_decoded(bank_data* bank, int fsb_idx,
                                             int subsound) {
   cache_key key{bank, fsb_idx, subsound};
@@ -1499,6 +1518,11 @@ std::shared_ptr<decoded_sample> get_decoded(bank_data* bank, int fsb_idx,
     return nullptr;
   {
     std::lock_guard<std::mutex> lk(g_cache_mu);
+    // Another thread may have decoded the same sample while we did: keep
+    // one entry. Inserting the duplicate would double-count g_cache_bytes
+    // while the order queue erases it only once.
+    auto it = g_pcm_cache.find(key);
+    if (it != g_pcm_cache.end()) return it->second;
     // Evict oldest entries while over the cap.
     size_t bytes = dec->pcm.size() * sizeof(short);
     while (!g_cache_order.empty() && g_cache_bytes + bytes > k_pcm_cache_cap) {
@@ -2607,6 +2631,13 @@ int trt_fmod_studio_bank_unload(void* h) {
     evec.erase(std::remove(evec.begin(), evec.end(), kv.second), evec.end());
     delete kv.second;
   }
+  {
+    // Cached decodes are keyed by the bank pointer: purge them before the
+    // bank is freed (same lock order as the event unload path: sys->mu,
+    // then g_cache_mu).
+    std::lock_guard<std::mutex> clk(g_cache_mu);
+    purge_bank_cache_locked(bank->data);
+  }
   bank_free(bank->data);
   auto& bvec = sys->banks;
   bvec.erase(std::remove(bvec.begin(), bvec.end(), bank), bvec.end());
@@ -2630,18 +2661,7 @@ int trt_fmod_studio_bank_unload_sample_data(void* h) {
   if (!bank) return TRT_FMOD_ERR_INVALID_HANDLE;
   // Evict this bank's decoded samples from the PCM cache.
   std::lock_guard<std::mutex> lk(g_cache_mu);
-  for (auto it = g_pcm_cache.begin(); it != g_pcm_cache.end();) {
-    if (it->first.bank == bank->data) {
-      g_cache_bytes -= it->second->pcm.size() * sizeof(short);
-      it = g_pcm_cache.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  g_cache_order.erase(
-      std::remove_if(g_cache_order.begin(), g_cache_order.end(),
-                     [&](const cache_key& k) { return k.bank == bank->data; }),
-      g_cache_order.end());
+  purge_bank_cache_locked(bank->data);
   bank->data->sample_loading_state = TRT_STUDIO_LOADING_UNLOADED;
   return TRT_FMOD_OK;
 }
@@ -3106,6 +3126,13 @@ int trt_fmod_studio_event_unload_sample_data(void* h) {
       g_pcm_cache.erase(it);
     }
   }
+  // Keep the eviction queue in step with the map, or stale keys accumulate.
+  g_cache_order.erase(
+      std::remove_if(g_cache_order.begin(), g_cache_order.end(),
+                     [&](const cache_key& k) {
+                       return g_pcm_cache.find(k) == g_pcm_cache.end();
+                     }),
+      g_cache_order.end());
   return TRT_FMOD_OK;
 }
 
