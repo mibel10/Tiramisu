@@ -59,6 +59,11 @@ extern "C" int TRT_STDCALL trt_CloseHandle(void* handle);
 #include <string.h>
 #include <thread>
 #include <time.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #  include <emmintrin.h>
 #endif
@@ -346,6 +351,23 @@ void* TRT_GUEST_ABI crt___iob_func(void) {
 void TRT_GUEST_ABI crt___set_app_type(i32 t) { g_app_type = t; }
 void TRT_GUEST_ABI crt___setusermatherr(void* f) { g_user_matherr = f; }
 i32* TRT_GUEST_ABI crt__errno(void) { return &t_msvcrt_errno; }
+// MinGW CRT startup calls __main() to materialize __argc/__argv before
+// main; the bridge's defaults are already argv[0]-only, so this just
+// (re)points at them. _initialize_narrow_environment /
+// _configure_narrow_argv are the UCRT spellings of the same step.
+i32 TRT_GUEST_ABI crt___main(void) {
+  g_msvcrt_argv = g_argv_arr;
+  g_msvcrt_argc = 1;
+  return 0;
+}
+i32 TRT_GUEST_ABI crt__initialize_narrow_environment(void) {
+  g_msvcrt_argv = g_argv_arr;
+  g_msvcrt_argc = 1;
+  g_msvcrt_environ = g_empty_env;
+  return 0;
+}
+i32 TRT_GUEST_ABI crt__configure_narrow_argv(void) { return 0; }
+i32* TRT_GUEST_ABI crt___get_errno(void) { return &t_msvcrt_errno; }
 i32 TRT_GUEST_ABI crt__getmaxstdio(void) { return g_maxstdio; }
 i32 TRT_GUEST_ABI crt__setmaxstdio(i32 n) {
   g_maxstdio = n > 0 ? n : g_maxstdio;
@@ -482,6 +504,36 @@ void TRT_GUEST_ABI crt__assert(const char* expr, const char* file, u32 line) {
   snprintf(buf, sizeof(buf), "msvcrt: assertion failed: %s (%s:%u)",
            expr ? expr : "?", file ? file : "?", line);
   trt_core_log(buf);
+  crt_abort();
+}
+
+// _set_invalid_parameter_handler / _invalid_parameter (UCRT): guests
+// install a handler to intercept CRT parameter-validation failures. With
+// no handler the CRT prints and aborts; mirror that (log, then abort).
+typedef void (TRT_GUEST_ABI* pfn_invalid_parameter_handler)(
+    const wchar_t* expr, const wchar_t* func, const wchar_t* file,
+    unsigned int line, uintptr_t reserved);
+static pfn_invalid_parameter_handler g_invalid_parameter_handler = nullptr;
+pfn_invalid_parameter_handler TRT_GUEST_ABI
+crt__set_invalid_parameter_handler(pfn_invalid_parameter_handler handler) {
+  pfn_invalid_parameter_handler prev = g_invalid_parameter_handler;
+  g_invalid_parameter_handler = handler;
+  return prev;
+}
+void TRT_GUEST_ABI crt__invalid_parameter(const wchar_t* expr,
+                                          const wchar_t* func,
+                                          const wchar_t* file,
+                                          unsigned int line,
+                                          uintptr_t reserved) {
+  char buf[256];
+  snprintf(buf, sizeof(buf), "msvcrt: invalid parameter: %ls (%ls:%u)",
+           expr ? expr : L"?", file ? file : L"?", line);
+  trt_core_log(buf);
+  if (g_invalid_parameter_handler) {
+    g_invalid_parameter_handler(expr, func, file, line, reserved);
+    return;
+  }
+  (void)func;
   crt_abort();
 }
 
@@ -1710,6 +1762,26 @@ i32 TRT_GUEST_ABI crt__setmode(i32 gfd, i32 mode) {
   file_unlock();
   return prev;
 }
+// _commit(fd): flush the guest file's buffers to the OS (and sync where
+// the host CRT offers it). MinGW/UCRT guests call this after data writes.
+i32 TRT_GUEST_ABI crt__commit(i32 gfd) {
+  file_lock();
+  init_files_locked();
+  if (gfd < 0 || gfd >= k_max_files || g_os_fds[gfd] < 0) {
+    file_unlock();
+    set_errno_from_host(EBADF);
+    return -1;
+  }
+  FILE* osf = g_os_files[gfd];
+  const int hfd = g_os_fds[gfd];
+  file_unlock();
+  if (osf && fflush(osf) != 0) return -1;
+#if defined(_WIN32)
+  return ::_commit(hfd);
+#else
+  return fsync(hfd);
+#endif
+}
 // Ported from Wine dlls/msvcrt/file.c (_open / _sopen_dispatch, wine-mirror/wine @ 42c95e676ec8).
 i32 TRT_GUEST_ABI crt__open(const char* path, i32 oflags, ...) {
   i32 pmode = 0;
@@ -2817,6 +2889,13 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"_ftol", (void*)&crt__ftol},
     {"_filelength", (void*)&crt__filelength},
     {"_setmode", (void*)&crt__setmode},
+    {"_commit", (void*)&crt__commit},
+    {"__main", (void*)&crt___main},
+    {"_initialize_narrow_environment", (void*)&crt__initialize_narrow_environment},
+    {"_configure_narrow_argv", (void*)&crt__configure_narrow_argv},
+    {"__get_errno", (void*)&crt___get_errno},
+    {"_set_invalid_parameter_handler", (void*)&crt__set_invalid_parameter_handler},
+    {"_invalid_parameter", (void*)&crt__invalid_parameter},
     {"_localtime64", (void*)&crt__localtime64},
     {"__sys_nerr", (void*)&crt___sys_nerr},
     {"_encoded_null", (void*)&crt__encoded_null},
@@ -3261,6 +3340,13 @@ extern "C" int trt_bridge_register_msvcrt(void) {
     {"_environ", (void*)&g_msvcrt_environ},
     {"_open", (void*)&crt__open},
     {"_setmode", (void*)&crt__setmode},
+    {"_commit", (void*)&crt__commit},
+    {"__main", (void*)&crt___main},
+    {"_initialize_narrow_environment", (void*)&crt__initialize_narrow_environment},
+    {"_configure_narrow_argv", (void*)&crt__configure_narrow_argv},
+    {"__get_errno", (void*)&crt___get_errno},
+    {"_set_invalid_parameter_handler", (void*)&crt__set_invalid_parameter_handler},
+    {"_invalid_parameter", (void*)&crt__invalid_parameter},
     {"fgetc", (void*)&crt_fgetc},
       {"malloc", (void*)&crt_malloc}, {"_malloc_crt", (void*)&crt_malloc},
       {"calloc", (void*)&crt_calloc}, {"realloc", (void*)&crt_realloc},
