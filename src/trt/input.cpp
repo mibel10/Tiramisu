@@ -73,6 +73,11 @@ input_state g;
 // thread; recursive_mutex keeps internal trt_msg_post / trt_raw_post safe.
 std::recursive_mutex g_input_mu;
 
+// Caller holds g_input_mu and has bounds-checked index (< 4).
+bool pad_connected_locked(u32 index) {
+  return (index == 0 && !g.pads[0].conn_known) || g.pads[index].connected;
+}
+
 } // namespace
 
 extern "C" {
@@ -557,6 +562,24 @@ i16 trt_key_sync(u16 vk) {
   return (i16)((g.down[vk] ? -0x8000 : 0) | tog);
 }
 
+// Whole 256-entry Win32 keyboard state under one lock (GetKeyboardState
+// previously took the input mutex 256 times, once per key).
+void trt_keyboard_state_snapshot(u8 out[TRT_MAX_VK]) {
+  if (!out) return;
+  std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  memset(out, 0, TRT_MAX_VK);
+  if (g_guest_starved) return;
+  for (int vk = 0; vk < TRT_MAX_VK; ++vk) {
+    u8 b = 0;
+    if (g.down[vk]) b |= 0x80u;
+    const bool tog = (vk == 0x14 || vk == 0x90 || vk == 0x91)
+                         ? (g.toggle[vk] & 1u) != 0
+                         : g.pressed[vk] != 0;
+    if (tog) b |= 0x01u;
+    out[vk] = b;
+  }
+}
+
 int trt_mouse_pos(int* x, int* y) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (x) *x = g.mx;
@@ -602,13 +625,13 @@ i32 trt_mouse_wheel() {
 bool trt_pad_connected(u32 index) {
   if (index >= 4) return false;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
-  if (index == 0 && !g.pads[0].conn_known) return true;
-  return g.pads[index].connected;
+  return pad_connected_locked(index);
 }
 
 bool trt_pad_read_sample(u32 index, trt_pad_sample* out) {
+  if (!out || index >= 4) return false;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
-  if (!out || !trt_pad_connected(index)) return false;
+  if (!pad_connected_locked(index)) return false;
   *out = g.pads[index].sample;
   if (g_guest_starved) out->controls = {};  // pad stays connected, reads neutral
   return true;
@@ -618,7 +641,7 @@ bool trt_pad_down_n(u32 index, u16 bit) {
   if (index >= 4) return false;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (g_guest_starved) return false;
-  return trt_pad_connected(index) && (g.pads[index].sample.controls.buttons & bit) != 0;
+  return pad_connected_locked(index) && (g.pads[index].sample.controls.buttons & bit) != 0;
 }
 
 bool trt_pad_down(u16 bit) { return trt_pad_down_n(0, bit); }

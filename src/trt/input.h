@@ -69,6 +69,7 @@ void trt_set_cursor_visible(bool v);                   // ShowCursor hook
 bool  trt_key_down(u16 vk);
 i16   trt_key_async(u16 vk);                           // GetAsyncKeyState value
 i16   trt_key_sync(u16 vk);                            // GetKeyState value
+void  trt_keyboard_state_snapshot(u8 out[TRT_MAX_VK]);  // GetKeyboardState, one lock
 int   trt_mouse_pos(int* x, int* y);
 void  trt_mouse_delta(int* dx, int* dy);               // consumes accumulation
 void  trt_mouse_delta_raw(int* dx, int* dy);           // last real-mouse deltas

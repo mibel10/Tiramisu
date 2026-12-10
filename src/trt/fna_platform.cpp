@@ -115,14 +115,10 @@ int32_t TiramisuFNA_PollEvent(int32_t* message, int64_t* wparam,
 
 void TiramisuFNA_GetMouseState(int32_t* x, int32_t* y, int32_t* buttons) {
   int mx = 0, my = 0;
-  trt_mouse_pos(&mx, &my);
-  // trt mbtn layout: bit0 L, bit1 R, bit2 M, bit3 X1, bit4 X2.
-  int32_t bits = 0;
-  if (trt_mouse_button(0)) bits |= 1;
-  if (trt_mouse_button(1)) bits |= 2;
-  if (trt_mouse_button(2)) bits |= 4;
-  if (trt_mouse_button(3)) bits |= 8;
-  if (trt_mouse_button(4)) bits |= 16;
+  // trt_mouse_pos returns the mbtn mask (bit0 L, bit1 R, bit2 M, bit3 X1,
+  // bit4 X2) - the same layout the buttons out-param uses. One locked read
+  // instead of six (pos + five per-button getters).
+  const int32_t bits = trt_mouse_pos(&mx, &my);
   if (x) *x = (int32_t)mx;
   if (y) *y = (int32_t)my;
   if (buttons) *buttons = bits;
@@ -161,37 +157,20 @@ int32_t TiramisuFNA_GetPadState(int32_t index, int32_t* lx, int32_t* ly,
   if (trt_fna_is_headless()) return 0;
   if (index < 0 || index >= 4) return 0;
   const u32 idx = (u32)index;
-  if (!trt_pad_connected(idx)) return 0;
-  if (lx) *lx = (int32_t)trt_pad_thumb_n(idx, 0);
-  if (ly) *ly = (int32_t)trt_pad_thumb_n(idx, 1);
-  if (rx) *rx = (int32_t)trt_pad_thumb_n(idx, 2);
-  if (ry) *ry = (int32_t)trt_pad_thumb_n(idx, 3);
-  // Reassemble the XInput button word from the per-bit readers (the
-  // input layer exposes no whole-word getter). Bit order is the
-  // XINPUT_GAMEPAD_* order; the values are identical to XNA Buttons.
-  static const u16 k_bits[14] = {
-      0x0001,  // DPAD_UP
-      0x0002,  // DPAD_DOWN
-      0x0004,  // DPAD_LEFT
-      0x0008,  // DPAD_RIGHT
-      0x0010,  // START
-      0x0020,  // BACK
-      0x0040,  // LEFT_THUMB
-      0x0080,  // RIGHT_THUMB
-      0x0100,  // LEFT_SHOULDER
-      0x0200,  // RIGHT_SHOULDER
-      0x1000,  // A
-      0x2000,  // B
-      0x4000,  // X
-      0x8000,  // Y
-  };
-  u16 word = 0;
-  for (int i = 0; i < 14; ++i) {
-    if (trt_pad_down_n(idx, k_bits[i])) word |= k_bits[i];
-  }
-  if (buttons) *buttons = (int32_t)word;
-  if (tl) *tl = (int32_t)trt_pad_trigger_n(idx, 0);
-  if (tr) *tr = (int32_t)trt_pad_trigger_n(idx, 1);
+  // One locked sample copy: buttons/axes/triggers from the same update
+  // (previously ~21 locked per-bit/per-axis getter calls per poll).
+  trt_pad_sample sample{};
+  if (!trt_pad_read_sample(idx, &sample)) return 0;
+  if (lx) *lx = (int32_t)sample.controls.lx;
+  if (ly) *ly = (int32_t)sample.controls.ly;
+  if (rx) *rx = (int32_t)sample.controls.rx;
+  if (ry) *ry = (int32_t)sample.controls.ry;
+  // Buttons are already the assembled XINPUT_GAMEPAD word (the input layer
+  // mirrors those bits directly); the old code reassembled the same word
+  // bit by bit through locked getters.
+  if (buttons) *buttons = (int32_t)sample.controls.buttons;
+  if (tl) *tl = (int32_t)sample.controls.tl;
+  if (tr) *tr = (int32_t)sample.controls.tr;
   return 1;
 }
 
