@@ -468,7 +468,7 @@ int trt_x86_run(trt_x86_ctx* c, u64 max_instructions) {
           if (d.fault) { g_last_opcode = op; g_last_fault_va = op_va; c->stop_code = op_va; return 2; }
           u32 v = 0;
           const int len = (sub == 0xb6 || sub == 0xbe) ? 1 : 2;
-          if (m.mod == 3) v = c->r[m.rm];
+          if (m.mod == 3) v = c->r[m.rm] & (len == 1 ? 0xFFu : 0xFFFFu);
           else {
             u8 tmp[4] = {};
             if (trt_x86_mem_read(c, m.va, (u32)len, tmp)) d.fault = true;

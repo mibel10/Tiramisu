@@ -273,6 +273,21 @@ int main() {
           "8-bit and set PF (jp taken)");
   }
 
+  // movzx eax, bl (0f b6 c3) with ebx=0x12345678 -> eax=0x78 (low byte only).
+  {
+    u8 code[] = {0xbb,0x78,0x56,0x34,0x12, 0x0f,0xb6,0xc3, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xd000);
+    CHECK(trt_x86_run(&c, 16) == 0 && c.r[X86_EAX] == 0x78,
+          "movzx reg extracted only the low byte");
+  }
+  // movsx eax, bx (0f bf c3) with ebx=0x12348000 -> eax=0xffff8000.
+  {
+    u8 code[] = {0xbb,0x00,0x80,0x34,0x12, 0x0f,0xbf,0xc3, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xd100);
+    CHECK(trt_x86_run(&c, 16) == 0 && c.r[X86_EAX] == 0xffff8000u,
+          "movsx reg sign-extended only the low word");
+  }
+
   printf("  result: %s\n", fails ? "FAIL" : "ALL PASS");
   return fails ? 1 : 0;
 }
