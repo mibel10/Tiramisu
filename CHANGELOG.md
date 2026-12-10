@@ -196,6 +196,8 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
 - BinkGetRects: fills BINKRECTS (current frame number + full-frame rect
   from the parsed header, zero alpha rects) instead of leaving the
   caller's struct untouched.
+- BinkGoto: frame 0 clamps to frame 1, preserving the 1-based FrameNum
+  invariant (previously FrameNum could become 0).
 - OpenGL honesty: `wglCopyContext` and `wglUseFontBitmapsA/W` no longer
   fake success; they return FALSE with a named log line so guests take a
   fallback path instead of using state/font lists that were never created.

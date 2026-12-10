@@ -446,7 +446,12 @@ unsigned TRT_GUEST_ABI bink_BinkGetRealtime(void* bnk, void* rt) {
 int TRT_GUEST_ABI bink_BinkGoto(void* bnk, unsigned frame, int flags) {
   (void)flags;
   if (auto* inst = as_bink(bnk)) {
-    inst->hdr.FrameNum = (frame <= inst->hdr.Frames) ? frame : inst->hdr.Frames;
+    // Frame numbers are 1-based on the handle; frame 0 would break the
+    // invariant (and read back as frame 0 from BinkGetFrameNum).
+    unsigned target = frame;
+    if (target < 1) target = 1;
+    if (target > inst->hdr.Frames) target = inst->hdr.Frames;
+    inst->hdr.FrameNum = target;
     // A seek shows the frame it lands on right away: mark the period as
     // already elapsed instead of restarting it.
     inst->next_frame_ns = bink_now_ns();
