@@ -12,6 +12,7 @@ namespace {
 typedef signed char i8;
 
 const u32 CF = 1u << 0;
+const u32 PF = 1u << 2;
 const u32 ZF = 1u << 6;
 const u32 SF = 1u << 7;
 const u32 OF = 1u << 11;
@@ -104,15 +105,22 @@ void write_rm(decoder& d, const modrm_t& m, u32 v) {
 }
 
 void set_logic_flags(trt_x86_ctx* c, u32 v) {
-  c->eflags &= ~(ZF | SF | OF | CF);
+  c->eflags &= ~(ZF | SF | OF | CF | PF);
   if (!v) c->eflags |= ZF;
   if (v & 0x80000000u) c->eflags |= SF;
+  u32 p = v & 0xFFu;
+  p ^= p >> 4;
+  p ^= p >> 2;
+  p ^= p >> 1;
+  if (!(p & 1u)) c->eflags |= PF;  // even parity of the low byte
 }
 
 void set_add_flags(trt_x86_ctx* c, u32 a, u32 b, u32 r) {
   set_logic_flags(c, r);
-  if ((a & b) | ((~r) & (a | b))) c->eflags &= ~CF;
-  else c->eflags |= CF;
+  // Carry-out is bit 31 of the carry-generate word (testing the whole
+  // word, as before, inverted CF for most operand pairs).
+  if (((a & b) | ((~r) & (a | b))) & 0x80000000u) c->eflags |= CF;
+  else c->eflags &= ~CF;
   if ((~(a ^ b) & (a ^ r)) & 0x80000000u) c->eflags |= OF;
   else c->eflags &= ~OF;
 }
@@ -158,14 +166,22 @@ u32 apply_shift(int kind, u32 v, unsigned n) {
 
 bool jcc(int cond, u32 flags) {
   switch (cond) {
-    case 0x4: return (flags & ZF) != 0;             // je
-    case 0x5: return (flags & ZF) == 0;             // jne
+    case 0x0: return (flags & OF) != 0;             // jo
+    case 0x1: return (flags & OF) == 0;             // jno
     case 0x2: return (flags & CF) != 0;             // jb
     case 0x3: return (flags & CF) == 0;             // jae
-    case 0x7: return (flags & ZF) == 0 && (flags & SF) == (flags & OF); // jg
+    case 0x4: return (flags & ZF) != 0;             // je
+    case 0x5: return (flags & ZF) == 0;             // jne
+    case 0x6: return (flags & CF) != 0 || (flags & ZF) != 0;  // jbe
+    case 0x7: return (flags & CF) == 0 && (flags & ZF) == 0;  // ja
+    case 0x8: return (flags & SF) != 0;             // js
+    case 0x9: return (flags & SF) == 0;             // jns
+    case 0xa: return (flags & PF) != 0;             // jp
+    case 0xb: return (flags & PF) == 0;             // jnp
     case 0xc: return (flags & SF) != (flags & OF);  // jl
     case 0xd: return (flags & SF) == (flags & OF);  // jge
     case 0xe: return (flags & ZF) != 0 || (flags & SF) != (flags & OF); // jle
+    case 0xf: return (flags & ZF) == 0 && (flags & SF) == (flags & OF); // jg
     default: return false;
   }
 }
@@ -225,15 +241,27 @@ int trt_x86_run(trt_x86_ctx* c, u64 max_instructions) {
     if (g_x86_trace) g_x86_trace(op_va, op, c->r[X86_ESP]);
     switch (op) {
       case 0x40: case 0x41: case 0x42: case 0x43:          // inc r32
-      case 0x44: case 0x45: case 0x46: case 0x47:
-        c->r[op & 7] += 1;
-        set_logic_flags(c, c->r[op & 7]);
+      case 0x44: case 0x45: case 0x46: case 0x47: {
+        const u32 idx = op & 7;
+        const u32 old = c->r[idx];
+        const u32 keep_cf = c->eflags & CF;  // inc preserves CF
+        c->r[idx] = old + 1;
+        set_logic_flags(c, c->r[idx]);
+        if (keep_cf) c->eflags |= CF;
+        if (old == 0x7FFFFFFFu) c->eflags |= OF;
         break;
+      }
       case 0x48: case 0x49: case 0x4a: case 0x4b:          // dec r32
-      case 0x4c: case 0x4d: case 0x4e: case 0x4f:
-        c->r[op & 7] -= 1;
-        set_logic_flags(c, c->r[op & 7]);
+      case 0x4c: case 0x4d: case 0x4e: case 0x4f: {
+        const u32 idx = op & 7;
+        const u32 old = c->r[idx];
+        const u32 keep_cf = c->eflags & CF;  // dec preserves CF
+        c->r[idx] = old - 1;
+        set_logic_flags(c, c->r[idx]);
+        if (keep_cf) c->eflags |= CF;
+        if (old == 0x80000000u) c->eflags |= OF;
         break;
+      }
       case 0x0d: {                                        // or eax, imm32 (no ModRM)
         u32 imm = d.i32();
         c->r[X86_EAX] |= imm;
@@ -295,7 +323,7 @@ int trt_x86_run(trt_x86_ctx* c, u64 max_instructions) {
       case 0x00: case 0x02: case 0x08: case 0x0a:
       case 0x10: case 0x12: case 0x18: case 0x1a:
       case 0x20: case 0x22: case 0x28: case 0x2a: case 0x30:
-      case 0x32: case 0x38: case 0x3a: case 0x84: case 0x85:
+      case 0x32: case 0x38: case 0x3a: case 0x84:
       case 0x88: case 0x8a: case 0xc6: {                   // 8-bit ALU/mov
         modrm_t m; decode_modrm(d, m);
         if (d.fault) { g_last_opcode = op; g_last_fault_va = op_va; c->stop_code = op_va; return 2; }

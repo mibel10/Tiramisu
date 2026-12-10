@@ -136,6 +136,80 @@ int main() {
           "SSE movups moved 16 bytes through xmm0");
   }
 
+  // Flag semantics: ADD carry-out drives JB (0xFFFFFFFF + 1 wraps, CF=1).
+  {
+    u8 code[] = {0xb8,0xff,0xff,0xff,0xff, 0xbb,0,0,0,0, 0x83,0xc0,0x01,
+                 0x72,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4, 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb000);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "jb taken after ADD carry-out");
+  }
+  // JA is unsigned-above (0x77): -1 > 1 unsigned, taken.
+  {
+    u8 code[] = {0xb8,0xff,0xff,0xff,0xff, 0xbb,0,0,0,0, 0x83,0xf8,0x01,
+                 0x77,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4, 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb100);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "ja taken for unsigned -1 > 1");
+  }
+  // JG is signed-greater (0x7f): 5 > 3, taken.
+  {
+    u8 code[] = {0xb8,5,0,0,0, 0xbb,0,0,0,0, 0x83,0xf8,0x03,
+                 0x7f,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4, 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb200);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "jg taken for signed 5 > 3");
+  }
+  // JBE (0x76): 3 <= 5 unsigned, taken.
+  {
+    u8 code[] = {0xb8,3,0,0,0, 0xbb,0,0,0,0, 0x83,0xf8,0x05,
+                 0x76,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4, 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb300);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "jbe taken for 3 <= 5 unsigned");
+  }
+  // JO (0x70): 0x7fffffff + 1 overflows signed, taken.
+  {
+    u8 code[] = {0xb8,0xff,0xff,0xff,0x7f, 0xbb,0,0,0,0, 0x83,0xc0,0x01,
+                 0x70,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4, 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb400);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "jo taken after signed ADD overflow");
+  }
+  // JS (0x78): TEST sets SF from 0x80000000, taken.
+  {
+    u8 code[] = {0xb8,0,0,0,0x80, 0xbb,0,0,0,0, 0x85,0xc0,
+                 0x78,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4, 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb500);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "js taken when SF set");
+  }
+  // JP (0x7a): TEST of 3 (even parity in low byte) sets PF, taken.
+  {
+    u8 code[] = {0xb8,3,0,0,0, 0xbb,0,0,0,0, 0x85,0xc0,
+                 0x7a,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4, 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb600);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "jp taken on even parity");
+  }
+  // INC preserves CF: ADD sets CF=1, INC EBX must not clear it (JB taken).
+  {
+    u8 code[] = {0xb8,0xff,0xff,0xff,0xff, 0xbb,0,0,0,0, 0x83,0xc0,0x01,
+                 0x43, 0x72,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4,
+                 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb700);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "inc preserved CF (jb taken)");
+  }
+  // DEC overflow sets OF: 0x80000000 - 1 wraps signed, JO taken.
+  {
+    u8 code[] = {0xb8,0,0,0,0x80, 0xbb,0,0,0,0, 0x48,
+                 0x70,0x06, 0xbb,0xee,0xee,0xee,0xee, 0xf4, 0xbb,1,0,0,0, 0xf4};
+    auto c = make_ctx(code, sizeof(code), 0xb800);
+    CHECK(trt_x86_run(&c, 32) == 0 && c.r[X86_EBX] == 1,
+          "dec set OF at INT_MIN (jo taken)");
+  }
+
   printf("  result: %s\n", fails ? "FAIL" : "ALL PASS");
   return fails ? 1 : 0;
 }

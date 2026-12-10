@@ -18,7 +18,7 @@ enum { X86_EAX = 0, X86_ECX, X86_EDX, X86_EBX, X86_ESP,
 typedef struct trt_x86_ctx {
   u32 r[X86_NREGS];
   u32 eip;
-  u32 eflags;   // bit0 CF, bit6 ZF, bit7 SF, bit11 OF
+  u32 eflags;   // bit0 CF, bit2 PF, bit6 ZF, bit7 SF, bit11 OF
   u8* mem;       // host bytes backing [mem_va, mem_va + mem_size)
   u32 mem_va;
   u32 mem_size;

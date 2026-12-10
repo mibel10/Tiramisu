@@ -193,6 +193,13 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   cannot launch is never staged and uploaded.
 
 ### Fixed
+- x86-32 interpreter flags: ADD carry-out now tests bit 31 of the
+  carry-generate word (was whole-word and inverted), the full `jcc`
+  condition table is implemented (JA/JG were conflated; JO/JNO/JBE/JS/JNS/
+  JP/JNP were missing), PF is tracked for parity jumps, INC/DEC preserve
+  CF and set OF on overflow, and TEST r/m32 (0x85) no longer routes
+  through the 8-bit ALU path. Covered by 9 new hand-encoded tests in
+  `tests/test_x86_32.cpp` (all fail against the previous interpreter).
 - game-stage PE gate: optional-header magic must match the machine class
   (PE32 `0x10b` vs PE32+ `0x20b`); mismatched images are refused at
   staging instead of uploading an exe the host loader would reject.
