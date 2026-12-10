@@ -175,8 +175,18 @@ def main(argv=None):
     if not os.path.isdir(source):
         sys.exit(f"ERROR: not a folder: {source}")
     out = os.path.abspath(os.path.expanduser(args.out))
-    if out == source or out.startswith(source + os.sep):
+    # Refuse any overlap between --out and the source tree: the output dir
+    # is rm -rf'd before staging, so an output that contains the source (or
+    # is an ancestor of it, up to the filesystem root) would delete the
+    # game being staged. Different drives cannot overlap.
+    try:
+        common = os.path.commonpath([source, out])
+    except ValueError:
+        common = None
+    if common == source:
         sys.exit("ERROR: --out must not be inside the source game folder")
+    if common == out:
+        sys.exit("ERROR: --out must not contain the source game folder")
 
     exes = find_exes(source)
     if not exes:

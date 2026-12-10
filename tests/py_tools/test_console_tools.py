@@ -155,6 +155,18 @@ class TestGameStage(unittest.TestCase):
         self.assertIn("WARNING", result.stdout)
         self.assertTrue(os.path.isdir(os.path.join(self.tmp, "out")))
 
+    def test_rejects_out_containing_source(self):
+        # --out is rm -rf'd before staging; an ancestor of the source would
+        # delete the game being staged. Refuse and leave the source intact.
+        result = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "game-stage.py"), self.game,
+             "--out", self.tmp],
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--out", result.stdout + result.stderr)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.game, "bin", "x64", "game.exe")))
+
     def test_rejects_out_inside_source(self):
         result = subprocess.run(
             [sys.executable, os.path.join(TOOLS, "game-stage.py"), self.game,
