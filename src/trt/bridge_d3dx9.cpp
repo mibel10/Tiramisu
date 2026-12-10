@@ -24,7 +24,7 @@
 // The bridge's 2D-texture vtable (bridge_d3d9.cpp). Declared here, at
 // global scope, so SaveTexture can tell a real texture COM object from a
 // bare D3DX backend handle.
-extern const void* g_tex9_vtbl[];
+extern "C" const void* g_tex9_vtbl[22];
 
 namespace {
 
