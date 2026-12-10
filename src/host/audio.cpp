@@ -288,6 +288,26 @@ void mixer_tick() {
     const HRESULT hr = g_src->SubmitSourceBuffer(&s.buf);
     static std::atomic<unsigned> output_logs{0};
     const unsigned output_no = output_logs.fetch_add(1, std::memory_order_relaxed);
+    {
+      int peak = 0;
+      for (u32 i = 0; i < k_chunk_frames * k_mix_channels; ++i) {
+        const int v = dst[i];
+        const int magnitude = v < 0 ? -v : v;
+        if (magnitude > peak) peak = magnitude;
+      }
+      static int window_peak = 0;
+      static unsigned window_ticks = 0;
+      if (peak > window_peak) window_peak = peak;
+      if (++window_ticks >= 500) {
+        char line[128];
+        snprintf(line, sizeof(line),
+                 "audio: output 5s window peak=%d voices=%zu bufs=%u dropped=%u",
+                 window_peak, g_voices.size(), g_submitted, g_dropped);
+        log_line(line);
+        window_peak = 0;
+        window_ticks = 0;
+      }
+    }
     if (output_no < 8) {
       double sum_sq = 0.0;
       int peak = 0;

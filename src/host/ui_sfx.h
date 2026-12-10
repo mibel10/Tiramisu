@@ -86,44 +86,44 @@ inline void emit_chord(double dur_sec, double fa, double fb, double fc,
 
 // Crisp 24ms PSP-style focus tick
 inline void ui_sfx_move() {
-  ui_sfx_detail::emit_tone(0.026, 920.0, 1340.0, 2.0, 0.002, 7.5, 0.14f);
+  ui_sfx_detail::emit_tone(0.055, 920.0, 1340.0, 2.0, 0.002, 7.5, 0.50f);
 }
 
 // Smooth 55ms airy glass tab-switch chime
 inline void ui_sfx_tab() {
-  ui_sfx_detail::emit_tone(0.058, 540.0, 810.0, 1.5, 0.005, 5.2, 0.16f);
+  ui_sfx_detail::emit_tone(0.080, 540.0, 810.0, 1.5, 0.005, 5.2, 0.55f);
 }
 
 // Warm PlayStation-style confirm chime
 inline void ui_sfx_confirm() {
-  ui_sfx_detail::emit_chord(0.130, 587.33, 880.0, 1174.66, 0.18f);
+  ui_sfx_detail::emit_chord(0.150, 587.33, 880.0, 1174.66, 0.60f);
 }
 
 // Soft descending muted back tone
 inline void ui_sfx_back() {
-  ui_sfx_detail::emit_tone(0.062, 520.0, 340.0, 1.5, 0.003, 5.8, 0.14f);
+  ui_sfx_detail::emit_tone(0.080, 520.0, 340.0, 1.5, 0.003, 5.8, 0.50f);
 }
 
 // Cinematic game-launch power chord
 inline void ui_sfx_launch() {
-  ui_sfx_detail::emit_chord(0.280, 523.25, 783.99, 1046.50, 0.22f);
+  ui_sfx_detail::emit_chord(0.320, 523.25, 783.99, 1046.50, 0.65f);
 }
 
-// Soft two-note rise when the launch loader confirms one real stage is done.
-// Quiter and shorter than the confirm chime: it can fire a few times in a row.
+// Two-note rise when the launch loader confirms one real stage is done.
+// Clearly audible on TV speakers; it can fire a few times in a row.
 inline void ui_sfx_stage() {
-  ui_sfx_detail::emit_tone(0.072, 640.0, 900.0, 1.0, 0.004, 6.4, 0.10f);
+  ui_sfx_detail::emit_tone(0.100, 640.0, 900.0, 1.0, 0.004, 6.4, 0.55f);
 }
 
 // Distinct low descending tone when a launch stops on a stage. Clearly the
 // negative sound of the set, without being a klaxon.
 inline void ui_sfx_error() {
-  ui_sfx_detail::emit_tone(0.230, 300.0, 150.0, 1.5, 0.003, 3.6, 0.18f);
+  ui_sfx_detail::emit_tone(0.250, 300.0, 150.0, 1.5, 0.003, 3.6, 0.60f);
 }
 
 // Subtle low confirmation tone for delete/uninstall
 inline void ui_sfx_delete() {
-  ui_sfx_detail::emit_tone(0.110, 330.0, 220.0, 1.5, 0.004, 5.0, 0.16f);
+  ui_sfx_detail::emit_tone(0.120, 330.0, 220.0, 1.5, 0.004, 5.0, 0.55f);
 }
 
 } // namespace longan
