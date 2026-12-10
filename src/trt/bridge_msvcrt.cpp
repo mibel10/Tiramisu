@@ -871,7 +871,22 @@ char* TRT_GUEST_ABI crt__strdup(const char* s) {
 }
 char* TRT_GUEST_ABI crt_strerror(i32 e) { return strerror(e); }
 
-i64   TRT_GUEST_ABI crt_strtol(const char* s, char** end, i32 base) { return (i64)strtol(s, end, base); }
+i64   TRT_GUEST_ABI crt_strtol(const char* s, char** end, i32 base) {
+  // Guest long is 32-bit (Windows): clamp strtoll to the 32-bit range and
+  // report ERANGE, mirroring crt_strtoul below. The host long is 64-bit
+  // on LP64 hosts, so a bare (i64)strtol leaks out-of-range values.
+  if (!s || base < 0 || base == 1 || base > 36) {
+    if (end) *end = const_cast<char*>(s);
+    t_msvcrt_errno = EINVAL;
+    return 0;
+  }
+  char* stop = nullptr;
+  const long long v = strtoll(s, &stop, base);
+  if (end) *end = stop;
+  if (v > 2147483647LL) { t_msvcrt_errno = ERANGE; return 2147483647LL; }
+  if (v < -2147483648LL) { t_msvcrt_errno = ERANGE; return -2147483648LL; }
+  return (i64)v;
+}
 u32 TRT_GUEST_ABI crt_strtoul(const char* s, char** end, i32 base) {
   // On Windows unsigned long is 32 bits, including for PE64 guests on LP64 hosts.
   if (!s || base < 0 || base == 1 || base > 36) {
