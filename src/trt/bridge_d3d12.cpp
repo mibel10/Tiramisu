@@ -2035,23 +2035,71 @@ void TRT_GUEST_ABI cmd_draw_inst(void* self, u32 verts, u32 insts, u32 sv,
   ++cl->draws;
   cl->recorded_draws.push_back({verts, insts, sv, siv, 0, 0});
   // fail-visible: the draw is RECORDED into the list (offline never renders);
-  // the TRIANGLE GATE asserts this line exists in the host log.
-  char line[96];
-  snprintf(line, sizeof(line),
-           "d3d12: cl DrawInstanced(%u,%u,%u,%u) recorded (draws=%u)",
-           verts, insts, sv, siv, cl->draws);
-  trt_core_log(line);
+  // the TRIANGLE GATE asserts this line exists in the host log. Sampled after
+  // the first 20 (same gating as Dispatch) so per-draw logging cannot flood.
+  if (cl->draws <= 20 || cl->draws % 60 == 0) {
+    char line[96];
+    snprintf(line, sizeof(line),
+             "d3d12: cl DrawInstanced(%u,%u,%u,%u) recorded (draws=%u)",
+             verts, insts, sv, siv, cl->draws);
+    trt_core_log(line);
+  }
 }
 void TRT_GUEST_ABI cmd_draw_idx(void* self, u32 count, u32 insts, u32 start_idx,
                                 i32 base_vert, u32 start_inst) {
   auto* cl = (d3d12_cmd_list*)self;
   ++cl->draws;
   cl->recorded_draws.push_back({count, insts, start_idx, start_inst, 1, base_vert});
-  char line[96];
-  snprintf(line, sizeof(line),
-           "d3d12: cl DrawIndexedInstanced(%u,%u,%u,%d,%u) recorded (draws=%u)",
-           count, insts, start_idx, base_vert, start_inst, cl->draws);
-  trt_core_log(line);
+  if (cl->draws <= 20 || cl->draws % 60 == 0) {
+    char line[96];
+    snprintf(line, sizeof(line),
+             "d3d12: cl DrawIndexedInstanced(%u,%u,%u,%d,%u) recorded (draws=%u)",
+             count, insts, start_idx, base_vert, start_inst, cl->draws);
+    trt_core_log(line);
+  }
+}
+void TRT_GUEST_ABI cmd_exec_indirect(void* self, void* sig, u32 max_count,
+                                     void* arg_buf, u64 arg_off,
+                                     void* count_buf, u64 count_off) {
+  (void)count_buf; (void)count_off;  // explicit count form: buffered args only
+  auto* cl = (d3d12_cmd_list*)self;
+  if (!sig || !is_live_root_sig(sig)) {
+    view_fail("cl ExecuteIndirect",
+              "pCommandSignature was not created by this device");
+    return;
+  }
+  if (!arg_buf || !is_live_resource(arg_buf)) {
+    view_fail("cl ExecuteIndirect",
+              "pArgumentBuffer is null or not created by this device");
+    return;
+  }
+  // Replay D3D12_DRAW_ARGUMENTS entries (16 bytes each) from the resource
+  // backing store when the guest filled them via Map. Args staged with
+  // CopyBufferRegion are recorded but not applied to backing, so those
+  // fail visibly below instead of replaying garbage counts.
+  auto* r = (d3d12_resource*)arg_buf;
+  u32 done = 0;
+  for (u32 i = 0; i < max_count; ++i) {
+    const u64 off = arg_off + (u64)i * 16ull;
+    if (off + 16 > r->backing.size()) break;
+    u32 va[4];
+    memcpy(va, r->backing.data() + (size_t)off, sizeof(va));
+    cl->recorded_draws.push_back({va[0], va[1], va[2], va[3], 0, 0});
+    ++cl->draws;
+    ++done;
+  }
+  if (!done) {
+    view_fail("cl ExecuteIndirect",
+              "argument buffer has no recorded contents to replay");
+    return;
+  }
+  if (cl->draws <= 20 || cl->draws % 60 == 0) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "d3d12: cl ExecuteIndirect recorded (%u draw(s), draws=%u)",
+             done, cl->draws);
+    trt_core_log(line);
+  }
 }
 void TRT_GUEST_ABI cmd_dispatch(void* self, u32 gx, u32 gy, u32 gz) {
   auto* cl = (d3d12_cmd_list*)self;
@@ -3035,7 +3083,7 @@ const void* g_cmdlist_vtbl[84] = {
     (const void*)&cmd_set_marker,             // 56 SetMarker
     (const void*)&cmd_begin_event,            // 57 BeginEvent
     (const void*)&cmd_end_event,              // 58 EndEvent
-    (const void*)&cmd_draw_inst,       // 59 ExecuteIndirect
+    (const void*)&cmd_exec_indirect,       // 59 ExecuteIndirect
     // ---- ID3D12GraphicsCommandList1..9 extensions (slots 60-83) ------------
     // Logged no-ops: the slot EXISTS (ABI-correct arity) so versioned QI can
     // succeed without the game calling off the end of the vtbl; the render
@@ -4649,7 +4697,14 @@ int TRT_GUEST_ABI dev_create_simple8(void* self, const void*, const void*, void*
 }
 
 int TRT_GUEST_ABI dev_create_cmdsig(void* self, const void* d, void*, const void* r, void** out) {
-  return dev_create_simple8(self, d, r, out);
+  const int hr = dev_create_simple8(self, d, r, out);
+  if (hr == k_s_ok && out && *out) {
+    // Register in the shared live-child set so ExecuteIndirect can
+    // validate signatures (shared child8 vtbl/QI family).
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    g_live_rootsigs.insert(*out);
+  }
+  return hr;
 }
 
 int TRT_GUEST_ABI dev_ok(void*) { return k_s_ok; }
