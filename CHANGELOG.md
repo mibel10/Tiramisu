@@ -193,6 +193,9 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
   cannot launch is never staged and uploaded.
 
 ### Fixed
+- BinkGetRects: fills BINKRECTS (current frame number + full-frame rect
+  from the parsed header, zero alpha rects) instead of leaving the
+  caller's struct untouched.
 - OpenGL honesty: `wglCopyContext` and `wglUseFontBitmapsA/W` no longer
   fake success; they return FALSE with a named log line so guests take a
   fallback path instead of using state/font lists that were never created.

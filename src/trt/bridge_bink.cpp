@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <stddef.h>
 #include <unordered_set>
 
 namespace {
@@ -61,6 +62,19 @@ bink_free_fn g_bink_free = nullptr;
 unsigned int g_bink_default_rate = 30;
 unsigned int g_bink_default_rate_div = 1;
 unsigned int g_bink_io_size = 64u * 1024u;
+
+// BINKRECTS (RAD SDK): FrameNum @0, Rects[8] @4, sizeof 132. Rects[0] is
+// the frame rect; the rest are alpha-plane rects (zero = none, which is
+// always our case without a decoder).
+struct BinkRect {
+  int left, top, right, bottom;
+};
+struct BinkRects {
+  unsigned int FrameNum;
+  BinkRect Rects[8];
+};
+static_assert(sizeof(BinkRects) == 132, "BINKRECTS ABI drift");
+static_assert(offsetof(BinkRects, Rects) == 4, "BINKRECTS.Rects offset drift");
 
 struct BinkInstance {
   BinkHeader hdr;  // MUST stay at offset 0 (guests read fields directly via BINK*)
@@ -320,7 +334,16 @@ int TRT_GUEST_ABI bink_BinkWait(void* bnk) {
 }
 
 void TRT_GUEST_ABI bink_BinkGetRects(void* bnk, void* rects) {
-  (void)bnk; (void)rects;
+  if (!rects) return;
+  auto* out = static_cast<BinkRects*>(rects);
+  memset(out, 0, sizeof(*out));
+  if (auto* inst = as_bink(bnk)) {
+    out->FrameNum = inst->hdr.FrameNum;
+    out->Rects[0].right = static_cast<int>(inst->hdr.Width);
+    out->Rects[0].bottom = static_cast<int>(inst->hdr.Height);
+  } else {
+    out->FrameNum = 1;
+  }
 }
 
 int TRT_GUEST_ABI bink_BinkCopyToBuffer(void* bnk, void* buf, int pitch,
