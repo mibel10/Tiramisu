@@ -17,6 +17,7 @@
 #include "launch_verdict.h"
 #include "settings.h"
 #include "steam_client.h"
+#include "swapchain.h"
 #include "telemetry.h"
 #include "webxfer.h"
 #include "tiramisu_mascot.h"
@@ -364,6 +365,12 @@ std::vector<ui_tool_item> g_tools;
 int g_tool_selected = 0;
 std::wstring g_tool_result;
 std::wstring g_tools_title = L"Console Tools";
+
+// Everest (Celeste mod loader) tab
+std::vector<ui_everest_item> g_everest_items;
+int g_everest_selected = 0;
+std::wstring g_everest_result;
+bool g_everest_restart_ready = false;
 
 std::string wstring_to_utf8(const std::wstring& w) {
   if (w.empty()) return {};
@@ -1288,9 +1295,9 @@ void draw_top_navigation() {
       draw_primary_control(pill_x - stretch * .5f, nl.nav_y + inset, pill_w + stretch,
                           nl.nav_h - 2.0f * inset);
 
-      // 5 Primary Tabs matching TopNavigation.tsx
+      // Primary Tabs matching TopNavigation.tsx
       const wchar_t* names[UI_TAB_COUNT] = {
-          L"Home", L"Library", L"Steam", L"Tools", L"Settings"};
+          L"Home", L"Library", L"Steam", L"Everest", L"Tools", L"Settings"};
       for (int i = 0; i < UI_TAB_COUNT; ++i) {
         const float tx = nl.nav_x + inset + i * pill_w;
         const bool active = (target_tab == i);
@@ -3456,6 +3463,73 @@ void draw_tools_screen() {
 // ============================================================================
 #include "dashboard_motion_panel.inl"
 
+void draw_everest_screen() {
+  const float pad_x = sx(44.0f);
+  const float top_y = sy(108.0f);
+  const float full_w = g_w - 2.0f * pad_x;
+  const float full_h = g_h - top_y - sy(54.0f);
+
+  draw_surface(pad_x, top_y, full_w, full_h, 24.0f);
+  text_out(g_f_h2, pad_x + sx(28.0f), top_y + sy(20.0f), full_w - sx(56.0f),
+           sy(34.0f), L"Everest", g_br_white);
+  text_out(g_f_small, pad_x + sx(28.0f), top_y + sy(54.0f), full_w - sx(56.0f),
+           sy(42.0f),
+           L"Celeste mod loader (MIT). Installs the official Everest release into an installed Celeste copy.",
+           g_br_dim);
+
+  const float row_h = sy(46.0f);
+  const float list_y = top_y + sy(96.0f);
+  const int max_vis = std::max(1, (int)((full_h - sy(150.0f)) / row_h));
+  const int count = (int)g_everest_items.size();
+  const int start =
+      count > max_vis
+          ? std::clamp(g_everest_selected - max_vis / 2, 0, count - max_vis)
+          : 0;
+  for (int i = start; i < count && (i - start) < max_vis; ++i) {
+    const float ry = list_y + (i - start) * row_h;
+    const float rx = pad_x + sx(24.0f);
+    const float rw = full_w - sx(48.0f);
+    const bool sel = (i == g_everest_selected);
+    if (sel) {
+      fill_rrect(rx, ry, rw, row_h - sy(6.0f), sc(12.0f), g_br_glass2);
+      stroke_rrect(rx, ry, rw, row_h - sy(6.0f), sc(12.0f), g_br_white, sc(1.6f));
+    } else {
+      fill_rrect(rx, ry, rw, row_h - sy(6.0f), sc(12.0f),
+                 ptr_in(rx, ry, rw, row_h - sy(6.0f)) ? g_br_glass2 : g_br_pill_bg);
+    }
+    text_out_line(g_f_nav, rx + sx(16.0f), ry, rw * 0.3f, row_h - sy(6.0f),
+                  g_everest_items[i].name.c_str(), sel ? g_br_white : g_br_sub,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    text_out_line(g_f_small, rx + rw * 0.32f, ry, rw * 0.4f, row_h - sy(6.0f),
+                  g_everest_items[i].path.c_str(), g_br_dim,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    text_out_line(g_f_small, rx + rw * 0.74f, ry, rw * 0.24f, row_h - sy(6.0f),
+                  g_everest_items[i].status.c_str(),
+                  g_everest_items[i].installed ? g_br_accent : g_br_dim,
+                  DWRITE_TEXT_ALIGNMENT_TRAILING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+  if (count == 0) {
+    text_out(g_f_small, pad_x + sx(28.0f), list_y, full_w - sx(56.0f),
+             sy(40.0f),
+             L"No Celeste installation found. Add Celeste to the shelf first.",
+             g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER);
+  }
+  if (!g_everest_result.empty()) {
+    text_out(g_f_small, pad_x + sx(28.0f), top_y + full_h - sy(70.0f),
+             full_w - sx(56.0f), sy(26.0f), g_everest_result.c_str(),
+             g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+  }
+  text_out(g_f_small, pad_x + sx(28.0f), top_y + full_h - sy(36.0f),
+           full_w - sx(56.0f), sy(24.0f),
+           g_everest_restart_ready
+               ? L"[A] Restart Tiramisu to finish the install   [B] Home"
+               : L"[A] Install / Update Everest   [B] Home",
+           g_br_sub, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
 void draw_settings_screen() {
   if (motion::session.editing) {
     draw_motion_panel();
@@ -4053,17 +4127,47 @@ void draw_update_modal() {
            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
+// One compact stats line shared by the dashboard sysinfo pill and the
+// in-game overlay header. CPU shows the guest main thread (% of one core)
+// when sampled, else whole-process % of total capacity.
+static std::wstring perf_stats_line(const perf_overlay_stats& s) {
+  wchar_t buf[192];
+  const float cpu = s.guest_cpu_pct > 0.5f ? s.guest_cpu_pct : s.cpu_pct;
+  if (s.ram_limit_mb > 0) {
+    swprintf(buf, std::size(buf),
+             L"FPS %.0f | 1%% %.0f | CPU %.0f%% | GPU %.0f%% | RAM %.1f/%.1fG | RES %d%%%ls",
+             (double)s.fps, (double)s.low1_fps, (double)cpu, (double)s.gpu_pct,
+             s.ram_used_mb / 1024.0, s.ram_limit_mb / 1024.0, s.res_scale,
+             s.dyn_active ? L" DYN" : L"");
+  } else {
+    swprintf(buf, std::size(buf),
+             L"FPS %.0f | 1%% %.0f | CPU %.0f%% | GPU %.0f%% | RAM %uM | RES %d%%%ls",
+             (double)s.fps, (double)s.low1_fps, (double)cpu, (double)s.gpu_pct,
+             s.ram_used_mb, s.res_scale, s.dyn_active ? L" DYN" : L"");
+  }
+  return buf;
+}
+
 void draw_sysinfo_overlay() {
   if (g_sysinfo.empty()) return;
-  const float w = sx(360.0f);
-  const float h = sy(26.0f);
+  const perf_overlay_stats stats = swapchain_perf_stats();
+  const bool have_stats = stats.fps > 0.5f || stats.cpu_pct > 0.5f ||
+                          stats.guest_cpu_pct > 0.5f || stats.ram_used_mb > 0;
+  const float w = sx(have_stats ? 560.0f : 360.0f);
+  const float h = sy(have_stats ? 54.0f : 26.0f);
   const float x = g_w - sx(44.0f) - w;
-  const float y = g_h - sy(38.0f);
+  const float y = g_h - sy(38.0f) - (h - sy(26.0f));
   fill_rrect(x, y, w, h, h * 0.5f, g_br_glass);
   stroke_rrect(x, y, w, h, h * 0.5f, g_br_border, sc(1.0f));
-  text_out(g_f_small, x + sx(12.0f), y, w - sx(24.0f), h, g_sysinfo.c_str(),
+  text_out(g_f_small, x + sx(12.0f), y, w - sx(24.0f), sy(26.0f), g_sysinfo.c_str(),
            g_br_sub, DWRITE_TEXT_ALIGNMENT_CENTER,
            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  if (have_stats) {
+    const std::wstring line = perf_stats_line(stats);
+    text_out(g_f_small, x + sx(12.0f), y + sy(26.0f), w - sx(24.0f), sy(26.0f),
+             line.c_str(), g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
+             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
 }
 
 void draw_toast_overlay() {
@@ -5183,6 +5287,35 @@ void ui_tools_nav_down() {
 
 int ui_tools_selected() { return g_tool_selected; }
 
+void ui_set_everest(std::vector<ui_everest_item> items, int selected,
+                    std::wstring result, bool restart_ready) {
+  g_everest_items = std::move(items);
+  g_everest_restart_ready = restart_ready;
+  if (!g_everest_items.empty()) {
+    g_everest_selected =
+        std::clamp(selected, 0, (int)g_everest_items.size() - 1);
+  } else {
+    g_everest_selected = 0;
+  }
+  g_everest_result = std::move(result);
+}
+
+void ui_everest_nav_up() {
+  if (g_everest_selected > 0) {
+    --g_everest_selected;
+    ui_sfx_move();
+  }
+}
+
+void ui_everest_nav_down() {
+  if (g_everest_selected + 1 < (int)g_everest_items.size()) {
+    ++g_everest_selected;
+    ui_sfx_move();
+  }
+}
+
+int ui_everest_selected() { return g_everest_selected; }
+
 void ui_log_scroll(int delta) {
   g_log_scroll_offset = std::max(0, g_log_scroll_offset + delta);
 }
@@ -6166,6 +6299,23 @@ ui_click ui_hit_test(int x, int y) {
         return {ui_click_type::run_tool, i};
       }
     }
+  } else if (g_screen == UI_EVEREST) {
+    const float row_h = sy(46.0f);
+    const float list_y = top_y + sy(96.0f);
+    const float full_h = g_h - top_y - sy(54.0f);
+    const int max_vis = std::max(1, (int)((full_h - sy(150.0f)) / row_h));
+    const int count = (int)g_everest_items.size();
+    const int start =
+        count > max_vis
+            ? std::clamp(g_everest_selected - max_vis / 2, 0, count - max_vis)
+            : 0;
+    for (int i = start; i < count && (i - start) < max_vis; ++i) {
+      const float ry = list_y + (i - start) * row_h;
+      if (hits(pad_x + sx(24.0f), ry, full_w - sx(48.0f), row_h - sy(6.0f))) {
+        g_everest_selected = i;
+        return {ui_click_type::run_tool, i};
+      }
+    }
   } else if (g_screen == UI_SETTINGS) {
     const float full_h = g_h - top_y - sy(54.0f);
     const float left_w = full_w * 0.25f;
@@ -6274,15 +6424,36 @@ static void draw_overlay() {
   const float fps = g_overlay_fps > 0.5f
                         ? g_overlay_fps
                         : (g_fps > 0.5f ? g_fps : 60.0f);
-  wchar_t perf[64];
-  swprintf(perf, 64, L"%.0f FPS", fps);
-  text_out(g_f_nav, L.px + L.pw - sx(228.0f), L.py + sy(22.0f), sx(200.0f),
+  const perf_overlay_stats pstats = swapchain_perf_stats();
+  wchar_t perf[96];
+  if (pstats.low1_fps > 0.5f) {
+    swprintf(perf, std::size(perf), L"%.0f FPS | 1%% %.0f", (double)fps,
+             (double)pstats.low1_fps);
+  } else {
+    swprintf(perf, std::size(perf), L"%.0f FPS", (double)fps);
+  }
+  text_out(g_f_nav, L.px + L.pw - sx(340.0f), L.py + sy(22.0f), sx(312.0f),
            sy(30.0f), perf, g_br_accent, DWRITE_TEXT_ALIGNMENT_TRAILING);
   const ULONGLONG secs =
       g_session_start_ms ? (now - g_session_start_ms) / 1000 : 0;
-  wchar_t sub[96];
-  swprintf(sub, 96, L"TIRAMISU OVERLAY  -  Session %llu:%02llu", secs / 60,
-           secs % 60);
+  wchar_t sub[256];
+  {
+    const float cpu = pstats.guest_cpu_pct > 0.5f ? pstats.guest_cpu_pct
+                                                  : pstats.cpu_pct;
+    if (pstats.ram_limit_mb > 0) {
+      swprintf(sub, std::size(sub),
+               L"TIRAMISU OVERLAY  -  Session %llu:%02llu | CPU %.0f%% | GPU %.0f%% | RAM %.1f/%.1fG | RES %d%%%ls",
+               secs / 60, secs % 60, (double)cpu, (double)pstats.gpu_pct,
+               pstats.ram_used_mb / 1024.0, pstats.ram_limit_mb / 1024.0,
+               pstats.res_scale, pstats.dyn_active ? L" DYN" : L"");
+    } else {
+      swprintf(sub, std::size(sub),
+               L"TIRAMISU OVERLAY  -  Session %llu:%02llu | CPU %.0f%% | GPU %.0f%% | RAM %uM | RES %d%%%ls",
+               secs / 60, secs % 60, (double)cpu, (double)pstats.gpu_pct,
+               pstats.ram_used_mb, pstats.res_scale,
+               pstats.dyn_active ? L" DYN" : L"");
+    }
+  }
   text_out(g_f_small, L.px + sx(28.0f), L.py + sy(56.0f), L.pw - sx(56.0f),
            sy(22.0f), sub, g_br_accent);
   g_ctx->DrawLine({L.px + sx(28.0f), L.py + sy(90.0f)},
@@ -6827,6 +6998,13 @@ void ui_render() {
                                g_h * 0.5f);
               if (tab_a.visible)
                 draw_steam_screen();
+              break;
+            }
+            case UI_EVEREST: {
+              anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f, g_w * 0.5f,
+                               g_h * 0.5f);
+              if (tab_a.visible)
+                draw_everest_screen();
               break;
             }
             case UI_TOOLS: {

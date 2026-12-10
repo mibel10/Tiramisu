@@ -36,15 +36,16 @@ struct ui_usb_item {
   bool installed_internal = false;
 };
 
-// 5 primary capsule tabs matching the Tiramisu Series X|S dashboard design:
-// Home | Library | Steam | Tools (Transfer & Logs) | Settings
+// Primary capsule tabs matching the Tiramisu dashboard design:
+// Home | Library | Steam | Everest | Tools (Transfer & Logs) | Settings
 enum ui_screen {
   UI_SHELF = 0,     // Home (Hero spotlight + Library/Storage cards + Continue Playing)
   UI_LIBRARY = 1,   // Full cover-art library grid & inspector
   UI_STEAM = 2,     // On-console Steam library, QR auth & native depot downloader
-  UI_TOOLS = 3,     // LAN File Transfer + QR Code + System Health + Live Log
-  UI_SETTINGS = 4,  // Xbox Console & Runtime Settings
-  UI_TAB_COUNT = 5,
+  UI_EVEREST = 3,   // Everest (Celeste mod loader) installer
+  UI_TOOLS = 4,     // LAN File Transfer + QR Code + System Health + Live Log
+  UI_SETTINGS = 5,  // Xbox Console & Runtime Settings
+  UI_TAB_COUNT = 6,
   UI_QUICKMENU = UI_TAB_COUNT,  // In-game Steam Community & Quick Overlay
   // Legacy aliases kept so older callers stay readable:
   UI_SETUP = UI_TOOLS,
@@ -167,6 +168,19 @@ void ui_set_tools_title(std::wstring title);
 void ui_tools_nav_up();
 void ui_tools_nav_down();
 int ui_tools_selected();
+
+// Everest tab: Celeste installs found on the shelf + their Everest state.
+struct ui_everest_item {
+  std::wstring name;
+  std::wstring path;
+  std::wstring status;  // e.g. L"Everest installed" or L"Not installed"
+  bool installed = false;
+};
+void ui_set_everest(std::vector<ui_everest_item> items, int selected,
+                    std::wstring result, bool restart_ready = false);
+void ui_everest_nav_up();
+void ui_everest_nav_down();
+int ui_everest_selected();
 
 // One editable setting row on the Settings screen
 struct ui_setting {
