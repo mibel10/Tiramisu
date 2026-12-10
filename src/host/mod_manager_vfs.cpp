@@ -331,6 +331,9 @@ void mod_mgr_collect_mono_config(const std::string& local_state,
       }
     }
     if (preloader_out->empty()) {
+      preloader_out->assign(mod_mgr_resolve_guest_path("Z:\\Everest.dll", ""));
+    }
+    if (preloader_out->empty()) {
       *preloader_out = mod_mgr_resolve_guest_path(
           "Z:\\BepInEx\\core\\BepInEx.Preloader.dll", "");
     }

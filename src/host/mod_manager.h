@@ -18,7 +18,7 @@ namespace longan {
 struct mod_entry {
   std::string name;
   std::string path;         // host directory holding this mod's files
-  std::string loader_kind;  // bepinex | melonloader | unreal | asi | bethesda | smapi | loose
+  std::string loader_kind;  // bepinex | melonloader | unreal | asi | bethesda | smapi | everest | loose
   bool enabled = true;
   int priority = 0;         // 0 = lowest, N-1 = highest (higher wins)
   uint64_t size_bytes = 0;

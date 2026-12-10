@@ -299,6 +299,7 @@ std::string classify_mod_entry(const std::string& mod_dir,
   bool has_unreal = false;
   bool has_bethesda = false;
   bool has_smapi = false;
+  bool has_everest = false;
 
   for (const auto& wf : *files_out) {
     if (ends_with_ci(wf.rel_lower, ".shim-removed")) {
@@ -338,8 +339,15 @@ std::string classify_mod_entry(const std::string& mod_dir,
     if (wf.rel_lower.rfind("mods/", 0) == 0 && base == "manifest.json") {
       has_smapi = true;
     }
+    // Everest (Celeste): mods carry everest.yaml; the loader itself ships
+    // Everest.dll + MiniInstaller.exe.
+    if (base == "everest.yaml" || base == "everest.yml" ||
+        base == "everest.dll" || base == "miniinstaller.exe") {
+      has_everest = true;
+    }
   }
 
+  if (has_everest) return "everest";
   if (has_bepinex) return "bepinex";
   if (has_melon) return "melonloader";
   if (has_unreal) return "unreal";
