@@ -2128,7 +2128,38 @@ void TRT_GUEST_ABI cmd_exec_bundle(void* self, void* bundle) {
               !bundle ? "pCommandList is null" : "bundle was not created by this device");
     return;
   }
+  if (bundle == self) {
+    view_fail("cl ExecuteBundle", "a command list cannot execute itself as a bundle");
+    return;
+  }
   ++cl->bundles_executed;
+  // Merge the bundle's recorded payload into the parent replay stream at
+  // this point (draws/dispatches/clears append in execution order; the
+  // barrier counter rides along for accounting — resource states were
+  // already tracked when the bundle recorded its barriers).
+  auto* b = (d3d12_cmd_list*)bundle;
+  const size_t add_draws = b->recorded_draws.size();
+  const size_t add_disp = b->recorded_dispatches.size();
+  const size_t add_clears = b->recorded_clears.size();
+  cl->recorded_draws.insert(cl->recorded_draws.end(),
+                            b->recorded_draws.begin(), b->recorded_draws.end());
+  cl->recorded_dispatches.insert(cl->recorded_dispatches.end(),
+                                 b->recorded_dispatches.begin(),
+                                 b->recorded_dispatches.end());
+  cl->recorded_clears.insert(cl->recorded_clears.end(),
+                             b->recorded_clears.begin(), b->recorded_clears.end());
+  cl->draws += b->draws;
+  cl->dispatches += b->dispatches;
+  cl->clears += b->clears;
+  cl->barriers += b->barriers;
+  if (cl->bundles_executed <= 20 || cl->bundles_executed % 60 == 0) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "d3d12: cl ExecuteBundle recorded (bundles=%u draws=+%zu "
+             "dispatches=+%zu clears=+%zu)",
+             cl->bundles_executed, add_draws, add_disp, add_clears);
+    trt_core_log(line);
+  }
 }
 void TRT_GUEST_ABI cmd_set_comp_rootsig(void* self, void* rs) {
   auto* cl = (d3d12_cmd_list*)self;

@@ -310,6 +310,10 @@ AppxManifest `Version` field (`Major.Minor.Patch.Build`).
     `ClearDepthStencilView` record handle/color-or-flags/depth/stencil/
     rect count + first rect into the submission replay payload (sampled
     log), cleared on reset like draws/dispatches.
+  - D3D12 bundle payload merge: `ExecuteBundle` appends the bundle's
+    recorded draws/dispatches/clears into the parent list's replay stream
+    (with counters) instead of only counting the call; a list executing
+    itself as a bundle fails visibly.
   - OpenGL context attribs: `wglCreateContextAttribsARB` parses the
     requested version/profile instead of ignoring the list, fails visibly
     (NULL) for ES profiles, sub-3.1 core profiles, and invalid profile
