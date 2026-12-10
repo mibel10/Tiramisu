@@ -575,6 +575,11 @@ struct wgl_ctx {
   void* hdc = nullptr;
   gl_share_group* share = nullptr;
   u32 last_error = GL_NO_ERROR_V;
+  // Requested creation version/profile (wglCreateContextAttribsARB);
+  // defaults mirror WGL: GL 1.0 compatibility profile.
+  int req_major = 1;
+  int req_minor = 0;
+  u32 req_profile = 2;  // WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB
 
   // Per-context containers (VAOs & FBOs are non-shared per WGL spec)
   u32 next_vao = 1;
@@ -1603,10 +1608,55 @@ void* TRT_GUEST_ABI trt_wglCreateLayerContext(void* hdc, int layer_plane) {
 
 void* TRT_GUEST_ABI trt_wglCreateContextAttribsARB(void* hdc, void* share_ctx,
                                                    const int* attrib_list) {
-  (void)attrib_list;
+  // Parse the requested version/profile instead of silently ignoring the
+  // list, and fail VISIBLY (NULL, like real WGL) for requests this backend
+  // cannot honor: ES profile, core profile below GL 3.1, or a profile mask
+  // that is not exactly one known bit. Accepted requests are recorded on
+  // the context (GL_CONTEXT_PROFILE_MASK reports the requested profile).
+  constexpr int kWglMajor = 0x2091, kWglMinor = 0x2092, kWglFlags = 0x2094;
+  constexpr int kWglProfile = 0x9126;
+  constexpr u32 kProfileCore = 0x0001, kProfileCompat = 0x0002, kProfileES = 0x0004;
+  int major = 1, minor = 0;
+  u32 profile = 0;
+  bool version_explicit = false;
+  if (attrib_list) {
+    for (int i = 0; attrib_list[i] != 0; i += 2) {
+      const int name = attrib_list[i], value = attrib_list[i + 1];
+      if (name == kWglMajor) { major = value; version_explicit = true; }
+      else if (name == kWglMinor) { minor = value; version_explicit = true; }
+      else if (name == kWglProfile) { profile = (u32)value; }
+      else if (name == kWglFlags) { /* debug/forward-compatible: accepted */ }
+      // Unknown tokens are ignored (forward-compatible, like real WGL).
+    }
+  }
+  auto fail = [](const char* why) -> void* {
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "opengl32: wglCreateContextAttribsARB -> NULL (%s)", why);
+    opengl_log(buf);
+    return nullptr;
+  };
+  if (profile & kProfileES) return fail("ES profile is not supported by the D3D11 backend");
+  if (profile & ~(kProfileCore | kProfileCompat | kProfileES))
+    return fail("profile mask has unknown bits");
+  if (profile == (kProfileCore | kProfileCompat))
+    return fail("profile mask sets both core and compatibility bits");
+  if (profile == kProfileCore &&
+      (!version_explicit || major < 3 || (major == 3 && minor < 1)))
+    return fail("core profile requires GL 3.1+ (requested below)");
+  {
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "opengl32: wglCreateContextAttribsARB major=%d minor=%d profile=0x%x "
+             "-> created GL context", major, minor, profile);
+    opengl_log(buf);
+  }
   std::lock_guard<std::mutex> lk(g_gl_mu);
   wgl_ctx* c = new wgl_ctx();
   c->hdc = hdc;
+  c->req_major = major;
+  c->req_minor = minor;
+  c->req_profile = profile ? profile : kProfileCompat;
   wgl_ctx* sh = (wgl_ctx*)share_ctx;
   if (sh && sh->alive && sh->share) {
     c->share = sh->share;
@@ -1616,7 +1666,7 @@ void* TRT_GUEST_ABI trt_wglCreateContextAttribsARB(void* hdc, void* share_ctx,
   }
   init_ctx_defaults(c);
   g_contexts.push_back(c);
-  opengl_log("opengl32: wglCreateContextAttribsARB -> created GL 4.3 compat D3D11 context");
+  opengl_log("opengl32: wglCreateContextAttribsARB -> created D3D11-backed GL context");
   return (void*)c;
 }
 
@@ -1819,7 +1869,7 @@ void TRT_GUEST_ABI trt_glGetIntegerv(u32 pname, int* data) {
       data[0] = c ? (int)c->bound_tex_2d[std::min(c->active_tex_unit, 31u)] : 0; break;
     case 0x8037: data[0] = 4; break; // GL_SAMPLE_BUFFERS / context flags fallback
     case 0x821E: data[0] = 2; break; // GL_CONTEXT_FLAGS
-    case 0x9126: data[0] = 2; break; // GL_CONTEXT_PROFILE_MASK = COMPATIBILITY
+    case 0x9126: data[0] = c ? (int)c->req_profile : 2; break; // GL_CONTEXT_PROFILE_MASK (requested)
     default: data[0] = 0; break;
   }
 }
