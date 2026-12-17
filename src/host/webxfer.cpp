@@ -36,6 +36,7 @@
   #include "record_encoder.h"
   #include "../trt/bridge_d3d.h"
   #include "../trt/bridge_user32.h"
+  #include "../trt/thunk.h"
   #include "swapchain.h"
   #include "../trt/iso.h"
   #include <memory>
@@ -2884,7 +2885,19 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       body += "{\"api\":\"" + json_escape(entries[i].name) +
               "\",\"repeats\":" + std::to_string(entries[i].repeats) + "}";
     }
-    body += "]}";
+    trt_fallback_call first{};
+    const u64 fallback_calls = trt_thunk_launch_calls(&first);
+    body += "],\"fallback_calls\":" + std::to_string(fallback_calls) + ",\"first_fallback\":";
+    if (fallback_calls) {
+      body += "{\"kind\":\"" + json_escape(first.kind) +
+              "\",\"module\":\"" + json_escape(first.module) +
+              "\",\"symbol\":\"" + json_escape(first.symbol) +
+              "\",\"thread_id\":" + std::to_string(first.thread_id) +
+              ",\"return_value\":\"" + std::to_string(first.return_value) + "\"}";
+    } else {
+      body += "null";
+    }
+    body += "}";
     respond(s, "200 OK", "application/json", body);
     return false;
   }

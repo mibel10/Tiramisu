@@ -35,6 +35,15 @@ u32 TRT_STDCALL trt_GetCurrentThreadId(void);
 // WaitForSingleObject). Returns 0 on success, 0x102 on timeout,
 // 0xFFFFFFFF on failure.
 u32 TRT_STDCALL trt_WaitForSingleObject(u64 handle, u32 ms);
+// Snapshot of the first fallback invoked during Play, independent of log suppression.
+typedef struct trt_fallback_call {
+  char kind[16], module[128], symbol[192];
+  u64 return_value;
+  u32 thread_id;
+} trt_fallback_call;
+
+void trt_thunk_begin_launch(void);
+u64 trt_thunk_launch_calls(trt_fallback_call* first);
 
 // Build (or reuse) a callable that logs "kind mod!sym called" and returns
 // 0. `be` may be NULL to use the remembered backend.
