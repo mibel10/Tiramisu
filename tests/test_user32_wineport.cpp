@@ -224,13 +224,13 @@ int main() {
     void* small_icon;
   } cls{};
   cls.size = sizeof(cls);
-  cls.name = u"WinePortTest";
+  cls.name = reinterpret_cast<const u16*>(u"WinePortTest");
   cls.proc = reinterpret_cast<void*>(&record_window_proc);
   CHECK(trt_RegisterClassExW(&cls) != 0, "registered WinePortTest class");
 
   // ---- H3: unknown class fails visibly ------------------------------------
   {
-    void* bad = trt_CreateWindowExW(0, u"NoSuchClassXYZ", nullptr, 0x10000000u,
+    void* bad = trt_CreateWindowExW(0, reinterpret_cast<const u16*>(u"NoSuchClassXYZ"), nullptr, 0x10000000u,
                                     0, 0, 100, 100, nullptr, nullptr, nullptr,
                                     nullptr);
     CHECK(bad == nullptr && trt_GetLastError() == 1407u,
@@ -425,7 +425,7 @@ int main() {
 
   // Predefined classes need no registration (the guest-engine STATIC case).
   {
-    void* st = trt_CreateWindowExW(0, u"STATIC", nullptr, 0, 0, 0, 320, 240,
+    void* st = trt_CreateWindowExW(0, reinterpret_cast<const u16*>(u"STATIC"), nullptr, 0, 0, 0, 320, 240,
                                    nullptr, nullptr, nullptr, nullptr);
     rect rc{0, 0, 0, 0};
     CHECK(st != nullptr && trt_GetClientRect(st, &rc) != 0 &&
