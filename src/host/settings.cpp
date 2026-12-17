@@ -384,6 +384,10 @@ std::string host_settings::to_ini() const {
   s += "# Missing keys keep their built-in defaults.\n";
   snprintf(buf, sizeof(buf), "default_input=%s\n", default_input.c_str());
   s += buf;
+  if (!auto_launch.empty()) {
+    snprintf(buf, sizeof(buf), "auto_launch=%s\n", auto_launch.c_str());
+    s += buf;
+  }
   snprintf(buf, sizeof(buf), "mouse_speed=%d\nwheel_speed=%d\n",
            mouse_speed, wheel_speed);
   s += buf;

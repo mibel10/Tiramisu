@@ -277,9 +277,34 @@ extern "C" int trt_gap_env_free_wblock(const u16* block) {
 constexpr u32 k_cp1252 = 1252;
 constexpr u32 k_utf8 = 65001;
 
+// .161: full Windows codepage list. The UCRT validates the locale ANSI
+// codepage during _create_locale -- "Japanese" resolves to 932 (Shift-JIS),
+// which the old 5-entry list rejected, failing the locale and surfacing
+// as MSVC runtime_error("bad locale name") (.155-.160). GetCPInfo already
+// answers 1 for any codepage, so accepting the list here is consistent.
 bool valid_cp(u32 cp) {
-  return cp == k_cp1252 || cp == k_utf8 || cp == 0 /*CP_ACP*/ ||
-         cp == 20127 /*US-ASCII*/ || cp == 2019;
+  if (cp == k_cp1252 || cp == k_utf8 || cp == 0 /*CP_ACP*/ ||
+      cp == 20127 /*US-ASCII*/ || cp == 2019)
+    return true;
+  static const u32 kCps[] = {
+      37, 437, 500, 708, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861,
+      862, 863, 864, 865, 866, 869, 874, 932, 936, 949, 950, 1026, 1047,
+      1140, 1141, 1142, 1143, 1144, 1145, 1146, 1147, 1148, 1149, 1200,
+      1201, 12000, 12001, 1250, 1251, 1253, 1254, 1255, 1256, 1257, 1258,
+      1361, 10000, 10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008,
+      10010, 10017, 10029, 10079, 10081, 10082, 20105, 20106, 20107, 20108,
+      20261, 20269, 20273, 20277, 20278, 20280, 20284, 20285, 20290, 20297,
+      20420, 20423, 20424, 20833, 20838, 20866, 20871, 20880, 20905, 20924,
+      20932, 20936, 20949, 21025, 21027, 21866, 28591, 28592, 28593, 28594,
+      28595, 28596, 28597, 28598, 28599, 28600, 28601, 28602, 28603, 28604,
+      28605, 29001, 50220, 50221, 50222, 50225, 50226, 50227, 50229, 50930,
+      50931, 50932, 50935, 50936, 50937, 50939, 51932, 51936, 51949, 51950,
+      52936, 54936, 57002, 57003, 57004, 57005, 57006, 57007, 57008, 57009,
+      57010, 57011, 65000,
+  };
+  for (size_t i = 0; i < sizeof(kCps) / sizeof(kCps[0]); ++i)
+    if (kCps[i] == cp) return true;
+  return false;
 }
 
 }  // namespace
@@ -290,7 +315,13 @@ extern "C" {
 void trt_gap_register(void);
 
 // ---- CRT locale boot -------------------------------------------------------
-int TRT_STDCALL trt_IsValidCodePage(u32 cp) { return valid_cp(cp) ? 1 : 0; }
+int TRT_STDCALL trt_IsValidCodePage(u32 cp) {
+  const int ok = valid_cp(cp) ? 1 : 0;
+  char line[64];
+  snprintf(line, sizeof(line), "locale: IsValidCodePage(%u) -> %d", cp, ok);
+  trt_core_log(line);
+  return ok;
+}
 
 // ---- environment -----------------------------------------------------------
 int TRT_STDCALL trt_SetEnvironmentVariableW(const u16* name, const u16* value) {
@@ -800,6 +831,83 @@ static int gap_write_u16_answer(const char* s, u16* out, int cap) {
   return need;
 }
 
+// .160: the .159 theory was wrong in mechanism -- the game NEVER calls
+// LocaleNameToLCID (0 calls in the .159 log). The UCRT's
+// _create_locale("Japanese") fails because GetLocaleInfoEx returns 0 for
+// 13 LCTypes the CRT queries during locale init (0x16/0x17/0x18 monetary
+// strings, 0x19/0x1A currency digits, 0x22-0x27 date numbers, 0x1009
+// calendar type, 0x1001 short time). Any single failure aborts the
+// locale, and MSVC surfaces it as runtime_error("bad locale name").
+// Fix: complete the table with en-US defaults, widen IsValidLocale /
+// LCIDToLocaleName / LocaleNameToLCID to the same locale set, and NEVER
+// fail an unknown LCTYPE again (fallback "" / 0, logged) -- locale data
+// is cosmetic for games.
+// .159: locale-name logging + widened acceptance. Sekiro's std::locale
+// construction threw runtime_error("bad locale name") (.157/.158) because
+// LocaleNameToLCID returned 0 for any name outside {en-US, en, ""}. The
+// console has no real locale database; answering en-US data for any
+// well-formed locale name keeps the game running (locale data fidelity is
+// cosmetic for games). Every name + verdict is logged, so an acceptance
+// is auditable, not silent.
+static void gap_u16_to_narrow(const u16* src, char* dst, size_t cap) {
+  size_t k = 0;
+  if (cap == 0) return;
+  if (src) {
+    while (k + 1 < cap && src[k]) {
+      u16 c = src[k];
+      dst[k] = (c < 0x80) ? (char)c : '?';
+      ++k;
+    }
+  }
+  dst[k] = 0;
+}
+
+static void gap_locale_log(const char* fn, const u16* name, int verdict) {
+  char narrow[64];
+  gap_u16_to_narrow(name, narrow, sizeof(narrow));
+  char lline[192];
+  snprintf(lline, sizeof(lline), "locale: %s(\"%s\") -> %d", fn, narrow,
+           verdict);
+  trt_core_log(lline);
+}
+
+static bool gap_locale_name_ok(const u16* name) {
+  if (!name) return false;
+  if (name[0] == 0) return true;  // LOCALE_NAME_INVARIANT / default
+  static const char* kKnown[] = {
+      "en-US", "en", "C", "POSIX",
+      "ja-JP", "ja", "Japanese", "Japanese_Japan.932",
+      "de-DE", "de", "German_Germany.1252",
+      "fr-FR", "fr", "French_France.1252",
+      "es-ES", "es", "it-IT", "it", "pt-BR", "pt", "ru-RU", "ru",
+      "zh-CN", "zh", "Chinese_China.936", "zh-TW", "ko-KR", "ko",
+      "Korean_Korea.949", "nl-NL", "nl", "pl-PL", "pl", "tr-TR", "tr",
+      "sv-SE", "sv", "da-DK", "da", "fi-FI", "fi", "nb-NO", "nb",
+      "cs-CZ", "cs", "hu-HU", "hu", "el-GR", "el", "uk-UA", "uk",
+      "ar-SA", "ar", "he-IL", "he", "th-TH", "th", "vi-VN", "vi",
+      "id-ID", "id", "ms-MY", "ms",
+  };
+  for (size_t i = 0; i < sizeof(kKnown) / sizeof(kKnown[0]); ++i)
+    if (gap_u16_ieq(name, kKnown[i])) return true;
+  // Structural BCP 47: ll or lll, optionally -CC (2 letters).
+  size_t len = 0;
+  while (len < 12 && name[len]) ++len;
+  if (name[len] != 0) return false;  // longer than 11 chars
+  if (len < 2 || len > 6) return false;
+  auto is_alpha = [](u16 c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+  };
+  if (!is_alpha(name[0]) || !is_alpha(name[1])) return false;
+  if (len == 2) return true;
+  if (len == 3) return is_alpha(name[2]);
+  if (len == 5)
+    return name[2] == '-' && is_alpha(name[3]) && is_alpha(name[4]);
+  if (len == 6)
+    return is_alpha(name[2]) && name[3] == '-' && is_alpha(name[4]) &&
+           is_alpha(name[5]);
+  return false;
+}
+
 // ============================================================================
 // Locale / Date / Time surface (CRT + UnityPlayer + System.Globalization)
 // ============================================================================
@@ -1000,8 +1108,21 @@ int TRT_STDCALL trt_IsDBCSLeadByte(u8 ch) {
 void TRT_STDCALL trt___chkstk(void) {}
 
 int TRT_STDCALL trt_IsDBCSLeadByteEx(u32 cp, u8 ch) {
-  (void)cp; (void)ch;
-  return 0;
+  // .161: real lead-byte ranges for the DBCS codepages (the UCRT uses this
+  // when the locale codepage is double-byte; returning 0 for 932 made every
+  // Shift-JIS byte look single-byte).
+  switch (cp) {
+    case 932:  // Shift-JIS
+      return (ch >= 0x81 && ch <= 0x9F) || (ch >= 0xE0 && ch <= 0xFC) ? 1 : 0;
+    case 936:  // GBK
+    case 949:  // EUC-KR / Unified Hangul
+    case 950:  // Big5
+      return (ch >= 0x81 && ch <= 0xFE) ? 1 : 0;
+    case 1361:  // Johab
+      return (ch >= 0x84 && ch <= 0xD3) ? 1 : 0;
+    default:
+      return 0;
+  }
 }
 
 int TRT_STDCALL trt_LCIDToLocaleName(u32 lcid, u16* name, int cch, u32 flags) {
@@ -1049,6 +1170,7 @@ int TRT_STDCALL trt_GetLocaleInfoEx(const u16* locale, u32 lctype, u16* out,
                                     int cch) {
   if (locale && locale[0] && !trt_IsValidLocaleName(locale) &&
       !gap_u16_ieq(locale, "!x-sys-default-locale")) {
+    gap_locale_log("GetLocaleInfoEx-invalid", locale, (int)lctype);
     trt_SetLastError(87);
     return 0;
   }
@@ -1059,7 +1181,7 @@ int TRT_STDCALL trt_GetLocaleInfoEx(const u16* locale, u32 lctype, u16* out,
   const u32 base_type = lctype & 0x0FFFFFFFu;
   if (want_num) {
     u32 num = 0;
-    bool ok = true;
+    bool known = true;
     switch (base_type) {
       case 0x1004: num = e->ansi_cp; break;  // LOCALE_IDEFAULTANSICODEPAGE
       case 0x000B: num = e->oem_cp; break;   // LOCALE_IDEFAULTCODEPAGE
@@ -1075,7 +1197,6 @@ int TRT_STDCALL trt_GetLocaleInfoEx(const u16* locale, u32 lctype, u16* out,
       case 0x1010: num = 1; break;           // LOCALE_INEGNUMBER
       default: ok = false; break;
     }
-    if (!ok) { trt_SetLastError(1004); return 0; }
     if (!out || cch == 0) return 2;
     if (cch < 2) { trt_SetLastError(122); return 0; }
     memcpy(out, &num, sizeof(num));
@@ -1135,6 +1256,9 @@ int TRT_STDCALL trt_GetLocaleInfoEx(const u16* locale, u32 lctype, u16* out,
       break;
     case 0x100C: ans = (e->lcid == 0x0409) ? "6" : "0"; break;
     case 0x1010: ans = "1"; break;
+    case 0x1014: ans = "US Dollar"; break;  // LOCALE_SENGCURRNAME
+    case 0x1015: ans = "US Dollar"; break;  // LOCALE_SNATIVECURRNAME
+    case 0x1017: ans = "MMMM yyyy"; break;  // LOCALE_SYEARMONTH
     case 0x002A: ans = "Monday"; break;    case 0x002B: ans = "Tuesday"; break;
     case 0x002C: ans = "Wednesday"; break; case 0x002D: ans = "Thursday"; break;
     case 0x002E: ans = "Friday"; break;    case 0x002F: ans = "Saturday"; break;
@@ -1155,7 +1279,14 @@ int TRT_STDCALL trt_GetLocaleInfoEx(const u16* locale, u32 lctype, u16* out,
     case 0x004A: ans = "Jul"; break;       case 0x004B: ans = "Aug"; break;
     case 0x004C: ans = "Sep"; break;       case 0x004D: ans = "Oct"; break;
     case 0x004E: ans = "Nov"; break;       case 0x004F: ans = "Dec"; break;
-    default: trt_SetLastError(1004); return 0;
+    default: break;  // .160: unknown string type -> "" below, never fail
+  }
+  if (!ans) {
+    char fb[96];
+    snprintf(fb, sizeof(fb),
+             "locale: GetLocaleInfoEx fallback str lctype=0x%x", base_type);
+    trt_core_log(fb);
+    ans = "";
   }
   return gap_write_u16_answer(ans, out, cch);
 }

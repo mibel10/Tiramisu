@@ -155,6 +155,23 @@ UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp \
      /DFAUDIO_WIN32_PLATFORM /DFAUDIO_UWP_PLATFORM /DFAUDIO_DISABLE_DEBUGCONFIGURATION \
      "/FI$here/third_party/faudio/uwp/faudio_uwp_compat.h"
 
+# Harden MSVC STL atomic dynamic-loader against Xbox AppContainer crash:
+# Replace lazy LoadLibrary("api-ms-win-core-synch-l1-2-0.dll") function entry with RET (0xc3)
+python3 -c '
+p = "'"$out"'/layout/tiramisu.exe"
+with open(p, "rb") as f:
+    d = bytearray(f.read())
+sig = bytes.fromhex("41565657534883ec28488d0d")
+idx = d.find(sig)
+if idx != -1 and d.count(sig) == 1:
+    d[idx] = 0xc3
+    with open(p, "wb") as f:
+        f.write(d)
+    print("build-host: hardened MSVC STL atomic sync loader (patched 0x%x to RET)" % idx)
+else:
+    print("build-host: WARNING: MSVC STL atomic sync signature not found or not unique")
+'
+
 # --- 2b. explicit check: the FNA3D D3D11 driver object built under the
 #         UWP toolchain (compile-level gate for Path B step 3). The link
 #         above already proves the objects exist and resolve (fna3d_host

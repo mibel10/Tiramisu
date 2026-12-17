@@ -333,6 +333,16 @@ void trt_guest_tls_bind_host_slots(void** native, void** guest) {
                                                : sizeof(loaded) / sizeof(HMODULE);
     for (size_t i = 0; i < count; ++i) bind_native_module_tls(loaded[i], native, guest);
   }
+
+  // 3. Fallback explicit list of system modules
+  const wchar_t* const fallback_modules[] = {
+      L"newbe_xs.DLL", L"newbe.dll", L"newbe_xs_d.dll",
+      L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll",
+      L"msvcp140.dll", L"vcruntime140.dll", L"ucrtbase.dll",
+      L"d3d11.dll", L"d3d11on12.dll", L"d3d12.dll", L"D3D12Core.dll",
+      L"dxgi.dll", L"d3dcompiler_47.dll", L"winrtbase.dll", L"combase.dll"};
+  for (const auto* name : fallback_modules)
+    bind_native_module_tls(GetModuleHandleW(name), native, guest);
 #else
   (void)native;
   (void)guest;
@@ -1049,7 +1059,16 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
           return fail(&img, be, TRT_ERR_IMPORT, det);
         }
         memcpy(img.base + t, &fn, 8);  // bind IAT
-        if (n_symbols == 0) {
+        {  // .151 diagnostic: log EVERY bind (was first-symbol-only),
+           // so a hanging DllMain's import surface is visible.
+           // .152: print the ordinal value for ordinal imports.
+          char sym_display[280];
+          if (sym_name) {
+            snprintf(sym_display, sizeof(sym_display), "%s", sym_name);
+          } else {
+            snprintf(sym_display, sizeof(sym_display), "#ordinal %u",
+                     (unsigned)ordinal);
+          }
           char line[256];
           char symbuf[16];
           snprintf(line, sizeof(line), "trt: bind %s!%s -> %p", mod_name,

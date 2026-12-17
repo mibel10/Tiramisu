@@ -1162,6 +1162,11 @@ const mod_default k_defaults[] = {
     {"mpr.dll", TRT_ROUTE_BUILTIN},
     {"dhcpcsvc.dll", TRT_ROUTE_BUILTIN},
     {"normaliz.dll", TRT_ROUTE_BUILTIN},
+    // wldap32: sekiro.exe imports 16 LDAP ordinals by number (ldap_init,
+    // ldap_search_s, ldap_simple_bind_s, ldap_first_entry, ...); no LDAP
+    // server exists on a console, so STUB binds them fail-visible instead
+    // of killing the load. Any call names itself in the log.
+    {"wldap32.dll", TRT_ROUTE_STUB},
 
     // ---- crypto / security / services ----
     {"bcrypt.dll", TRT_ROUTE_SYSTEM},

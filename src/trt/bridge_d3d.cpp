@@ -19,6 +19,7 @@
 #include "tfx_policy.h"
 #include "input.h"
 #include "thunk.h"
+#include "trt_trace.h"
 
 #if defined(_WIN32)
 #  include <d3d11_1.h>

@@ -867,6 +867,7 @@ const trt_named_fn k_d3dx_fns[] = {
     {"D3DX11CreateShaderResourceViewFromFileW", (void*)&dx11_CreateSRVFromFileW},
     {"D3DX11CreateShaderResourceViewFromFileA", (void*)&dx11_CreateSRVFromFileA},
     {"D3DX11CompileFromFile", (void*)&dx11_CompileFromFileW},
+    {"D3DX11SaveTextureToFileW", (void*)&dx11_SaveTextureToFileW},
     // d3dx10 aliases
     {"D3DX10GetImageInfoFromMemory", (void*)&dx10_GetImageInfoFromMemory},
     {"D3DX10CreateTextureFromMemory", (void*)&dx10_CreateTextureFromMemory},
