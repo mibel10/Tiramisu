@@ -769,7 +769,7 @@ extern "C" int trt_va_try_demand_commit(u64 fault_addr) {
   char msg[128];
   snprintf(msg, sizeof(msg),
            "[trt] mem: demand-commit tid=%lu at %p (chunk %p..%p)",
-           (unsigned long)::GetCurrentThreadId(), (void*)a, (void*)chunk_base, (void*)chunk_end);
+           (unsigned long)trt_GetCurrentThreadId(), (void*)a, (void*)chunk_base, (void*)chunk_end);
   trt_core_log(msg);
   return 1;
 }

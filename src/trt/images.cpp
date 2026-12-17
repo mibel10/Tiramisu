@@ -8,8 +8,12 @@
 #include "dynamic_api.h"
 #include "bridge_crypt32.h"
 #include "bridge_ntdll.h"
+#include "trt_trace.h"
 
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <thread>
 #include <deque>
 #include <mutex>
 #include <string>

@@ -1195,8 +1195,9 @@ int TRT_STDCALL trt_GetLocaleInfoEx(const u16* locale, u32 lctype, u16* out,
       case 0x100C: num = (e->lcid == 0x0409) ? 6 : 0; break;     // LOCALE_IFIRSTDAYOFWEEK (Sunday for US, Monday for EU/JP)
       case 0x100D: num = 0; break;           // LOCALE_IFIRSTWEEKOFYEAR
       case 0x1010: num = 1; break;           // LOCALE_INEGNUMBER
-      default: ok = false; break;
+      default: known = false; break;
     }
+    if (!known) { trt_SetLastError(87); return 0; }
     if (!out || cch == 0) return 2;
     if (cch < 2) { trt_SetLastError(122); return 0; }
     memcpy(out, &num, sizeof(num));
