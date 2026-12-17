@@ -4032,7 +4032,8 @@ int x86_run_pe32(x86_context* ctx, void* image_base, size_t image_size,
     // A PE32 guest uses the 24-byte i386 CRITICAL_SECTION layout: bridges that
     // initialize one must not write the Win64 40-byte struct over it.
     // Set up stack
-    if (x86_mem_commit(ctx, stack_base, stack_size) != 0) {
+    if (stack_size < 16 || uint64_t(stack_base) + stack_size > UINT32_MAX ||
+        x86_mem_commit(ctx, stack_base, stack_size) != 0) {
         if (ctx->log) ctx->log("x86: failed to commit stack");
         return -1;
     }
