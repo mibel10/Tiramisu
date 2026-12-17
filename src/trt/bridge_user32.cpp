@@ -63,8 +63,8 @@ struct guest_window {
   trt_window_size_trace sizes;
   i32 upd_l, upd_t, upd_r, upd_b;  // owed repaint (empty when l >= r)
   u64 parent;
-  wchar_t class_name[64];
-  wchar_t title[64];
+  u16 class_name[64];
+  u16 title[64];
 };
 std::mutex g_win_mu;
 std::vector<guest_window> g_wins;
@@ -83,8 +83,8 @@ struct createstruct_w {
   i32 x;
   i32 style;
   u32 _pad1;
-  const wchar_t* lpszName;
-  const wchar_t* lpszClass;
+  const u16* lpszName;
+  const u16* lpszClass;
   u32 dwExStyle;
   u32 _pad2;
 };
@@ -181,11 +181,11 @@ u16 TRT_STDCALL trt_RegisterClassExW(const void* wcx) {
   if (!wcx) return 0;
   struct wcxw { u32 cbSize; u32 style; void* proc; i32 cls_x; i32 win_x;
                 void* inst; void* icon; void* cursor; void* brush;
-                const wchar_t* menu; const wchar_t* name; };
+                const u16* menu; const u16* name; };
   const wcxw* c = (const wcxw*)wcx;
   if (!c->name) return 0;
   u64 h = 0x84222325;
-  for (const wchar_t* p = c->name; *p; ++p) h = (h ^ (*p & 0xFF)) * 0x01000193;
+  for (const u16* p = c->name; *p; ++p) h = (h ^ (*p & 0xFF)) * 0x01000193;
   const u16 atom = (u16)((h & 0x3FFF) | 0xC000);
   std::lock_guard<std::mutex> lk(g_win_mu);
   if (g_wins.capacity() < 256) g_wins.reserve(256);
@@ -210,32 +210,27 @@ u16 TRT_STDCALL trt_RegisterClassExW(const void* wcx) {
   return atom;
 }
 
-static u64 class_atom_from_arg(const wchar_t* cls) {
+static u64 class_atom_from_arg(const u16* cls) {
   const uintptr_t pv = (uintptr_t)cls;
   if (pv != 0 && pv <= 0xFFFFu) return (u64)pv;
   if (!cls) return 0;
   u64 h = 0x84222325;
-  for (const wchar_t* p = cls; *p; ++p) h = (h ^ (*p & 0xFF)) * 0x01000193;
+  for (const u16* p = cls; *p; ++p) h = (h ^ (*p & 0xFF)) * 0x01000193;
   return (u64)((h & 0x3FFF) | 0xC000);
 }
 
 // Windows predefined window classes exist without RegisterClass. Guest
-// strings are UTF-16; host tests on Linux pass 32-bit wchar_t, so accept
-// both layouts (a 32-bit string has a zero second UTF-16 unit).
-static bool is_builtin_class(const wchar_t* cls) {
+// strings are UTF-16 (u16); host tests pass u16 buffers too (the Dec 6
+// conversion of this surface off 32-bit wchar_t, whose 4-byte stride read
+// past short guest strings).
+static bool is_builtin_class(const u16* cls) {
   const uintptr_t pv = (uintptr_t)cls;
   if (pv >= 0x8000u && pv <= 0x8004u) return true;  // #32768..#32772
   if (!cls || pv <= 0xFFFFu) return false;
   char name[32] = {};
   size_t n = 0;
-  const u16* p16 = (const u16*)cls;
-  if (p16[0] && p16[1] == 0 && p16[2] != 0) {
-    for (; cls[n] && n < sizeof(name) - 1; ++n) name[n] = (char)(cls[n] & 0x7F);
-    if (cls[n]) return false;
-  } else {
-    for (; p16[n] && n < sizeof(name) - 1; ++n) name[n] = (char)(p16[n] & 0x7F);
-    if (p16[n]) return false;
-  }
+  for (; cls[n] && n < sizeof(name) - 1; ++n) name[n] = (char)(cls[n] & 0x7F);
+  if (cls[n]) return false;
   for (size_t i = 0; i < n; ++i)
     if (name[i] >= 'A' && name[i] <= 'Z') name[i] = (char)(name[i] + 32);
   static const char* const kBuiltin[] = {
@@ -247,8 +242,8 @@ static bool is_builtin_class(const wchar_t* cls) {
   return false;
 }
 
-void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const wchar_t* cls,
-                                      const wchar_t* title, u32 style,
+void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
+                                      const u16* title, u32 style,
                                       int x, int y, int w, int h,
                                       void* parent, void* menu, void* inst,
                                       void* param) {
@@ -259,12 +254,12 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const wchar_t* cls,
     char line[192];
     snprintf(line, sizeof(line),
              "win32: CreateWindowExW ENTRY cls=%p style=0x%x x=%d y=%d w=%d h=%d",
-             (void*)cls, style, x, y, w, h);
+             (const void*)cls, style, x, y, w, h);
     trt_core_log(line);
   }
   u64 hwnd = 0;
   createstruct_w* cs_ptr = nullptr;
-  const wchar_t* title_ptr = title;
+  const u16* title_ptr = title;
   void* previous_focus = nullptr;
   bool sync_create = false;
   const bool is_message_only = (parent == (void*)(uintptr_t)-3) ||
@@ -830,10 +825,10 @@ int TRT_STDCALL trt_GetSystemMetrics(int idx) {
   }
 }
 
-void* TRT_STDCALL trt_LoadCursorW(void* inst, const wchar_t* name) {
+void* TRT_STDCALL trt_LoadCursorW(void* inst, const u16* name) {
   (void)inst; (void)name; return (void*)(uintptr_t)0x00020001;
 }
-void* TRT_STDCALL trt_LoadIconW(void* inst, const wchar_t* name) {
+void* TRT_STDCALL trt_LoadIconW(void* inst, const u16* name) {
   (void)inst; (void)name; return (void*)(uintptr_t)0x00030001;
 }
 
@@ -1846,12 +1841,12 @@ int TRT_STDCALL trt_LookupIconIdFromDirectoryEx(const u8* bits, int icon,
   return 1;
 }
 
-static bool w16_ascii_lower_eq(const wchar_t* stored, const u16* query) {
+static bool w16_ascii_lower_eq(const u16* stored, const u16* query) {
   if (!query) return true;
   if (!stored) return false;
   size_t i = 0;
   for (;;) {
-    const u16 a = (u16)(stored[i] & 0xFFFFu);
+    const u16 a = stored[i];
     const u16 b = query[i];
     const u16 la = (a >= 'A' && a <= 'Z') ? (u16)(a - 'A' + 'a') : a;
     const u16 lb = (b >= 'A' && b <= 'Z') ? (u16)(b - 'A' + 'a') : b;
@@ -1861,12 +1856,12 @@ static bool w16_ascii_lower_eq(const wchar_t* stored, const u16* query) {
   }
 }
 
-static bool w16_exact_eq(const wchar_t* stored, const u16* query) {
+static bool w16_exact_eq(const u16* stored, const u16* query) {
   if (!query) return true;
   if (!stored) return false;
   size_t i = 0;
   for (;;) {
-    const u16 a = (u16)(stored[i] & 0xFFFFu);
+    const u16 a = stored[i];
     const u16 b = query[i];
     if (a != b) return false;
     if (a == 0) return true;

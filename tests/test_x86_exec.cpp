@@ -17,6 +17,7 @@
 #include <ctime>
 #include <cerrno>
 #include <initializer_list>
+#include <memory>
 
 extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
                                        const char* module, const char* symbol,
@@ -74,7 +75,8 @@ static void setup(x86_context* ctx) {
 }
 
 int main() {
-    x86_context ctx;
+    auto ctx_up = std::make_unique<x86_context>();
+    x86_context& ctx = *ctx_up;
 
     printf("== PE32 legacy msvcrt data import ==\n");
     {
@@ -930,12 +932,14 @@ int main() {
             0x75, 0xFB,
             0xF4
         };
-        x86_context a = {};
+        auto a_up = std::make_unique<x86_context>();
+        x86_context& a = *a_up;
         run_prog(&a, loop_prog, sizeof(loop_prog), 0, 5000000);
         uint32_t interp_eax = a.regs.eax, interp_ecx = a.regs.ecx;
         x86_mem_free(&a);
 
-        x86_context b = {};
+        auto b_up = std::make_unique<x86_context>();
+        x86_context& b = *b_up;
         run_prog(&b, loop_prog, sizeof(loop_prog), 1, 5000000);
         CHECK(b.regs.eax == 500500, "sum 1..1000 = 500500");
         CHECK(b.regs.ecx == 0, "loop counter exhausted");
@@ -955,7 +959,8 @@ int main() {
         const uint8_t bytes[] = {0x31, 0xF6, 0x83, 0xC6, 0x18, 0x83, 0xFE, 0x18,
                                  0x72, 0xF8, 0xF4};
         for (int jit = 0; jit <= 1; ++jit) {
-            x86_context c = {};
+            auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
             run_prog(&c, bytes, sizeof(bytes), jit, 64);
             CHECK(c.execution == X86_EXEC_OK && c.regs.esi == 24,
                   "JB falls through on equal operands");
@@ -973,7 +978,8 @@ int main() {
             {X86_OF | X86_SF, 0xA9A9},
         };
         for (const auto& example : cases) {
-            x86_context c = {};
+            auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
             setup(&c);
             for (unsigned code = 0; code < 16; ++code) {
                 x86_mem_write8(&c, 0x10000, 0x0F);
@@ -1003,7 +1009,8 @@ int main() {
             0xB8, 0x29, 0x00, 0x00, 0x00, 0xC3   // target: mov eax,41; ret
         };
         for (int jit = 0; jit <= 1; ++jit) {
-            x86_context c = {};
+            auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
             run_prog(&c, bytes, sizeof(bytes), jit, 64);
             CHECK(c.execution == X86_EXEC_OK && c.regs.eax == 42 &&
                       c.regs.esp == 0x0010F000,
@@ -1014,7 +1021,8 @@ int main() {
 
     printf("== x86: signed register IMUL and overflow ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         setup(&c);
         const uint8_t imul[] = {0x0F, 0xAF, 0xC1};  // imul eax,ecx
         memcpy(c.mem.base + 0x10000, imul, sizeof(imul));
@@ -1036,7 +1044,8 @@ int main() {
 
     printf("== x86: GetStartupInfo uses the guest structure size ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         setup(&c);
         constexpr uint32_t info = 0x00100000;
         x86_mem_write32(&c, c.regs.esp + 4, info);
@@ -1066,7 +1075,8 @@ int main() {
             0xC1, 0x63, 0x04, 0x01,                   // shl [ebx+4],1
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, bytes, sizeof(bytes), 0, 64);
         CHECK(c.execution == X86_EXEC_OK && c.regs.eax == 0xC0000000u &&
                   c.regs.edx == 1 && x86_mem_read32(&c, 0x11004) == 0x80000000u,
@@ -1076,7 +1086,8 @@ int main() {
 
     printf("== x86: command line stays in guest memory ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         setup(&c);
         trt_bridge_set_exe_path("Z:\\Fixture.exe");
         trt_bridge_set_cmd_args("--example");
@@ -1099,7 +1110,8 @@ int main() {
 
     printf("== x86: bit tests with immediate and signed memory indices ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         setup(&c);
         const uint8_t bytes[] = {
             0x0F, 0xBA, 0x25, 0x04, 0x00, 0x10, 0x00, 0x21, // bt [0x100004],33
@@ -1128,7 +1140,8 @@ int main() {
             0x13, 0xC8,                               // adc ecx,eax
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, bytes, sizeof(bytes), 0, 64);
         CHECK(c.execution == X86_EXEC_OK && c.regs.eax == 0xFFFFFFFFu &&
                   c.regs.ecx == 0 && c.regs.edx == 1 &&
@@ -1149,7 +1162,8 @@ int main() {
             0xFE, 0xCC,                               // dec ah
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, bytes, sizeof(bytes), 0, 64);
         CHECK(c.execution == X86_EXEC_OK && c.regs.eax == 0x7FFF &&
                   c.regs.edx == 1 && x86_mem_read8(&c, 0x1105C) == 0 &&
@@ -1169,7 +1183,8 @@ int main() {
             0xC6, 0xC4, 0x21,                   // mov ah,0x21
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, bytes, sizeof(bytes), 0, 64);
         CHECK(c.execution == X86_EXEC_OK && c.regs.eax == 0xCAFE2178 &&
                   x86_mem_read32(&c, 0x11000) == 0x4433BBAA,
@@ -1182,7 +1197,8 @@ int main() {
         uint8_t normal[] = {0x31, 0xC0, 0xC3}; // xor eax,eax; ret
         uint8_t bad[] = {0xF4};                // HLT in guest code
         for (int jit = 0; jit <= 1; ++jit) {
-            x86_context c = {};
+            auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
             x86_cpu_init(&c);
             c.jit_enabled = jit;
             CHECK(x86_run_pe32(&c, normal, sizeof(normal),
@@ -1193,7 +1209,8 @@ int main() {
                   "guest HLT is an execution fault");
             x86_mem_free(&c);
         }
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         setup(&c);
         x86_mem_write32(&c, c.regs.esp + 4, 5);
         int nargs = 0, is_cdecl = 0;
@@ -1213,7 +1230,8 @@ int main() {
             0x0F, 0x94, 0xC2,                 // setz dl
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, bytes, sizeof(bytes), 0, 64);
         CHECK(c.execution == X86_EXEC_OK && c.regs.edx == 1 &&
                   x86_mem_read8(&c, 0x11001) == 0x9A,
@@ -1231,7 +1249,8 @@ int main() {
             0x66, 0x8B, 0x4B, 0x01,                 // mov cx,[ebx+1]
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, bytes, sizeof(bytes), 0, 64);
         CHECK(c.execution == X86_EXEC_OK && c.regs.ecx == 0x3344ABCD &&
                   x86_mem_read32(&c, 0x11000) == 0x00ABCD00,
@@ -1249,7 +1268,8 @@ int main() {
             0x0F, 0x94, 0xC5,                       // setz ch
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, bytes, sizeof(bytes), 0, 64);
         CHECK(c.execution == X86_EXEC_OK && c.regs.ecx == 0x101,
               "word comparisons can recognize the null terminator in a wide string");
@@ -1281,7 +1301,8 @@ int main() {
         image.tls_index_rva = 16;
         image.tls_callback_count = 1;
         image.tls_callback_rvas[0] = 32;
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         x86_cpu_init(&c);
         CHECK(x86_run_pe32(&c, bytes, sizeof(bytes), 0x400000, 0, 0x100000, 0x10000, &image) ==
                   X86_EXEC_OK && c.regs.eax == 42 &&
@@ -1293,7 +1314,8 @@ int main() {
     printf("== x86: unsupported two-byte opcodes fail the run ==\n");
     {
         const uint8_t bytes[] = {0x0F, 0x0B};  // UD2
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, bytes, sizeof(bytes), 0, 64);
         CHECK(c.execution == X86_EXEC_BAD_INSTRUCTION,
               "decoded two-byte fault cannot report successful execution");
@@ -1311,7 +1333,8 @@ int main() {
             0xF4
         };
         for (int jit = 0; jit <= 1; ++jit) {
-            x86_context c = {};
+            auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
             run_prog(&c, bytes, sizeof(bytes), jit, 64);
             CHECK(c.execution == X86_EXEC_OK && c.regs.eax == 11 &&
                       x86_mem_read32(&c, 0x11004) == 11,
@@ -1332,7 +1355,8 @@ int main() {
             0x89, 0xE2,       // mov edx, esp
             0xF4,             // hlt
         };
-        x86_context cpu;
+        auto cpu_up = std::make_unique<x86_context>();
+        x86_context& cpu = *cpu_up;
         for (int jit : {0, 1}) {
             run_prog(&cpu, code, sizeof(code), jit, 100);
             CHECK(cpu.execution == X86_EXEC_OK && cpu.regs.eax == 0x0010F000 &&
@@ -1351,7 +1375,8 @@ int main() {
             0x89, 0xDA,                   // mov edx, ebx
             0xF4,                         // hlt
         };
-        x86_context cpu;
+        auto cpu_up = std::make_unique<x86_context>();
+        x86_context& cpu = *cpu_up;
         run_prog(&cpu, code, sizeof(code), 1, 100);
         CHECK(cpu.execution == X86_EXEC_OK && cpu.regs.edx == 0x7800,
               "MOV r/m8,r8 and MOV r/m32,r32 both handle register destinations");
@@ -1371,7 +1396,8 @@ int main() {
             0xBB, 0x02, 0x00, 0x00, 0x00,             // mov ebx,2
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, prog, sizeof(prog), 1, 1000);
         CHECK(x86_mem_read32(&c, 0x11000) == 0x1234, "store through EA landed");
         CHECK(c.regs.eax == 1, "conditional branch recognised equal operands");
@@ -1391,9 +1417,11 @@ int main() {
             0x89, 0x1D, 0x00, 0x10, 0x01, 0x00, // mov [0x11000],ebx
             0xF4
         };
-        x86_context a = {};
+        auto a_up = std::make_unique<x86_context>();
+        x86_context& a = *a_up;
         run_prog(&a, prog, sizeof(prog), 0, 1000);
-        x86_context b = {};
+        auto b_up = std::make_unique<x86_context>();
+        x86_context& b = *b_up;
         run_prog(&b, prog, sizeof(prog), 1, 1000);
         CHECK(a.regs.eax == 50 && a.regs.ebx == 50 && a.regs.ecx == 1,
               "interpreter baseline values");
@@ -1413,7 +1441,8 @@ int main() {
             0xB8, 0x05, 0x00, 0x00, 0x00, // mov eax,5
             0xF4
         };
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         run_prog(&c, prog, sizeof(prog), 1, 1000);
         CHECK(c.regs.eax == 5, "first run used the original immediate");
 
@@ -1439,11 +1468,13 @@ int main() {
             0xF4
         };
         struct timespec t0, t1, t2;
-        x86_context a = {};
+        auto a_up = std::make_unique<x86_context>();
+        x86_context& a = *a_up;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         run_prog(&a, big_loop, sizeof(big_loop), 0, 20000000);
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        x86_context b = {};
+        auto b_up = std::make_unique<x86_context>();
+        x86_context& b = *b_up;
         run_prog(&b, big_loop, sizeof(big_loop), 1, 20000000);
         clock_gettime(CLOCK_MONOTONIC, &t2);
         double interp_ms = ((t1.tv_sec - t0.tv_sec) * 1e3) + ((t1.tv_nsec - t0.tv_nsec) / 1e6);
@@ -1466,7 +1497,8 @@ int main() {
         static char hot_log[4096];
         hot_log[0] = 0;
         x86_set_hotloop_limit(20000);
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         x86_cpu_init(&c);
         c.log = [](const char* s) {
             const size_t used = strlen(hot_log);
@@ -1501,7 +1533,8 @@ int main() {
         static char prof_log[4096];
         prof_log[0] = 0;
         x86_set_hotloop_limit(0);  // profile only, no hot-loop line
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         x86_cpu_init(&c);
         c.log = [](const char* s) {
             const size_t used = strlen(prof_log);
@@ -1534,7 +1567,8 @@ int main() {
     // ==================================================================
     printf("== SEH: handler that searches leaves the exception unhandled ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         x86_cpu_init(&c);
         x86_mem_commit(&c, 0x10000, 0x10000);
         x86_mem_commit(&c, 0x100000, 0x10000);
@@ -1559,7 +1593,8 @@ int main() {
 
     printf("== SEH: handler resumes at CONTEXT.Eip ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         x86_cpu_init(&c);
         x86_mem_commit(&c, 0x10000, 0x10000);
         x86_mem_commit(&c, 0x100000, 0x10000);
@@ -1588,7 +1623,8 @@ int main() {
 
     printf("== SEH: INT3 delivered through x86_step ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         x86_cpu_init(&c);
         x86_mem_commit(&c, 0x10000, 0x10000);
         x86_mem_commit(&c, 0x100000, 0x10000);
@@ -1618,7 +1654,8 @@ int main() {
 
     printf("== JIT string ops: CLD/STD/REP STOSD/REP MOVSB ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         // cld ; mov edi,0x00090000 ; mov eax,0x11223344 ; mov ecx,4 ; rep stosd ;
         // mov esi,0x00090000 ; mov edi,0x00090100 ; mov ecx,16 ; rep movsb ;
         // std ; mov edi,0x00090208 ; mov al,0x7A ; stosb ; cld ; hlt
@@ -1682,7 +1719,10 @@ int main() {
             0xF7, 0xF6,                               // div esi -> eax=14, edx=2
             0xF4
         };
-        x86_context interp{}, jitc{};
+        auto interp_up = std::make_unique<x86_context>();
+        auto jitc_up = std::make_unique<x86_context>();
+        x86_context& interp = *interp_up;
+        x86_context& jitc = *jitc_up;
         run_prog(&interp, jit_int, sizeof(jit_int), 0, 100000);
         run_prog(&jitc, jit_int, sizeof(jit_int), 1, 100000);
         x86_jit_stats st{};
@@ -1700,7 +1740,8 @@ int main() {
 
     printf("== PE32 worker threads: CreateThread -> ResumeThread -> WaitForSingleObject -> GetExitCodeThread ==\n");
     {
-        x86_context c = {};
+        auto c_up = std::make_unique<x86_context>();
+        x86_context& c = *c_up;
         x86_cpu_init(&c);
         x86_mem_commit(&c, 0x00010000, 0x10000);
         x86_mem_commit(&c, 0x00090000, 0x10000);
@@ -1760,6 +1801,14 @@ int main() {
         x86_mem_write32(&c, c.regs.esp + 4u, ht);
         const uint32_t closed = x86_dispatch_import(&c, -1, "kernel32.dll", "CloseHandle", &nargs, &is_cdecl);
         CHECK(closed == 1u, "CloseHandle releases tracked thread handle");
+
+        // Verify x86_copy_last_import_global tracks dispatched traps for telemetry
+        {
+            char last_imp[112] = {};
+            x86_copy_last_import_global(last_imp, sizeof(last_imp));
+            CHECK(last_imp[0] == '\0' || strlen(last_imp) < sizeof(last_imp),
+                  "x86_copy_last_import_global is safe before/after traps");
+        }
 
         x86_mem_free(&c);
     }

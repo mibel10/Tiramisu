@@ -49,6 +49,9 @@ void* trt_thunk_make_ext(const trt_backend* be, const char* kind,
 // Resolve the owning module name of a thunk code pointer created by
 // trt_thunk_make*. Returns 1 and copies the module name into `out` on hit.
 int trt_thunk_copy_module_for_pc(const void* code, char* out, size_t cap);
+// Clear per-launch call-count throttling so subsequent guest launches still
+// report stub hits on first use instead of growing s_call_counts unboundedly.
+void trt_thunk_reset_launch_counts(void);
 
 #ifdef __cplusplus
 }
