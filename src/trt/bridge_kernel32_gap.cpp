@@ -871,42 +871,6 @@ static void gap_locale_log(const char* fn, const u16* name, int verdict) {
   trt_core_log(lline);
 }
 
-static bool gap_locale_name_ok(const u16* name) {
-  if (!name) return false;
-  if (name[0] == 0) return true;  // LOCALE_NAME_INVARIANT / default
-  static const char* kKnown[] = {
-      "en-US", "en", "C", "POSIX",
-      "ja-JP", "ja", "Japanese", "Japanese_Japan.932",
-      "de-DE", "de", "German_Germany.1252",
-      "fr-FR", "fr", "French_France.1252",
-      "es-ES", "es", "it-IT", "it", "pt-BR", "pt", "ru-RU", "ru",
-      "zh-CN", "zh", "Chinese_China.936", "zh-TW", "ko-KR", "ko",
-      "Korean_Korea.949", "nl-NL", "nl", "pl-PL", "pl", "tr-TR", "tr",
-      "sv-SE", "sv", "da-DK", "da", "fi-FI", "fi", "nb-NO", "nb",
-      "cs-CZ", "cs", "hu-HU", "hu", "el-GR", "el", "uk-UA", "uk",
-      "ar-SA", "ar", "he-IL", "he", "th-TH", "th", "vi-VN", "vi",
-      "id-ID", "id", "ms-MY", "ms",
-  };
-  for (size_t i = 0; i < sizeof(kKnown) / sizeof(kKnown[0]); ++i)
-    if (gap_u16_ieq(name, kKnown[i])) return true;
-  // Structural BCP 47: ll or lll, optionally -CC (2 letters).
-  size_t len = 0;
-  while (len < 12 && name[len]) ++len;
-  if (name[len] != 0) return false;  // longer than 11 chars
-  if (len < 2 || len > 6) return false;
-  auto is_alpha = [](u16 c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-  };
-  if (!is_alpha(name[0]) || !is_alpha(name[1])) return false;
-  if (len == 2) return true;
-  if (len == 3) return is_alpha(name[2]);
-  if (len == 5)
-    return name[2] == '-' && is_alpha(name[3]) && is_alpha(name[4]);
-  if (len == 6)
-    return is_alpha(name[2]) && name[3] == '-' && is_alpha(name[4]) &&
-           is_alpha(name[5]);
-  return false;
-}
 
 // ============================================================================
 // Locale / Date / Time surface (CRT + UnityPlayer + System.Globalization)
