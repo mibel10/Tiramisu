@@ -67,9 +67,14 @@ void dsound_emit(u64 voice_id, const void* pcm, u32 bytes, u32 rate,
     return;
   }
   if (!g_submit) {
-    void (*fn)(const void*, u32, u32, u32, u32, void*) = nullptr;
-    trt_audio_get_hooks(&fn, &g_submit_user);
-    g_submit = (int (*)(const void*, u32, u32, u32, u32, void*))fn;
+    static void (*s_void_submit)(const void*, u32, u32, u32, u32, void*) = nullptr;
+    trt_audio_get_hooks(&s_void_submit, &g_submit_user);
+    if (s_void_submit) {
+      g_submit = [](const void* p, u32 b, u32 r, u32 c, u32 bps2, void* u) -> int {
+        s_void_submit(p, b, r, c, bps2, u);
+        return 0;
+      };
+    }
   }
   if (g_submit) g_submit(pcm, bytes, rate, channels, bps, g_submit_user);
 }

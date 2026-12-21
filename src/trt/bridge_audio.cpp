@@ -76,11 +76,17 @@ extern "C" void trt_audio_set_hooks(int (*submit)(const void*, u32, u32, u32,
   g_hooks.user = user;
 }
 
+static void trt_audio_submit_void_trampoline(const void* pcm, u32 bytes,
+                                             u32 rate, u32 channels, u32 bps,
+                                             void* user) {
+  if (g_hooks.submit) g_hooks.submit(pcm, bytes, rate, channels, bps, user);
+}
+
 // getter for sibling bridges (openal drives the same sink)
 extern "C" void trt_audio_get_hooks(void (**submit)(const void*, u32, u32, u32,
                                                     u32, void*),
                                     void** user) {
-  if (submit) *submit = (void (*)(const void*, u32, u32, u32, u32, void*))g_hooks.submit;
+  if (submit) *submit = g_hooks.submit ? trt_audio_submit_void_trampoline : nullptr;
   if (user) *user = g_hooks.user;
 }
 
