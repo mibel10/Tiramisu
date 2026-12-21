@@ -43,6 +43,7 @@ bool cover_art_get_hero_bgra(const std::string& game_name,
                              unsigned* out_h, uint64_t* out_version);
 
 // Transparent title logo, if available. No fallback to opaque cover art.
+void cover_art_request_wordmark(const std::string& game_name);
 bool cover_art_get_wordmark_bgra(const std::string& game_name,
                              std::vector<uint8_t>* out_bgra, unsigned* out_w,
                              unsigned* out_h, uint64_t* out_version);

@@ -910,11 +910,12 @@ void draw_steam_background() {
 // Subtle scrim over the optional procedural background.
 void draw_ambient_background() {
   if (motion::session.current().effect == motion::classic && trt_settings_bg_style() == 2) return;
-  const D2D1_GRADIENT_STOP st[2] = {
-      {0.0f, D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.16f)},
-      {1.0f, D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.0f)}};
-  if (auto* brush = position_gradient(g_ambient_scrim, st, {0, 0}, {0, sy(90.0f)}))
-    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, sy(90.0f)), brush);
+  const D2D1_GRADIENT_STOP st[3] = {
+      {0.0f, D2D1::ColorF(.03f,.035f,.05f,.74f)},
+      {.55f, D2D1::ColorF(.03f,.035f,.05f,.55f)},
+      {1.0f, D2D1::ColorF(.03f,.035f,.05f,0.f)}};
+  if (auto* brush = position_gradient(g_ambient_scrim, st, {0, 0}, {0, sy(120.0f)}))
+    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, sy(120.0f)), brush);
 }
 
 // Cache a unit-size outline so resizing and theme changes only affect the draw.
@@ -1253,7 +1254,7 @@ void draw_top_navigation() {
 
   // Navigation follows the selected tab without covering artwork.
   {
-    anim_scope nav_a(g_intro_t, 0.00f, 0.48f, 0.0f, -sy(38.0f), 0.985f,
+    anim_scope nav_a(g_intro_t, 0.00f, 0.28f, 0.0f, -sy(38.0f), 0.985f,
                      nl.nav_x + nl.nav_w * 0.5f, nl.nav_y + nl.nav_h * 0.5f);
     if (nav_a.visible) {
       // Optional [LB] / [RB] shoulder bumper badges ONLY when controller active
@@ -1549,10 +1550,21 @@ struct shelf_layout {
   int start(int total) const { return std::clamp(g_selected - 1, 0, std::max(0, total - 4)); }
 };
 
+// ui_motion_confirm records both pointer and gamepad presses. Keep the
+// confirmation local to the active page and skip it when reducing motion.
+bool confirmed_here(float x, float y, float w, float h) {
+  if (motion::reduced() || ripple_time >= .14f || ripple_time > g_tab_t) return false;
+  if (g_controller_active) return true;
+  const float px = ripple_x * g_w, py = ripple_y * g_h;
+  return px >= x && px < x + w && py >= y && py < y + h;
+}
+
 void draw_shelf_action(dashboard_box box, wchar_t key, const wchar_t* label,
                        ID2D1SolidColorBrush* badge, bool primary) {
   if (primary) draw_primary_control(box.x, box.y, box.w, box.h);
   else fill_rrect(box.x, box.y, box.w, box.h, sc(8), g_br_glass2);
+  if ((primary || !g_controller_active) && confirmed_here(box.x,box.y,box.w,box.h))
+    fill_rrect(box.x,box.y,box.w,box.h,sc(8),g_br_pill_bg);
   if (box.hover())
     stroke_rrect(box.x, box.y, box.w, box.h, sc(8), g_br_white, sc(3));
   if (g_controller_active)
@@ -1603,9 +1615,10 @@ void draw_home_screen() {
   }
   const auto& header = l.library;
   const auto& storage = l.storage;
-  motion_heading(x, header.y + sy(6), header.w, sy(36), L"Continue playing");
+  motion_heading(x, header.y + sy(6), header.w, sy(36),
+                 total ? L"Continue playing" : L"Library");
   if (header.hover())
-    fill_rrect(x, header.y + sy(44), sx(180), sy(3), sc(1), g_br_accent);
+    fill_rrect(x, header.y + sy(44), sx(total ? 180 : 84), sy(3), sc(1), g_br_accent);
   wchar_t capacity[96]{};
   if (g_upload_total > 0 && g_upload_done < g_upload_total)
     swprintf(capacity, 96, L"Transferring   %d%%", int(100.0 * g_upload_done / g_upload_total));
@@ -1634,7 +1647,8 @@ void draw_home_screen() {
     const auto& game_card = g_games[i];
     auto box = l.tile(slot);
     const bool selected = i == g_selected, hot = box.hover();
-    const float lift = motion::reduced() ? 0.f : selected ? sy(4) : hot ? sy(2) : 0.f;
+    const float focus = ease_out_quart(g_hero_xfade_t);
+    const float lift = motion::reduced() ? 0.f : selected ? sy(4) * focus : hot ? sy(2) : 0.f;
     box.y -= lift;
     const auto [cx,cy,w,h] = box;
     anim_scope reveal(t, .04f + slot * (motion::enabled(motion::stagger) ? .04f : .016f),
@@ -1648,6 +1662,8 @@ void draw_home_screen() {
       text_out_line(g_f_h2,cx + sx(16),cy,w - sx(32),h,game_card.name.c_str(),
                     g_br_white,DWRITE_TEXT_ALIGNMENT_CENTER,DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
+    if (selected && confirmed_here(cx,cy,w,h))
+      fill_rrect(cx,cy,w,h,sc(10),g_br_pill_bg);
     card_light(cx,cy,w,h,selected || hot);
     if (selected || hot) {
       stroke_rrect(cx-sc(3),cy-sc(3),w+sc(6),h+sc(6),sc(13),
@@ -2075,6 +2091,8 @@ void draw_library_screen() {
     card_light(cx, cy, cw, ch, sel || hov);
     if (sel || hov)
       stroke_rrect(cx,cy,cw,ch,rad,sel ? g_br_accent : g_br_white,sc(3));
+    if (sel && confirmed_here(cx,cy,cw,ch))
+      fill_rrect(cx,cy,cw,ch,rad,g_br_pill_bg);
   }
 
   g_ctx->PopAxisAlignedClip();
@@ -2418,7 +2436,7 @@ void draw_steam_screen() {
         const bool sel = (i == sel_clamped) && content_foc;
         const bool hov = !sel && !g_detail_open &&
                          ptr_in(cx, cy, l.lib_card_w, l.lib_card_h);
-        const float scale = sel ? 1.03f : (hov ? 1.015f : 1.0f);
+        const float scale = motion::reduced() ? 1.0f : sel ? 1.03f : (hov ? 1.015f : 1.0f);
         const float dw = l.lib_card_w * scale;
         const float dh = l.lib_card_h * scale;
         const float dx = cx - (dw - l.lib_card_w) * 0.5f;
@@ -2466,6 +2484,8 @@ void draw_steam_screen() {
 
         if (sel || hov)
           stroke_rrect(dx, dy, dw, dh, rad, sel ? g_br_accent : g_br_white, sc(3));
+        if (sel && confirmed_here(dx,dy,dw,dh))
+          fill_rrect(dx,dy,dw,dh,rad,g_br_pill_bg);
 
         text_out_line(g_f_small, cx, cy + l.lib_card_h + sy(4.0f), l.lib_card_w,
                       l.lib_label_h, it.title.c_str(),
@@ -3099,6 +3119,8 @@ void draw_tools_screen() {
     if (sel || ptr_in(rx,ry,rw,trow_h-sy(5)))
       fill_rrect(rx,ry,rw,trow_h-sy(5),sc(8),g_br_glass2);
     if (sel) stroke_rrect(rx,ry,rw,trow_h-sy(5),sc(8),g_br_accent,sc(3));
+    if (sel && confirmed_here(rx,ry,rw,trow_h-sy(5)))
+      fill_rrect(rx,ry,rw,trow_h-sy(5),sc(8),g_br_pill_bg);
     text_out_line(g_f_body, rx + sx(14.0f), ry, rw * 0.35f, trow_h - sy(5.0f),
                   g_tools[i].title.c_str(), sel ? g_br_white : g_br_sub,
                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -3311,6 +3333,8 @@ void draw_settings_screen() {
       stroke_rrect(rx, ry, rw, rh, sc(12.0f), g_br_border_hi, sc(1.0f));
     }
 
+    if (sel && confirmed_here(rx,ry,rw,rh))
+      fill_rrect(rx,ry,rw,rh,sc(8),g_br_pill_bg);
     text_out_line(g_f_body, rx + sx(18.0f), ry, rw - sx(236.0f), rh,
                   g_set_rows[i].label, sel ? g_br_white : g_br_sub,
                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);

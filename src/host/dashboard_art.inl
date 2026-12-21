@@ -40,6 +40,7 @@ void draw_section_icon(int i, float x, float y, ID2D1Brush* brush) {
 
 std::unordered_map<std::string, gpu_cover> title_bitmaps;
 bool draw_game_title(const std::string& key, float x, float y, float w, float h) {
+  if (g_hero_xfade_t > .45f) cover_art_request_wordmark(key);
   if (title_bitmaps.size() >= 8 && !title_bitmaps.count(key)) {
     auto it = title_bitmaps.begin();
     if (it->second.bmp) it->second.bmp->Release();
