@@ -55,7 +55,7 @@ bool draw_game_title(const std::string& key, float x, float y, float w, float h)
   return true;
 }
 
-winrt::com_ptr<ID2D1LinearGradientBrush> backdrop_mask, backdrop_left, backdrop_top;
+winrt::com_ptr<ID2D1LinearGradientBrush> backdrop_mask, backdrop_left, backdrop_top, shelf_shade;
 void draw_home_backdrop() {
   if (g_selected < 0 || g_selected >= int(g_games.size())) return;
   const auto& key = g_games[g_selected].key_utf8;
@@ -93,4 +93,16 @@ void draw_home_backdrop() {
   if (auto* b = position_gradient(backdrop_top, top, {0,0}, {0,sy(184)})) g_ctx->FillRectangle(bounds,b);
   g_ctx->PopLayer();
   track_hero_art(key, 0, 0, g_w, h);
+}
+
+// A constant luminance floor under the shelf protects the labels on bright artwork.
+// This is drawn over the background, never over the covers or focus ring.
+void shade_shelf() {
+  const D2D1_GRADIENT_STOP shade[] = {
+      {0.f, D2D1::ColorF(.03f,.035f,.05f,0.f)},
+      {.25f, D2D1::ColorF(.03f,.035f,.05f,.60f)},
+      {.56f, D2D1::ColorF(.03f,.035f,.05f,.18f)},
+      {1.f, D2D1::ColorF(.03f,.035f,.05f,.50f)}};
+  if (auto* brush = position_gradient(shelf_shade, shade, {0,sy(384)}, {0,g_h}))
+    g_ctx->FillRectangle(D2D1::RectF(0,sy(384),g_w,g_h),brush);
 }

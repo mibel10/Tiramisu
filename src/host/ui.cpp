@@ -1576,6 +1576,7 @@ void draw_shelf_action(dashboard_box box, wchar_t key, const wchar_t* label,
 }
 
 void draw_home_screen() {
+  shade_shelf();
   const shelf_layout l;
   const float x = l.margin;
   const int total = static_cast<int>(g_games.size());
@@ -1672,8 +1673,10 @@ void draw_home_screen() {
                     g_br_white,DWRITE_TEXT_ALIGNMENT_LEADING,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,true);
     }
   }
-  if (!launch_failure_card_on_screen())
-    draw_controller_footer({{L'<', L"Browse games"}, {L'L', L"Switch tab"}});
+  if (!launch_failure_card_on_screen()) {
+    if (total) draw_controller_footer({{L'<', L"Browse games"}, {L'L', L"Switch tab"}});
+    else draw_controller_footer({{L'L', L"Switch tab"}});
+  }
 }
 // ============================================================================
 // SCREEN 2: LIBRARY (2-Pane Inspector + 4-Column Cover Art Grid)
@@ -3201,7 +3204,7 @@ void draw_settings_screen() {
 
   const int vis_rows = settings_visible_rows_for_height(full_h);
   g_set_nav.set_visible_rows(vis_rows);
-  const int section = g_set_nav.active_section();
+  const int section = selected_settings_section();
   const bool sidebar_focused = g_set_nav.in_sidebar();
   const int sb_idx = g_set_nav.sidebar_index();
 
@@ -5448,7 +5451,7 @@ void ui_shutdown() {
   for (auto& kv : title_bitmaps) if (kv.second.bmp) kv.second.bmp->Release();
   title_bitmaps.clear();
   for (auto& icon : section_icons) icon = nullptr;
-  backdrop_mask = backdrop_left = backdrop_top = nullptr;
+  backdrop_mask = backdrop_left = backdrop_top = shelf_shade = nullptr;
   for (auto& kv : g_portrait_bmps) {
     if (kv.second.bmp) kv.second.bmp->Release();
   }
