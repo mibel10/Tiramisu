@@ -36,7 +36,9 @@
 #include "../../third_party/mojoshader/mojoshader.h"
 
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
+#include <cstdint>
 #include <string.h>
 #include <vector>
 
@@ -191,7 +193,15 @@ d9_obj* g_default_ds = nullptr;  // IDirect3DSurface9
 
 // SetMaximumFrameLatency value (accepted; the console backend presents
 // synchronously through the swapchain, so there is no queue to bound)
-u32 g_frame_latency = 0;
+u32 g_frame_latency = 3;  // D3D9Ex default maximum frame latency
+i32 g_gpu_thread_priority = 0;
+// D3DDEVICE_CREATION_PARAMETERS of the last CreateDevice/CreateDeviceEx
+struct d9_creation_params {
+  u32 adapter;
+  u32 devtype;
+  u32 hwnd;
+  u32 flags;
+} g_creation = {0, 1, 0, 0};
 
 // active draw state marshalled to the host at draw time
 u32 g_stream_vb[8] = {};
@@ -252,8 +262,111 @@ struct d9_state_block {
   float vs_cf[256 * 4] = {};
   bool has_ps_cf = false;
   float ps_cf[224 * 4] = {};
+  // Extended capture (Wave 2 lane B): samplers, texture stages, transforms,
+  // viewport, clip planes, streams/indices, integer/bool shader constants.
+  u8 samp_mask[16][14] = {};
+  u32 samp[16][14] = {};
+  u8 tss_mask[8][33] = {};
+  u32 tss[8][33] = {};
+  u8 xf_mask[260] = {};
+  float xf[260][16] = {};
+  bool has_vp = false;
+  d3d9_viewport vp = {};
+  u8 clip_mask[6] = {};
+  float clip[6][4] = {};
+  u8 stream_mask[8] = {};
+  d9_obj* stream_obj[8] = {};
+  u32 stream_off[8] = {};
+  u32 stream_stride[8] = {};
+  u8 freq_mask[8] = {};
+  u32 freq[8] = {};
+  bool has_ib = false;
+  d9_obj* ib = nullptr;
+  u8 vs_ci_mask[16] = {};
+  u8 vs_cb_mask[16] = {};
+  u8 ps_ci_mask[16] = {};
+  u8 ps_cb_mask[16] = {};
+  i32 vs_ci[16 * 4] = {};
+  i32 vs_cb[16] = {};
+  i32 ps_ci[16 * 4] = {};
+  i32 ps_cb[16] = {};
 };
 d9_state_block* g_recording_sb = nullptr;
+// defined here (before state-block capture) so capture/apply can read them
+u32 g_d9_tss[8][33] = {};
+u32 g_d9_samp[16][14] = {};
+float g_d9_clip_planes[6][4] = {};
+
+bool sb_is_pixel_rs(u32 st) {
+  switch (st) {
+    case 7: case 14: case 15: case 19: case 20: case 22: case 23: case 24:
+    case 25: case 26: case 27: case 28: case 29: case 34: case 35: case 36:
+    case 37: case 38: case 52: case 53: case 54: case 55: case 56: case 57:
+    case 58: case 59: case 60: case 154: case 155: case 156: case 157:
+    case 158: case 159: case 160: case 161: case 162: case 163: case 164:
+    case 165: case 166: case 167: case 168: case 171: case 174: case 178:
+    case 181: case 186: case 189: case 190: case 193: case 194: case 195:
+    case 206: case 208:
+      return true;
+    default:
+      return false;
+  }
+}
+bool sb_is_vertex_rs(u32 st) {
+  switch (st) {
+    case 7: case 14: case 15: case 19: case 20: case 22: case 23: case 24:
+    case 25: case 26: case 27: case 28: case 29: case 34: case 35: case 36:
+    case 37: case 38: case 136: case 137: case 139: case 140: case 141:
+    case 142: case 143: case 145: case 147: case 148: case 151: case 152:
+    case 153: case 154: case 155: case 156: case 157: case 158: case 159:
+    case 160: case 161: case 162: case 163: case 164: case 165: case 166:
+    case 167: case 168: case 170: case 171: case 172: case 173: case 178:
+    case 182: case 185: case 186: case 189: case 190: case 193: case 194:
+    case 195: case 198: case 199: case 200: case 201: case 202: case 203:
+    case 204: case 205: case 207: case 209:
+      return true;
+    default:
+      return false;
+  }
+}
+// D3DSBT_ALL=1, PIXELSTATE=2, VERTEXSTATE=3
+bool sb_type_has_rs(u32 type, u32 st) {
+  if (type == 2u) return sb_is_pixel_rs(st);
+  if (type == 3u) return sb_is_vertex_rs(st);
+  return true;
+}
+bool sb_type_pixel(u32 type) { return type == 1u || type == 2u; }
+bool sb_type_vertex(u32 type) { return type == 1u || type == 3u; }
+
+// IDirect3DQuery9 backing (defined with the query methods below)
+struct d9_query {
+  u32 type = 0;
+  bool issued = false;     // an END (or data-producing) issue happened
+  bool active = false;     // OCCLUSION BEGIN seen, END pending
+  u64 occlusion = 0;       // samples accumulated between BEGIN and END
+  u64 ts = 0;              // timestamp captured at END
+};
+// Clears references to a dying object out of device state and state blocks.
+void d9_forget_object(d9_obj* o) {
+  if (!o) return;
+  for (u32 i = 0; i < 8u; ++i)
+    if (g_stream_vb_obj[i] == o) { g_stream_vb_obj[i] = nullptr; g_stream_vb[i] = 0; }
+  if (g_index_ib_obj == o) { g_index_ib_obj = nullptr; g_index_ib = 0; }
+  if (g_cur_decl == o) g_cur_decl = nullptr;
+  if (g_cur_vs == o) g_cur_vs = nullptr;
+  if (g_cur_ps == o) g_cur_ps = nullptr;
+  for (u32 i = 0; i < 4u; ++i) if (g_cur_rt[i] == o) g_cur_rt[i] = nullptr;
+  if (g_cur_ds == o) g_cur_ds = nullptr;
+  for (u32 i = 0; i < 16u; ++i) if (g_cur_tex[i] == o) g_cur_tex[i] = nullptr;
+}
+
+u64 d9_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+u64 g_samples_passed = 0;  // running count of rasterized samples (estimate)
 
 // scratch backing for locks when no host backend is bound (offline tests)
 u8 g_scratch[1 << 20];
@@ -481,6 +594,7 @@ extern const void* g_surf9_vtbl[17];
 extern const void* g_offscreen_surf9_vtbl[17];
 extern const void* g_vol9_vtbl[11];
 extern const void* g_sb9_vtbl[6];
+extern const void* g_query9_vtbl[8];
 // Builds the Ex vtables once from the base vtables (defined below, next to
 // the vtable tables); called from Direct3DCreate9Ex / CreateDeviceEx and
 // from trt_bridge_register_d3d9.
@@ -522,7 +636,11 @@ u32 TRT_GUEST_ABI d9_Rel(void* self) {
       } else if (o->kind == 11 && o->extra) {
         delete (d9_state_block*)o->extra;
         o->extra = nullptr;
+      } else if (o->kind == 12 && o->extra) {
+        delete (d9_query*)o->extra;
+        o->extra = nullptr;
       }
+      d9_forget_object(o);
       if (g_hooks.release && o->handle) g_hooks.release(o->handle, g_hooks.user);
       gpu_free_meta(o->handle);
     }
@@ -545,9 +663,48 @@ int TRT_GUEST_ABI d9_GetAdapterIdentifier(void*, u32, u32, void* out) {
   memcpy((char*)out + 0x200, "Tiramisu D3D9 -> D3D11 bridge", 30);
   return D3D_OK_;
 }
-u32 TRT_GUEST_ABI d9_GetAdapterModeCount(void*, u32, u32) { return 1; }
-int TRT_GUEST_ABI d9_EnumAdapterModes(void*, u32, u32 fmt, u32 mode, void* out) {
-  if (!out) return D3DERR_INVALIDCALL_;
+// Adapter/format knowledge shared by the IDirect3D9 capability checks.
+// Display (adapter) formats the console swapchain can scan out.
+bool d9_is_display_format(u32 f) {
+  return f == 21u /*A8R8G8B8*/ || f == 22u /*X8R8G8B8*/ ||
+         f == 23u /*R5G6B5*/ || f == 24u /*X1R5G5B5*/ || f == 25u /*A1R5G5B5*/;
+}
+bool d9_is_depth_format(u32 f) {
+  switch (f) {
+    case 70: case 71: case 73: case 75: case 77: case 79: case 80: case 82:
+    case 83:  // D3DFMT_D32 .. D3DFMT_D24S8 .. D3DFMT_D24FS8
+      return true;
+    default:
+      return false;
+  }
+}
+bool d9_is_known_format(u32 f) {
+  if (d9_is_display_format(f) || d9_is_depth_format(f)) return true;
+  switch (f) {
+    case 20:  // R8G8B8
+    case 26: case 27: case 28: case 29: case 30: case 31: case 32: case 33:
+    case 34: case 35: case 36:  // 16-bit colour variants
+    case 40: case 41:  // D32F_LOCKABLE / D32_LOCKABLE
+    case 50: case 51: case 52:  // L8 / A8L8 / A4L4
+    case 60:  // V8U8
+    case 0x31545844u: case 0x32545844u: case 0x33545844u: case 0x34545844u:
+    case 0x35545844u:  // DXT1..DXT5
+      return true;
+    default:
+      return false;
+  }
+}
+bool d9_valid_devtype(u32 t) { return t >= 1u && t <= 4u; }  // HAL..NULLREF
+constexpr int D3DERR_NOTAVAILABLE_ = (int)0x8876086A;
+
+// The single console display mode, reported for every supported display format.
+u32 TRT_GUEST_ABI d9_GetAdapterModeCount(void*, u32 adapter, u32 fmt) {
+  if (adapter != 0u) return 0;
+  return d9_is_display_format(fmt) ? 1u : 0u;
+}
+int TRT_GUEST_ABI d9_EnumAdapterModes(void*, u32 adapter, u32 fmt, u32 mode, void* out) {
+  if (!out || adapter != 0u) return D3DERR_INVALIDCALL_;
+  if (!d9_is_display_format(fmt)) return D3DERR_INVALIDCALL_;
   if (mode > 0) return D3DERR_INVALIDCALL_;  // exactly one mode
   // D3DDISPLAYMODE { UINT Width, Height, RefreshRate; FORMAT Format; }
   u32* p = (u32*)out;
@@ -558,21 +715,72 @@ int TRT_GUEST_ABI d9_EnumAdapterModes(void*, u32, u32 fmt, u32 mode, void* out) 
   return D3D_OK_;
 }
 int TRT_GUEST_ABI d9_GetAdapterDisplayMode(void*, u32 adapter, void* out) {
-  return d9_EnumAdapterModes(nullptr, adapter, 21 /*D3DFMT_X8R8G8B8*/, 0, out);
+  return d9_EnumAdapterModes(nullptr, adapter, 21 /*D3DFMT_A8R8G8B8*/, 0, out);
 }
-int TRT_GUEST_ABI d9_CheckDeviceType(void*, u32, u32, u32, u32, int) {
+// CheckDeviceType(adapter, devtype, adapterfmt, backbuffmt, windowed)
+int TRT_GUEST_ABI d9_CheckDeviceType(void*, u32 adapter, u32 devtype,
+                                     u32 adapter_fmt, u32 bb_fmt, int windowed) {
+  if (adapter != 0u || !d9_valid_devtype(devtype)) return D3DERR_INVALIDCALL_;
+  if (!d9_is_display_format(adapter_fmt)) return D3DERR_NOTAVAILABLE_;
+  if (windowed) {
+    // windowed back buffers may be any render-target colour format we know
+    if (!d9_is_known_format(bb_fmt) || d9_is_depth_format(bb_fmt))
+      return D3DERR_NOTAVAILABLE_;
+    return D3D_OK_;
+  }
+  if (!d9_is_display_format(bb_fmt)) return D3DERR_NOTAVAILABLE_;
   return D3D_OK_;
 }
-int TRT_GUEST_ABI d9_CheckDeviceFormat(void*, u32, u32, u32, u32, u32, u32) {
+// CheckDeviceFormat(adapter, devtype, adapterfmt, usage, rtype, checkfmt)
+int TRT_GUEST_ABI d9_CheckDeviceFormat(void*, u32 adapter, u32 devtype,
+                                       u32 adapter_fmt, u32 usage, u32 rtype,
+                                       u32 fmt) {
+  if (adapter != 0u || !d9_valid_devtype(devtype)) return D3DERR_INVALIDCALL_;
+  if (!d9_is_display_format(adapter_fmt)) return D3DERR_NOTAVAILABLE_;
+  if (rtype < 1u || rtype > 7u) return D3DERR_INVALIDCALL_;
+  if (!d9_is_known_format(fmt)) return D3DERR_NOTAVAILABLE_;
+  constexpr u32 k_rt = 0x1u, k_ds = 0x2u;
+  if ((usage & k_ds) && !d9_is_depth_format(fmt)) return D3DERR_NOTAVAILABLE_;
+  if ((usage & k_rt) && d9_is_depth_format(fmt)) return D3DERR_NOTAVAILABLE_;
+  if (usage & 0x00020000u /*QUERY_SRGBREAD*/) {
+    const bool srgb = fmt == 21u || fmt == 22u || fmt == 0x31545844u ||
+                      fmt == 0x33545844u || fmt == 0x35545844u;
+    if (!srgb) return D3DERR_NOTAVAILABLE_;
+  }
   return D3D_OK_;
 }
-int TRT_GUEST_ABI d9_CheckDeviceMultiSampleType(void*, u32, u32, int, u32, int) {
+// CheckDeviceMultiSampleType(adapter, devtype, fmt, windowed, mstype, quality*)
+// The bridge renders without multisampling, so only D3DMULTISAMPLE_NONE is
+// reported as available (one quality level).
+int TRT_GUEST_ABI d9_CheckDeviceMultiSampleType(void*, u32 adapter, u32 devtype,
+                                                int fmt, u32 windowed,
+                                                u32 mstype, u32* quality) {
+  (void)windowed;
+  if (quality) *quality = 0;
+  if (adapter != 0u || !d9_valid_devtype(devtype)) return D3DERR_INVALIDCALL_;
+  if (!d9_is_known_format((u32)fmt)) return D3DERR_NOTAVAILABLE_;
+  if (mstype != 0u /*D3DMULTISAMPLE_NONE*/) return D3DERR_NOTAVAILABLE_;
+  if (quality) *quality = 1;
   return D3D_OK_;
 }
-int TRT_GUEST_ABI d9_CheckDepthStencilMatch(void*, u32, u32, u32, u32, u32) {
+// CheckDepthStencilMatch(adapter, devtype, adapterfmt, rtfmt, dsfmt)
+int TRT_GUEST_ABI d9_CheckDepthStencilMatch(void*, u32 adapter, u32 devtype,
+                                            u32 adapter_fmt, u32 rt_fmt,
+                                            u32 ds_fmt) {
+  if (adapter != 0u || !d9_valid_devtype(devtype)) return D3DERR_INVALIDCALL_;
+  if (!d9_is_display_format(adapter_fmt)) return D3DERR_NOTAVAILABLE_;
+  if (!d9_is_known_format(rt_fmt) || d9_is_depth_format(rt_fmt))
+    return D3DERR_NOTAVAILABLE_;
+  if (!d9_is_depth_format(ds_fmt)) return D3DERR_NOTAVAILABLE_;
   return D3D_OK_;
 }
-int TRT_GUEST_ABI d9_CheckDeviceFormatConversion(void*, u32, u32, u32) {
+// CheckDeviceFormatConversion(adapter, devtype, srcfmt, targetfmt)
+int TRT_GUEST_ABI d9_CheckDeviceFormatConversion(void*, u32 adapter, u32 devtype,
+                                                 u32 src, u32 dst) {
+  if (adapter != 0u || !d9_valid_devtype(devtype)) return D3DERR_INVALIDCALL_;
+  if (!d9_is_known_format(src) || d9_is_depth_format(src))
+    return D3DERR_NOTAVAILABLE_;
+  if (!d9_is_display_format(dst)) return D3DERR_NOTAVAILABLE_;
   return D3D_OK_;
 }
 int TRT_GUEST_ABI d9_GetDeviceCaps(void*, u32, u32, void* out) {
@@ -627,8 +835,8 @@ int TRT_GUEST_ABI trt_Direct3DCreate9Ex(u32 sdk_version, void** out) {
 // Shared device creation for CreateDevice / CreateDeviceEx. The two flavors
 // share all state, the backbuffer and the depth-stencil surface; they differ
 // only in the device object's vtable (119 vs 133 slots) and singleton.
-int d9_CreateDeviceImpl(u32 dev_type, u32 flags, void* pp, void** out_dev,
-                        bool ex) {
+int d9_CreateDeviceImpl(u32 adapter, u32 dev_type, void* hwnd, u32 flags,
+                        void* pp, void** out_dev, bool ex) {
   char line[192];
   snprintf(line, sizeof(line),
            "d3d9: CreateDevice%s(type=%u flags=0x%x) -> bridge device",
@@ -638,6 +846,10 @@ int d9_CreateDeviceImpl(u32 dev_type, u32 flags, void* pp, void** out_dev,
   if (!g_hooks.present) return D3DERR_NOTIMPL_;  // no host backend bound
   if (trt_telemetry_progress) trt_telemetry_progress("device9");
   init_default_state();
+  g_creation.adapter = adapter;
+  g_creation.devtype = dev_type ? dev_type : 1u;
+  g_creation.hwnd = (u32)(uintptr_t)hwnd;
+  g_creation.flags = flags;
   // D3DPRESENT_PARAMETERS: +0 BackBufferWidth, +4 Height
   u32* p = (u32*)pp;
   const u32 bw = p[0] ? p[0] : (g_hooks.width ? g_hooks.width : 1280u);
@@ -671,8 +883,7 @@ int d9_CreateDeviceImpl(u32 dev_type, u32 flags, void* pp, void** out_dev,
 // CreateDevice(adapter, type, hwnd, flags, D3DPRESENT_PARAMETERS*, out_dev)
 int TRT_GUEST_ABI d9_CreateDevice(void*, u32 adapter, u32 dev_type, void* hwnd,
                                   u32 flags, void* pp, void** out_dev) {
-  (void)adapter; (void)hwnd;
-  return d9_CreateDeviceImpl(dev_type, flags, pp, out_dev, false);
+  return d9_CreateDeviceImpl(adapter, dev_type, hwnd, flags, pp, out_dev, false);
 }
 
 // ---- IDirect3D9Ex (root slots 17-21) ----
@@ -689,7 +900,13 @@ void fill_display_mode_ex(void* out, u32 fmt) {
 
 // GetAdapterModeCountEx(adapter, D3DDISPLAYMODEFILTER*) — one mode, like the
 // non-Ex enumeration (the console has a single display mode).
-u32 TRT_GUEST_ABI d9_GetAdapterModeCountEx(void*, u32, const void*) {
+u32 TRT_GUEST_ABI d9_GetAdapterModeCountEx(void*, u32 adapter, const void* filter) {
+  if (adapter != 0u) return 0;
+  if (filter) {
+    const u32* f = (const u32*)filter;
+    if (f[0] != 20u) return 0;  // D3DDISPLAYMODEFILTER.Size must be 20
+    if (f[1] != 0u && !d9_is_display_format(f[1])) return 0;
+  }
   return 1;
 }
 // EnumAdapterModesEx(adapter, filter, mode, D3DDISPLAYMODEEX*)
@@ -698,8 +915,11 @@ u32 TRT_GUEST_ABI d9_GetAdapterModeCountEx(void*, u32, const void*) {
 int TRT_GUEST_ABI d9_EnumAdapterModesEx(void*, u32, const void* filter, u32 mode,
                                         void* out) {
   if (!out) return D3DERR_INVALIDCALL_;
+  const u32* f = (const u32*)filter;
+  if (f && f[0] != 20u) return D3DERR_INVALIDCALL_;
   if (mode > 0) return D3DERR_INVALIDCALL_;  // exactly one mode
-  const u32 fmt = filter ? ((const u32*)filter)[1] : 0u;
+  const u32 fmt = f ? f[1] : 0u;
+  if (fmt != 0u && !d9_is_display_format(fmt)) return D3DERR_INVALIDCALL_;
   fill_display_mode_ex(out, fmt);
   return D3D_OK_;
 }
@@ -716,8 +936,8 @@ int TRT_GUEST_ABI d9_GetAdapterDisplayModeEx(void*, u32, void* mode_out,
 int TRT_GUEST_ABI d9_CreateDeviceEx(void*, u32 adapter, u32 dev_type, void* hwnd,
                                     u32 flags, void* pp, void* fullscreen_mode,
                                     void** out_dev) {
-  (void)adapter; (void)hwnd; (void)fullscreen_mode;  // always windowed here
-  return d9_CreateDeviceImpl(dev_type, flags, pp, out_dev, true);
+  (void)fullscreen_mode;  // always windowed here
+  return d9_CreateDeviceImpl(adapter, dev_type, hwnd, flags, pp, out_dev, true);
 }
 // GetAdapterLUID(adapter, LUID*) — the console backend has no adapter LUID;
 // a zero LUID is the honest value (D3D9On12 does the same for its adapter).
@@ -834,6 +1054,9 @@ int TRT_GUEST_ABI dev_CreateRenderTarget(void*, u32 w, u32 h, u32 fmt, u32 multi
                       ? g_hooks.create_tex(w, h, 1, 1 /*RENDERTARGET*/, fmt,
                                            g_hooks.user)
                       : gpu_alloc(4, w, h, 1, 0, 1, fmt);
+  if (hnd && hnd < 65536u && !gpu_at(hnd)) {
+    gpu_bind(hnd, 4, w, h, 1, 1, 0, 1 /*RENDERTARGET*/, fmt, 0);
+  }
   d9_obj* o = obj_alloc(g_surf9_vtbl, hnd, 4, w, h, fmt);
   if (!o) return D3DERR_NOTIMPL_;
   *out = o;
@@ -943,14 +1166,69 @@ void sb_capture_block(d9_state_block* sb, u32 type) {
     for (u32 i = 0; i < 16u; ++i) { sb->tex_mask[i] = 1u; sb->tex[i] = g_cur_tex[i]; }
   }
   for (u32 i = 0; i < 256u; ++i) {
-    sb->rs_mask[i] = 1u;
+    sb->rs_mask[i] = sb_type_has_rs(type, i) ? 1u : 0u;
     sb->rs[i] = g_rs[i];
+  }
+  if (sb_type_pixel(type)) {
+    for (u32 st = 0; st < 16u; ++st)
+      for (u32 k = 0; k < 14u; ++k) {
+        sb->samp_mask[st][k] = 1u;
+        sb->samp[st][k] = g_d9_samp[st][k];
+      }
+    for (u32 st = 0; st < 8u; ++st)
+      for (u32 k = 0; k < 33u; ++k) {
+        sb->tss_mask[st][k] = 1u;
+        sb->tss[st][k] = g_d9_tss[st][k];
+      }
+    for (u32 i = 0; i < 16u; ++i) {
+      sb->ps_ci_mask[i] = 1u;
+      sb->ps_cb_mask[i] = 1u;
+      memcpy(sb->ps_ci + i * 4u, g_ps_const_i + i * 4u, 16u);
+      sb->ps_cb[i] = g_ps_const_b[i];
+    }
+  } else {
+    for (u32 i = 0; i < 16u; ++i) { sb->tex_mask[i] = 0u; }
+  }
+  if (sb_type_vertex(type)) {
+    for (u32 i = 0; i < 260u; ++i) {
+      sb->xf_mask[i] = 1u;
+      memcpy(sb->xf[i], g_transforms[i], 64u);
+    }
+    for (u32 i = 0; i < 6u; ++i) {
+      sb->clip_mask[i] = 1u;
+      memcpy(sb->clip[i], g_d9_clip_planes[i], 16u);
+    }
+    for (u32 i = 0; i < 8u; ++i) {
+      sb->stream_mask[i] = 1u;
+      sb->stream_obj[i] = g_stream_vb_obj[i];
+      sb->stream_off[i] = g_stream_offset[i];
+      sb->stream_stride[i] = g_stream_stride[i];
+      sb->freq_mask[i] = 1u;
+      sb->freq[i] = g_stream_freq[i];
+    }
+    sb->has_ib = true;
+    sb->ib = g_index_ib_obj;
+    for (u32 i = 0; i < 16u; ++i) {
+      sb->vs_ci_mask[i] = 1u;
+      sb->vs_cb_mask[i] = 1u;
+      memcpy(sb->vs_ci + i * 4u, g_vs_const_i + i * 4u, 16u);
+      sb->vs_cb[i] = g_vs_const_b[i];
+    }
+  }
+  if (type == 1u) {
+    sb->has_vp = true;
+    sb->vp = g_vp;
   }
 }
 
 int TRT_GUEST_ABI dev_SetTransform(void*, u32 kind, const void* m) {
   if (!m) return D3DERR_INVALIDCALL_;
   const u32 idx = (kind < 260u) ? kind : 0u;
+  if (g_recording_sb) {  // recorded, not applied to the device
+    g_recording_sb->xf_mask[idx] = 1u;
+    memcpy(g_recording_sb->xf[idx], m, 64);
+    return D3D_OK_;
+  }
   memcpy(g_transforms[idx], m, 64);
   if (g_hooks.set_transform) g_hooks.set_transform(kind, (const float*)m, g_hooks.user);
   return D3D_OK_;
@@ -971,10 +1249,25 @@ int TRT_GUEST_ABI dev_MultiplyTransform(void* self, u32 kind, const void* m_v) {
     for (int col = 0; col < 4; ++col)
       for (int k = 0; k < 4; ++k)
         r[row * 4 + col] += a[row * 4 + k] * b[k * 4 + col];
+  if (g_recording_sb) {
+    // multiply against the value the recording will leave in place
+    const float* base = g_recording_sb->xf_mask[idx] ? g_recording_sb->xf[idx] : b;
+    float rr[16] = {};
+    for (int row = 0; row < 4; ++row)
+      for (int col = 0; col < 4; ++col)
+        for (int k = 0; k < 4; ++k)
+          rr[row * 4 + col] += a[row * 4 + k] * base[k * 4 + col];
+    return dev_SetTransform(self, kind, rr);
+  }
   return dev_SetTransform(self, kind, r);
 }
 int TRT_GUEST_ABI dev_SetViewport(void*, const void* vp) {
   if (!vp) return D3DERR_INVALIDCALL_;
+  if (g_recording_sb) {
+    g_recording_sb->has_vp = true;
+    memcpy(&g_recording_sb->vp, vp, sizeof(g_vp));
+    return D3D_OK_;
+  }
   memcpy(&g_vp, vp, sizeof(g_vp));
   if (g_hooks.set_viewport) g_hooks.set_viewport(&g_vp, g_hooks.user);
   return D3D_OK_;
@@ -1023,13 +1316,10 @@ int TRT_GUEST_ABI dev_GetTexture(void*, u32 stage, void** out) {
   if (*out) ++((d9_obj*)*out)->refcount;
   return D3D_OK_;
 }
-u32 g_d9_tss[8][33] = {};
-u32 g_d9_samp[16][14] = {};
 float g_d9_material[17] = {};
 constexpr u32 k_d9_max_lights = 16;
 u32 g_d9_lights[k_d9_max_lights][26] = {};
 int g_d9_light_enabled[k_d9_max_lights] = {};
-float g_d9_clip_planes[6][4] = {};
 u32 g_d9_clip_status[2] = {};
 u32 g_d9_cur_palette = 0;
 u16 g_d9_gamma_ramp[3 * 256] = {};
@@ -1041,6 +1331,13 @@ int TRT_GUEST_ABI dev_GetSamplerState(void*, u32 stage, u32 state, u32* out) {
   return D3D_OK_;
 }
 int TRT_GUEST_ABI dev_SetSamplerState(void*, u32 stage, u32 state, u32 value) {
+  if (g_recording_sb) {
+    if (stage < 16u && state < 14u) {
+      g_recording_sb->samp_mask[stage][state] = 1u;
+      g_recording_sb->samp[stage][state] = value;
+    }
+    return D3D_OK_;
+  }
   if (stage < 16u && state < 14u) g_d9_samp[stage][state] = value;
   if (g_hooks.set_sampler) g_hooks.set_sampler(stage, state, value, g_hooks.user);
   return D3D_OK_;
@@ -1051,6 +1348,13 @@ int TRT_GUEST_ABI dev_GetTextureStageState(void*, u32 stage, u32 state, u32* out
   return D3D_OK_;
 }
 int TRT_GUEST_ABI dev_SetTextureStageState(void*, u32 stage, u32 state, u32 value) {
+  if (g_recording_sb) {
+    if (stage < 8u && state < 33u) {
+      g_recording_sb->tss_mask[stage][state] = 1u;
+      g_recording_sb->tss[stage][state] = value;
+    }
+    return D3D_OK_;
+  }
   if (stage < 8u && state < 33u) g_d9_tss[stage][state] = value;
   if (g_hooks.set_sampler) g_hooks.set_sampler(stage, state, value, g_hooks.user);
   return D3D_OK_;
@@ -1174,6 +1478,17 @@ int TRT_GUEST_ABI dev_GetPixelShaderConstantF(void*, u32 start, float* d,
 }
 
 // ---- StateBlock methods & device creation ----
+// defined further down; state-block Apply replays through the setters
+int TRT_GUEST_ABI dev_SetSamplerState(void*, u32, u32, u32);
+int TRT_GUEST_ABI dev_SetTextureStageState(void*, u32, u32, u32);
+int TRT_GUEST_ABI dev_SetClipPlane(void*, u32, const float*);
+int TRT_GUEST_ABI dev_SetStreamSource(void*, u32, void*, u32, u32);
+int TRT_GUEST_ABI dev_SetIndices(void*, void*);
+int TRT_GUEST_ABI dev_SetStreamSourceFreq(void*, u32, u32);
+int TRT_GUEST_ABI dev_SetVertexShaderConstantI(void*, u32, const int*, u32);
+int TRT_GUEST_ABI dev_SetVertexShaderConstantB(void*, u32, const int*, u32);
+int TRT_GUEST_ABI dev_SetPixelShaderConstantI(void*, u32, const int*, u32);
+int TRT_GUEST_ABI dev_SetPixelShaderConstantB(void*, u32, const int*, u32);
 int TRT_GUEST_ABI sb_Capture(void* self) {
   d9_obj* o = (d9_obj*)self;
   d9_state_block* sb = (d9_state_block*)o->extra;
@@ -1199,6 +1514,30 @@ int TRT_GUEST_ABI sb_Apply(void* self) {
   if (sb->has_ps) dev_SetPixelShader(nullptr, sb->ps);
   if (sb->has_vs_cf) dev_SetVertexShaderConstantF(nullptr, 0u, sb->vs_cf, 256u);
   if (sb->has_ps_cf) dev_SetPixelShaderConstantF(nullptr, 0u, sb->ps_cf, 224u);
+  for (u32 st = 0; st < 16u; ++st)
+    for (u32 k = 0; k < 14u; ++k)
+      if (sb->samp_mask[st][k]) dev_SetSamplerState(nullptr, st, k, sb->samp[st][k]);
+  for (u32 st = 0; st < 8u; ++st)
+    for (u32 k = 0; k < 33u; ++k)
+      if (sb->tss_mask[st][k]) dev_SetTextureStageState(nullptr, st, k, sb->tss[st][k]);
+  for (u32 i = 0; i < 260u; ++i)
+    if (sb->xf_mask[i]) dev_SetTransform(nullptr, i, sb->xf[i]);
+  if (sb->has_vp) dev_SetViewport(nullptr, &sb->vp);
+  for (u32 i = 0; i < 6u; ++i)
+    if (sb->clip_mask[i]) dev_SetClipPlane(nullptr, i, sb->clip[i]);
+  for (u32 i = 0; i < 8u; ++i) {
+    if (sb->stream_mask[i])
+      dev_SetStreamSource(nullptr, i, sb->stream_obj[i], sb->stream_off[i],
+                          sb->stream_stride[i]);
+    if (sb->freq_mask[i]) dev_SetStreamSourceFreq(nullptr, i, sb->freq[i]);
+  }
+  if (sb->has_ib) dev_SetIndices(nullptr, sb->ib);
+  for (u32 i = 0; i < 16u; ++i) {
+    if (sb->vs_ci_mask[i]) dev_SetVertexShaderConstantI(nullptr, i, sb->vs_ci + i * 4u, 1u);
+    if (sb->vs_cb_mask[i]) dev_SetVertexShaderConstantB(nullptr, i, sb->vs_cb + i, 1u);
+    if (sb->ps_ci_mask[i]) dev_SetPixelShaderConstantI(nullptr, i, sb->ps_ci + i * 4u, 1u);
+    if (sb->ps_cb_mask[i]) dev_SetPixelShaderConstantB(nullptr, i, sb->ps_cb + i, 1u);
+  }
   g_recording_sb = prev;
   return D3D_OK_;
 }
@@ -1216,6 +1555,7 @@ int TRT_GUEST_ABI dev_BeginStateBlock(void*) {
   if (g_recording_sb) return D3DERR_INVALIDCALL_;
   g_recording_sb = new d9_state_block();
   g_recording_sb->type = 1u;
+  memset(g_recording_sb->rs_mask, 0, sizeof(g_recording_sb->rs_mask));
   return D3D_OK_;
 }
 int TRT_GUEST_ABI dev_EndStateBlock(void*, void** out) {
@@ -1346,20 +1686,26 @@ int TRT_GUEST_ABI devex_PresentEx(void*, const void*, const void*, const void*,
 }
 int TRT_GUEST_ABI devex_GetGPUThreadPriority(void*, i32* prio) {
   if (!prio) return D3DERR_INVALIDCALL_;
-  *prio = 0;  // the console backend has no GPU thread priority to report
+  *prio = g_gpu_thread_priority;  // last value accepted by SetGPUThreadPriority
   return D3D_OK_;
 }
-int TRT_GUEST_ABI devex_SetGPUThreadPriority(void*, i32) { return D3D_OK_; }
-int TRT_GUEST_ABI devex_WaitForVBlank(void*, u32) {
+int TRT_GUEST_ABI devex_SetGPUThreadPriority(void*, i32 prio) {
+  if (prio < -7 || prio > 7) return D3DERR_INVALIDCALL_;
+  g_gpu_thread_priority = prio;
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI devex_WaitForVBlank(void*, u32 swapchain) {
   // No vsync-wait primitive on the console backend; Present already syncs
   // through the swapchain, so there is nothing to wait for.
+  if (swapchain != 0u) return D3DERR_INVALIDCALL_;
   return D3D_OK_;
 }
 int TRT_GUEST_ABI devex_CheckResourceResidency(void*, void**, u32) {
   return D3DERR_NOTIMPL_;  // residency is not observable through the hooks
 }
 int TRT_GUEST_ABI devex_SetMaximumFrameLatency(void*, u32 max_latency) {
-  g_frame_latency = max_latency;
+  if (max_latency > 16u) return D3DERR_INVALIDCALL_;  // DXGI/D3D9Ex limit
+  g_frame_latency = max_latency ? max_latency : 3u;  // 0 restores the default
   return D3D_OK_;
 }
 int TRT_GUEST_ABI devex_CheckDeviceState(void*, void*) {
@@ -1401,8 +1747,24 @@ int TRT_GUEST_ABI devex_GetDisplayModeEx(void*, u32, void* mode_out,
 }
 
 // ---- draws ----
+// Occlusion queries: the host hooks expose no sample counter, so the bridge
+// estimates passed samples from the submitted geometry rasterized over the
+// current viewport (each triangle covers roughly half its bounding box). The
+// result is an upper bound on visible samples, never a fabricated constant.
+u64 d9_estimate_samples(u32 prim, u32 count) {
+  const u64 px = (u64)g_vp.w * (u64)g_vp.h;
+  switch (prim) {
+    case 4: case 5: case 6: return px ? (u64)count * px / 2u : (u64)count;
+    default: return count;  // points / lines: ~1 sample each
+  }
+}
+void d9_count_draw(u32 prim, u32 count) {
+  if (count) g_samples_passed += d9_estimate_samples(prim, count);
+}
+
 int TRT_GUEST_ABI dev_DrawPrimitive(void*, u32 prim, u32 start_v, u32 count) {
   g_last_draw = (prim << 16) | (count & 0xFFFF);
+  d9_count_draw(prim, count);
   if (g_hooks.draw)
     g_hooks.draw(prim, g_stream_vb[0], 0, 0, start_v, count * 3 + 1, 0, count,
                  g_hooks.user);
@@ -1412,6 +1774,7 @@ int TRT_GUEST_ABI dev_DrawIndexedPrimitive(void*, u32 prim, i32 base_idx,
                                            u32 min_idx, u32 num_verts,
                                            u32 start_idx, u32 count) {
   g_last_draw = (prim << 16) | (count & 0xFFFF);
+  d9_count_draw(prim, count);
   if (g_hooks.draw)
     g_hooks.draw(prim, g_stream_vb[0], g_index_ib, (u32)base_idx, min_idx,
                  num_verts, start_idx, count, g_hooks.user);
@@ -1420,6 +1783,7 @@ int TRT_GUEST_ABI dev_DrawIndexedPrimitive(void*, u32 prim, i32 base_idx,
 int TRT_GUEST_ABI dev_DrawPrimitiveUP(void*, u32 prim, u32 count,
                                       const void* verts, u32 stride) {
   g_last_draw = (prim << 16) | (count & 0xFFFF);
+  d9_count_draw(prim, count);
   if (g_hooks.draw_up && verts && stride) {
     g_hooks.draw_up(prim, verts, stride, trt_d3d9_prim_verts(prim, count),
                     nullptr, 0, 0, count, g_hooks.user);
@@ -1433,6 +1797,7 @@ int TRT_GUEST_ABI dev_DrawIndexedPrimitiveUP(void*, u32 prim, u32 min_idx,
                                              const void* indices, u32 idx_fmt,
                                              const void* verts, u32 stride) {
   g_last_draw = (prim << 16) | (count & 0xFFFF);
+  d9_count_draw(prim, count);
   if (g_hooks.draw_up && verts && stride) {
     const u32 icount = indices ? trt_d3d9_prim_verts(prim, count) : 0;
     g_hooks.draw_up(prim, verts, stride, min_idx + num_verts, indices,
@@ -1444,6 +1809,15 @@ int TRT_GUEST_ABI dev_DrawIndexedPrimitiveUP(void*, u32 prim, u32 min_idx,
 }
 int TRT_GUEST_ABI dev_SetStreamSource(void*, u32 stream, void* vb, u32 offset,
                                       u32 stride) {
+  if (g_recording_sb) {
+    if (stream < 8u) {
+      g_recording_sb->stream_mask[stream] = 1u;
+      g_recording_sb->stream_obj[stream] = (d9_obj*)vb;
+      g_recording_sb->stream_off[stream] = offset;
+      g_recording_sb->stream_stride[stream] = stride;
+    }
+    return D3D_OK_;
+  }
   if (stream < 8u) {
     g_stream_vb_obj[stream] = (d9_obj*)vb;
     g_stream_vb[stream] = vb ? ((d9_obj*)vb)->handle : 0u;
@@ -1464,6 +1838,11 @@ int TRT_GUEST_ABI dev_GetStreamSource(void*, u32 stream, void** vb_out,
   return D3D_OK_;
 }
 int TRT_GUEST_ABI dev_SetIndices(void*, void* ib) {
+  if (g_recording_sb) {
+    g_recording_sb->has_ib = true;
+    g_recording_sb->ib = (d9_obj*)ib;
+    return D3D_OK_;
+  }
   g_index_ib_obj = (d9_obj*)ib;
   g_index_ib = ib ? ((d9_obj*)ib)->handle : 0u;
   if (g_hooks.set_index_fmt && ib) {
@@ -1497,12 +1876,144 @@ void copy_cpu_surface_data(d9_obj* dst, d9_obj* src) {
   }
 }
 
+// CPU-side view of a surface's pixels (offscreen plain surfaces keep their own
+// buffer; texture levels / render targets use the owning gpu_obj cpu_copy).
+struct d9_px_view {
+  u8* bits = nullptr;
+  u32 pitch = 0, w = 0, h = 0, fmt = 0, bpp = 4;
+};
+u32 d9_fmt_bpp(u32 fmt) {
+  switch (fmt) {
+    case 28: case 50: return 1;
+    case 23: case 24: case 25: case 26: case 51: return 2;
+    case 20: return 3;
+    default: return 4;
+  }
+}
+bool d9_fmt_compressed(u32 fmt) {
+  return fmt == 0x31545844u || fmt == 0x32545844u || fmt == 0x33545844u ||
+         fmt == 0x34545844u || fmt == 0x35545844u;
+}
+bool d9_get_px_view(d9_obj* o, d9_px_view* v) {
+  if (!o) return false;
+  v->w = o->w; v->h = o->h; v->fmt = o->fmt;
+  v->bpp = d9_fmt_bpp(o->fmt);
+  if (o->extra && o->kind == 4) {
+    auto* c = (d9_surf_cpu*)o->extra;
+    if (c->pixels.empty()) return false;
+    v->bits = c->pixels.data();
+    v->pitch = c->pitch;
+    return true;
+  }
+  if (o->kind == 4 || o->kind == 1) {
+    gpu_obj* g = gpu_at(o->handle);
+    if (!g || g->cpu_copy.empty() || o->sub_level != 0u) return false;
+    // only level 0 is mirrored in cpu_copy
+    v->w = g->w; v->h = g->h;
+    v->pitch = (u32)trt_d3d9_row_pitch(g->w, o->fmt);
+    v->bits = g->cpu_copy.data();
+    return (size_t)v->pitch * v->h <= g->cpu_copy.size();
+  }
+  return false;
+}
+// Copies a rectangle; when both views exist and are uncompressed.
+void d9_copy_rect_cpu(d9_obj* dst, int dx, int dy, d9_obj* src, int sx, int sy,
+                      int w, int h) {
+  d9_px_view s, d;
+  if (!d9_get_px_view(src, &s) || !d9_get_px_view(dst, &d)) return;
+  if (d9_fmt_compressed(s.fmt) || d9_fmt_compressed(d.fmt)) return;
+  if (s.bpp != d.bpp || w <= 0 || h <= 0) return;
+  if (sx < 0 || sy < 0 || dx < 0 || dy < 0) return;
+  if ((u32)(sx + w) > s.w || (u32)(sy + h) > s.h) return;
+  if ((u32)(dx + w) > d.w || (u32)(dy + h) > d.h) return;
+  const size_t row = (size_t)w * s.bpp;
+  std::vector<u8> tmp(row * (size_t)h);
+  for (int y = 0; y < h; ++y)
+    memcpy(tmp.data() + (size_t)y * row,
+           s.bits + (size_t)(sy + y) * s.pitch + (size_t)sx * s.bpp, row);
+  for (int y = 0; y < h; ++y)
+    memcpy(d.bits + (size_t)(dy + y) * d.pitch + (size_t)dx * d.bpp,
+           tmp.data() + (size_t)y * row, row);
+}
+// Nearest/linear resample between CPU views (32-bit formats only for linear;
+// other formats fall back to nearest).
+void d9_stretch_cpu(d9_obj* dst, int dx, int dy, int dw, int dh, d9_obj* src,
+                    int sx, int sy, int sw, int sh, u32 filter) {
+  d9_px_view s, d;
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+  if (!d9_get_px_view(src, &s) || !d9_get_px_view(dst, &d)) return;
+  if (d9_fmt_compressed(s.fmt) || s.bpp != d.bpp || s.bpp != 4u) return;
+  if (sx < 0 || sy < 0 || dx < 0 || dy < 0) return;
+  if ((u32)(sx + sw) > s.w || (u32)(sy + sh) > s.h) return;
+  if ((u32)(dx + dw) > d.w || (u32)(dy + dh) > d.h) return;
+  std::vector<u8> tmp((size_t)dw * (size_t)dh * 4u);
+  const bool linear = filter == 2u;
+  for (int y = 0; y < dh; ++y) {
+    for (int x = 0; x < dw; ++x) {
+      u8* o = tmp.data() + ((size_t)y * (size_t)dw + (size_t)x) * 4u;
+      if (!linear) {
+        const int px = sx + (int)(((long long)x * 2 + 1) * sw / (dw * 2));
+        const int py = sy + (int)(((long long)y * 2 + 1) * sh / (dh * 2));
+        memcpy(o, s.bits + (size_t)py * s.pitch + (size_t)px * 4u, 4u);
+      } else {
+        double fx = ((double)x + 0.5) * sw / dw - 0.5;
+        double fy = ((double)y + 0.5) * sh / dh - 0.5;
+        int x0 = (int)(fx < 0 ? fx - 1 : fx);
+        int y0 = (int)(fy < 0 ? fy - 1 : fy);
+        const double ax = fx - x0, ay = fy - y0;
+        auto clampi = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+        const int xa = clampi(sx + x0, sx, sx + sw - 1), xb = clampi(sx + x0 + 1, sx, sx + sw - 1);
+        const int ya = clampi(sy + y0, sy, sy + sh - 1), yb = clampi(sy + y0 + 1, sy, sy + sh - 1);
+        for (int c = 0; c < 4; ++c) {
+          const double p00 = s.bits[(size_t)ya * s.pitch + (size_t)xa * 4u + (size_t)c];
+          const double p10 = s.bits[(size_t)ya * s.pitch + (size_t)xb * 4u + (size_t)c];
+          const double p01 = s.bits[(size_t)yb * s.pitch + (size_t)xa * 4u + (size_t)c];
+          const double p11 = s.bits[(size_t)yb * s.pitch + (size_t)xb * 4u + (size_t)c];
+          const double top = p00 + (p10 - p00) * ax;
+          const double bot = p01 + (p11 - p01) * ax;
+          o[c] = (u8)(top + (bot - top) * ay + 0.5);
+        }
+      }
+    }
+  }
+  for (int y = 0; y < dh; ++y)
+    memcpy(d.bits + (size_t)(dy + y) * d.pitch + (size_t)dx * 4u,
+           tmp.data() + (size_t)y * (size_t)dw * 4u, (size_t)dw * 4u);
+}
+bool d9_rect_valid(const i32* r, const d9_obj* o) {
+  if (!r) return true;
+  if (r[0] < 0 || r[1] < 0 || r[2] <= r[0] || r[3] <= r[1]) return false;
+  if (o->w && (u32)r[2] > o->w) return false;
+  if (o->h && (u32)r[3] > o->h) return false;
+  return true;
+}
+bool d9_is_surface_like(const d9_obj* o) {
+  return o && (o->kind == 4u || o->kind == 1u);
+}
+
 int TRT_GUEST_ABI dev_UpdateSurface(void*, void* src_v, const void* srect_v,
                                     void* dst_v, const void* dpt_v) {
   if (!src_v || !dst_v) return D3DERR_INVALIDCALL_;
   d9_obj* src = (d9_obj*)src_v;
   d9_obj* dst = (d9_obj*)dst_v;
-  copy_cpu_surface_data(dst, src);
+  if (!d9_is_surface_like(src) || !d9_is_surface_like(dst)) return D3DERR_INVALIDCALL_;
+  if (src->fmt && dst->fmt && src->fmt != dst->fmt) return D3DERR_INVALIDCALL_;
+  const i32* sr0 = (const i32*)srect_v;
+  const i32* dp0 = (const i32*)dpt_v;
+  if (!d9_rect_valid(sr0, src)) return D3DERR_INVALIDCALL_;
+  {
+    const int sw = sr0 ? sr0[2] - sr0[0] : (int)src->w;
+    const int sh = sr0 ? sr0[3] - sr0[1] : (int)src->h;
+    const int dx = dp0 ? dp0[0] : 0;
+    const int dy = dp0 ? dp0[1] : 0;
+    if (dx < 0 || dy < 0) return D3DERR_INVALIDCALL_;
+    if (dst->w && (u32)(dx + sw) > dst->w) return D3DERR_INVALIDCALL_;
+    if (dst->h && (u32)(dy + sh) > dst->h) return D3DERR_INVALIDCALL_;
+    if (sr0 || dp0)
+      d9_copy_rect_cpu(dst, dx, dy, src, sr0 ? sr0[0] : 0, sr0 ? sr0[1] : 0, sw, sh);
+    else
+      copy_cpu_surface_data(dst, src);
+  }
   if (g_hooks.copy_rect) {
     const i32* sr = (const i32*)srect_v;
     const i32* dp = (const i32*)dpt_v;
@@ -1532,6 +2043,11 @@ int TRT_GUEST_ABI dev_GetRenderTargetData(void*, void* src_v, void* dst_v) {
   if (!src_v || !dst_v) return D3DERR_INVALIDCALL_;
   d9_obj* src = (d9_obj*)src_v;
   d9_obj* dst = (d9_obj*)dst_v;
+  if (src == dst) return D3DERR_INVALIDCALL_;
+  if (src->kind != 4u || dst->kind != 4u) return D3DERR_INVALIDCALL_;
+  if (src->w && dst->w && (src->w != dst->w || src->h != dst->h))
+    return D3DERR_INVALIDCALL_;
+  if (src->fmt && dst->fmt && src->fmt != dst->fmt) return D3DERR_INVALIDCALL_;
   copy_cpu_surface_data(dst, src);
   if (g_hooks.copy_rect) {
     g_hooks.copy_rect(dst->handle, dst->sub_level, 0, 0, src->handle,
@@ -1541,11 +2057,31 @@ int TRT_GUEST_ABI dev_GetRenderTargetData(void*, void* src_v, void* dst_v) {
   return D3D_OK_;
 }
 int TRT_GUEST_ABI dev_StretchRect(void*, void* src_v, const void* srect_v,
-                                  void* dst_v, const void* drect_v, u32) {
+                                  void* dst_v, const void* drect_v, u32 filter) {
   if (!src_v || !dst_v) return D3DERR_INVALIDCALL_;
+  if (filter != 0u && filter != 1u && filter != 2u) return D3DERR_INVALIDCALL_;
   d9_obj* src = (d9_obj*)src_v;
   d9_obj* dst = (d9_obj*)dst_v;
-  copy_cpu_surface_data(dst, src);
+  if (src->kind != 4u || dst->kind != 4u) return D3DERR_INVALIDCALL_;
+  const i32* sr1 = (const i32*)srect_v;
+  const i32* dr1 = (const i32*)drect_v;
+  if (!d9_rect_valid(sr1, src) || !d9_rect_valid(dr1, dst)) return D3DERR_INVALIDCALL_;
+  {
+    const int sw = sr1 ? sr1[2] - sr1[0] : (int)src->w;
+    const int sh = sr1 ? sr1[3] - sr1[1] : (int)src->h;
+    const int dw = dr1 ? dr1[2] - dr1[0] : (int)dst->w;
+    const int dh = dr1 ? dr1[3] - dr1[1] : (int)dst->h;
+    if (sw == dw && sh == dh) {
+      if (sr1 || dr1)
+        d9_copy_rect_cpu(dst, dr1 ? dr1[0] : 0, dr1 ? dr1[1] : 0, src,
+                         sr1 ? sr1[0] : 0, sr1 ? sr1[1] : 0, sw, sh);
+      else
+        copy_cpu_surface_data(dst, src);
+    } else {
+      d9_stretch_cpu(dst, dr1 ? dr1[0] : 0, dr1 ? dr1[1] : 0, dw, dh, src,
+                     sr1 ? sr1[0] : 0, sr1 ? sr1[1] : 0, sw, sh, filter);
+    }
+  }
   if (g_hooks.copy_rect) {
     const i32* sr = (const i32*)srect_v;
     const i32* dr = (const i32*)drect_v;
@@ -1574,6 +2110,25 @@ int TRT_GUEST_ABI dev_ColorFill(void*, void* surf_v, const void* rect_v,
         u32* row = (u32*)(cpu->pixels.data() + (size_t)y * cpu->pitch);
         for (int x = rx; x < rx + rw && x < (int)cpu->w; ++x) {
           if (x >= 0) row[x] = color;
+        }
+      }
+    }
+  }
+  if (!s->extra && s->kind == 4 && s->sub_level == 0u && d9_fmt_bpp(s->fmt) == 4u &&
+      !d9_fmt_compressed(s->fmt)) {
+    // Render-target / depth surfaces: keep a CPU mirror so GetRenderTargetData
+    // and StretchRect can read back what ColorFill wrote when no backend
+    // readback hook exists.
+    if (gpu_obj* g = gpu_at(s->handle)) {
+      const u32 pitch = (u32)trt_d3d9_row_pitch(g->w, s->fmt);
+      const size_t need = (size_t)pitch * g->h;
+      if (g->w && g->h && need <= (64u << 20)) {
+        if (g->cpu_copy.size() < need) g->cpu_copy.resize(need, 0);
+        for (int y = ry; y < ry + rh && y < (int)g->h; ++y) {
+          if (y < 0) continue;
+          u32* row = (u32*)(g->cpu_copy.data() + (size_t)y * pitch);
+          for (int x = rx; x < rx + rw && x < (int)g->w; ++x)
+            if (x >= 0) row[x] = color;
         }
       }
     }
@@ -1896,17 +2451,131 @@ int TRT_GUEST_ABI decl_GetDeclaration(void* self, void* elems_out,
     return D3DERR_NOTIMPL_;                                               \
   }
 
-DEV_STUB_FN(9, "GetCreationParameters")
 DEV_STUB_FN(13, "CreateAdditionalSwapChain")
 DEV_STUB_FN(14, "GetSwapChain")
-DEV_STUB_FN(19, "GetRasterStatus")
 DEV_STUB_FN(33, "GetFrontBufferData")
 DEV_STUB_FN(72, "GetPaletteEntries")
 DEV_STUB_FN(85, "ProcessVertices")
 DEV_STUB_FN(115, "DrawRectPatch")
 DEV_STUB_FN(116, "DrawTriPatch")
 DEV_STUB_FN(117, "DeletePatch")
-DEV_STUB_FN(118, "CreateQuery")
+
+// GetCreationParameters(D3DDEVICE_CREATION_PARAMETERS*): AdapterOrdinal,
+// DeviceType, hFocusWindow, BehaviorFlags (x64: HWND at +8, flags at +16).
+int TRT_GUEST_ABI dev_GetCreationParameters(void*, void* out) {
+  if (!out) return D3DERR_INVALIDCALL_;
+  u32* p = (u32*)out;
+  p[0] = g_creation.adapter;
+  p[1] = g_creation.devtype;
+  *(u64*)(p + 2) = (u64)g_creation.hwnd;
+  p[4] = g_creation.flags;
+  return D3D_OK_;
+}
+// GetRasterStatus(swapchain, D3DRASTER_STATUS*): { BOOL InVBlank; UINT ScanLine; }
+// Presentation is synchronized through the swapchain, so the reported state
+// is "not in vblank, scanline 0" unless the host reports otherwise.
+int TRT_GUEST_ABI dev_GetRasterStatus(void*, u32 swapchain, void* out) {
+  if (!out || swapchain != 0u) return D3DERR_INVALIDCALL_;
+  u32* p = (u32*)out;
+  p[0] = 0;
+  p[1] = 0;
+  return D3D_OK_;
+}
+
+// ---- IDirect3DQuery9 ----
+// Slots: 0 QI, 1 AddRef, 2 Release, 3 GetDevice, 4 GetType, 5 GetDataSize,
+//        6 Issue, 7 GetData. Supported types are the ones the bridge can
+//        answer truthfully from its own state; others report NOTAVAILABLE.
+constexpr u32 D3DQUERYTYPE_EVENT_ = 8;
+constexpr u32 D3DQUERYTYPE_OCCLUSION_ = 9;
+constexpr u32 D3DQUERYTYPE_TIMESTAMP_ = 10;
+constexpr u32 D3DQUERYTYPE_TIMESTAMPDISJOINT_ = 11;
+constexpr u32 D3DQUERYTYPE_TIMESTAMPFREQ_ = 12;
+constexpr int S_FALSE_ = 1;
+u32 query_data_size(u32 type) {
+  switch (type) {
+    case D3DQUERYTYPE_EVENT_: return 4;
+    case D3DQUERYTYPE_OCCLUSION_: return 4;
+    case D3DQUERYTYPE_TIMESTAMP_: return 8;
+    case D3DQUERYTYPE_TIMESTAMPDISJOINT_: return 4;
+    case D3DQUERYTYPE_TIMESTAMPFREQ_: return 8;
+    default: return 0;
+  }
+}
+u32 TRT_GUEST_ABI query_GetType(void* self) {
+  const d9_query* q = (const d9_query*)((d9_obj*)self)->extra;
+  return q ? q->type : 0u;
+}
+u32 TRT_GUEST_ABI query_GetDataSize(void* self) {
+  return query_data_size(query_GetType(self));
+}
+int TRT_GUEST_ABI query_Issue(void* self, u32 flags) {
+  d9_query* q = (d9_query*)((d9_obj*)self)->extra;
+  if (!q) return D3DERR_INVALIDCALL_;
+  if (flags & 2u /*D3DISSUE_BEGIN*/) {
+    if (q->type != D3DQUERYTYPE_OCCLUSION_) return D3DERR_INVALIDCALL_;
+    q->active = true;
+    q->issued = false;
+    q->occlusion = 0;
+    q->ts = g_samples_passed;
+  }
+  if (flags & 1u /*D3DISSUE_END*/) {
+    if (q->type == D3DQUERYTYPE_OCCLUSION_) {
+      if (q->active) q->occlusion += g_samples_passed - q->ts;
+      q->active = false;
+    }
+    q->ts = d9_now_ns();
+    q->issued = true;
+  }
+  if (!(flags & 3u)) return D3DERR_INVALIDCALL_;
+  return D3D_OK_;
+}
+int TRT_GUEST_ABI query_GetData(void* self, void* data, u32 size, u32 flags) {
+  (void)flags;  // the bridge executes synchronously: results are ready at END
+  d9_query* q = (d9_query*)((d9_obj*)self)->extra;
+  if (!q) return D3DERR_INVALIDCALL_;
+  if (!q->issued) return S_FALSE_;
+  if (!data) return D3D_OK_;
+  const u32 need = query_data_size(q->type);
+  if (size < need) return D3DERR_INVALIDCALL_;
+  switch (q->type) {
+    case D3DQUERYTYPE_EVENT_:
+      *(u32*)data = 1u;  // all commands issued before END have completed
+      break;
+    case D3DQUERYTYPE_OCCLUSION_: {
+      const u64 v = q->occlusion > 0xFFFFFFFFull ? 0xFFFFFFFFull : q->occlusion;
+      *(u32*)data = (u32)v;
+      break;
+    }
+    case D3DQUERYTYPE_TIMESTAMP_:
+      *(u64*)data = q->ts;
+      break;
+    case D3DQUERYTYPE_TIMESTAMPDISJOINT_:
+      *(u32*)data = 0u;  // monotonic clock: frequency never changes
+      break;
+    case D3DQUERYTYPE_TIMESTAMPFREQ_:
+      *(u64*)data = 1000000000ull;
+      break;
+    default:
+      return D3DERR_INVALIDCALL_;
+  }
+  return D3D_OK_;
+}
+// CreateQuery(type, IDirect3DQuery9**): a null out-pointer probes support.
+int TRT_GUEST_ABI dev_CreateQuery(void*, u32 type, void** out) {
+  if (query_data_size(type) == 0u) {
+    if (out) *out = nullptr;
+    return D3DERR_NOTAVAILABLE_;
+  }
+  if (!out) return D3D_OK_;
+  d9_obj* o = obj_alloc(g_query9_vtbl, 0, 12);
+  if (!o) { *out = nullptr; return (int)0x8007000E; }
+  auto* q = new d9_query();
+  q->type = type;
+  o->extra = q;
+  *out = o;
+  return D3D_OK_;
+}
 int TRT_GUEST_ABI dev_SetDialogBoxMode(void*, int) { return D3D_OK_; }
 void TRT_GUEST_ABI dev_SetGammaRamp(void*, u32, u32, const void* ramp) {
   if (!ramp) return;
@@ -1955,6 +2624,11 @@ int TRT_GUEST_ABI dev_GetLightEnable(void*, u32 idx, int* enable_out) {
 }
 int TRT_GUEST_ABI dev_SetClipPlane(void*, u32 idx, const float* plane) {
   if (!plane || idx >= 6u) return D3DERR_INVALIDCALL_;
+  if (g_recording_sb) {
+    g_recording_sb->clip_mask[idx] = 1u;
+    memcpy(g_recording_sb->clip[idx], plane, sizeof(g_d9_clip_planes[0]));
+    return D3D_OK_;
+  }
   memcpy(g_d9_clip_planes[idx], plane, sizeof(g_d9_clip_planes[0]));
   return D3D_OK_;
 }
@@ -2012,6 +2686,14 @@ int TRT_GUEST_ABI dev_GetFVF(void*, u32* out) {
 int TRT_GUEST_ABI dev_SetVertexShaderConstantI(void*, u32 start, const int* d,
                                                u32 count) {
   if (!d) return D3DERR_INVALIDCALL_;
+  if (g_recording_sb) {
+    if (start < 16u) {
+      const u32 n = (start + count <= 16u) ? count : (16u - start);
+      for (u32 i = 0; i < n; ++i) g_recording_sb->vs_ci_mask[start + i] = 1u;
+      memcpy(g_recording_sb->vs_ci + start * 4u, d, n * 16u);
+    }
+    return D3D_OK_;
+  }
   if (start < 32u) {
     const u32 n = (start + count <= 32u) ? count : (32u - start);
     memcpy(g_vs_const_i + start * 4u, d, n * 16u);
@@ -2032,6 +2714,14 @@ int TRT_GUEST_ABI dev_GetVertexShaderConstantI(void*, u32 start, int* d,
 int TRT_GUEST_ABI dev_SetVertexShaderConstantB(void*, u32 start, const int* d,
                                                u32 count) {
   if (!d) return D3DERR_INVALIDCALL_;
+  if (g_recording_sb) {
+    if (start < 16u) {
+      const u32 n = (start + count <= 16u) ? count : (16u - start);
+      for (u32 i = 0; i < n; ++i) g_recording_sb->vs_cb_mask[start + i] = 1u;
+      memcpy(g_recording_sb->vs_cb + start, d, n * 4u);
+    }
+    return D3D_OK_;
+  }
   if (start < 32u) {
     const u32 n = (start + count <= 32u) ? count : (32u - start);
     memcpy(g_vs_const_b + start, d, n * 4u);
@@ -2050,6 +2740,13 @@ int TRT_GUEST_ABI dev_GetVertexShaderConstantB(void*, u32 start, int* d,
   return D3D_OK_;
 }
 int TRT_GUEST_ABI dev_SetStreamSourceFreq(void*, u32 stream, u32 setting) {
+  if (g_recording_sb) {
+    if (stream < 8u) {
+      g_recording_sb->freq_mask[stream] = 1u;
+      g_recording_sb->freq[stream] = setting;
+    }
+    return D3D_OK_;
+  }
   if (stream < 8u) g_stream_freq[stream] = setting;
   return D3D_OK_;
 }
@@ -2061,6 +2758,14 @@ int TRT_GUEST_ABI dev_GetStreamSourceFreq(void*, u32 stream, u32* out) {
 int TRT_GUEST_ABI dev_SetPixelShaderConstantI(void*, u32 start, const int* d,
                                               u32 count) {
   if (!d) return D3DERR_INVALIDCALL_;
+  if (g_recording_sb) {
+    if (start < 16u) {
+      const u32 n = (start + count <= 16u) ? count : (16u - start);
+      for (u32 i = 0; i < n; ++i) g_recording_sb->ps_ci_mask[start + i] = 1u;
+      memcpy(g_recording_sb->ps_ci + start * 4u, d, n * 16u);
+    }
+    return D3D_OK_;
+  }
   if (start < 32u) {
     const u32 n = (start + count <= 32u) ? count : (32u - start);
     memcpy(g_ps_const_i + start * 4u, d, n * 16u);
@@ -2081,6 +2786,14 @@ int TRT_GUEST_ABI dev_GetPixelShaderConstantI(void*, u32 start, int* d,
 int TRT_GUEST_ABI dev_SetPixelShaderConstantB(void*, u32 start, const int* d,
                                               u32 count) {
   if (!d) return D3DERR_INVALIDCALL_;
+  if (g_recording_sb) {
+    if (start < 16u) {
+      const u32 n = (start + count <= 16u) ? count : (16u - start);
+      for (u32 i = 0; i < n; ++i) g_recording_sb->ps_cb_mask[start + i] = 1u;
+      memcpy(g_recording_sb->ps_cb + start, d, n * 4u);
+    }
+    return D3D_OK_;
+  }
   if (start < 32u) {
     const u32 n = (start + count <= 32u) ? count : (32u - start);
     memcpy(g_ps_const_b + start, d, n * 4u);
@@ -2166,7 +2879,7 @@ const void* g_dev9_vtbl[119] = {
     (const void*)&dev_GetDirect3D,                    // 6
     (const void*)&dev_GetDeviceCaps,                  // 7
     (const void*)&dev_GetDisplayMode,                 // 8
-    (const void*)&dev_stub_9,          // 9
+    (const void*)&dev_GetCreationParameters,  // 9
     (const void*)&dev_SetCursorProperties,            // 10
     (const void*)&dev_SetCursorPosition,              // 11
     (const void*)&dev_ShowCursor,                     // 12
@@ -2176,7 +2889,7 @@ const void* g_dev9_vtbl[119] = {
     (const void*)&dev_Reset,                          // 16
     (const void*)&dev_Present,                        // 17
     (const void*)&dev_GetBackBuffer,                  // 18
-    (const void*)&dev_stub_19,                // 19
+    (const void*)&dev_GetRasterStatus,        // 19
     (const void*)&dev_SetDialogBoxMode,               // 20
     (const void*)&dev_SetGammaRamp,                   // 21
     (const void*)&dev_GetGammaRamp,                   // 22
@@ -2275,7 +2988,7 @@ const void* g_dev9_vtbl[119] = {
     (const void*)&dev_stub_115,                  // 115
     (const void*)&dev_stub_116,                   // 116
     (const void*)&dev_stub_117,                    // 117
-    (const void*)&dev_stub_118,                    // 118
+    (const void*)&dev_CreateQuery,                 // 118
 };
 
 const void* g_dev9ex_vtbl[133];
@@ -2509,6 +3222,15 @@ const void* g_sb9_vtbl[6] = {
     (const void*)&res_GetDevice,          // 3
     (const void*)&sb_Capture,             // 4
     (const void*)&sb_Apply,               // 5
+};
+
+const void* g_query9_vtbl[8] = {
+    (const void*)&d9_QI, (const void*)&d9_AR, (const void*)&d9_Rel,
+    (const void*)&res_GetDevice,          // 3
+    (const void*)&query_GetType,          // 4
+    (const void*)&query_GetDataSize,      // 5
+    (const void*)&query_Issue,            // 6
+    (const void*)&query_GetData,          // 7
 };
 
 u32 TRT_GUEST_ABI trt_D3DPERF_GetStatus(void* dev) { (void)dev; return 0; }

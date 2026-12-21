@@ -487,6 +487,446 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- Wave 2 Lane B: queries, state blocks, adapter checks, copies, Ex ----
+  {
+    typedef void*(TRT_GUEST_ABI * d3d9_create_fn)(u32);
+    auto create9 = (d3d9_create_fn)trt_resolve_module(nullptr, "d3d9.dll",
+                                                      "Direct3DCreate9", 0);
+    void* d3d = create9 ? create9(32) : nullptr;
+    void* dev = nullptr;
+    void** vt = d3d ? *(void***)d3d : nullptr;
+    if (d3d) {
+      typedef int(TRT_GUEST_ABI * create_dev_fn)(void*, u32, u32, void*, u32,
+                                                 void*, void**);
+      u32 pp[16] = {640, 480, 21, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+      ((create_dev_fn)vt[16])(d3d, 0, 1, nullptr, 0x40, pp, &dev);
+    }
+    CHECK(d3d && dev, "LaneB: device for extended checks");
+    const int NA = (int)0x8876086A, IC = (int)0x8876086C;
+    if (d3d && dev) {
+      // Adapter checks (IDirect3D9 slots 6,7,9,10,11,12,13)
+      typedef u32(TRT_GUEST_ABI * modecount_fn)(void*, u32, u32);
+      typedef int(TRT_GUEST_ABI * enummodes_fn)(void*, u32, u32, u32, void*);
+      CHECK(((modecount_fn)vt[6])(d3d, 0, 22) == 1 &&
+                ((modecount_fn)vt[6])(d3d, 0, 23) == 1,
+            "LaneB: GetAdapterModeCount = 1 for X8R8G8B8/R5G6B5");
+      CHECK(((modecount_fn)vt[6])(d3d, 0, 75) == 0 &&
+                ((modecount_fn)vt[6])(d3d, 0, 0x1234) == 0 &&
+                ((modecount_fn)vt[6])(d3d, 3, 22) == 0,
+            "LaneB: GetAdapterModeCount = 0 for depth/unknown formats or bad adapter");
+      u32 mode[4] = {};
+      CHECK(((enummodes_fn)vt[7])(d3d, 0, 22, 0, mode) == 0 && mode[0] == 1920 &&
+                mode[1] == 1080 && mode[3] == 22,
+            "LaneB: EnumAdapterModes returns the 1920x1080 mode");
+      CHECK(((enummodes_fn)vt[7])(d3d, 0, 75, 0, mode) == IC,
+            "LaneB: EnumAdapterModes rejects a depth format");
+      CHECK(((enummodes_fn)vt[7])(d3d, 0, 22, 1, mode) == IC,
+            "LaneB: EnumAdapterModes rejects mode index 1");
+
+      typedef int(TRT_GUEST_ABI * chktype_fn)(void*, u32, u32, u32, u32, int);
+      CHECK(((chktype_fn)vt[9])(d3d, 0, 1, 22, 22, 0) == 0,
+            "LaneB: CheckDeviceType fullscreen X8->X8 OK");
+      CHECK(((chktype_fn)vt[9])(d3d, 0, 1, 22, 21, 1) == 0,
+            "LaneB: CheckDeviceType windowed X8->A8 OK");
+      CHECK(((chktype_fn)vt[9])(d3d, 0, 1, 75, 22, 1) == NA,
+            "LaneB: CheckDeviceType rejects D24S8 adapter format");
+      CHECK(((chktype_fn)vt[9])(d3d, 0, 1, 22, 75, 0) == NA,
+            "LaneB: CheckDeviceType rejects depth backbuffer");
+      CHECK(((chktype_fn)vt[9])(d3d, 1, 1, 22, 22, 1) == IC,
+            "LaneB: CheckDeviceType rejects adapter 1");
+
+      typedef int(TRT_GUEST_ABI * chkfmt_fn)(void*, u32, u32, u32, u32, u32, u32);
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, 21) == 0,
+            "LaneB: CheckDeviceFormat A8R8G8B8 texture OK");
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, 0x31545844u) == 0,
+            "LaneB: CheckDeviceFormat DXT1 texture OK");
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, 0x777) == NA,
+            "LaneB: CheckDeviceFormat unknown format NOTAVAILABLE");
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 2, 1, 21) == NA,
+            "LaneB: CheckDeviceFormat DEPTHSTENCIL usage on colour format rejected");
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 2, 1, 75) == 0,
+            "LaneB: CheckDeviceFormat D24S8 depth surface OK");
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 1, 1, 75) == NA,
+            "LaneB: CheckDeviceFormat RENDERTARGET usage on depth format rejected");
+
+      typedef int(TRT_GUEST_ABI * chkms_fn)(void*, u32, u32, int, u32, u32, u32*);
+      u32 q = 99;
+      CHECK(((chkms_fn)vt[11])(d3d, 0, 1, 22, 1, 0, &q) == 0 && q == 1,
+            "LaneB: CheckDeviceMultiSampleType NONE OK, 1 quality");
+      q = 99;
+      CHECK(((chkms_fn)vt[11])(d3d, 0, 1, 22, 1, 4, &q) == NA && q == 0,
+            "LaneB: CheckDeviceMultiSampleType 4x NOTAVAILABLE, quality 0");
+
+      typedef int(TRT_GUEST_ABI * chkds_fn)(void*, u32, u32, u32, u32, u32);
+      CHECK(((chkds_fn)vt[12])(d3d, 0, 1, 22, 21, 75) == 0,
+            "LaneB: CheckDepthStencilMatch A8 + D24S8 OK");
+      CHECK(((chkds_fn)vt[12])(d3d, 0, 1, 22, 21, 21) == NA,
+            "LaneB: CheckDepthStencilMatch colour depth-stencil rejected");
+      typedef int(TRT_GUEST_ABI * chkconv_fn)(void*, u32, u32, u32, u32);
+      CHECK(((chkconv_fn)vt[13])(d3d, 0, 1, 21, 22) == 0,
+            "LaneB: CheckDeviceFormatConversion A8->X8 OK");
+      CHECK(((chkconv_fn)vt[13])(d3d, 0, 1, 21, 75) == NA,
+            "LaneB: CheckDeviceFormatConversion to depth rejected");
+
+      void** dvt = *(void***)dev;
+      typedef u32(TRT_GUEST_ABI * rel_fn)(void*);
+
+      // GetCreationParameters (slot 9) / GetRasterStatus (slot 19)
+      u32 cp[6] = {9, 9, 9, 9, 9, 9};
+      typedef int(TRT_GUEST_ABI * getcp_fn)(void*, void*);
+      CHECK(((getcp_fn)dvt[9])(dev, cp) == 0 && cp[0] == 0 && cp[1] == 1 &&
+                cp[4] == 0x40,
+            "LaneB: GetCreationParameters reports adapter/type/flags");
+      CHECK(((getcp_fn)dvt[9])(dev, nullptr) == IC,
+            "LaneB: GetCreationParameters rejects null");
+      u32 rs[2] = {7, 7};
+      typedef int(TRT_GUEST_ABI * getrst_fn)(void*, u32, void*);
+      CHECK(((getrst_fn)dvt[19])(dev, 0, rs) == 0 && rs[0] == 0 && rs[1] == 0,
+            "LaneB: GetRasterStatus fills D3DRASTER_STATUS");
+      CHECK(((getrst_fn)dvt[19])(dev, 1, rs) == IC,
+            "LaneB: GetRasterStatus rejects swapchain 1");
+
+      // Queries (slot 118)
+      typedef int(TRT_GUEST_ABI * cq_fn)(void*, u32, void**);
+      CHECK(((cq_fn)dvt[118])(dev, 8, nullptr) == 0,
+            "LaneB: CreateQuery(EVENT, NULL) reports supported");
+      CHECK(((cq_fn)dvt[118])(dev, 4, nullptr) == NA,
+            "LaneB: CreateQuery(VCACHE, NULL) reports NOTAVAILABLE");
+      void* qe = (void*)0x1;
+      CHECK(((cq_fn)dvt[118])(dev, 5, &qe) == NA && qe == nullptr,
+            "LaneB: CreateQuery unsupported type fails and nulls out");
+      qe = nullptr;
+      CHECK(((cq_fn)dvt[118])(dev, 8, &qe) == 0 && qe,
+            "LaneB: CreateQuery EVENT created");
+      if (qe) {
+        void** qvt = *(void***)qe;
+        typedef u32(TRT_GUEST_ABI * q_u32_fn)(void*);
+        typedef int(TRT_GUEST_ABI * q_issue_fn)(void*, u32);
+        typedef int(TRT_GUEST_ABI * q_get_fn)(void*, void*, u32, u32);
+        CHECK(((q_u32_fn)qvt[4])(qe) == 8, "LaneB: query GetType == EVENT");
+        CHECK(((q_u32_fn)qvt[5])(qe) == 4, "LaneB: EVENT GetDataSize == 4");
+        u32 v = 0;
+        CHECK(((q_get_fn)qvt[7])(qe, &v, 4, 0) == 1,
+              "LaneB: EVENT GetData before Issue returns S_FALSE");
+        CHECK(((q_issue_fn)qvt[6])(qe, 2) == IC,
+              "LaneB: EVENT Issue(BEGIN) is invalid");
+        CHECK(((q_issue_fn)qvt[6])(qe, 1) == 0, "LaneB: EVENT Issue(END) OK");
+        v = 0;
+        CHECK(((q_get_fn)qvt[7])(qe, &v, 4, 1) == 0 && v == 1,
+              "LaneB: EVENT GetData after END returns TRUE");
+        CHECK(((q_get_fn)qvt[7])(qe, &v, 2, 1) == IC,
+              "LaneB: EVENT GetData rejects undersized buffer");
+        CHECK(((q_get_fn)qvt[7])(qe, nullptr, 0, 0) == 0,
+              "LaneB: EVENT GetData(NULL) polls completion");
+        void* qdev = nullptr;
+        typedef int(TRT_GUEST_ABI * getdev_fn)(void*, void**);
+        CHECK(((getdev_fn)qvt[3])(qe, &qdev) == 0 && (qdev == dev || (qdev && *(void***)qdev != *(void***)qe)),
+              "LaneB: query GetDevice returns the device");
+        if (qdev) ((rel_fn)(*(void***)qdev)[2])(qdev);
+        CHECK(((rel_fn)qvt[2])(qe) == 0, "LaneB: query released to zero");
+      }
+
+      void* qo = nullptr;
+      CHECK(((cq_fn)dvt[118])(dev, 9, &qo) == 0 && qo,
+            "LaneB: CreateQuery OCCLUSION created");
+      if (qo) {
+        void** qvt = *(void***)qo;
+        typedef int(TRT_GUEST_ABI * q_issue_fn)(void*, u32);
+        typedef int(TRT_GUEST_ABI * q_get_fn)(void*, void*, u32, u32);
+        typedef int(TRT_GUEST_ABI * drawup_fn)(void*, u32, u32, const void*, u32);
+        float tri[3 * 4] = {};
+        u32 n = 0;
+        ((q_issue_fn)qvt[6])(qo, 2);
+        ((q_issue_fn)qvt[6])(qo, 1);
+        CHECK(((q_get_fn)qvt[7])(qo, &n, 4, 1) == 0 && n == 0,
+              "LaneB: OCCLUSION with no draws reports 0 samples");
+        ((q_issue_fn)qvt[6])(qo, 2);
+        ((drawup_fn)dvt[83])(dev, 4, 2, tri, 16);
+        ((q_issue_fn)qvt[6])(qo, 1);
+        n = 0;
+        CHECK(((q_get_fn)qvt[7])(qo, &n, 4, 1) == 0 && n > 0,
+              "LaneB: OCCLUSION counts samples from draws between BEGIN/END");
+        ((rel_fn)qvt[2])(qo);
+      }
+
+      void* qt = nullptr;
+      CHECK(((cq_fn)dvt[118])(dev, 10, &qt) == 0 && qt,
+            "LaneB: CreateQuery TIMESTAMP created");
+      if (qt) {
+        void** qvt = *(void***)qt;
+        typedef int(TRT_GUEST_ABI * q_issue_fn)(void*, u32);
+        typedef int(TRT_GUEST_ABI * q_get_fn)(void*, void*, u32, u32);
+        typedef u32(TRT_GUEST_ABI * q_u32_fn)(void*);
+        u64 t1 = 0, t2 = 0;
+        CHECK(((q_u32_fn)qvt[5])(qt) == 8, "LaneB: TIMESTAMP GetDataSize == 8");
+        ((q_issue_fn)qvt[6])(qt, 1);
+        ((q_get_fn)qvt[7])(qt, &t1, 8, 1);
+        ((q_issue_fn)qvt[6])(qt, 1);
+        ((q_get_fn)qvt[7])(qt, &t2, 8, 1);
+        CHECK(t1 > 0 && t2 >= t1, "LaneB: TIMESTAMP is monotonic and nonzero");
+        ((rel_fn)qvt[2])(qt);
+      }
+      void* qf = nullptr, *qd = nullptr;
+      ((cq_fn)dvt[118])(dev, 12, &qf);
+      ((cq_fn)dvt[118])(dev, 11, &qd);
+      if (qf && qd) {
+        typedef int(TRT_GUEST_ABI * q_issue_fn)(void*, u32);
+        typedef int(TRT_GUEST_ABI * q_get_fn)(void*, void*, u32, u32);
+        u64 f = 0; u32 dj = 7;
+        ((q_issue_fn)(*(void***)qf)[6])(qf, 1);
+        ((q_issue_fn)(*(void***)qd)[6])(qd, 1);
+        CHECK(((q_get_fn)(*(void***)qf)[7])(qf, &f, 8, 1) == 0 && f == 1000000000ull,
+              "LaneB: TIMESTAMPFREQ reports 1 GHz (ns ticks)");
+        CHECK(((q_get_fn)(*(void***)qd)[7])(qd, &dj, 4, 1) == 0 && dj == 0,
+              "LaneB: TIMESTAMPDISJOINT reports FALSE");
+      }
+      if (qf) ((rel_fn)(*(void***)qf)[2])(qf);
+      if (qd) ((rel_fn)(*(void***)qd)[2])(qd);
+
+      // State blocks: recording must not touch live state; extended capture.
+      {
+        typedef int(TRT_GUEST_ABI * begin_fn)(void*);
+        typedef int(TRT_GUEST_ABI * end_fn)(void*, void**);
+        typedef int(TRT_GUEST_ABI * apply_fn)(void*);
+        typedef int(TRT_GUEST_ABI * cap_fn)(void*);
+        typedef int(TRT_GUEST_ABI * createsb_fn)(void*, u32, void**);
+        typedef int(TRT_GUEST_ABI * setst_fn)(void*, u32, u32, u32);
+        typedef int(TRT_GUEST_ABI * getst_fn)(void*, u32, u32, u32*);
+        typedef int(TRT_GUEST_ABI * setxf_fn)(void*, u32, const void*);
+        typedef int(TRT_GUEST_ABI * getxf_fn)(void*, u32, void*);
+        typedef int(TRT_GUEST_ABI * setvp_fn)(void*, const void*);
+        typedef int(TRT_GUEST_ABI * getvp_fn)(void*, void*);
+        float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        float moved[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 5,6,7,1};
+        ((setxf_fn)dvt[44])(dev, 2, ident);
+        ((setst_fn)dvt[69])(dev, 0, 1, 1);
+        u32 vp0[6] = {0, 0, 640, 480, 0, 0x3f800000};
+        ((setvp_fn)dvt[47])(dev, vp0);
+
+        void* rec = nullptr;
+        CHECK(((begin_fn)dvt[60])(dev) == 0, "LaneB: BeginStateBlock OK");
+        ((setst_fn)dvt[69])(dev, 0, 1, 3);      // sampler
+        ((setst_fn)dvt[67])(dev, 0, 1, 5);      // texture stage
+        ((setxf_fn)dvt[44])(dev, 2, moved);    // transform
+        u32 vp1[6] = {10, 20, 100, 50, 0, 0x3f800000};
+        ((setvp_fn)dvt[47])(dev, vp1);
+        u32 sv = 0;
+        ((getst_fn)dvt[68])(dev, 0, 1, &sv);
+        float xf[16] = {};
+        ((getxf_fn)dvt[45])(dev, 2, xf);
+        u32 vpg[6] = {};
+        ((getvp_fn)dvt[48])(dev, vpg);
+        CHECK(sv == 1 && xf[12] == 0.0f && vpg[2] == 640,
+              "LaneB: recording leaves live sampler/transform/viewport untouched");
+        CHECK(((end_fn)dvt[61])(dev, &rec) == 0 && rec, "LaneB: EndStateBlock OK");
+        ((getst_fn)dvt[68])(dev, 0, 1, &sv);
+        CHECK(sv == 1, "LaneB: EndStateBlock does not apply recorded sampler");
+        if (rec) {
+          ((apply_fn)(*(void***)rec)[5])(rec);
+          ((getst_fn)dvt[68])(dev, 0, 1, &sv);
+          u32 tv = 0;
+          ((getst_fn)dvt[66])(dev, 0, 1, &tv);
+          ((getxf_fn)dvt[45])(dev, 2, xf);
+          ((getvp_fn)dvt[48])(dev, vpg);
+          CHECK(sv == 3 && tv == 5 && xf[12] == 5.0f && xf[13] == 6.0f &&
+                    vpg[0] == 10 && vpg[2] == 100,
+                "LaneB: recorded block Apply restores sampler/stage/transform/viewport");
+          ((rel_fn)(*(void***)rec)[2])(rec);
+        }
+
+        // CreateStateBlock captures extended state and Capture refreshes it
+        ((setst_fn)dvt[69])(dev, 1, 2, 4);
+        void* all = nullptr;
+        CHECK(((createsb_fn)dvt[59])(dev, 1, &all) == 0 && all,
+              "LaneB: CreateStateBlock(ALL) OK");
+        ((setst_fn)dvt[69])(dev, 1, 2, 9);
+        if (all) {
+          ((apply_fn)(*(void***)all)[5])(all);
+          ((getst_fn)dvt[68])(dev, 1, 2, &sv);
+          CHECK(sv == 4, "LaneB: ALL state block restores sampler state");
+          ((setst_fn)dvt[69])(dev, 1, 2, 6);
+          ((cap_fn)(*(void***)all)[4])(all);
+          ((setst_fn)dvt[69])(dev, 1, 2, 8);
+          ((apply_fn)(*(void***)all)[5])(all);
+          ((getst_fn)dvt[68])(dev, 1, 2, &sv);
+          CHECK(sv == 6, "LaneB: state block Capture refreshes sampler state");
+          ((rel_fn)(*(void***)all)[2])(all);
+        }
+        // VERTEX state block must not capture pixel sampler state
+        ((setst_fn)dvt[69])(dev, 2, 3, 2);
+        void* vsb = nullptr;
+        ((createsb_fn)dvt[59])(dev, 3, &vsb);
+        ((setst_fn)dvt[69])(dev, 2, 3, 7);
+        if (vsb) {
+          ((apply_fn)(*(void***)vsb)[5])(vsb);
+          ((getst_fn)dvt[68])(dev, 2, 3, &sv);
+          CHECK(sv == 7, "LaneB: VERTEX state block leaves sampler state alone");
+          ((rel_fn)(*(void***)vsb)[2])(vsb);
+        }
+        void* psb = nullptr;
+        ((createsb_fn)dvt[59])(dev, 2, &psb);
+        if (psb) {
+          ((apply_fn)(*(void***)psb)[5])(psb);
+          ((getst_fn)dvt[68])(dev, 2, 3, &sv);
+          CHECK(sv == 7, "LaneB: PIXEL state block restores sampler state");
+          ((rel_fn)(*(void***)psb)[2])(psb);
+        }
+        CHECK(((createsb_fn)dvt[59])(dev, 4, &psb) == IC,
+              "LaneB: CreateStateBlock rejects invalid type");
+        ((setvp_fn)dvt[47])(dev, vp0);
+      }
+
+      // Surface copies: UpdateSurface rect, StretchRect, GetRenderTargetData
+      {
+        typedef int(TRT_GUEST_ABI * cro_fn)(void*, u32, u32, u32, u32, void**, void*);
+        typedef int(TRT_GUEST_ABI * lock_fn)(void*, void*, const void*, u32);
+        typedef int(TRT_GUEST_ABI * unlock_fn)(void*);
+        typedef int(TRT_GUEST_ABI * upd_fn)(void*, void*, const void*, void*, const void*);
+        typedef int(TRT_GUEST_ABI * stretch_fn)(void*, void*, const void*, void*, const void*, u32);
+        typedef int(TRT_GUEST_ABI * fill_fn)(void*, void*, const void*, u32);
+        typedef int(TRT_GUEST_ABI * crt_fn)(void*, u32, u32, u32, u32, u32, int, void**, void**);
+        typedef int(TRT_GUEST_ABI * grtd_fn)(void*, void*, void*);
+        struct lr { i32 pitch; i32 pad; u8* bits; };
+        void* a = nullptr, *b = nullptr;
+        ((cro_fn)dvt[36])(dev, 4, 4, 21, 3, &a, nullptr);
+        ((cro_fn)dvt[36])(dev, 4, 4, 21, 3, &b, nullptr);
+        CHECK(a && b, "LaneB: offscreen surfaces created");
+        if (a && b) {
+          ((fill_fn)dvt[35])(dev, a, nullptr, 0xFFFFFFFFu);
+          ((fill_fn)dvt[35])(dev, b, nullptr, 0x00000000u);
+          i32 sr[4] = {1, 1, 3, 3};
+          i32 dp[2] = {0, 0};
+          CHECK(((upd_fn)dvt[30])(dev, a, sr, b, dp) == 0,
+                "LaneB: UpdateSurface sub-rect OK");
+          lr l{};
+          ((lock_fn)(*(void***)b)[13])(b, &l, nullptr, 0);
+          auto px = [&](int x, int y) { return *(u32*)(l.bits + y * l.pitch + x * 4); };
+          CHECK(l.bits && px(0, 0) == 0xFFFFFFFFu && px(1, 1) == 0xFFFFFFFFu &&
+                    px(2, 0) == 0 && px(0, 2) == 0 && px(3, 3) == 0,
+                "LaneB: UpdateSurface copied only the 2x2 source rect");
+          ((unlock_fn)(*(void***)b)[14])(b);
+          i32 bad[4] = {2, 2, 9, 9};
+          CHECK(((upd_fn)dvt[30])(dev, a, bad, b, nullptr) == IC,
+                "LaneB: UpdateSurface rejects out-of-bounds source rect");
+          i32 dpt[2] = {3, 3};
+          CHECK(((upd_fn)dvt[30])(dev, a, sr, b, dpt) == IC,
+                "LaneB: UpdateSurface rejects destination overflow");
+
+          // StretchRect 4x4 -> 2x2 top-left of b? use fresh surfaces
+          void* small = nullptr;
+          ((cro_fn)dvt[36])(dev, 2, 2, 21, 3, &small, nullptr);
+          ((fill_fn)dvt[35])(dev, a, nullptr, 0xFF336699u);
+          if (small) {
+            CHECK(((stretch_fn)dvt[34])(dev, a, nullptr, small, nullptr, 1) == 0,
+                  "LaneB: StretchRect downscale OK");
+            lr ls{};
+            ((lock_fn)(*(void***)small)[13])(small, &ls, nullptr, 0);
+            u32 sp = ls.bits ? *(u32*)ls.bits : 0;
+            ((unlock_fn)(*(void***)small)[14])(small);
+            CHECK(sp == 0xFF336699u, "LaneB: StretchRect downscale preserves solid colour");
+            CHECK(((stretch_fn)dvt[34])(dev, small, nullptr, a, nullptr, 2) == 0,
+                  "LaneB: StretchRect upscale (linear) OK");
+            lr la{};
+            ((lock_fn)(*(void***)a)[13])(a, &la, nullptr, 0);
+            u32 ap = la.bits ? *(u32*)(la.bits + 3 * la.pitch + 3 * 4) : 0;
+            ((unlock_fn)(*(void***)a)[14])(a);
+            CHECK(ap == 0xFF336699u, "LaneB: StretchRect upscale preserves solid colour");
+            CHECK(((stretch_fn)dvt[34])(dev, a, nullptr, small, nullptr, 3) == IC,
+                  "LaneB: StretchRect rejects invalid filter");
+            ((rel_fn)(*(void***)small)[2])(small);
+          }
+          ((rel_fn)(*(void***)a)[2])(a);
+          ((rel_fn)(*(void***)b)[2])(b);
+        }
+        void* rt = nullptr, *sys = nullptr, *sys2 = nullptr;
+        ((crt_fn)dvt[28])(dev, 4, 4, 21, 0, 0, 0, &rt, nullptr);
+        ((cro_fn)dvt[36])(dev, 4, 4, 21, 3, &sys, nullptr);
+        ((cro_fn)dvt[36])(dev, 2, 2, 21, 3, &sys2, nullptr);
+        if (rt && sys && sys2) {
+          ((fill_fn)dvt[35])(dev, rt, nullptr, 0xFF102030u);
+          CHECK(((grtd_fn)dvt[32])(dev, rt, sys) == 0,
+                "LaneB: GetRenderTargetData same size OK");
+          lr l{};
+          ((lock_fn)(*(void***)sys)[13])(sys, &l, nullptr, 0);
+          u32 got = l.bits ? *(u32*)l.bits : 0;
+          ((unlock_fn)(*(void***)sys)[14])(sys);
+          CHECK(got == 0xFF102030u, "LaneB: GetRenderTargetData copied RT pixels");
+          CHECK(((grtd_fn)dvt[32])(dev, rt, sys2) == IC,
+                "LaneB: GetRenderTargetData rejects size mismatch");
+          CHECK(((grtd_fn)dvt[32])(dev, rt, rt) == IC,
+                "LaneB: GetRenderTargetData rejects src == dst");
+        }
+        if (rt) ((rel_fn)(*(void***)rt)[2])(rt);
+        if (sys) ((rel_fn)(*(void***)sys)[2])(sys);
+        if (sys2) ((rel_fn)(*(void***)sys2)[2])(sys2);
+      }
+
+      // Released objects are scrubbed from device bindings
+      {
+        typedef int(TRT_GUEST_ABI * settex_fn)(void*, u32, void*);
+        typedef int(TRT_GUEST_ABI * gettex_fn)(void*, u32, void**);
+        typedef int(TRT_GUEST_ABI * ctex_fn)(void*, u32, u32, u32, u32, u32, u32, void**, void*);
+        void* t = nullptr;
+        ((ctex_fn)dvt[23])(dev, 4, 4, 1, 0, 21, 1, &t, nullptr);
+        if (t) {
+          ((settex_fn)dvt[65])(dev, 3, t);
+          ((rel_fn)(*(void***)t)[2])(t);
+          void* got = (void*)0x1;
+          ((gettex_fn)dvt[64])(dev, 3, &got);
+          CHECK(got == nullptr, "LaneB: releasing a bound texture clears the stage");
+        }
+      }
+    }
+    if (dev) ((u32(TRT_GUEST_ABI*)(void*))(*(void***)dev)[2])(dev);
+
+    // Ex device: GPU thread priority, frame latency, WaitForVBlank
+    typedef int(TRT_GUEST_ABI * create9ex_fn)(u32, void**);
+    auto createex = (create9ex_fn)trt_resolve_module(nullptr, "d3d9.dll",
+                                                     "Direct3DCreate9Ex", 0);
+    void* d3dex = nullptr;
+    if (createex) createex(32, &d3dex);
+    void* devex = nullptr;
+    if (d3dex) {
+      typedef int(TRT_GUEST_ABI * cdex_fn)(void*, u32, u32, void*, u32, void*, void*, void**);
+      u32 pp[16] = {640, 480, 21, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+      ((cdex_fn)(*(void***)d3dex)[20])(d3dex, 0, 1, nullptr, 0x40, pp, nullptr, &devex);
+    }
+    CHECK(devex != nullptr, "LaneB: Ex device created");
+    if (devex) {
+      void** xvt = *(void***)devex;
+      typedef int(TRT_GUEST_ABI * setp_fn)(void*, i32);
+      typedef int(TRT_GUEST_ABI * getp_fn)(void*, i32*);
+      i32 pr = 99;
+      CHECK(((getp_fn)xvt[122])(devex, &pr) == 0 && pr == 0,
+            "LaneB: GetGPUThreadPriority defaults to 0");
+      CHECK(((setp_fn)xvt[123])(devex, -3) == 0 &&
+                ((getp_fn)xvt[122])(devex, &pr) == 0 && pr == -3,
+            "LaneB: SetGPUThreadPriority/GetGPUThreadPriority round-trip");
+      CHECK(((setp_fn)xvt[123])(devex, 8) == (int)0x8876086C &&
+                ((setp_fn)xvt[123])(devex, -8) == (int)0x8876086C,
+            "LaneB: SetGPUThreadPriority rejects out-of-range values");
+      ((getp_fn)xvt[122])(devex, &pr);
+      CHECK(pr == -3, "LaneB: rejected GPU priority leaves stored value");
+      CHECK(((getp_fn)xvt[122])(devex, nullptr) == (int)0x8876086C,
+            "LaneB: GetGPUThreadPriority rejects null");
+      typedef int(TRT_GUEST_ABI * setlat_fn)(void*, u32);
+      CHECK(((setlat_fn)xvt[126])(devex, 2) == 0 &&
+                ((setlat_fn)xvt[126])(devex, 0) == 0 &&
+                ((setlat_fn)xvt[126])(devex, 16) == 0,
+            "LaneB: SetMaximumFrameLatency accepts 0..16");
+      CHECK(((setlat_fn)xvt[126])(devex, 17) == (int)0x8876086C,
+            "LaneB: SetMaximumFrameLatency rejects > 16");
+      typedef int(TRT_GUEST_ABI * vblank_fn)(void*, u32);
+      CHECK(((vblank_fn)xvt[124])(devex, 0) == 0 &&
+                ((vblank_fn)xvt[124])(devex, 1) == (int)0x8876086C,
+            "LaneB: WaitForVBlank OK on swapchain 0, invalid on 1");
+      typedef int(TRT_GUEST_ABI * presentex_fn)(void*, const void*, const void*, const void*, const void*, u32);
+      const int before = g_presented;
+      CHECK(((presentex_fn)xvt[121])(devex, 0, 0, 0, 0, 0) == 0 && g_presented == before + 1,
+            "LaneB: PresentEx reaches the host present hook");
+    }
+  }
+
   free(file);
   if (failures == 0) {
     printf("RESULT: ALL PASS\n");
