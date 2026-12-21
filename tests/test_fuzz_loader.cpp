@@ -256,6 +256,36 @@ int main(int argc, char** argv) {
             "PE32 insane TLS RVA -> TRT_ERR_TLS_BOUNDS");
     }
     {
+      // PE32 TLS AddressOfCallbacks below guest_base (guest_base - 2 wrap check) -> TRT_ERR_TLS_BOUNDS
+      std::vector<u8> m = *pe32_seed;
+      const u32 off = pe32_dir_off(m, 9);
+      // Point TLS directory at RVA 0x1000 (inside mapped image) with AddressOfCallbacks = 0x0FFFFFFE (< 0x10000000)
+      u32 tls_rva = 0x1000u, tls_sz = 24u;
+      if (off + 8 <= m.size()) {
+        memcpy(m.data() + off, &tls_rva, 4);
+        memcpy(m.data() + off + 4, &tls_sz, 4);
+        // Find file offset of section containing RVA 0x1000
+        u32 nt_off = 0; memcpy(&nt_off, m.data() + 0x3C, 4);
+        u16 opt_sz = 0; memcpy(&opt_sz, m.data() + nt_off + 20, 2);
+        const u32 sh0 = nt_off + 24 + opt_sz;
+        u32 roff = 0, rsz = 0, vaddr = 0;
+        if (sh0 + 40 <= m.size()) {
+          memcpy(&vaddr, m.data() + sh0 + 12, 4);
+          memcpy(&rsz, m.data() + sh0 + 16, 4);
+          memcpy(&roff, m.data() + sh0 + 20, 4);
+          if (vaddr == 0x1000u && rsz >= 24 && roff + 24 <= m.size()) {
+            memset(m.data() + roff, 0, 24);
+            // guest_base for held_pe32's sibling is >= 0x10010000; 0x0FFFFFFE is strictly below it
+            // and used to wrap arr_rva + 4 when guest_base == 0x10000000.
+            u32 below_cb = 0x0FFFFFFEu;
+            memcpy(m.data() + roff + 12, &below_cb, 4);
+            CHECK(load_rc(m, nullptr) == TRT_ERR_TLS_BOUNDS,
+                  "PE32 TLS AddressOfCallbacks below guest_base -> TRT_ERR_TLS_BOUNDS");
+          }
+        }
+      }
+    }
+    {
       // absurd section count
       std::vector<u8> m = *pe32_seed;
       u32 nt_off = 0;

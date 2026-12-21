@@ -834,6 +834,16 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
     return trt_map_pe32(be, rs, file, file_size, out);
   if (machine != TRT_PE_MACHINE_X64 || magic != TRT_PE_OPT64_MAGIC)
     return fail(&img, be, TRT_ERR_NOT_PE64, "neither PE64 (0x8664/0x020b) nor PE32 (0x014c/0x010b)");
+  // Validate SizeOfOptionalHeader and NumberOfRvaAndSizes before indexing data
+  // directories, mirroring PE32 so short optional headers never read section headers.
+  const u16 opt_size = rd16((const u8*)&nt->file_header.size_of_optional_header);
+  if (opt_size < TRT_PE64_OPT_DIRS_OFF)
+    return fail(&img, be, TRT_ERR_SECTION_BOUNDS, "optional header < 112 bytes");
+  const u32 num_dirs = rd32((const u8*)&nt->optional_header.number_of_rva_and_sizes);
+  if (num_dirs > TRT_PE_NUM_DIRECTORIES ||
+      (u32)opt_size < TRT_PE64_OPT_DIRS_OFF + 8u * num_dirs)
+    return fail(&img, be, TRT_ERR_SECTION_BOUNDS,
+                "optional header too small for data directories");
   u32 nsec = rd16((const u8*)&nt->file_header.number_of_sections);
   if (nsec == 0 || nsec > 96)
     return fail(&img, be, TRT_ERR_NO_SECTIONS, "section count 0 or >96");
@@ -846,7 +856,13 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
   const u64 preferred = rd64((const u8*)&nt->optional_header.image_base);
   const u64 entry_rva = rd32((const u8*)&nt->optional_header.address_of_entry_point);
   const u64 size_headers = rd32((const u8*)&nt->optional_header.size_of_headers);
-  const trt_data_directory* dirs = nt->optional_header.directories;
+  trt_data_directory dirs_buf[TRT_PE_NUM_DIRECTORIES];
+  memset(dirs_buf, 0, sizeof(dirs_buf));
+  if (num_dirs > 0) {
+    memcpy(dirs_buf, nt->optional_header.directories,
+           sizeof(trt_data_directory) * num_dirs);
+  }
+  const trt_data_directory* dirs = dirs_buf;
 
   // ---- 2b. managed (.NET) assemblies ----
   // A PE with a COM descriptor (data directory 14) is a .NET assembly: its
@@ -856,15 +872,12 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
   // dying later at import bind with an unexplained mscoree.dll error.
   // Deliberately NOT a STUB: binding _CorExeMain to a thunk that returns 0
   // would make the game "exit 0" silently, which is worse than failing.
-  if (rd32((const u8*)&nt->optional_header.number_of_rva_and_sizes) >
-          TRT_PE_DIR_COM_DESCRIPTOR &&
-      dirs[TRT_PE_DIR_COM_DESCRIPTOR].virtual_address != 0)
+  if (dirs[TRT_PE_DIR_COM_DESCRIPTOR].virtual_address != 0)
     return fail(&img, be, TRT_ERR_MANAGED,
                 "managed .NET assembly (COM descriptor present); no CLR on console");
 
   // section headers live right after optional header, in the file
-  const u8* sec_base = (const u8*)&nt->optional_header +
-                       rd16((const u8*)&nt->file_header.size_of_optional_header);
+  const u8* sec_base = (const u8*)&nt->optional_header + opt_size;
   if ((size_t)(sec_base - file) + (size_t)nsec * sizeof(trt_section_header) > file_size)
     return fail(&img, be, TRT_ERR_SECTION_BOUNDS, "section headers out of file");
 
@@ -1027,7 +1040,8 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
       const trt_import_descriptor* desc =
           (const trt_import_descriptor*)(img.base + imp_va + d);
       if (!desc->first_thunk && !desc->name) break;  // terminator
-      if (desc->name >= size_of_image || desc->first_thunk >= size_of_image)
+      if (!desc->name || !desc->first_thunk ||
+          desc->name >= size_of_image || desc->first_thunk >= size_of_image)
         return fail(&img, be, TRT_ERR_IMPORT, "import descriptor out of image");
       if (!pe_cstr_in_image(img.base, desc->name, size_of_image, 256))
         return fail(&img, be, TRT_ERR_IMPORT, "import module name not terminated");
@@ -1035,6 +1049,8 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
       const u64 int_rva = desc->original_first_thunk ? desc->original_first_thunk
                                                      : desc->first_thunk;
       const u64 iat_rva = desc->first_thunk;
+      if (int_rva >= size_of_image)
+        return fail(&img, be, TRT_ERR_IMPORT, "import INT RVA out of image");
       u32 bound = 0;
       for (u64 t = iat_rva;; t += 8) {
         const u64 lt = int_rva + (t - iat_rva);
@@ -1090,13 +1106,6 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
         {  // .151 diagnostic: log EVERY bind (was first-symbol-only),
            // so a hanging DllMain's import surface is visible.
            // .152: print the ordinal value for ordinal imports.
-          char sym_display[280];
-          if (sym_name) {
-            snprintf(sym_display, sizeof(sym_display), "%s", sym_name);
-          } else {
-            snprintf(sym_display, sizeof(sym_display), "#ordinal %u",
-                     (unsigned)ordinal);
-          }
           char line[256];
           char symbuf[16];
           snprintf(line, sizeof(line), "trt: bind %s!%s -> %p", mod_name,
@@ -1135,16 +1144,20 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
       // the image loaded at its preferred base (delta==0); the first relocated
       // TLS-bearing DLL (baselib.dll inside GameAssembly's run) produced a
       // huge bogus rva and died TLS_BOUNDS. STAGE 6 run-depth found it.
-      const u64 arr_rva =
-          (u64)tls->address_of_callbacks - (u64)(uintptr_t)img.base;
-      if (arr_rva + 8 > size_of_image)
+      const u64 base_va = (u64)(uintptr_t)img.base;
+      if ((u64)tls->address_of_callbacks < base_va)
+        return fail(&img, be, TRT_ERR_TLS_BOUNDS, "tls callback array below image base");
+      const u64 arr_rva = (u64)tls->address_of_callbacks - base_va;
+      if (arr_rva >= size_of_image || size_of_image - arr_rva < 8)
         return fail(&img, be, TRT_ERR_TLS_BOUNDS, "tls callback array out of image");
       u64 c = arr_rva;
-      for (; c + 8 <= size_of_image &&
+      for (; c <= size_of_image - 8 &&
              img.tls_callback_count < TRT_MAX_TLS_CALLBACKS; c += 8) {
         const u64 cb = rd64(img.base + c);
         if (cb == 0) break;
-        const u64 cb_rva = cb - (u64)(uintptr_t)img.base;
+        if (cb < base_va)
+          return fail(&img, be, TRT_ERR_TLS_BOUNDS, "tls callback below image base");
+        const u64 cb_rva = cb - base_va;
         if (cb_rva >= size_of_image)
           return fail(&img, be, TRT_ERR_TLS_BOUNDS, "tls callback out of image");
         img.tls_callback_rvas[img.tls_callback_count++] = cb_rva;
@@ -1181,12 +1194,21 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
         u32 zero_fill, chars;
       };
       const tls_dir_full* tf = (const tls_dir_full*)(img.base + tls_va);
-      const u64 raw_start_rva = (u64)tf->start - (u64)(uintptr_t)img.base;
-      const u64 raw_end_rva = (u64)tf->end - (u64)(uintptr_t)img.base;
+      const u64 base_va = (u64)(uintptr_t)img.base;
+      const bool raw_range_valid =
+          tf->start >= base_va && tf->end >= tf->start;
+      const u64 raw_start_rva = raw_range_valid ? ((u64)tf->start - base_va) : 0;
+      const u64 raw_end_rva = raw_range_valid ? ((u64)tf->end - base_va) : 0;
       const u64 raw_size =
-          raw_end_rva > raw_start_rva ? raw_end_rva - raw_start_rva : 0;
-      const u64 block_size = raw_size + tf->zero_fill;
-      const u64 index_rva = (u64)tf->index_va - (u64)(uintptr_t)img.base;
+          (raw_range_valid && raw_end_rva > raw_start_rva)
+              ? (raw_end_rva - raw_start_rva)
+              : 0;
+      const u64 block_size = raw_size + (u64)tf->zero_fill;
+      const bool index_in_image =
+          tf->index_va >= base_va &&
+          ((u64)tf->index_va - base_va) <= size_of_image - 4;
+      const u64 index_rva =
+          tf->index_va >= base_va ? ((u64)tf->index_va - base_va) : ~(u64)0;
       char probe[160];
       snprintf(probe, sizeof(probe),
                "trt: tls dir probe: start_rva=%llx end_rva=%llx index_rva=%llx zero_fill=%u block=%llu",
@@ -1197,7 +1219,9 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
       logf_be(be, probe);
       const bool raw_in_image = !raw_size ||
           (raw_start_rva < size_of_image && raw_size <= size_of_image - raw_start_rva);
-      if (index_rva <= size_of_image - 4 && raw_in_image && block_size > 0) {
+      constexpr u64 k_max_tls_block_bytes = 64ULL * 1024ULL * 1024ULL;
+      if (index_in_image && raw_in_image && block_size > 0 &&
+          block_size <= k_max_tls_block_bytes) {
         u32 tls_index = 0;
         const u8* raw_ptr = raw_size ? (img.base + raw_start_rva) : nullptr;
         if (trt_guest_tls_register(raw_ptr, (size_t)raw_size,
@@ -1250,7 +1274,8 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
       const u64 iat_rva = to_rva(dd->iat_rva);
       const u64 int_rva = to_rva(dd->int_rva);
       const u64 mod_rva = dd->module_handle_rva ? to_rva(dd->module_handle_rva) : 0;
-      if (name_rva >= size_of_image || iat_rva >= size_of_image ||
+      if (name_rva == 0 || iat_rva == 0 || int_rva == 0 ||
+          name_rva >= size_of_image || iat_rva >= size_of_image ||
           int_rva >= size_of_image) {
         // Structurally unusable descriptor: name the fields, bind nothing,
         // leave every slot of it untouched (the guest's own lazy helper
@@ -1629,7 +1654,8 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
       const trt_import_descriptor* desc =
           (const trt_import_descriptor*)(img.base + imp_va + d);
       if (!desc->first_thunk && !desc->name) break;  // terminator
-      if (desc->name >= size_of_image || desc->first_thunk >= size_of_image)
+      if (!desc->name || !desc->first_thunk ||
+          desc->name >= size_of_image || desc->first_thunk >= size_of_image)
         return fail_out(TRT_ERR_IMPORT, "import descriptor out of image");
       if (!pe_cstr_in_image(img.base, desc->name, size_of_image, 256))
         return fail_out(TRT_ERR_IMPORT, "import module name not terminated");
@@ -1637,6 +1663,8 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
       const u64 int_rva = desc->original_first_thunk ? desc->original_first_thunk
                                                      : desc->first_thunk;
       const u64 iat_rva = desc->first_thunk;
+      if (int_rva >= size_of_image)
+        return fail_out(TRT_ERR_IMPORT, "import INT RVA out of image");
       u32 bound = 0;
       for (u64 t = iat_rva;; t += 4) {
         const u64 lt = int_rva + (t - iat_rva);
@@ -1710,14 +1738,18 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
       img.tls_callback_count = 0;
       logf_be(be, "trt: PE32 tls dir: AddressOfCallbacks==0, no callbacks");
     } else {
+      if (cb_va < guest_base)
+        return fail_out(TRT_ERR_TLS_BOUNDS, "tls callback array below guest base");
       const u64 arr_rva = (u64)cb_va - (u64)guest_base;
-      if (arr_rva + 4 > size_of_image)
+      if (arr_rva >= size_of_image || size_of_image - arr_rva < 4)
         return fail_out(TRT_ERR_TLS_BOUNDS, "tls callback array out of image");
       u64 c = arr_rva;
-      for (; c + 4 <= size_of_image &&
+      for (; c <= size_of_image - 4 &&
              img.tls_callback_count < TRT_MAX_TLS_CALLBACKS; c += 4) {
         const u32 cb = rd32(img.base + c);
         if (cb == 0) break;
+        if (cb < guest_base)
+          return fail_out(TRT_ERR_TLS_BOUNDS, "tls callback below guest base");
         const u64 cb_rva = (u64)cb - (u64)guest_base;
         if (cb_rva >= size_of_image)
           return fail_out(TRT_ERR_TLS_BOUNDS, "tls callback out of image");
@@ -1734,18 +1766,26 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
     // model here, and writing a 64-bit TLS index into a 32-bit image
     // would be a lie the emulator would have to undo.
     {
-      const u64 raw_start_rva =
-          (u64)tls->start_address_of_raw_data - (u64)guest_base;
-      const u64 raw_end_rva =
-          (u64)tls->end_address_of_raw_data - (u64)guest_base;
-      const u64 index_rva = (u64)tls->address_of_index - (u64)guest_base;
-      const u64 raw_size =
-          raw_end_rva > raw_start_rva ? raw_end_rva - raw_start_rva : 0;
-      if (raw_start_rva <= size_of_image && index_rva + 4 <= size_of_image) {
+      const bool has_raw =
+          tls->start_address_of_raw_data != 0 || tls->end_address_of_raw_data != 0;
+      const bool raw_valid = !has_raw ||
+          (tls->start_address_of_raw_data >= guest_base &&
+           tls->end_address_of_raw_data >= tls->start_address_of_raw_data);
+      const u64 raw_start_rva = has_raw && raw_valid
+          ? (u64)tls->start_address_of_raw_data - (u64)guest_base : 0;
+      const u64 raw_size = has_raw && raw_valid
+          ? (u64)tls->end_address_of_raw_data - (u64)tls->start_address_of_raw_data : 0;
+      const bool index_valid =
+          tls->address_of_index >= guest_base &&
+          ((u64)tls->address_of_index - (u64)guest_base) <= size_of_image - 4;
+      const bool raw_in_image = !has_raw ||
+          (raw_valid && raw_start_rva <= size_of_image &&
+           raw_size <= size_of_image - raw_start_rva);
+      if (raw_in_image && index_valid) {
         img.tls_data_rva = (u32)raw_start_rva;
         img.tls_data_size = (u32)raw_size;
         img.tls_zero_fill = tls->size_of_zero_fill;
-        img.tls_index_rva = (u32)index_rva;
+        img.tls_index_rva = (u32)((u64)tls->address_of_index - (u64)guest_base);
       }
     }
     char line[128];
@@ -1794,7 +1834,8 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
       const u64 iat_rva = va_to_rva(dd->iat_rva);
       const u64 int_rva = va_to_rva(dd->int_rva);
       const u64 mod_rva = dd->module_handle_rva ? va_to_rva(dd->module_handle_rva) : 0;
-      if (name_rva >= size_of_image || iat_rva >= size_of_image ||
+      if (name_rva == 0 || iat_rva == 0 || int_rva == 0 ||
+          name_rva >= size_of_image || iat_rva >= size_of_image ||
           int_rva >= size_of_image) {
         // Structurally unusable descriptor: name the fields, bind nothing,
         // leave every slot of it untouched (the guest's own lazy helper
@@ -1919,19 +1960,35 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
 // guest's data writes back afterwards. Writing into RX pages there is a host
 // SIGSEGV, so the copy-back requires the pre-seal protection. The seal is
 // re-applied immediately after, so the image is never RWX.
+static const u8* mapped_section_table(const trt_image* img) {
+  if (!img || !img->base || img->size_of_image < sizeof(trt_dos_header))
+    return nullptr;
+  const u64 nt_off = rd32(img->base + 0x3C);
+  if (nt_off < sizeof(trt_dos_header) || nt_off + 24 > img->size_of_image)
+    return nullptr;
+  const u16 opt_size = rd16(img->base + nt_off + 20);
+  const u64 sec_off = nt_off + 24 + opt_size;
+  const u64 sec_bytes = (u64)img->section_count * sizeof(trt_section_header);
+  if (sec_off > img->size_of_image || sec_bytes > img->size_of_image - sec_off)
+    return nullptr;
+  return img->base + sec_off;
+}
+
 extern "C" int trt_unseal_image(const trt_backend* be, trt_image* img) {
   if (!be || !img || !img->base) return TRT_ERR_BAD_ARGS;
-  const trt_dos_header* dos = (const trt_dos_header*)img->base;
-  const trt_nt_headers64* nt =
-      (const trt_nt_headers64*)(img->base + dos->e_lfanew);
-  const u8* sec_base = (const u8*)&nt->optional_header +
-                       rd16((const u8*)&nt->file_header.size_of_optional_header);
+  const u8* sec_base = mapped_section_table(img);
+  if (!sec_base)
+    return fail(img, be, TRT_ERR_SEAL, "unseal section table out of image");
   for (u32 i = 0; i < img->section_count; ++i) {
     const trt_section_header* sh =
         (const trt_section_header*)(sec_base + (size_t)i * sizeof(trt_section_header));
-    const u32 va = rd32((const u8*)&sh->virtual_address);
-    const u32 vsize = rd32((const u8*)&sh->virtual_size);
-    if (be->protect(img->base + va, (size_t)vsize ? (size_t)vsize : 4096,
+    const u64 va = rd32((const u8*)&sh->virtual_address);
+    const u64 vsize = rd32((const u8*)&sh->virtual_size);
+    const u64 rsize = rd32((const u8*)&sh->size_of_raw_data);
+    u64 prot_sz = vsize ? vsize : rsize;
+    if (prot_sz == 0 || va >= img->size_of_image) continue;
+    if (prot_sz > img->size_of_image - va) prot_sz = img->size_of_image - va;
+    if (be->protect(img->base + va, (size_t)prot_sz,
                     TRT_PROT_R | TRT_PROT_W)) {
       char d[96];
       snprintf(d, sizeof(d), "unseal protect failed on section %u", i);
@@ -1945,21 +2002,22 @@ extern "C" int trt_protect_image(const trt_backend* be, trt_image* img) {
   if (!be || !img || !img->base) return TRT_ERR_BAD_ARGS;
   // walk section table in the mapped copy of the headers (NT headers sit at
   // e_lfanew, not at offset 0 — the DOS header occupies the page start)
-  const trt_dos_header* dos = (const trt_dos_header*)img->base;
-  const trt_nt_headers64* nt =
-      (const trt_nt_headers64*)(img->base + dos->e_lfanew);
-  // The section table offset is the same calculation for PE32 and PE64.
-  const u8* sec_base = (const u8*)&nt->optional_header +
-                       rd16((const u8*)&nt->file_header.size_of_optional_header);
+  const u8* sec_base = mapped_section_table(img);
+  if (!sec_base)
+    return fail(img, be, TRT_ERR_SEAL, "protect section table out of image");
   for (u32 i = 0; i < img->section_count; ++i) {
     const trt_section_header* sh =
         (const trt_section_header*)(sec_base + (size_t)i * sizeof(trt_section_header));
     const u32 ch = rd32((const u8*)&sh->characteristics);
     const u64 va = rd32((const u8*)&sh->virtual_address);
     const u64 vsize = rd32((const u8*)&sh->virtual_size);
+    const u64 rsize = rd32((const u8*)&sh->size_of_raw_data);
+    u64 prot_sz = vsize ? vsize : rsize;
+    if (prot_sz == 0 || va >= img->size_of_image) continue;
+    if (prot_sz > img->size_of_image - va) prot_sz = img->size_of_image - va;
     const bool exec = (ch & TRT_SCN_MEM_EXEC) != 0;
     const unsigned prot = section_prot(exec);
-    if (be->protect(img->base + va, (size_t)vsize ? (size_t)vsize : 4096, prot)) {
+    if (be->protect(img->base + va, (size_t)prot_sz, prot)) {
       char d[96];
       snprintf(d, sizeof(d), "protect failed on section %u (prot=%u)", i, prot);
       return fail(img, be, TRT_ERR_SEAL, d);
@@ -2017,19 +2075,31 @@ struct file_view {
 };
 
 bool fv_rva2off(const file_view& fv, u64 rva, u64* out_off) {
+  if (fv.sec_off > fv.size ||
+      (u64)fv.nsec * 40ULL > fv.size - fv.sec_off)
+    return false;
   for (u32 s = 0; s < fv.nsec; ++s) {
     const u8* sh = fv.file + fv.sec_off + (size_t)s * 40;
-    const u32 vsize = rd32(sh + 8);
-    const u32 vaddr = rd32(sh + 12);
-    const u32 rawsz = rd32(sh + 16);
-    const u32 raw = rd32(sh + 20);
-    if (vaddr <= rva && rva < vaddr + (vsize ? vsize : rawsz)) {
-      if (rva - vaddr >= rawsz && rawsz) return false;  // in virtual padding
-      *out_off = raw + (rva - vaddr);
-      return *out_off < fv.size;
+    const u64 vsize = rd32(sh + 8);
+    const u64 vaddr = rd32(sh + 12);
+    const u64 rawsz = rd32(sh + 16);
+    const u64 raw = rd32(sh + 20);
+    const u64 span = vsize ? vsize : rawsz;
+    if (rva >= vaddr && rva - vaddr < span) {
+      const u64 delta = rva - vaddr;
+      if (delta >= rawsz) return false;  // unbacked .bss or virtual padding
+      if (raw >= fv.size || delta >= fv.size - raw) return false;
+      *out_off = raw + delta;
+      return true;
     }
   }
   return false;
+}
+
+bool fv_cstr_bounded(const u8* file, size_t file_size, u64 off, size_t max_len) {
+  if (off >= file_size) return false;
+  const size_t room = std::min<size_t>(max_len, file_size - (size_t)off);
+  return memchr(file + off, 0, room) != nullptr;
 }
 }  // namespace
 
@@ -2052,17 +2122,30 @@ static int audit_imports_impl(const u8* file, size_t file_size,
   const u16 magic = is_pe32 ? TRT_PE_OPT32_MAGIC : TRT_PE_OPT64_MAGIC;
   const u32 nsec = rd16(file + nt_off + 6);  // number_of_sections
   if (nsec == 0 || nsec > 96) return TRT_ERR_NO_SECTIONS;
+  const u16 opt_size = rd16(file + nt_off + 20);
+  const u32 dirs_off = is_pe32 ? TRT_PE32_OPT_DIRS_OFF : TRT_PE64_OPT_DIRS_OFF;
+  if (opt_size < dirs_off || nt_off + 24 + opt_size > file_size)
+    return TRT_ERR_SECTION_BOUNDS;
   const u64 size_of_image = rd32(opt + 56);
   const u64 preferred = is_pe32 ? rd32(opt + 28) : rd64(opt + 24);
-  const trt_data_directory* dirs = trt_pe_directories(opt, magic);
+  const u32 num_dirs = is_pe32 ? rd32(opt + 92) : rd32(opt + 108);
+  if (num_dirs > TRT_PE_NUM_DIRECTORIES ||
+      (u32)opt_size < dirs_off + 8u * num_dirs)
+    return TRT_ERR_SECTION_BOUNDS;
+  trt_data_directory dirs_buf[TRT_PE_NUM_DIRECTORIES];
+  memset(dirs_buf, 0, sizeof(dirs_buf));
+  if (num_dirs > 0) {
+    memcpy(dirs_buf, trt_pe_directories(opt, magic),
+           sizeof(trt_data_directory) * num_dirs);
+  }
+  const trt_data_directory* dirs = dirs_buf;
   // Managed (.NET) assemblies never reach import bind: the CLR header is
   // the verdict.
-  const u32 num_dirs = is_pe32 ? rd32(opt + 92) : rd32(opt + 108);
-  if (num_dirs > TRT_PE_DIR_COM_DESCRIPTOR &&
-      dirs[TRT_PE_DIR_COM_DESCRIPTOR].virtual_address != 0)
+  if (dirs[TRT_PE_DIR_COM_DESCRIPTOR].virtual_address != 0)
     return TRT_ERR_MANAGED;
-  const u64 sec_off =
-      nt_off + 24 + rd16(file + nt_off + 20);  // size_of_optional_header
+  const u64 sec_off = nt_off + 24 + opt_size;
+  if (sec_off > file_size || (u64)nsec * 40ULL > file_size - sec_off)
+    return TRT_ERR_SECTION_BOUNDS;
   file_view fv{file, file_size, sec_off, nsec};
 
   // the real resolver — identical to trt_map_pe's import bind
@@ -2080,6 +2163,7 @@ static int audit_imports_impl(const u8* file, size_t file_size,
          d += sizeof(trt_import_descriptor)) {
       u64 doff;
       if (!fv_rva2off(fv, imp_va + d, &doff)) break;
+      if (doff + sizeof(trt_import_descriptor) > file_size) break;
       const trt_import_descriptor desc = [&] {
         trt_import_descriptor v;
         memcpy(&v, file + doff, sizeof(v));
@@ -2087,13 +2171,12 @@ static int audit_imports_impl(const u8* file, size_t file_size,
       }();
       if (!desc.first_thunk && !desc.name) break;
       u64 name_off;
-      if (!fv_rva2off(fv, desc.name, &name_off)) {
+      if (!desc.name || !fv_rva2off(fv, desc.name, &name_off)) {
         missing->push_back("<bad>DLL-name-unreadable");
         continue;
       }
-      if (name_off >= file_size) break;
+      if (!fv_cstr_bounded(file, file_size, name_off, 256)) break;
       const char* mod_name = (const char*)(file + name_off);
-      if (strnlen(mod_name, 256) == 256) break;
       const u32 ilt_rva = desc.original_first_thunk ? desc.original_first_thunk
                                                     : desc.first_thunk;
       const u64 stride = is_pe32 ? 4 : 8;
@@ -2110,10 +2193,10 @@ static int audit_imports_impl(const u8* file, size_t file_size,
         } else {
           u64 hoff;
           if (!fv_rva2off(fv, thunk & 0x7fffffffULL, &hoff) ||
-              hoff + 2 >= file_size)
+              hoff + 2 >= file_size ||
+              !fv_cstr_bounded(file, file_size, hoff + 2, 256))
             break;
           sym_name = (const char*)(file + hoff + 2);
-          if (strnlen(sym_name, 256) == 256) break;
         }
         ++total;
         // resolve WITHOUT a system loader (the console g_system_load is
@@ -2149,11 +2232,11 @@ static int audit_imports_impl(const u8* file, size_t file_size,
       const u64 int_rva = rva_based ? dd.int_rva
                                     : (u64)dd.int_rva - preferred;
       u64 name_off;
-      if (name_rva >= size_of_image ||
-          !fv_rva2off(fv, name_rva, &name_off))
+      if (name_rva == 0 || name_rva >= size_of_image ||
+          !fv_rva2off(fv, name_rva, &name_off) ||
+          !fv_cstr_bounded(file, file_size, name_off, 256))
         break;
       const char* mod_name = (const char*)(file + name_off);
-      if (strnlen(mod_name, 256) == 256) break;
       const u64 stride = is_pe32 ? 4 : 8;
       for (u64 t = 0;; t += stride) {
         u64 toff;
@@ -2168,10 +2251,10 @@ static int audit_imports_impl(const u8* file, size_t file_size,
         } else {
           u64 hoff;
           if (!fv_rva2off(fv, thunk & 0x7fffffffULL, &hoff) ||
-              hoff + 2 >= file_size)
+              hoff + 2 >= file_size ||
+              !fv_cstr_bounded(file, file_size, hoff + 2, 256))
             break;
           sym_name = (const char*)(file + hoff + 2);
-          if (strnlen(sym_name, 256) == 256) break;
         }
         ++total;
         // delay imports get fail-visible stubs at load: never a boot blocker
@@ -2207,7 +2290,8 @@ extern "C" int trt_audit_imports(const u8* file, size_t file_size,
   const trt_dos_header* dos = (const trt_dos_header*)file;
   if (rd16(file) != 0x5A4D) return TRT_ERR_BAD_DOS;
   const u64 nt_off = dos->e_lfanew;
-  if (nt_off + sizeof(trt_nt_headers64) > file_size) return TRT_ERR_BAD_DOS;
+  if (nt_off < sizeof(trt_dos_header) || nt_off + sizeof(trt_nt_headers64) > file_size)
+    return TRT_ERR_BAD_DOS;
   const trt_nt_headers64* nt = (const trt_nt_headers64*)(file + nt_off);
   if (rd32((const u8*)&nt->signature) != 0x00004550) return TRT_ERR_BAD_PE;
   const u16 machine = rd16((const u8*)&nt->file_header.machine);
@@ -2244,29 +2328,38 @@ extern "C" int trt_pe_enumerate_imports(const char* path,
 
   const trt_dos_header* dos = (const trt_dos_header*)file;
   if (rd16(file) != 0x5A4D) return -1;
-  const size_t nt = (size_t)dos->e_lfanew;
-  if (nt + 4 + sizeof(trt_file_header) > file_size) return -1;
-  const trt_nt_headers64* nt64 = (const trt_nt_headers64*)(file + nt);
-  if (rd32((const u8*)&nt64->signature) != 0x00004550) return -1;
-  const u16 machine = rd16((const u8*)&nt64->file_header.machine);
-  const u16 magic = rd16(file + nt + 24);
+  const u64 nt = (u64)dos->e_lfanew;
+  if (nt < sizeof(trt_dos_header) || nt + 24 > file_size) return -1;
+  if (rd32(file + nt) != 0x00004550u) return -1;
+  const u16 machine = rd16(file + nt + 4);
+  const u32 nsec = rd16(file + nt + 6);
+  const u16 opt_size = rd16(file + nt + 20);
+  if (nsec == 0 || nsec > 96) return -1;
+  if (opt_size < TRT_PE64_OPT_DIRS_OFF || nt + 24 + opt_size > file_size) return -1;
+  const u8* opt = file + nt + 24;
+  const u16 magic = rd16(opt);
   if (machine != TRT_PE_MACHINE_X64 || magic != TRT_PE_OPT64_MAGIC)
     return -1;  // PE32 support joins in Phase 3
-  const u32 nsec = rd16(file + nt + 6);
-  if (nsec == 0 || nsec > 96) return -1;
-  const u8* opt = file + nt + 24;
   const u64 preferred = rd64(opt + 24);
   const u32 size_of_image = rd32(opt + 56);
-  const trt_data_directory* dirs = trt_pe_directories(opt, magic);
   const u32 num_dirs = rd32(opt + 108);
+  if (num_dirs > TRT_PE_NUM_DIRECTORIES ||
+      (u32)opt_size < TRT_PE64_OPT_DIRS_OFF + 8u * num_dirs)
+    return -1;
+  trt_data_directory dirs_buf[TRT_PE_NUM_DIRECTORIES];
+  memset(dirs_buf, 0, sizeof(dirs_buf));
+  if (num_dirs > 0) {
+    memcpy(dirs_buf, trt_pe_directories(opt, magic),
+           sizeof(trt_data_directory) * num_dirs);
+  }
+  const trt_data_directory* dirs = dirs_buf;
 
-  const u64 sec_off = nt + 24 + rd16(file + nt + 20);
+  const u64 sec_off = nt + 24 + opt_size;
+  if (sec_off > file_size || (u64)nsec * 40ULL > file_size - sec_off) return -1;
   file_view fv{file, file_size, sec_off, nsec};
 
   up->machine = machine;
-  up->is_managed =
-      (num_dirs > TRT_PE_DIR_COM_DESCRIPTOR &&
-       dirs[TRT_PE_DIR_COM_DESCRIPTOR].virtual_address != 0);
+  up->is_managed = (dirs[TRT_PE_DIR_COM_DESCRIPTOR].virtual_address != 0);
 
   auto ub_lower = [](char c) -> char {
     return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
@@ -2310,7 +2403,8 @@ extern "C" int trt_pe_enumerate_imports(const char* path,
       } else {
         u64 hoff;
         if (!fv_rva2off(fv, thunk & 0x7fffffffffffULL, &hoff) ||
-            hoff + 2 >= file_size)
+            hoff + 2 >= file_size ||
+            !fv_cstr_bounded(file, file_size, hoff + 2, 255))
           break;
         add_imp((const char*)(file + hoff + 2), 0, hoff + 2);
       }
@@ -2323,7 +2417,9 @@ extern "C" int trt_pe_enumerate_imports(const char* path,
   for (u64 d = 0; d + sizeof(trt_import_descriptor) <= imp_sz;
        d += sizeof(trt_import_descriptor)) {
     u64 doff;
-    if (!fv_rva2off(fv, imp_rva + d, &doff)) break;
+    if (!fv_rva2off(fv, imp_rva + d, &doff) ||
+        doff + sizeof(trt_import_descriptor) > file_size)
+      break;
     const trt_import_descriptor* desc =
         (const trt_import_descriptor*)(file + doff);
     if (!desc->name && !desc->original_first_thunk && !desc->first_thunk) break;
@@ -2352,7 +2448,9 @@ extern "C" int trt_pe_enumerate_imports(const char* path,
   for (u64 d = 0; d + sizeof(trt_delayload_descriptor) <= dl_sz;
        d += sizeof(trt_delayload_descriptor)) {
     u64 doff;
-    if (!fv_rva2off(fv, dl_rva + d, &doff)) break;
+    if (!fv_rva2off(fv, dl_rva + d, &doff) ||
+        doff + sizeof(trt_delayload_descriptor) > file_size)
+      break;
     const trt_delayload_descriptor* dd =
         (const trt_delayload_descriptor*)(file + doff);
     if (!dd->name_rva && !dd->iat_rva && !dd->int_rva) break;

@@ -659,6 +659,14 @@ bool scan_pe_file(const std::string& path, pe_scan* out) {
   if (header.size_of_optional_header < dirs_offset) return false;
 
   uint32_t headers_size = 0, dir_count = 0;
+  uint64_t image_base = 0;
+  if (pe32) {
+    uint32_t base32 = 0;
+    if (!file.read(opt_offset + 28, &base32, sizeof(base32))) return false;
+    image_base = base32;
+  } else {
+    if (!file.read(opt_offset + 24, &image_base, sizeof(image_base))) return false;
+  }
   if (!file.read(opt_offset + 60, &headers_size, sizeof(headers_size)) ||
       !file.read(opt_offset + dirs_offset - sizeof(dir_count), &dir_count,
                  sizeof(dir_count)) ||
@@ -725,7 +733,12 @@ bool scan_pe_file(const std::string& path, pe_scan* out) {
     trt_delayload_descriptor desc{};
     if (!file.read(delays.offset + i * sizeof(desc), &desc, sizeof(desc))) return false;
     if (!desc.name_rva && !desc.iat_rva && !desc.int_rva) break;
-    if (desc.attributes & 1) add_module(desc.name_rva);
+    if (desc.attributes & 1) {
+      add_module(desc.name_rva);
+    } else if (desc.name_rva && static_cast<uint64_t>(desc.name_rva) > image_base) {
+      const uint64_t rva = static_cast<uint64_t>(desc.name_rva) - image_base;
+      if (rva <= 0xffffffffull) add_module(static_cast<uint32_t>(rva));
+    }
   }
 
   std::sort(out->modules.begin(), out->modules.end());
@@ -1157,12 +1170,13 @@ static bool select_guest_executable(const std::string& base_dir,
   // directory recursion missed it or truncated early.
   if (!hint.empty() && file_exists(path_join(base_dir, hint))) {
     const auto found = std::find_if(exes.begin(), exes.end(), [&](const exe_candidate& c) {
-      return c.rel_path == hint;
+      return lower_str(c.rel_path) == hint_lower;
     });
     if (found == exes.end()) {
       exe_candidate cand{};
       cand.rel_path = hint;
       cand.full_path = path_join(base_dir, hint);
+      cand.size = static_cast<size_t>(scan_file(cand.full_path).size());
       exes.push_back(cand);
     }
   }
@@ -1174,22 +1188,24 @@ static bool select_guest_executable(const std::string& base_dir,
     std::string fn = cand.rel_path;
     size_t s_pos = fn.find_last_of("/\\");
     if (s_pos != std::string::npos) fn = fn.substr(s_pos + 1);
-    std::string stem = fn;
-    if (stem.size() >= 4 && stem.substr(stem.size() - 4) == ".exe") {
-      stem = stem.substr(0, stem.size() - 4);
+    std::string stem_low = lower_str(fn);
+    if (stem_low.size() >= 4 && stem_low.substr(stem_low.size() - 4) == ".exe") {
+      stem_low = stem_low.substr(0, stem_low.size() - 4);
     }
-    std::string stem_low = lower_str(stem);
+    std::string rel_low = lower_str(cand.rel_path);
 
     // Exact name match or shipping name match
-    if (stem_low == g_low) cand.score += 300;
-    if (stem_low == g_low + "-win64-shipping") cand.score += 350;
-    if (stem_low.find(g_low) != std::string::npos) cand.score += 150;
-    if (stem_low == "gmod" && (cand.rel_path.find("bin/win64") != std::string::npos ||
-                               cand.rel_path.find("bin\\win64") != std::string::npos)) {
+    if (!g_low.empty()) {
+      if (stem_low == g_low) cand.score += 300;
+      if (stem_low == g_low + "-win64-shipping") cand.score += 350;
+      if (stem_low.find(g_low) != std::string::npos) cand.score += 150;
+    }
+    if (stem_low == "gmod" && (rel_low.find("bin/win64") != std::string::npos ||
+                               rel_low.find("bin\\win64") != std::string::npos)) {
       cand.score += 200;
     }
-    if (stem_low == "factorio" && (cand.rel_path.find("bin/x64") != std::string::npos ||
-                                   cand.rel_path.find("bin\\x64") != std::string::npos)) {
+    if (stem_low == "factorio" && (rel_low.find("bin/x64") != std::string::npos ||
+                                   rel_low.find("bin\\x64") != std::string::npos)) {
       cand.score += 200;
     }
 

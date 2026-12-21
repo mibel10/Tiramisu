@@ -16,6 +16,7 @@
 //      its malformed SizeOfImage, not on bitness.
 // Console runs the identical loader through the UWP backend.
 #include "../src/trt/trt.h"
+#include "../src/trt/thunk.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -492,6 +493,197 @@ int main(int argc, char** argv) {
       memcpy(&bound, img_ok->base + 0x2060u, 8);
       CHECK(bound == (void*)&dummy_unity_main, "resolved UnityPlayer.dll!UnityMain IAT slot bound");
       trt_unmap(&be, img_ok);
+    }
+  }
+
+
+  // ---- W2 Lane E hardening regressions: PE64 bounds, TLS underflow, delay-import zero-RVA,
+  //      W^X VirtualSize==0 protection, file-space .bss audit, and thunk W^X/INT3 safety ----
+  printf("\n[12] loader + thunk hardening regressions\n");
+  {
+    auto build_minimal_pe64 = []() -> std::vector<u8> {
+      std::vector<u8> pe(0x3000, 0);
+      pe[0] = 'M'; pe[1] = 'Z';
+      const u32 lfanew = 0x80u;
+      memcpy(pe.data() + 0x3C, &lfanew, 4);
+      memcpy(pe.data() + 0x80, "PE\0\0", 4);
+      const u16 machine = 0x8664u, nsec = 1u, opt_sz = 240u, fchars = 0x0022u;
+      memcpy(pe.data() + 0x84, &machine, 2);
+      memcpy(pe.data() + 0x86, &nsec, 2);
+      memcpy(pe.data() + 0x94, &opt_sz, 2);
+      memcpy(pe.data() + 0x96, &fchars, 2);
+      const u16 magic = 0x020bu, dll_ch = 0x0040u;
+      const u64 img_base = 0x140000000ULL;
+      const u32 sec_align = 0x1000u, file_align = 0x200u, sz_img = 0x4000u, sz_hdr = 0x400u, n_rva = 16u;
+      memcpy(pe.data() + 0x98, &magic, 2);
+      memcpy(pe.data() + 0x98 + 24, &img_base, 8);
+      memcpy(pe.data() + 0x98 + 32, &sec_align, 4);
+      memcpy(pe.data() + 0x98 + 36, &file_align, 4);
+      memcpy(pe.data() + 0x98 + 56, &sz_img, 4);
+      memcpy(pe.data() + 0x98 + 60, &sz_hdr, 4);
+      memcpy(pe.data() + 0x98 + 70, &dll_ch, 2);
+      memcpy(pe.data() + 0x98 + 108, &n_rva, 4);
+      const size_t sh_off = 0x98 + 240;
+      memcpy(pe.data() + sh_off, ".data\0\0", 8);
+      const u32 vsize = 0x2000u, vaddr = 0x1000u, rsize = 0x2000u, roff = 0x400u, sch = 0xC0000040u;
+      memcpy(pe.data() + sh_off + 8, &vsize, 4);
+      memcpy(pe.data() + sh_off + 12, &vaddr, 4);
+      memcpy(pe.data() + sh_off + 16, &rsize, 4);
+      memcpy(pe.data() + sh_off + 20, &roff, 4);
+      memcpy(pe.data() + sh_off + 36, &sch, 4);
+      return pe;
+    };
+
+    trt_backend be = {&linux_alloc, &linux_protect, &linux_release, &capture_log, nullptr};
+    trt_resolver ok_rs = {nullptr, [](void*, const char*, const char*, u16) -> void* {
+      return (void*)(uintptr_t)0x1000;
+    }};
+
+    // 12a: short SizeOfOptionalHeader (< 112 and < 112 + 8*num_dirs) -> TRT_ERR_SECTION_BOUNDS
+    {
+      auto pe = build_minimal_pe64();
+      const u16 tiny_opt = 80u;
+      memcpy(pe.data() + 0x94, &tiny_opt, 2);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &ok_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_ERR_SECTION_BOUNDS && img == nullptr,
+            "PE64 SizeOfOptionalHeader < 112 -> TRT_ERR_SECTION_BOUNDS");
+    }
+    {
+      auto pe = build_minimal_pe64();
+      const u16 short_opt = 128u;  // only fits 2 dirs, but num_dirs == 16
+      memcpy(pe.data() + 0x94, &short_opt, 2);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &ok_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_ERR_SECTION_BOUNDS && img == nullptr,
+            "PE64 SizeOfOptionalHeader too small for NumberOfRvaAndSizes -> TRT_ERR_SECTION_BOUNDS");
+    }
+
+    // 12b: PE64 import descriptor with name==0 or first_thunk==0 -> TRT_ERR_IMPORT (never touches DOS header)
+    for (int mode = 0; mode < 2; ++mode) {
+      auto pe = build_minimal_pe64();
+      const u32 imp_va = 0x2000u, imp_sz = 40u;
+      memcpy(pe.data() + 0x98 + 112 + 8, &imp_va, 4);
+      memcpy(pe.data() + 0x98 + 112 + 12, &imp_sz, 4);
+      const u32 name_rva = mode == 0 ? 0u : 0x2080u;
+      const u32 iat_rva = mode == 0 ? 0x2060u : 0u;
+      memcpy(pe.data() + 0x1400u + 12, &name_rva, 4);
+      memcpy(pe.data() + 0x1400u + 16, &iat_rva, 4);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &ok_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_ERR_IMPORT && img == nullptr,
+            mode == 0 ? "PE64 import desc name==0 -> TRT_ERR_IMPORT"
+                      : "PE64 import desc first_thunk==0 -> TRT_ERR_IMPORT");
+    }
+
+    // 12c: PE64 TLS AddressOfCallbacks == base - 4 (used to wrap arr_rva+8 to 4) -> TRT_ERR_TLS_BOUNDS
+    {
+      // Use a custom alloc that returns a deterministic fixed buffer so we can craft base - 4
+      static u8 tls_buf[0x4000];
+      trt_backend tls_be = {
+          [](size_t bytes, u64) -> void* { return bytes <= sizeof(tls_buf) ? (void*)tls_buf : nullptr; },
+          [](void*, size_t, unsigned) -> int { return 0; },
+          [](void*, size_t) {},
+          &capture_log,
+          nullptr};
+      auto pe = build_minimal_pe64();
+      const u32 tls_va = 0x1800u, tls_sz = 40u;
+      memcpy(pe.data() + 0x98 + 112 + 9 * 8, &tls_va, 4);
+      memcpy(pe.data() + 0x98 + 112 + 9 * 8 + 4, &tls_sz, 4);
+      // Section .data maps file 0x400 -> RVA 0x1000, so RVA 0x1800 is file 0xC00.
+      // trt_tls_directory64::address_of_callbacks is at offset +24.
+      const u64 below_base = (u64)(uintptr_t)tls_buf - 4ULL;
+      memcpy(pe.data() + 0xC00u + 24, &below_base, 8);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&tls_be, &ok_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_ERR_TLS_BOUNDS && img == nullptr,
+            "PE64 TLS AddressOfCallbacks below base (base-4 wrap) -> TRT_ERR_TLS_BOUNDS");
+    }
+
+    // 12d: PE64 delay-import descriptor with int_rva==0 or iat_rva==0 skipped cleanly, DOS header intact
+    {
+      auto pe = build_minimal_pe64();
+      const u32 dd_va = 0x2000u, dd_sz = 64u;
+      memcpy(pe.data() + 0x98 + 112 + 13 * 8, &dd_va, 4);
+      memcpy(pe.data() + 0x98 + 112 + 13 * 8 + 4, &dd_sz, 4);
+      // attributes=1 (RVA-based), name_rva=0x2080, iat_rva=0 (invalid!), int_rva=0x2040
+      const u32 attrs = 1u, name_rva = 0x2080u, iat_rva = 0u, int_rva = 0x2040u;
+      memcpy(pe.data() + 0x1400u + 0, &attrs, 4);
+      memcpy(pe.data() + 0x1400u + 4, &name_rva, 4);
+      memcpy(pe.data() + 0x1400u + 12, &iat_rva, 4);
+      memcpy(pe.data() + 0x1400u + 16, &int_rva, 4);
+      memcpy(pe.data() + 0x1480u, "fake.dll", 9);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &ok_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_OK && img != nullptr && img->base[0] == 'M' && img->base[1] == 'Z',
+            "PE64 delay descriptor with iat_rva==0 skipped without clobbering DOS header");
+      if (img) trt_unmap(&be, img);
+    }
+
+    // 12e: trt_protect_image on section with VirtualSize==0 and SizeOfRawData==0x2000 protects full 0x2000
+    {
+      static size_t s_last_prot_len = 0;
+      trt_backend prot_be = {
+          &linux_alloc,
+          [](void*, size_t bytes, unsigned) -> int { s_last_prot_len = bytes; return 0; },
+          &linux_release,
+          &capture_log,
+          nullptr};
+      auto pe = build_minimal_pe64();
+      const size_t sh_off = 0x98 + 240;
+      const u32 zero_vsize = 0u;
+      memcpy(pe.data() + sh_off + 8, &zero_vsize, 4);  // VirtualSize=0, SizeOfRawData=0x2000
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&prot_be, &ok_rs, pe.data(), pe.size(), &img);
+      s_last_prot_len = 0;
+      const int prc = img ? trt_protect_image(&prot_be, img) : -1;
+      CHECK(rc == TRT_OK && prc == TRT_OK && s_last_prot_len == 0x2000u,
+            "trt_protect_image protects full SizeOfRawData (0x2000) when VirtualSize==0");
+      if (img) trt_unmap(&prot_be, img);
+    }
+
+    // 12f: fv_rva2off rejects .bss (SizeOfRawData==0) in trt_audit_imports
+    {
+      auto pe = build_minimal_pe64();
+      const size_t sh_off = 0x98 + 240;
+      const u32 zero_raw = 0u;
+      memcpy(pe.data() + sh_off + 16, &zero_raw, 4);  // SizeOfRawData = 0 (.bss)
+      memcpy(pe.data() + sh_off + 20, &zero_raw, 4);  // PointerToRawData = 0
+      const u32 imp_va = 0x1000u, imp_sz = 40u;
+      memcpy(pe.data() + 0x98 + 112 + 8, &imp_va, 4);
+      memcpy(pe.data() + 0x98 + 112 + 12, &imp_sz, 4);
+      std::vector<std::string> missing;
+      const int arc = trt_audit_imports(pe.data(), pe.size(), &missing);
+      CHECK(arc == TRT_OK && missing.empty(),
+            "trt_audit_imports ignores unbacked .bss section instead of reading DOS header");
+    }
+
+    // 12g: thunk hardening — protect failure releases page & returns nullptr; INT3 padding; null log safe
+    {
+      trt_core_log(nullptr);  // must not crash
+      static int s_fail_released = 0;
+      s_fail_released = 0;
+      trt_backend fail_prot_be = {
+          [](size_t bytes, u64) -> void* { return malloc(bytes); },
+          [](void*, size_t, unsigned) -> int { return -1; },  // simulate W^X protect failure
+          [](void* p, size_t) { ++s_fail_released; free(p); },
+          &capture_log,
+          nullptr};
+      // First thunk page in this process: protect failure must release page and return nullptr.
+      void* failed_tk = trt_thunk_make_ext(&fail_prot_be, "TEST_FAIL", "failmod.dll", "FailSym", 0);
+      CHECK(failed_tk == nullptr && s_fail_released == 1,
+            "trt_thunk_make_ext releases page and returns nullptr on W^X protect failure");
+      // Next call with a working backend allocates a clean RX page with INT3 padding.
+      void* tk = trt_thunk_make_ext(&be, "TEST_W2", "w2mod.dll", "W2HardenedSym", 0x42);
+      CHECK(tk != nullptr, "trt_thunk_make_ext returns callable stub");
+      if (tk) {
+        const unsigned char* bytes = (const unsigned char*)tk;
+        CHECK(bytes[63] == 0xCC, "thunk stub trailing padding filled with INT3 (0xCC)");
+        char mod_out[64] = {};
+        CHECK(trt_thunk_copy_module_for_pc(tk, mod_out, sizeof(mod_out)) == 1 &&
+                  strcmp(mod_out, "w2mod.dll") == 0,
+              "trt_thunk_copy_module_for_pc resolves owning module");
+      }
     }
   }
 

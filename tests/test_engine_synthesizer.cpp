@@ -1909,6 +1909,71 @@ int main() {
           "tfx-fg-profiles: Risk of Rain 2 synthesized profile records depth mode");
   }
 
+
+  // --- W2 Lane E hardening: uppercase .EXE stem scoring & legacy VA delay-load scan ---
+  {
+    const std::string up_dir = "tests/out/MyUpperGame";
+    mkdir(up_dir.c_str(), 0755);
+    const std::string up_exe = up_dir + "/MyUpperGame.EXE";
+    const std::string helper_exe = up_dir + "/HelperTool.exe";
+    make_pe_with_imports(up_exe, 0x20b, {"d3d11.dll"});
+    make_pe_with_imports(helper_exe, 0x20b, {"kernel32.dll"});
+    trt_engine_profile up_prof{};
+    CHECK(trt_synthesize_engine(up_dir.c_str(), nullptr, &up_prof) &&
+              up_prof.main_exe_rel == "MyUpperGame.EXE",
+          "w2-hardening: uppercase .EXE filename matches game name stem");
+  }
+  {
+    // Legacy VA-based (attributes==0) PE32 delay-load descriptor scanned by trt_pe_scan_import_modules
+    const std::string va_path = "tests/out/test_synth_legacy_delay.exe";
+    std::vector<u8> pe(0x1000, 0);
+    pe[0] = 'M'; pe[1] = 'Z';
+    const u32 lfanew = 0x80u;
+    memcpy(pe.data() + 0x3C, &lfanew, 4);
+    memcpy(pe.data() + 0x80, "PE\0\0", 4);
+    const u16 machine = 0x014cu, nsec = 1u, opt_sz = 224u, fchars = 0x0102u;
+    memcpy(pe.data() + 0x84, &machine, 2);
+    memcpy(pe.data() + 0x86, &nsec, 2);
+    memcpy(pe.data() + 0x94, &opt_sz, 2);
+    memcpy(pe.data() + 0x96, &fchars, 2);
+    const u16 magic = 0x010bu;
+    const u32 img_base = 0x00400000u, sec_align = 0x1000u, file_align = 0x200u;
+    const u32 sz_img = 0x2000u, sz_hdr = 0x400u, n_rva = 16u;
+    memcpy(pe.data() + 0x98, &magic, 2);
+    memcpy(pe.data() + 0x98 + 28, &img_base, 4);
+    memcpy(pe.data() + 0x98 + 32, &sec_align, 4);
+    memcpy(pe.data() + 0x98 + 36, &file_align, 4);
+    memcpy(pe.data() + 0x98 + 56, &sz_img, 4);
+    memcpy(pe.data() + 0x98 + 60, &sz_hdr, 4);
+    memcpy(pe.data() + 0x98 + 92, &n_rva, 4);
+    // Delay-import directory (index 13) at RVA 0x1000, size 64
+    const u32 dd_va = 0x1000u, dd_sz = 64u;
+    memcpy(pe.data() + 0x98 + 96 + 13 * 8, &dd_va, 4);
+    memcpy(pe.data() + 0x98 + 96 + 13 * 8 + 4, &dd_sz, 4);
+    const size_t sh_off = 0x98 + 224;
+    memcpy(pe.data() + sh_off, ".rdata\0", 8);
+    const u32 vsize = 0x1000u, vaddr = 0x1000u, rsize = 0x600u, roff = 0x400u, sch = 0x40000040u;
+    memcpy(pe.data() + sh_off + 8, &vsize, 4);
+    memcpy(pe.data() + sh_off + 12, &vaddr, 4);
+    memcpy(pe.data() + sh_off + 16, &rsize, 4);
+    memcpy(pe.data() + sh_off + 20, &roff, 4);
+    memcpy(pe.data() + sh_off + 36, &sch, 4);
+    // Delay descriptor at file 0x400 (RVA 0x1000): attributes=0 (VA-based), name_va=0x00401080
+    const u32 attrs = 0u, name_va = img_base + 0x1080u;
+    memcpy(pe.data() + 0x400u + 0, &attrs, 4);
+    memcpy(pe.data() + 0x400u + 4, &name_va, 4);
+    memcpy(pe.data() + 0x480u, "xinput1_3.dll", 14);
+    FILE* vf = fopen(va_path.c_str(), "wb");
+    if (vf) {
+      fwrite(pe.data(), 1, pe.size(), vf);
+      fclose(vf);
+    }
+    char csv[256] = {};
+    const int nmods = trt_pe_scan_import_modules(va_path.c_str(), csv, sizeof(csv));
+    CHECK(nmods == 1 && strcmp(csv, "xinput1_3.dll") == 0,
+          "w2-hardening: legacy VA-based delay-load descriptor module scanned");
+  }
+
   printf("ALL ENGINE SYNTHESIZER CHECKS PASSED CLEANLY.\n");
   return 0;
 }

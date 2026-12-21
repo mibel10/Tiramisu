@@ -65,25 +65,42 @@ std::mutex g_thunk_log_mu;
 
 #ifdef _WIN32
 // Win64 host ABI: first argument register is rcx (volatile - no save needed).
+// Win64 callers must reserve 32 bytes of shadow space plus 8 bytes for 16-byte
+// stack alignment after push rdi + push rsi (total = 40 = 0x28).
 const unsigned char k_stub_arg_mov[] = {0x48, 0xB9};  // mov rcx, imm64
+const unsigned char k_stub_head[] = {
+    0x57,                    // push rdi
+    0x56,                    // push rsi
+    0x48, 0x83, 0xEC, 0x28,  // sub rsp, 40  (32-byte shadow space + 8-byte align)
+};
+const unsigned char k_stub_tail[] = {
+    0x48, 0x83, 0xC4, 0x28,  // add rsp, 40
+    0x5E,                    // pop rsi
+    0x5F,                    // pop rdi
+    0xC3,                    // ret
+};
 #else
 // SysV host ABI (Linux test harness): first argument register is rdi, which
 // is NONVOLATILE in Win64 - hence the explicit save/restore around it.
 const unsigned char k_stub_arg_mov[] = {0x48, 0xBF};  // mov rdi, imm64
-#endif
 const unsigned char k_stub_head[] = {
     0x57,                    // push rdi
     0x56,                    // push rsi
     0x48, 0x83, 0xEC, 0x08,  // sub rsp, 8   (stack alignment for the call)
 };
-const unsigned char k_stub_mov_r11[] = {0x49, 0xBB};        // mov r11, imm64
-const unsigned char k_stub_call_r11[] = {0x41, 0xFF, 0xD3}; // call r11
 const unsigned char k_stub_tail[] = {
     0x48, 0x83, 0xC4, 0x08,  // add rsp, 8
     0x5E,                    // pop rsi
     0x5F,                    // pop rdi
     0xC3,                    // ret
 };
+#endif
+const unsigned char k_stub_mov_r11[] = {0x49, 0xBB};        // mov r11, imm64
+const unsigned char k_stub_call_r11[] = {0x41, 0xFF, 0xD3}; // call r11
+constexpr size_t k_stub_bytes =
+    sizeof(k_stub_head) + sizeof(k_stub_arg_mov) + 8 +
+    sizeof(k_stub_mov_r11) + 8 + sizeof(k_stub_call_r11) + sizeof(k_stub_tail);
+static_assert(k_stub_bytes <= k_thunk_stride, "thunk stub exceeds stride");
 
 void put_u64(unsigned char* p, u64 v) {
   for (int i = 0; i < 8; ++i) p[i] = (unsigned char)((v >> (i * 8)) & 0xFF);
@@ -127,7 +144,7 @@ void trt_core_log(const char* line) {
   // function does not log, so there is no recursion risk.
   char tagged[2048];
   snprintf(tagged, sizeof(tagged), "[tid=%u] %s",
-           trt_GetCurrentThreadId(), line);
+           trt_GetCurrentThreadId(), line ? line : "(null)");
   if (log_fn) log_fn(tagged);
   else fprintf(stderr, "  [trt] %s\n", tagged);
 }
@@ -219,12 +236,17 @@ void* trt_thunk_make_ext(const trt_backend* be, const char* kind, const char* mo
       // Pre-populate all 64 slots on a fresh 4 KiB page while RW, then flip RX once.
       unsigned char* page = (unsigned char*)backend->alloc(4096, 0);
       if (!page) return nullptr;
+      // Fill unused inter-stub padding with INT3 (0xCC) so wild jumps trap cleanly.
+      memset(page, 0xCC, 4096);
       const u64 base_idx = (u64)page_idx * k_thunks_per_page;
       const u64 dispatch_addr = (u64)(uintptr_t)&trt_thunk_dispatch;
       for (size_t s = 0; s < k_thunks_per_page; ++s) {
         write_stub_slot(page + s * k_thunk_stride, base_idx + s, dispatch_addr);
       }
-      backend->protect(page, 4096, TRT_PROT_R | TRT_PROT_X);
+      if (backend->protect(page, 4096, TRT_PROT_R | TRT_PROT_X) != 0) {
+        if (backend->release) backend->release(page, 4096);
+        return nullptr;
+      }
       g_thunk_pages.push_back(page);
     }
 
