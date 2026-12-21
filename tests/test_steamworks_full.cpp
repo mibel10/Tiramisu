@@ -251,8 +251,13 @@ int main() {
         "createinterface SteamApps008");
   CHECK(trt_SteamInternal_CreateInterface("SteamInput006") == &g_steam_input_obj,
         "createinterface SteamInput006");
-  CHECK(trt_SteamInternal_CreateInterface("SteamInput005") == &g_steam_input_legacy_obj,
-        "createinterface SteamInput005 uses legacy layout");
+  // SteamInput005 (SDK 1.52) declares EnableDeviceCallbacks at slot 7 and
+  // matches the SteamInput006 order; only SteamInput001/002 use the
+  // controller-style legacy layout.
+  CHECK(trt_SteamInternal_CreateInterface("SteamInput005") == &g_steam_input_obj,
+        "createinterface SteamInput005 uses the SteamInput006 layout");
+  CHECK(trt_SteamInternal_CreateInterface("SteamInput002") == &g_steam_input_legacy_obj,
+        "createinterface SteamInput002 uses legacy layout");
   CHECK(trt_SteamInternal_CreateInterface("SteamController008") == &g_steam_controller_obj,
         "createinterface SteamController008");
   CHECK(trt_SteamInternal_CreateInterface("SteamUGC021") == &g_steam_ugc_obj,
