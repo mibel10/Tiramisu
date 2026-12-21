@@ -124,6 +124,92 @@ void* g_iface_module = nullptr;
 
 extern "C" {
 
+// ---- wave 2: queued callback + completed call-result delivery -------------
+// Steam delivers a callback only when the event happened. This bridge used to
+// re-run every registered callback on every RunCallbacks with a fabricated
+// param, which is kept for UserStatsReceived (1101) because titles such as
+// HoloCure wait for it during init. Every other event below (stats stored,
+// achievement stored, async cloud read/write, gamepad text dismissed, overlay
+// activate/deactivate) is queued when it really happens and delivered once,
+// to the callbacks registered for that id, on the next RunCallbacks.
+struct steam_queued_cb {
+  int id;
+  u32 size;
+  unsigned char data[192];
+};
+static std::mutex g_steam_evt_mu;
+static std::vector<steam_queued_cb> g_steam_evt_queue;      // callback pump
+static std::vector<steam_queued_cb> g_steam_evt_manual;     // manual dispatch
+
+struct steam_call_done {
+  u64 handle;
+  int cb_id;
+  int result;  // EResult
+  u32 size;
+  unsigned char data[192];
+  std::vector<char> blob;  // async read payload
+  u32 offset;
+};
+static std::vector<steam_call_done> g_steam_calls_done;
+static u64 g_steam_next_call = 0x5452544300000001ULL;
+
+static void steam_queue_event(int id, const void* data, u32 size) {
+  if (size > 192) size = 192;
+  steam_queued_cb e{};
+  e.id = id;
+  e.size = size;
+  if (data && size) memcpy(e.data, data, size);
+  std::lock_guard<std::mutex> lk(g_steam_evt_mu);
+  if (g_steam_evt_queue.size() < 256) g_steam_evt_queue.push_back(e);
+  if (g_steam_evt_manual.size() < 256) g_steam_evt_manual.push_back(e);
+}
+
+static void steam_invoke_callback(const callback_entry& e, void* param) {
+  void* cb = e.callback;
+  if (!cb) return;
+  if (e.run) {
+    e.run(cb, param);
+    return;
+  }
+  void** vtable = *reinterpret_cast<void***>(cb);
+  if (!vtable || !vtable[0]) return;
+  auto run = reinterpret_cast<int(TRT_GUEST_ABI*)(void*, void*)>(vtable[0]);
+  run(cb, param);
+}
+
+// Records a finished async call and queues its call-result callback.
+static u64 steam_complete_call(int cb_id, int result, const void* data, u32 size,
+                              const void* blob, u32 blob_size, u32 offset) {
+  steam_call_done c{};
+  c.cb_id = cb_id;
+  c.result = result;
+  c.size = size > 192 ? 192 : size;
+  if (data && c.size) memcpy(c.data, data, c.size);
+  if (blob && blob_size) c.blob.assign((const char*)blob, (const char*)blob + blob_size);
+  c.offset = offset;
+  u64 h;
+  {
+    std::lock_guard<std::mutex> lk(g_steam_evt_mu);
+    h = g_steam_next_call++;
+    c.handle = h;
+    if (g_steam_calls_done.size() >= 256) g_steam_calls_done.erase(g_steam_calls_done.begin());
+    g_steam_calls_done.push_back(c);
+  }
+  if (cb_id) steam_queue_event(cb_id, data, size);
+  return h;
+}
+
+static int steam_find_call(u64 handle, steam_call_done* out) {
+  std::lock_guard<std::mutex> lk(g_steam_evt_mu);
+  for (const auto& c : g_steam_calls_done) {
+    if (c.handle == handle) {
+      if (out) *out = c;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 // ---- lifecycle ----
 
 // SteamAPI_Init() / SteamAPI_InitEx(ctx)
@@ -472,7 +558,17 @@ int trt_steam_is_owned(u32 app_id) {
 }
 
 u64 trt_steam_current_id(void) { return g_signed_in ? g_steamid64 : 0; }
+// Local persona override set through ISteamFriends::SetPersonaName (017 and
+// older). There is no Steam backend to publish it, but the name the game set
+// is the name GetPersonaName reports back, which is what a local rename does.
+static std::mutex g_persona_override_mu;
+static std::string g_persona_override;
+
 const char* trt_steam_current_persona(void) {
+  {
+    std::lock_guard<std::mutex> lk(g_persona_override_mu);
+    if (!g_persona_override.empty()) return g_persona_override.c_str();
+  }
   return (g_signed_in && !g_persona.empty()) ? g_persona.c_str() : "TiramisuPlayer";
 }
 
@@ -548,8 +644,24 @@ int trt_steam_overlay_check_and_reset(void) {
   return g_steam_overlay_flag.exchange(0);
 }
 
+// GameOverlayActivated_t (331): uint8 m_bActive @0; bool m_bUserInitiated @1;
+// AppId_t m_nAppID @4; uint32 m_dwOverlayPID @8. There is no Steam overlay to
+// show, so an activation request is reported as opened and immediately closed:
+// a title that pauses while the overlay is open and resumes on the close event
+// does not stay paused forever.
+static void steam_queue_overlay_cycle(void) {
+  unsigned char ev[12] = {};
+  ev[1] = 0;
+  memcpy(ev + 4, &g_app_id, 4);
+  ev[0] = 1;
+  steam_queue_event(331, ev, sizeof(ev));
+  ev[0] = 0;
+  steam_queue_event(331, ev, sizeof(ev));
+}
+
 void trt_steam_trigger_overlay(void) {
   g_steam_overlay_flag.store(1);
+  steam_queue_overlay_cycle();
 }
 
 int TRT_GUEST_ABI trt_SteamAPI_ActivateGameOverlay(const char* url) {
@@ -613,6 +725,7 @@ const char* trt_steam_rich_presence_key(int index) {
   }
   return result.c_str();
 }
+
 void TRT_GUEST_ABI trt_SteamAPI_RunCallbacks(void) {
   // The registered callbacks run through the real callback dispatch; a game
   // that waits for an achievement callback gets it when it earns one.
@@ -643,14 +756,26 @@ void TRT_GUEST_ABI trt_SteamAPI_RunCallbacks(void) {
       *reinterpret_cast<i32*>(param + 8) = 1;  // k_EResultOK
       *reinterpret_cast<u64*>(param + 16) = g_steamid64;
     }
-    if (e.run) {
-      e.run(cb, (void*)param);
-      continue;
+    // UserStatsReceived (1101) keeps the historical per-pump delivery that
+    // init-time waiters rely on. Other ids are only invoked for events that
+    // were actually queued below, instead of being handed a zeroed param
+    // on every pump.
+    if (e.id != 1101) continue;
+    steam_invoke_callback(e, (void*)param);
+  }
+  std::vector<steam_queued_cb> events;
+  {
+    std::lock_guard<std::mutex> lk(g_steam_evt_mu);
+    events.swap(g_steam_evt_queue);
+  }
+  for (const steam_queued_cb& ev : events) {
+    if (ev.id == 1101) continue;  // already delivered by the per-pump pass above
+    for (const callback_entry& e : snapshot) {
+      if (e.id != ev.id || !e.callback) continue;
+      alignas(8) unsigned char param[192];
+      memcpy(param, ev.data, sizeof(param));
+      steam_invoke_callback(e, (void*)param);
     }
-    void** vtable = *reinterpret_cast<void***>(cb);
-    if (!vtable || !vtable[0]) continue;
-    auto run = reinterpret_cast<int(TRT_GUEST_ABI*)(void*, void*)>(vtable[0]);
-    run(cb, (void*)param);
   }
 }
 
@@ -701,17 +826,159 @@ int TRT_GUEST_ABI trt_SteamAPI_BIsSubscribedApp(u32 app_id) {
   trt_core_log(line);
   return 0;
 }
+// DLC AppIDs are answered the same way BIsSubscribedApp answers apps: from
+// the AppIDs the user's own imported Steam library manifests name. A DLC that
+// Steam installed under that account has its own appmanifest and answers 1;
+// anything else answers 0. Nothing is manufactured.
 int TRT_GUEST_ABI trt_SteamAPI_BIsDlcInstalled(u32 dlc_id) {
-  char line[128];
+  char line[160];
+  if (dlc_id && trt_steam_is_owned(dlc_id)) {
+    snprintf(line, sizeof(line),
+             "trt: steam_api64 BIsDlcInstalled(dlc=%u) -> 1 (present in the "
+             "imported library)", dlc_id);
+    trt_core_log(line);
+    return 1;
+  }
   snprintf(line, sizeof(line),
-           "trt: steam_api64 BIsDlcInstalled(dlc=%u) -> 0 (no license"
-           " server)", dlc_id);
+           "trt: steam_api64 BIsDlcInstalled(dlc=%u) -> 0 (not in the %d "
+           "imported library app(s))", dlc_id, trt_steam_owned_app_count());
   trt_core_log(line);
   return 0;
 }
-const char* TRT_GUEST_ABI trt_SteamAPI_GetCurrentGameLanguage(void) {
-  { const char* st_v = "english"; char st_line[160]; snprintf(st_line, sizeof(st_line), "strtrace: SteamAPI_GetCurrentGameLanguage -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); }
+
+// Steam language name for the host locale (LANG/LC_ALL). Unknown or C locales
+// are English, which is what Steam reports by default.
+static const char* steam_host_language(void) {
+  const char* l = getenv("TIRAMISU_STEAM_LANGUAGE");
+  if (!l || !l[0]) l = getenv("LC_ALL");
+  if (!l || !l[0]) l = getenv("LC_MESSAGES");
+  if (!l || !l[0]) l = getenv("LANG");
+  if (!l) return "english";
+  static const struct { const char* code; const char* name; } map[] = {
+      {"de", "german"},   {"fr", "french"},    {"it", "italian"},
+      {"ko", "koreana"},  {"es", "spanish"},   {"zh_tw", "tchinese"},
+      {"zh_hk", "tchinese"}, {"zh", "schinese"}, {"ru", "russian"},
+      {"th", "thai"},     {"ja", "japanese"},  {"pt_br", "brazilian"},
+      {"pt", "portuguese"}, {"pl", "polish"},  {"da", "danish"},
+      {"nl", "dutch"},    {"fi", "finnish"},   {"no", "norwegian"},
+      {"nb", "norwegian"}, {"sv", "swedish"},  {"hu", "hungarian"},
+      {"cs", "czech"},    {"ro", "romanian"},  {"tr", "turkish"},
+      {"ar", "arabic"},   {"bg", "bulgarian"}, {"el", "greek"},
+      {"uk", "ukrainian"}, {"vi", "vietnamese"},
+  };
+  char low[16];
+  size_t n = 0;
+  for (; l[n] && n + 1 < sizeof(low); ++n) {
+    char c = l[n];
+    low[n] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    if (c == '-') low[n] = '_';
+  }
+  low[n] = 0;
+  if (n < 2 || (low[0] == 'c' && (low[1] == 0 || low[1] == '.' || low[1] == '_')) || strncmp(low, "en", 2) == 0) return "english";
+  // Region-specific codes first (zh_tw, pt_br).
+  for (const auto& m : map) {
+    if (strchr(m.code, '_') && strncmp(low, m.code, 5) == 0) return m.name;
+  }
+  for (const auto& m : map) {
+    if (!strchr(m.code, '_') && strncmp(low, m.code, 2) == 0) return m.name;
+  }
   return "english";
+}
+
+static const char* g_steam_langs_ret = nullptr;
+static char g_steam_langs_buf[64];
+static const char* steam_language_list(void) {
+  const char* lang = steam_host_language();
+  if (strcmp(lang, "english") == 0) return "english";
+  snprintf(g_steam_langs_buf, sizeof(g_steam_langs_buf), "english,%s", lang);
+  g_steam_langs_ret = g_steam_langs_buf;
+  return g_steam_langs_ret;
+}
+
+// Finds the app's install directory from the imported library manifests and
+// converts it to the guest Z: view. Returns 0 when the app is not installed.
+static int steam_app_install_dir_guest(u32 app_id, char* out, size_t cap) {
+#ifndef TIRAMISU_UWP_HOST
+  if (!app_id) return 0;
+  trt_steam_library lib;
+  trt_steam_library_scan(&lib);
+  for (const auto& app : lib.apps) {
+    if (app.appid != app_id || app.installdir.empty()) continue;
+    std::string host = app.library_path + "/steamapps/common/" + app.installdir;
+    steam_guest_path_from_host(host.c_str(), out, cap);
+    return out[0] ? 1 : 0;
+  }
+#else
+  (void)app_id; (void)out; (void)cap;
+#endif
+  return 0;
+}
+
+// Reads the depot ids mounted for an app from its appmanifest_<id>.acf
+// ("MountedDepots" block). Returns the count written.
+static u32 steam_app_mounted_depots(u32 app_id, u32* out, u32 cap) {
+#ifndef TIRAMISU_UWP_HOST
+  if (!app_id) return 0;
+  trt_steam_library lib;
+  trt_steam_library_scan(&lib);
+  for (const auto& app : lib.apps) {
+    if (app.appid != app_id) continue;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/steamapps/appmanifest_%u.acf",
+             app.library_path.c_str(), app_id);
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    std::string text;
+    char buf[4096];
+    size_t got;
+    while ((got = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, got);
+    fclose(f);
+    size_t at = text.find("\"MountedDepots\"");
+    if (at == std::string::npos) return 0;
+    size_t open = text.find('{', at);
+    if (open == std::string::npos) return 0;
+    u32 count = 0;
+    size_t i = open + 1;
+    int depth = 1;
+    while (i < text.size() && depth > 0) {
+      char c = text[i];
+      if (c == '{') { ++depth; ++i; continue; }
+      if (c == '}') { --depth; ++i; continue; }
+      if (c == '"') {
+        size_t q = text.find('"', i + 1);
+        if (q == std::string::npos) break;
+        std::string key = text.substr(i + 1, q - i - 1);
+        i = q + 1;
+        // A depot entry is "<depotid>" followed by a value or a block.
+        size_t j = i;
+        while (j < text.size() && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r' || text[j] == '\n')) ++j;
+        bool numeric = !key.empty();
+        for (char k : key) if (k < '0' || k > '9') numeric = false;
+        if (numeric && depth == 1) {
+          if (count < cap && out) out[count] = (u32)strtoul(key.c_str(), nullptr, 10);
+          ++count;
+          // Skip the manifest gid value that follows the depot key so it is
+          // not mistaken for another depot id.
+          if (j < text.size() && text[j] == '"') {
+            size_t v = text.find('"', j + 1);
+            if (v == std::string::npos) break;
+            i = v + 1;
+          }
+        }
+        continue;
+      }
+      ++i;
+    }
+    return count < cap || !out ? count : cap;
+  }
+#else
+  (void)app_id; (void)out; (void)cap;
+#endif
+  return 0;
+}
+const char* TRT_GUEST_ABI trt_SteamAPI_GetCurrentGameLanguage(void) {
+  { const char* st_v = steam_host_language(); char st_line[160]; snprintf(st_line, sizeof(st_line), "strtrace: SteamAPI_GetCurrentGameLanguage -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); }
+  return steam_host_language();
 }
 
 int TRT_GUEST_ABI trt_SteamAPI_GetHSteamUser(void) {
@@ -728,20 +995,24 @@ int TRT_GUEST_ABI trt_SteamAPI_GetHSteamPipe(void) {
 // a polling-style Steamworks consumer calling a null GetAPICallResult dies
 // with execute-at-0 during init.
 int TRT_GUEST_ABI trt_SteamAPI_IsAPICallCompleted(u64 handle, int* pbFailed) {
-  (void)handle;
+  // Calls this bridge completes synchronously (async cloud read/write,
+  // SetPersonaName) are recorded as finished; anything else never completes.
   if (pbFailed) *pbFailed = 0;
-  return 0;
+  return steam_find_call(handle, nullptr);
 }
 int TRT_GUEST_ABI trt_SteamAPI_GetAPICallResult(u64 handle, void* pvCallback,
                                                 int cubCallback,
                                                 int iCallbackExpected,
                                                 int* pbFailed) {
-  (void)handle;
-  (void)pvCallback;
-  (void)cubCallback;
-  (void)iCallbackExpected;
   if (pbFailed) *pbFailed = 0;
-  return 0;
+  steam_call_done c;
+  if (!steam_find_call(handle, &c)) return 0;
+  if (iCallbackExpected && c.cb_id && iCallbackExpected != c.cb_id) return 0;
+  if (pvCallback && cubCallback > 0 && c.size) {
+    u32 n = (u32)cubCallback < c.size ? (u32)cubCallback : c.size;
+    memcpy(pvCallback, c.data, n);
+  }
+  return 1;
 }
 int TRT_GUEST_ABI trt_SteamAPI_GetAPICallFailureReason(u64 handle) {
   (void)handle;
@@ -784,11 +1055,34 @@ int trt_steam_callback_count(void) {
 
 void TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_Init(void) {}
 void TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_RunFrame(int pipe) { (void)pipe; }
+// CallbackMsg_t (Windows x64): int m_hSteamUser @0; int m_iCallback @4;
+// uint8* m_pubParam @8; int m_cubParam @16. The param pointer stays valid
+// until FreeLastCallback, as the SDK promises.
+static unsigned char g_steam_manual_param[192];
+static int g_steam_manual_active = 0;
 int TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_GetNextCallback(int pipe, void* msg) {
-  (void)pipe; (void)msg;
-  return 0;
+  (void)pipe;
+  if (!msg) return 0;
+  steam_queued_cb ev{};
+  {
+    std::lock_guard<std::mutex> lk(g_steam_evt_mu);
+    if (g_steam_evt_manual.empty()) return 0;
+    ev = g_steam_evt_manual.front();
+    g_steam_evt_manual.erase(g_steam_evt_manual.begin());
+  }
+  memcpy(g_steam_manual_param, ev.data, sizeof(g_steam_manual_param));
+  g_steam_manual_active = 1;
+  unsigned char* m = (unsigned char*)msg;
+  *(i32*)(m + 0) = 1;  // hSteamUser
+  *(i32*)(m + 4) = ev.id;
+  *(void**)(m + 8) = g_steam_manual_param;
+  *(i32*)(m + 16) = (i32)ev.size;
+  return 1;
 }
-void TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_FreeLastCallback(int pipe) { (void)pipe; }
+void TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_FreeLastCallback(int pipe) {
+  (void)pipe;
+  g_steam_manual_active = 0;
+}
 int TRT_GUEST_ABI trt_SteamAPI_ManualDispatch_GetAPICallResult(
     int /*pipe*/, u64 call, void* buf, int buf_sz, int expected_cb,
     int* failed) {
@@ -1699,25 +1993,36 @@ int TRT_GUEST_ABI st_apps_BIsSubscribed(void*) {
 int TRT_GUEST_ABI st_apps_BIsLowViolence(void*) { return 0; }
 int TRT_GUEST_ABI st_apps_BIsCybercafe(void*) { return 0; }
 int TRT_GUEST_ABI st_apps_BIsVACBanned(void*) { return 0; }
-const char* TRT_GUEST_ABI st_apps_GetLang(void*) { { const char* st_v = "english"; char st_line[192]; snprintf(st_line, sizeof(st_line), "strtrace: ISteamApps.GetCurrentGameLanguage -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); } return "english"; }
-const char* TRT_GUEST_ABI st_apps_GetAvailLangs(void*) { { const char* st_v = "english"; char st_line[192]; snprintf(st_line, sizeof(st_line), "strtrace: ISteamApps.GetAvailableGameLanguages -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); } return "english"; }
+const char* TRT_GUEST_ABI st_apps_GetLang(void*) { { const char* st_v = steam_host_language(); char st_line[192]; snprintf(st_line, sizeof(st_line), "strtrace: ISteamApps.GetCurrentGameLanguage -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); } return steam_host_language(); }
+const char* TRT_GUEST_ABI st_apps_GetAvailLangs(void*) { { const char* st_v = steam_language_list(); char st_line[192]; snprintf(st_line, sizeof(st_line), "strtrace: ISteamApps.GetAvailableGameLanguages -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); } return steam_language_list(); }
 int TRT_GUEST_ABI st_apps_BIsSubscribedApp(void*, u32 app_id) {
   return trt_SteamAPI_BIsSubscribedApp(app_id);
 }
 int TRT_GUEST_ABI st_apps_BIsDlcInstalled(void*, u32 dlc_id) {
   return trt_SteamAPI_BIsDlcInstalled(dlc_id);
 }
-u32 TRT_GUEST_ABI st_apps_GetAppInstallDir(void*, u32, char* pchFolder, u32 cap) {
-  if (pchFolder && cap >= 4) {
-    pchFolder[0] = 'Z';
-    pchFolder[1] = ':';
-    pchFolder[2] = '\\';
-    pchFolder[3] = '\0';
-    { char st_line[200]; snprintf(st_line, sizeof(st_line), "strtrace: ISteamApps.GetAppInstallDir -> buf=%p cap=%u value=\"%.128s\"", (void*)pchFolder, cap, pchFolder); trt_core_log(st_line); }
-    return 3;
+// Writes the install dir of app_id (from the imported library) or the guest
+// root "Z:\" when the library does not know the app. Returns the length.
+static u32 steam_fill_install_dir(u32 app_id, char* pchFolder, u32 cap, const char* who) {
+  if (!pchFolder || cap == 0) return 0;
+  char dir[1024];
+  if (!steam_app_install_dir_guest(app_id ? app_id : g_app_id, dir, sizeof(dir))) {
+    snprintf(dir, sizeof(dir), "Z:\\");
   }
-  if (pchFolder && cap > 0) pchFolder[0] = '\0';
-  return 0;
+  size_t n = strlen(dir);
+  if (n + 1 > cap) {
+    pchFolder[0] = '\0';
+    return 0;
+  }
+  memcpy(pchFolder, dir, n + 1);
+  char st_line[240];
+  snprintf(st_line, sizeof(st_line), "strtrace: %s -> buf=%p cap=%u value=\"%.128s\"", who, (void*)pchFolder, cap, pchFolder);
+  trt_core_log(st_line);
+  return (u32)n;
+}
+
+u32 TRT_GUEST_ABI st_apps_GetAppInstallDir(void*, u32 app_id, char* pchFolder, u32 cap) {
+  return steam_fill_install_dir(app_id, pchFolder, cap, "ISteamApps.GetAppInstallDir");
 }
 const char* TRT_GUEST_ABI st_apps_GetLaunchQueryParam(void*, const char*) {
   { const char* st_v = ""; char st_line[192]; snprintf(st_line, sizeof(st_line), "strtrace: ISteamApps.GetLaunchQueryParam -> ptr=%p \"%.128s\" (empty, non-NULL)", (const void*)st_v, st_v); trt_core_log(st_line); }
@@ -2008,6 +2313,23 @@ const char* TRT_GUEST_ABI st_friends_GetPersonaName(void*) {
 }
 int TRT_GUEST_ABI st_friends_GetPersonaState(void*) {
   return g_initialized ? 1 : 0;  // k_EPersonaStateOnline when running
+}
+// ISteamFriends (<= 017) slot 1: SteamAPICall_t SetPersonaName(const char*).
+// Applies the name locally and returns a completed call whose
+// SetPersonaNameResponse_t reports success and that no local name was set.
+u64 TRT_GUEST_ABI st_friends_SetPersonaName(void*, const char* name) {
+  if (!name || !name[0]) return 0;
+  {
+    std::lock_guard<std::mutex> lk(g_persona_override_mu);
+    g_persona_override = name;
+  }
+  // SetPersonaNameResponse_t: bool m_bSuccess @0; bool m_bLocalSuccess @1;
+  // EResult m_result @4. Callback id k_iSteamFriendsCallbacks + 47 = 347.
+  unsigned char resp[8] = {};
+  resp[0] = 1;
+  resp[1] = 1;
+  *(i32*)(resp + 4) = 1;  // k_EResultOK
+  return steam_complete_call(347, 1, resp, sizeof(resp), nullptr, 0, 0);
 }
 int TRT_GUEST_ABI st_friends_GetFriendCount(void*, int flags) {
   (void)flags;
@@ -2301,9 +2623,24 @@ int trt_steam_get_achievement_at(int idx, trt_steam_achievement_info* out) {
 }
 }
 
+// UserStatsReceived_t (1101): uint64 m_nGameID @0; EResult m_eResult @8;
+// CSteamID m_steamIDUser @16.
+static void steam_queue_stats_received(void) {
+  unsigned char ev[24] = {};
+  u64 gid = (u64)g_app_id;
+  memcpy(ev + 0, &gid, 8);
+  *(i32*)(ev + 8) = 1;  // k_EResultOK: the local stats file was read
+  u64 sid = g_steamid64;
+  memcpy(ev + 16, &sid, 8);
+  steam_queue_event(1101, ev, sizeof(ev));
+}
+
 int TRT_GUEST_ABI st_userstats_RequestCurrentStats(void*) {
-  std::lock_guard<std::mutex> lk(g_stats_mu);
-  stats_load_locked();
+  {
+    std::lock_guard<std::mutex> lk(g_stats_mu);
+    stats_load_locked();
+  }
+  steam_queue_stats_received();
   return 1;
 }
 int TRT_GUEST_ABI st_userstats_GetStatInt32(void*, const char* name, i32* pData) {
@@ -2382,17 +2719,38 @@ int TRT_GUEST_ABI st_userstats_GetAchievement(void*, const char* name, u8* pbAch
   *pbAchieved = 0;
   return 1;
 }
+// UserAchievementStored_t (1103), Windows pack(8): uint64 m_nGameID @0;
+// bool m_bGroupAchievement @8; char m_rgchAchievementName[128] @9;
+// uint32 m_nCurProgress @140; uint32 m_nMaxProgress @144.
+static void steam_queue_achievement_stored(const char* name, u32 cur, u32 max) {
+  unsigned char ev[148] = {};
+  u64 gid = (u64)g_app_id;
+  memcpy(ev + 0, &gid, 8);
+  snprintf((char*)ev + 9, 128, "%s", name ? name : "");
+  memcpy(ev + 140, &cur, 4);
+  memcpy(ev + 144, &max, 4);
+  steam_queue_event(1103, ev, sizeof(ev));
+}
+
 int TRT_GUEST_ABI st_userstats_SetAchievement(void*, const char* name) {
   if (!name || !name[0]) return 0;
-  std::lock_guard<std::mutex> lk(g_stats_mu);
-  auto& a = ach_get_or_add_locked(name);
-  if (!a.achieved) {
-    a.achieved = true;
-    a.unlock_time = (u32)time(nullptr);
-    char line[192];
-    snprintf(line, sizeof(line), "steam: achievement unlocked -> %s", name);
-    trt_core_log(line);
+  bool newly = false;
+  u32 cur = 0, max = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_stats_mu);
+    auto& a = ach_get_or_add_locked(name);
+    if (!a.achieved) {
+      a.achieved = true;
+      a.unlock_time = (u32)time(nullptr);
+      newly = true;
+      char line[192];
+      snprintf(line, sizeof(line), "steam: achievement unlocked -> %s", name);
+      trt_core_log(line);
+    }
+    cur = a.cur_progress;
+    max = a.max_progress;
   }
+  if (newly) steam_queue_achievement_stored(name, cur, max);
   return 1;
 }
 int TRT_GUEST_ABI st_userstats_ClearAchievement(void*, const char* name) {
@@ -2419,9 +2777,26 @@ int TRT_GUEST_ABI st_userstats_GetAchievementAndUnlockTime(void*, const char* na
   return 1;
 }
 int TRT_GUEST_ABI st_userstats_StoreStats(void*) {
-  std::lock_guard<std::mutex> lk(g_stats_mu);
-  stats_save_locked();
-  return 1;
+  bool ok;
+  {
+    std::lock_guard<std::mutex> lk(g_stats_mu);
+    stats_load_locked();
+    char host[512];
+    ok = stats_file_path(host, sizeof(host), 1) == 0;
+    if (ok) {
+      stats_save_locked();
+      FILE* f = fopen(host, "rb");
+      ok = f != nullptr;
+      if (f) fclose(f);
+    }
+  }
+  // UserStatsStored_t (1102): uint64 m_nGameID @0; EResult m_eResult @8.
+  unsigned char ev[16] = {};
+  u64 gid = (u64)g_app_id;
+  memcpy(ev + 0, &gid, 8);
+  *(i32*)(ev + 8) = ok ? 1 : 2;  // k_EResultOK / k_EResultFail
+  steam_queue_event(1102, ev, sizeof(ev));
+  return ok ? 1 : 0;
 }
 int TRT_GUEST_ABI st_userstats_GetAchievementIcon(void*, const char*) { return 0; }
 const char* TRT_GUEST_ABI st_userstats_GetAchievementDisplayAttribute(void*, const char* name, const char* key) {
@@ -2435,14 +2810,18 @@ const char* TRT_GUEST_ABI st_userstats_GetAchievementDisplayAttribute(void*, con
 }
 int TRT_GUEST_ABI st_userstats_IndicateAchievementProgress(void*, const char* name, u32 nCur, u32 nMax) {
   if (!name || !name[0]) return 0;
-  std::lock_guard<std::mutex> lk(g_stats_mu);
-  auto& a = ach_get_or_add_locked(name);
-  a.cur_progress = nCur;
-  a.max_progress = nMax;
-  if (nMax > 0 && nCur >= nMax) {
-    a.achieved = true;
-    if (!a.unlock_time) a.unlock_time = (u32)time(nullptr);
+  {
+    std::lock_guard<std::mutex> lk(g_stats_mu);
+    auto& a = ach_get_or_add_locked(name);
+    a.cur_progress = nCur;
+    a.max_progress = nMax;
+    if (nMax > 0 && nCur >= nMax) {
+      a.achieved = true;
+      if (!a.unlock_time) a.unlock_time = (u32)time(nullptr);
+    }
   }
+  // Steam raises UserAchievementStored for progress indication too.
+  steam_queue_achievement_stored(name, nCur, nMax);
   return 1;
 }
 u32 TRT_GUEST_ABI st_userstats_GetNumAchievements(void*) {
@@ -2557,6 +2936,58 @@ const void* g_steam_userstats_vtbl[64] = {
     (const void*)&st_userstats_GetAchievementProgressLimits_2,  // 43 GetAchievementProgressLimits
 };
 fake_steam_iface g_steam_userstats_obj = {g_steam_userstats_vtbl};
+
+// ISteamUserStats011/012 (SDK <= 1.60) still declare RequestCurrentStats at
+// slot 0, so every later slot is one higher than in SteamUserStats013.
+const void* g_steam_userstats012_vtbl[64] = {
+    (const void*)&st_userstats_RequestCurrentStats,  // 0 RequestCurrentStats (SDK <= 1.60, SteamUserStats011/012)
+    (const void*)&st_userstats_GetStatInt32,  // 1 GetStat
+    (const void*)&st_userstats_GetStatFloat,  // 2 GetStat
+    (const void*)&st_userstats_SetStatInt32,  // 3 SetStat
+    (const void*)&st_userstats_SetStatFloat,  // 4 SetStat
+    (const void*)&st_userstats_UpdateAvgRateStat,  // 5 UpdateAvgRateStat
+    (const void*)&st_userstats_GetAchievement,  // 6 GetAchievement
+    (const void*)&st_userstats_SetAchievement,  // 7 SetAchievement
+    (const void*)&st_userstats_ClearAchievement,  // 8 ClearAchievement
+    (const void*)&st_userstats_GetAchievementAndUnlockTime,  // 9 GetAchievementAndUnlockTime
+    (const void*)&st_userstats_StoreStats,  // 10 StoreStats
+    (const void*)&st_userstats_GetAchievementIcon,  // 11 GetAchievementIcon
+    (const void*)&st_userstats_GetAchievementDisplayAttribute,  // 12 GetAchievementDisplayAttribute
+    (const void*)&st_userstats_IndicateAchievementProgress,  // 13 IndicateAchievementProgress
+    (const void*)&st_userstats_GetNumAchievements,  // 14 GetNumAchievements
+    (const void*)&st_userstats_GetAchievementName,  // 15 GetAchievementName
+    (const void*)&st_userstats_RequestUserStats,  // 16 RequestUserStats
+    (const void*)&st_userstats_GetUserStatInt32,  // 17 GetUserStat
+    (const void*)&st_userstats_GetUserStatFloat,  // 18 GetUserStat
+    (const void*)&st_userstats_GetUserAchievement,  // 19 GetUserAchievement
+    (const void*)&st_userstats_GetUserAchievementAndUnlockTime,  // 20 GetUserAchievementAndUnlockTime
+    (const void*)&st_userstats_ResetAllStats,  // 21 ResetAllStats
+    (const void*)&st_userstats_FindOrCreateLeaderboard,  // 22 FindOrCreateLeaderboard
+    (const void*)&st_userstats_FindLeaderboard,  // 23 FindLeaderboard
+    (const void*)&st_userstats_GetLeaderboardName,  // 24 GetLeaderboardName
+    (const void*)&st_userstats_GetLeaderboardEntryCount,  // 25 GetLeaderboardEntryCount
+    (const void*)&st_userstats_GetLeaderboardSortMethod,  // 26 GetLeaderboardSortMethod
+    (const void*)&st_userstats_GetLeaderboardDisplayType,  // 27 GetLeaderboardDisplayType
+    (const void*)&st_userstats_DownloadLeaderboardEntries,  // 28 DownloadLeaderboardEntries
+    (const void*)&st_userstats_DownloadLeaderboardEntriesForUsers,  // 29 DownloadLeaderboardEntriesForUsers
+    (const void*)&st_userstats_GetDownloadedLeaderboardEntry,  // 30 GetDownloadedLeaderboardEntry
+    (const void*)&st_userstats_UploadLeaderboardScore,  // 31 UploadLeaderboardScore
+    (const void*)&st_userstats_AttachLeaderboardUGC,  // 32 AttachLeaderboardUGC
+    (const void*)&st_userstats_GetNumberOfCurrentPlayers,  // 33 GetNumberOfCurrentPlayers
+    (const void*)&st_userstats_RequestGlobalAchievementPercentages,  // 34 RequestGlobalAchievementPercentages
+    (const void*)&st_userstats_GetMostAchievedAchievementInfo,  // 35 GetMostAchievedAchievementInfo
+    (const void*)&st_userstats_GetNextMostAchievedAchievementInfo,  // 36 GetNextMostAchievedAchievementInfo
+    (const void*)&st_userstats_GetAchievementAchievedPercent,  // 37 GetAchievementAchievedPercent
+    (const void*)&st_userstats_RequestGlobalStats,  // 38 RequestGlobalStats
+    (const void*)&st_userstats_GetGlobalStat,  // 39 GetGlobalStat
+    (const void*)&st_userstats_GetGlobalStat_2,  // 40 GetGlobalStat
+    (const void*)&st_userstats_GetGlobalStatHistory,  // 41 GetGlobalStatHistory
+    (const void*)&st_userstats_GetGlobalStatHistory_2,  // 42 GetGlobalStatHistory
+    (const void*)&st_userstats_GetAchievementProgressLimits,  // 43 GetAchievementProgressLimits
+    (const void*)&st_userstats_GetAchievementProgressLimits_2,  // 44 GetAchievementProgressLimits
+};
+fake_steam_iface g_steam_userstats012_obj = {g_steam_userstats012_vtbl};
+
 
 // ---- ISteamMatchmaking (real lobby registry) ----------------------------
 struct steam_kv { char k[64]; char v[128]; };
@@ -3082,7 +3513,6 @@ i32 TRT_GUEST_ABI st_rs_FileRead(void*, const char* pchFile,
   return (i32)got;
 }
 
-int TRT_GUEST_ABI st_rs_FileForget(void*, const char*) { return 1; }
 
 int TRT_GUEST_ABI st_rs_FileDelete(void*, const char* pchFile) {
   std::lock_guard<std::mutex> lk(g_steam_rs_mu);
@@ -3160,10 +3590,175 @@ const char* TRT_GUEST_ABI st_rs_GetFileNameAndSize(void*, int iFile,
 }
 
 int TRT_GUEST_ABI st_rs_GetQuota(void*, u64* total, u64* avail) {
-  if (total) *total = 100ULL * 1024ULL * 1024ULL;
-  if (avail) *avail = 100ULL * 1024ULL * 1024ULL;
+  const u64 cap = 100ULL * 1024ULL * 1024ULL;
+  u64 used = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_steam_rs_mu);
+    rs_load_index_locked();
+    for (int i = 0; i < g_steam_rs_count; ++i) {
+      char host[512];
+      int is_dir = 0;
+      u64 sz = 0;
+      if (rs_resolve_host(g_steam_rs_names[i], 0, nullptr, 0, host, sizeof(host)) == 0 &&
+          trt_vfs_stat(host, &is_dir, &sz) == 0 && !is_dir)
+        used += sz;
+    }
+  }
+  if (total) *total = cap;
+  if (avail) *avail = used >= cap ? 0 : cap - used;
   return 1;
 }
+
+// ---- async cloud reads/writes: done synchronously against the VFS, then
+// reported through a completed SteamAPICall_t and the matching callback. ----
+u64 TRT_GUEST_ABI st_rs_FileWriteAsync(void*, const char* pchFile,
+                                       const void* pvData, u32 cubData) {
+  int ok = 0;
+  if (cubData <= (u32)kSteamCloudMaxBytes && (cubData == 0 || pvData)) {
+    ok = st_rs_FileWrite(nullptr, pchFile, pvData, (i32)cubData);
+  }
+  // RemoteStorageFileWriteAsyncComplete_t (1331): EResult m_eResult @0.
+  i32 res = ok ? 1 : 2;
+  return steam_complete_call(1331, res, &res, 4, nullptr, 0, 0);
+}
+
+u64 TRT_GUEST_ABI st_rs_FileReadAsync(void*, const char* pchFile, u32 nOffset,
+                                      u32 cubToRead) {
+  std::vector<char> buf;
+  int result = 9;  // k_EResultFileNotFound
+  if (cubToRead <= (u32)kSteamCloudMaxBytes) {
+    std::lock_guard<std::mutex> lk(g_steam_rs_mu);
+    char norm[260], host[512];
+    if (rs_resolve_host(pchFile, 0, norm, sizeof(norm), host, sizeof(host)) == 0) {
+      FILE* f = fopen(host, "rb");
+      if (f) {
+        result = 1;
+        if (fseek(f, (long)nOffset, SEEK_SET) == 0 && cubToRead) {
+          buf.resize(cubToRead);
+          size_t got = fread(buf.data(), 1, cubToRead, f);
+          buf.resize(got);
+        }
+        fclose(f);
+        rs_index_add_locked(norm);
+      }
+    }
+  } else {
+    result = 2;
+  }
+  // RemoteStorageFileReadAsyncComplete_t (1332), pack 8:
+  // SteamAPICall_t m_hFileReadAsync @0; EResult m_eResult @8;
+  // uint32 m_nOffset @12; uint32 m_cubRead @16.
+  unsigned char ev[24] = {};
+  *(i32*)(ev + 8) = result;
+  memcpy(ev + 12, &nOffset, 4);
+  u32 got = (u32)buf.size();
+  memcpy(ev + 16, &got, 4);
+  // The completion struct names its own call handle, so reserve it first.
+  u64 h;
+  {
+    std::lock_guard<std::mutex> lk(g_steam_evt_mu);
+    h = g_steam_next_call;
+  }
+  memcpy(ev + 0, &h, 8);
+  u64 made = steam_complete_call(1332, result, ev, sizeof(ev), buf.data(), got, nOffset);
+  (void)made;
+  return h;
+}
+
+int TRT_GUEST_ABI st_rs_FileReadAsyncComplete(void*, u64 hReadCall, void* pvBuffer,
+                                              u32 cubToRead) {
+  steam_call_done c;
+  if (!pvBuffer || !steam_find_call(hReadCall, &c) || c.cb_id != 1332) return 0;
+  if (c.result != 1) return 0;
+  u32 n = cubToRead < c.blob.size() ? cubToRead : (u32)c.blob.size();
+  if (n) memcpy(pvBuffer, c.blob.data(), n);
+  return 1;
+}
+
+// ---- streamed cloud writes ----
+struct rs_stream {
+  u64 handle;
+  std::string name;
+  std::vector<char> data;
+};
+static std::vector<rs_stream> g_rs_streams;
+static u64 g_rs_next_stream = 1;
+
+u64 TRT_GUEST_ABI st_rs_FileWriteStreamOpen(void*, const char* pchFile) {
+  char norm[260];
+  if (rs_normalize_rel(pchFile, norm, sizeof(norm)) != 0)
+    return 0xffffffffffffffffULL;  // k_UGCFileStreamHandleInvalid
+  std::lock_guard<std::mutex> lk(g_steam_rs_mu);
+  rs_stream st;
+  st.handle = g_rs_next_stream++;
+  st.name = norm;
+  g_rs_streams.push_back(std::move(st));
+  return g_rs_streams.back().handle;
+}
+
+int TRT_GUEST_ABI st_rs_FileWriteStreamWriteChunk(void*, u64 writeHandle,
+                                                  const void* pvData, i32 cubData) {
+  if (cubData < 0 || (cubData > 0 && !pvData)) return 0;
+  std::lock_guard<std::mutex> lk(g_steam_rs_mu);
+  for (auto& st : g_rs_streams) {
+    if (st.handle == writeHandle) {
+      if (st.data.size() + (size_t)cubData > (size_t)kSteamCloudMaxBytes) return 0;
+      if (cubData > 0) st.data.insert(st.data.end(), (const char*)pvData, (const char*)pvData + cubData);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int TRT_GUEST_ABI st_rs_FileWriteStreamClose(void*, u64 writeHandle) {
+  std::string name;
+  std::vector<char> data;
+  {
+    std::lock_guard<std::mutex> lk(g_steam_rs_mu);
+    bool found = false;
+    for (size_t i = 0; i < g_rs_streams.size(); ++i) {
+      if (g_rs_streams[i].handle == writeHandle) {
+        name = g_rs_streams[i].name;
+        data.swap(g_rs_streams[i].data);
+        g_rs_streams.erase(g_rs_streams.begin() + (ptrdiff_t)i);
+        found = true;
+        break;
+      }
+    }
+    if (!found) return 0;
+  }
+  return st_rs_FileWrite(nullptr, name.c_str(), data.data(), (i32)data.size());
+}
+
+int TRT_GUEST_ABI st_rs_FileWriteStreamCancel(void*, u64 writeHandle) {
+  std::lock_guard<std::mutex> lk(g_steam_rs_mu);
+  for (size_t i = 0; i < g_rs_streams.size(); ++i) {
+    if (g_rs_streams[i].handle == writeHandle) {
+      g_rs_streams.erase(g_rs_streams.begin() + (ptrdiff_t)i);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int TRT_GUEST_ABI st_rs_FileForget(void*, const char* pchFile) {
+  // Forget stops syncing the file but keeps the local copy. The local copy is
+  // all this bridge has, so it only reports whether the file exists.
+  return st_rs_FileExists(nullptr, pchFile);
+}
+
+int TRT_GUEST_ABI st_rs_SetSyncPlatforms(void*, const char* pchFile, int platforms) {
+  (void)platforms;
+  return st_rs_FileExists(nullptr, pchFile);
+}
+
+int TRT_GUEST_ABI st_rs_GetSyncPlatforms(void*, const char* pchFile) {
+  // k_ERemoteStoragePlatformAll: a local file is visible to every platform.
+  return st_rs_FileExists(nullptr, pchFile) ? (int)0xffffffffu : 0;
+}
+
+int TRT_GUEST_ABI st_rs_BeginFileWriteBatch(void*) { return 1; }
+int TRT_GUEST_ABI st_rs_EndFileWriteBatch(void*) { return 1; }
 
 int TRT_GUEST_ABI st_rs_IsCloudEnabledForAccount(void*) { return 1; }
 int TRT_GUEST_ABI st_rs_IsCloudEnabledForApp(void*) {
@@ -3308,55 +3903,47 @@ const char* TRT_GUEST_ABI st_input_GetStringForAnalogActionName(void* self, u64 
   trt_core_log(line);
   return steam_empty_str();
 }
+// SteamInput001/002 (SDK 1.43-1.51) use the controller-style layout below,
+// taken from the SDK headers: no manifest path, no BWaitForData, no
+// EnableDeviceCallbacks. SteamInput005 has the SteamInput006 layout and is
+// dispatched to g_steam_input_vtbl instead.
 const void* g_steam_input_vtbl_legacy[64] = {
-    (const void*)&st_input_Init,                        // 0
-    (const void*)&st_input_Shutdown,                    // 1
-    (const void*)&steam_noop_zero,                      // 2 SetInputActionManifestFilePath
-    (const void*)&st_input_RunFrame,                    // 3
-    (const void*)&steam_noop_zero,                      // 4 BWaitForData
-    (const void*)&steam_noop_zero,                      // 5 BNewDataAvailable
-    (const void*)&st_input_GetConnectedControllers,     // 6
-    (const void*)&steam_noop_zero,                      // 7 GetActionSetHandle
-    (const void*)&steam_noop_zero,                      // 8 ActivateActionSet
-    (const void*)&steam_noop_zero,                      // 9 GetCurrentActionSet
-    (const void*)&steam_noop_zero,                      // 10 ActivateAllControllerActionSets
-    (const void*)&steam_noop_zero,                      // 11 GetActionSetLayer
-    (const void*)&steam_noop_zero,                      // 12 ActivateActionSetLayer
-    (const void*)&steam_noop_zero,                      // 13 DeactivateActionSetLayer
-    (const void*)&steam_noop_zero,                      // 14 DeactivateAllActionSetLayers
-    (const void*)&steam_noop_zero,                      // 15 GetActiveActionSetLayers
-    (const void*)&steam_noop_zero,                      // 16 GetDigitalActionHandle
-    (const void*)&steam_noop_zero,                      // 17 GetDigitalActionData
-    (const void*)&steam_noop_zero,                      // 18 GetDigitalActionOrigins
-    (const void*)&st_input_GetStringForDigitalActionName, // 19 GetStringForDigitalActionName
-    (const void*)&steam_noop_zero,                      // 20 GetAnalogActionHandle
-    (const void*)&steam_noop_zero,                      // 21 GetAnalogActionData
-    (const void*)&steam_noop_zero,                      // 22 GetAnalogActionOrigins
-    (const void*)&st_input_GetStringForAnalogActionName, // 23 GetStringForAnalogActionName
-    (const void*)&steam_noop_zero,                      // 24 StopAnalogActionMomentum
-    (const void*)&steam_noop_zero,                      // 25 GetMotionData
-    (const void*)&st_input_TriggerVibration,           // 26 TriggerVibration
-    (const void*)&st_input_TriggerVibrationExtended,   // 27 TriggerVibrationExtended
-    (const void*)&steam_noop_zero,                      // 28 TriggerSimpleHapticEvent
-    (const void*)&steam_noop_zero,                      // 29 SetLEDColor
-    (const void*)&steam_noop_zero,                      // 30 TriggerHapticPulse
-    (const void*)&steam_noop_zero,                      // 31 TriggerRepeatedHapticPulse
-    (const void*)&steam_noop_zero,                      // 32 Legacy_TriggerHapticPulse
-    (const void*)&steam_noop_zero,                      // 33 Legacy_TriggerRepeatedHapticPulse
-    (const void*)&st_input_GetGamepadIndexForController, // 34 GetGamepadIndexForController
-    (const void*)&st_input_GetControllerForGamepadIndex, // 35 GetControllerForGamepadIndex
-    (const void*)&st_input_GetInputTypeForHandle,       // 36 GetInputTypeForHandle
-    (const void*)&steam_noop_zero,                      // 37
-    (const void*)&steam_noop_zero,                      // 38
-    (const void*)&steam_noop_zero,                      // 39
-    (const void*)&steam_noop_zero,                      // 40
-    (const void*)&steam_noop_zero,                      // 41
-    (const void*)&steam_noop_zero,                      // 42
-    (const void*)&steam_noop_zero,                      // 43
-    (const void*)&steam_noop_zero,                      // 44
-    (const void*)&steam_noop_zero,                      // 45
-    (const void*)&steam_noop_zero,                      // 46
-    Z16,
+    (const void*)&st_input_Init,                        // 0 Init
+    (const void*)&st_input_Shutdown,                    // 1 Shutdown
+    (const void*)&st_input_RunFrame,                    // 2 RunFrame
+    (const void*)&st_input_GetConnectedControllers,     // 3 GetConnectedControllers
+    (const void*)&st_input_GetActionSetHandle,          // 4 GetActionSetHandle
+    (const void*)&st_input_ActivateActionSet,           // 5 ActivateActionSet
+    (const void*)&st_input_GetCurrentActionSet,         // 6 GetCurrentActionSet
+    (const void*)&st_input_ActivateActionSetLayer,      // 7 ActivateActionSetLayer
+    (const void*)&st_input_DeactivateActionSetLayer,    // 8 DeactivateActionSetLayer
+    (const void*)&st_input_DeactivateAllActionSetLayers, // 9 DeactivateAllActionSetLayers
+    (const void*)&st_input_GetActiveActionSetLayers,    // 10 GetActiveActionSetLayers
+    (const void*)&st_input_GetDigitalActionHandle,      // 11 GetDigitalActionHandle
+    (const void*)&st_input_GetDigitalActionData,        // 12 GetDigitalActionData
+    (const void*)&st_input_GetDigitalActionOrigins,     // 13 GetDigitalActionOrigins
+    (const void*)&st_input_GetAnalogActionHandle,       // 14 GetAnalogActionHandle
+    (const void*)&st_input_GetAnalogActionData,         // 15 GetAnalogActionData
+    (const void*)&st_input_GetAnalogActionOrigins,      // 16 GetAnalogActionOrigins
+    (const void*)&st_input_GetGlyphForActionOrigin_Legacy, // 17 GetGlyphForActionOrigin
+    (const void*)&st_input_GetStringForActionOrigin,    // 18 GetStringForActionOrigin
+    (const void*)&st_input_StopAnalogActionMomentum,    // 19 StopAnalogActionMomentum
+    (const void*)&st_input_GetMotionData,               // 20 GetMotionData
+    (const void*)&st_input_TriggerVibration,            // 21 TriggerVibration
+    (const void*)&st_input_SetLEDColor,                 // 22 SetLEDColor
+    (const void*)&st_input_Legacy_TriggerHapticPulse,   // 23 TriggerHapticPulse
+    (const void*)&st_input_Legacy_TriggerRepeatedHapticPulse, // 24 TriggerRepeatedHapticPulse
+    (const void*)&st_input_ShowBindingPanel,            // 25 ShowBindingPanel
+    (const void*)&st_input_GetInputTypeForHandle,       // 26 GetInputTypeForHandle
+    (const void*)&st_input_GetControllerForGamepadIndex, // 27 GetControllerForGamepadIndex
+    (const void*)&st_input_GetGamepadIndexForController, // 28 GetGamepadIndexForController
+    (const void*)&st_input_GetStringForXboxOrigin,      // 29 GetStringForXboxOrigin
+    (const void*)&st_input_GetGlyphForXboxOrigin,       // 30 GetGlyphForXboxOrigin
+    (const void*)&st_input_GetActionOriginFromXboxOrigin, // 31 GetActionOriginFromXboxOrigin
+    (const void*)&st_input_TranslateActionOrigin,       // 32 TranslateActionOrigin
+    (const void*)&st_input_GetDeviceBindingRevision,    // 33 GetDeviceBindingRevision
+    (const void*)&st_input_GetRemotePlaySessionID,      // 34 GetRemotePlaySessionID
+    Z16, Z8, Z4, (const void*)&steam_noop_zero,
 };
 fake_steam_iface g_steam_input_obj = {g_steam_input_vtbl};
 fake_steam_iface g_steam_input_legacy_obj = {g_steam_input_vtbl_legacy};
@@ -3398,8 +3985,8 @@ void* TRT_GUEST_ABI st_client_GetISteamMatchmakingServers(void*, int, int, const
 void* TRT_GUEST_ABI st_client_GetISteamGenericInterface(void*, int, int, const char* ver) {
   return trt_SteamInternal_CreateInterface(ver);
 }
-void* TRT_GUEST_ABI st_client_GetISteamUserStats(void*, int, int, const char*) {
-  return &g_steam_userstats_obj;
+void* TRT_GUEST_ABI st_client_GetISteamUserStats(void*, int, int, const char* ver) {
+  return trt_SteamInternal_CreateInterface(ver && ver[0] ? ver : "SteamUserStats013");
 }
 void* TRT_GUEST_ABI st_client_GetISteamGameServerStats(void*, int, int, const char*) {
   return &g_steam_gsstats_obj;
@@ -3462,7 +4049,7 @@ void* TRT_GUEST_ABI st_client_GetISteamInput(void*, int, int, const char* ver) {
     const char* p = ver + 10;
     while (*p >= '0' && *p <= '9') { vnum = vnum * 10 + (*p - '0'); ++p; }
   }
-  if (vnum >= 1 && vnum <= 5) return &g_steam_input_legacy_obj;
+  if (vnum >= 1 && vnum <= 2) return &g_steam_input_legacy_obj;
   return &g_steam_input_obj;
 }
 void* TRT_GUEST_ABI st_client_GetISteamParties(void*, int, int, const char*) {
@@ -3537,8 +4124,13 @@ void* TRT_GUEST_ABI trt_SteamInternal_CreateInterface(const char* version) {
       (strncmp(version, "STEAMUSER_INTERFACE_VERSION", 27) == 0))
     return &g_steam_user_obj;
   if (strncmp(version, "SteamUserStats", 14) == 0 ||
-      strncmp(version, "STEAMUSERSTATS_INTERFACE_VERSION", 32) == 0)
+      strncmp(version, "STEAMUSERSTATS_INTERFACE_VERSION", 32) == 0) {
+    int vnum = 0;
+    const char* p = strncmp(version, "STEAMUSERSTATS_INTERFACE_VERSION", 32) == 0 ? version + 32 : version + 14;
+    while (*p >= '0' && *p <= '9') { vnum = vnum * 10 + (*p - '0'); ++p; }
+    if (vnum >= 1 && vnum <= 12) return &g_steam_userstats012_obj;
     return &g_steam_userstats_obj;
+  }
   if (strncmp(version, "SteamUtils", 10) == 0 ||
       strncmp(version, "STEAMUTILS_INTERFACE_VERSION", 28) == 0)
     return &g_steam_utils_obj;
@@ -3576,7 +4168,7 @@ void* TRT_GUEST_ABI trt_SteamInternal_CreateInterface(const char* version) {
       const char* p = version + 10;
       while (*p >= '0' && *p <= '9') { vnum = vnum * 10 + (*p - '0'); ++p; }
     }
-    if (vnum >= 1 && vnum <= 5) return &g_steam_input_legacy_obj;
+    if (vnum >= 1 && vnum <= 2) return &g_steam_input_legacy_obj;
     return &g_steam_input_obj;
   }
   if (strncmp(version, "SteamController", 15) == 0 ||
@@ -3706,6 +4298,9 @@ static void* TRT_GUEST_ABI steam_apps_obj_ptr(void) {
 }
 static void* TRT_GUEST_ABI steam_userstats_obj_ptr(void) {
   return &g_steam_userstats_obj;
+}
+static void* TRT_GUEST_ABI steam_userstats012_obj_ptr(void) {
+  return &g_steam_userstats012_obj;
 }
 static void* TRT_GUEST_ABI steam_user_obj_ptr(void) {
   return &g_steam_user_obj;
@@ -3859,18 +4454,9 @@ static const char* TRT_GUEST_ABI steam_utils_get_ip_country(void*) { { const cha
 static unsigned char TRT_GUEST_ABI steam_utils_get_battery(void*) { return 255; }
 static u32 TRT_GUEST_ABI steam_utils_get_server_time(void*) { return 1700000000u; }
 static int TRT_GUEST_ABI steam_utils_get_universe(void*) { return 1; }
-static u32 TRT_GUEST_ABI steam_apps_get_install_dir(void*, u32 /*app_id*/,
+static u32 TRT_GUEST_ABI steam_apps_get_install_dir(void*, u32 app_id,
                                                     char* pchFolder, u32 cap) {
-  if (pchFolder && cap >= 4) {
-    pchFolder[0] = 'Z';
-    pchFolder[1] = ':';
-    pchFolder[2] = '\\';
-    pchFolder[3] = '\0';
-    { char st_line[200]; snprintf(st_line, sizeof(st_line), "strtrace: SteamAPI_ISteamApps_GetAppInstallDir(flat) -> buf=%p cap=%u value=\"%.128s\"", (void*)pchFolder, cap, pchFolder); trt_core_log(st_line); }
-    return 3;
-  }
-  if (pchFolder && cap > 0) pchFolder[0] = '\0';
-  return 0;
+  return steam_fill_install_dir(app_id, pchFolder, cap, "SteamAPI_ISteamApps_GetAppInstallDir(flat)");
 }
 static int TRT_GUEST_ABI steam_apps_get_build_id(void*) { return 1; }
 
@@ -3979,8 +4565,8 @@ static const trt_named_fn k_steam_extra_fns[] = {
     {"SteamAPI_SteamParties_v002", (void*)steam_parties_obj_ptr},
     {"SteamAPI_SteamRemoteStorage_v014", (void*)steam_rs_obj_ptr},
     {"SteamAPI_SteamRemoteStorage_v016", (void*)steam_rs_obj_ptr},
-    {"SteamAPI_SteamUserStats_v011", (void*)steam_userstats_obj_ptr},
-    {"SteamAPI_SteamUserStats_v012", (void*)steam_userstats_obj_ptr},
+    {"SteamAPI_SteamUserStats_v011", (void*)steam_userstats012_obj_ptr},
+    {"SteamAPI_SteamUserStats_v012", (void*)steam_userstats012_obj_ptr},
     {"SteamAPI_SteamUserStats_v013", (void*)steam_userstats_obj_ptr},
     {"SteamAPI_SteamNetworking_v006", (void*)steam_networking_obj_ptr},
     {"SteamAPI_ISteamUserStats_RequestCurrentStats", (void*)st_userstats_RequestCurrentStats},
@@ -5933,11 +6519,14 @@ static void* steam_resolve_sret(void* a, void* b, const void* vtbl, void** self_
   *self_out = NULL;
   return NULL;
 }
+extern const void* g_steam_input_vtbl_legacy[64];
 static void* steam_resolve_sret2(void* a, void* b, const void* vtbl1,
                                  const void* vtbl2, void** self_out) {
   void* sret = steam_resolve_sret(a, b, vtbl1, self_out);
   if (sret) return sret;
-  return steam_resolve_sret(a, b, vtbl2, self_out);
+  sret = steam_resolve_sret(a, b, vtbl2, self_out);
+  if (sret) return sret;
+  return steam_resolve_sret(a, b, g_steam_input_vtbl_legacy, self_out);
 }
 
 
@@ -6670,14 +7259,31 @@ u64 TRT_GUEST_ABI st_apps_GetAppOwner(void* self) {
   return trt_steam_is_owned(g_app_id) ? trt_SteamAPI_GetSteamID() : 0;
 }
 int TRT_GUEST_ABI st_utils_IsAPICallCompleted(void* self, u64 call, u8* pb_failed) {
-  (void)self; (void)call;
+  (void)self;
+  if (steam_find_call(call, nullptr)) {
+    if (pb_failed) *pb_failed = 0;
+    return 1;
+  }
   if (pb_failed) *pb_failed = 1;
   return 1;  // no async backend: completed, and it failed
 }
 int TRT_GUEST_ABI st_utils_GetAPICallResult(void* self, u64 call, void* callback,
                                             int cb_callback, int expected,
                                             u8* pb_failed) {
-  (void)self; (void)call; (void)callback; (void)cb_callback; (void)expected;
+  (void)self;
+  steam_call_done c;
+  if (steam_find_call(call, &c)) {
+    if (expected && c.cb_id && expected != c.cb_id) {
+      if (pb_failed) *pb_failed = 1;
+      return 0;
+    }
+    if (callback && cb_callback > 0 && c.size) {
+      u32 n = (u32)cb_callback < c.size ? (u32)cb_callback : c.size;
+      memcpy(callback, c.data, n);
+    }
+    if (pb_failed) *pb_failed = 0;
+    return 1;
+  }
   if (pb_failed) *pb_failed = 1;
   return 0;
 }
@@ -7514,12 +8120,16 @@ u64 TRT_GUEST_ABI st_utils_CheckFileSignature(void* self, const char* szFileName
 
 
 int TRT_GUEST_ABI st_utils_ShowGamepadTextInput(void* self, int eInputMode, int eLineInputMode, const char* pchDescription, u32 unCharMax, const char* pchExistingText) {
-  (void)self;
-  (void)eInputMode;
-  (void)eLineInputMode;
-  (void)pchDescription;
-  (void)unCharMax;
-  (void)pchExistingText;
+  (void)self; (void)eInputMode; (void)eLineInputMode; (void)pchDescription;
+  (void)unCharMax; (void)pchExistingText;
+  // No Steam gamepad keyboard exists here, so the dialog cannot open. Report
+  // it dismissed (not submitted) so a title that waits for the dismissal
+  // callback regardless of the return value is not left waiting forever.
+  // GamepadTextInputDismissed_t (714): bool m_bSubmitted @0;
+  // uint32 m_unSubmittedText @4; AppId_t m_unAppID @8.
+  unsigned char ev[12] = {};
+  memcpy(ev + 8, &g_app_id, 4);
+  steam_queue_event(714, ev, sizeof(ev));
   return 0;
 }
 
@@ -7605,12 +8215,10 @@ int TRT_GUEST_ABI st_utils_IsSteamRunningOnSteamDeck(void* self) {
 
 
 int TRT_GUEST_ABI st_utils_ShowFloatingGamepadTextInput(void* self, int eKeyboardMode, i32 nTextFieldXPosition, i32 nTextFieldYPosition, i32 nTextFieldWidth, i32 nTextFieldHeight) {
-  (void)self;
-  (void)eKeyboardMode;
-  (void)nTextFieldXPosition;
-  (void)nTextFieldYPosition;
-  (void)nTextFieldWidth;
-  (void)nTextFieldHeight;
+  (void)self; (void)eKeyboardMode; (void)nTextFieldXPosition;
+  (void)nTextFieldYPosition; (void)nTextFieldWidth; (void)nTextFieldHeight;
+  // FloatingGamepadTextInputDismissed_t (738) has no fields.
+  steam_queue_event(738, nullptr, 0);
   return 0;
 }
 
@@ -8037,31 +8645,10 @@ int TRT_GUEST_ABI st_parties_GetBeaconLocationData(void* self, void* BeaconLocat
 }
 
 
-u64 TRT_GUEST_ABI st_rs_FileWriteAsync(void* self, const char* pchFile, const void* pvData, u32 cubData) {
-  (void)self;
-  (void)pchFile;
-  (void)pvData;
-  (void)cubData;
-  return 0;
-}
 
 
-u64 TRT_GUEST_ABI st_rs_FileReadAsync(void* self, const char* pchFile, u32 nOffset, u32 cubToRead) {
-  (void)self;
-  (void)pchFile;
-  (void)nOffset;
-  (void)cubToRead;
-  return 0;
-}
 
 
-int TRT_GUEST_ABI st_rs_FileReadAsyncComplete(void* self, u64 hReadCall, void* pvBuffer, u32 cubToRead) {
-  (void)self;
-  (void)hReadCall;
-  (void)pvBuffer;
-  (void)cubToRead;
-  return 0;
-}
 
 
 u64 TRT_GUEST_ABI st_rs_FileShare(void* self, const char* pchFile) {
@@ -8071,49 +8658,16 @@ u64 TRT_GUEST_ABI st_rs_FileShare(void* self, const char* pchFile) {
 }
 
 
-int TRT_GUEST_ABI st_rs_SetSyncPlatforms(void* self, const char* pchFile, int eRemoteStoragePlatform) {
-  (void)self;
-  (void)pchFile;
-  (void)eRemoteStoragePlatform;
-  return 0;
-}
 
 
-u64 TRT_GUEST_ABI st_rs_FileWriteStreamOpen(void* self, const char* pchFile) {
-  (void)self;
-  (void)pchFile;
-  return 0;
-}
 
 
-int TRT_GUEST_ABI st_rs_FileWriteStreamWriteChunk(void* self, u64 writeHandle, const void* pvData, i32 cubData) {
-  (void)self;
-  (void)writeHandle;
-  (void)pvData;
-  (void)cubData;
-  return 0;
-}
 
 
-int TRT_GUEST_ABI st_rs_FileWriteStreamClose(void* self, u64 writeHandle) {
-  (void)self;
-  (void)writeHandle;
-  return 0;
-}
 
 
-int TRT_GUEST_ABI st_rs_FileWriteStreamCancel(void* self, u64 writeHandle) {
-  (void)self;
-  (void)writeHandle;
-  return 0;
-}
 
 
-int TRT_GUEST_ABI st_rs_GetSyncPlatforms(void* self, const char* pchFile) {
-  (void)self;
-  (void)pchFile;
-  return 0;
-}
 
 
 u64 TRT_GUEST_ABI st_rs_UGCDownload(void* self, u64 hContent, u32 unPriority) {
@@ -8401,16 +8955,8 @@ const char* TRT_GUEST_ABI st_rs_GetLocalFileChange(void* self, i32 iFile, void* 
 }
 
 
-int TRT_GUEST_ABI st_rs_BeginFileWriteBatch(void* self) {
-  (void)self;
-  return 0;
-}
 
 
-int TRT_GUEST_ABI st_rs_EndFileWriteBatch(void* self) {
-  (void)self;
-  return 0;
-}
 
 
 int TRT_GUEST_ABI st_userstats_GetUserAchievementAndUnlockTime(void* self, u64 steamIDUser, const char* pchName, void* pbAchieved, void* punUnlockTime) {
@@ -8668,11 +9214,9 @@ int TRT_GUEST_ABI st_apps_MarkContentCorrupt(void* self, int bMissingFilesOnly) 
 
 u32 TRT_GUEST_ABI st_apps_GetInstalledDepots(void* self, u32 appID, void* pvecDepots, u32 cMaxDepots) {
   (void)self;
-  (void)appID;
-  (void)pvecDepots;
-  (void)cMaxDepots;
-  if (pvecDepots) *(u32*)pvecDepots = 0;
-  return 0;
+  // Depot ids mounted for the app, read from its appmanifest. 0 when the
+  // library has no manifest for it.
+  return steam_app_mounted_depots(appID, (u32*)pvecDepots, pvecDepots ? cMaxDepots : 0);
 }
 
 
@@ -8702,10 +9246,33 @@ u64 TRT_GUEST_ABI st_apps_GetFileDetails(void* self, const char* pszFileName) {
 
 i32 TRT_GUEST_ABI st_apps_GetLaunchCommandLine(void* self, char* pszCommandLine, i32 cubCommandLine) {
   (void)self;
-  (void)pszCommandLine;
-  (void)cubCommandLine;
-  if (pszCommandLine) *(char*)pszCommandLine = 0;
-  return 0;
+  // The command line this process was started with, minus argv[0].
+  std::string args;
+  FILE* f = fopen("/proc/self/cmdline", "rb");
+  if (f) {
+    std::string all;
+    char buf[1024];
+    size_t got;
+    while ((got = fread(buf, 1, sizeof(buf), f)) > 0) all.append(buf, got);
+    fclose(f);
+    size_t i = all.find('\0');
+    if (i != std::string::npos) {
+      for (size_t k = i + 1; k < all.size(); ++k) {
+        if (all[k] == '\0') {
+          if (!args.empty()) args.push_back(' ');
+          continue;
+        }
+        args.push_back(all[k]);
+      }
+    }
+  }
+  size_t n = args.size();
+  if (pszCommandLine && cubCommandLine > 0) {
+    size_t c = n < (size_t)cubCommandLine - 1 ? n : (size_t)cubCommandLine - 1;
+    memcpy(pszCommandLine, args.data(), c);
+    pszCommandLine[c] = '\0';
+  }
+  return (i32)n;
 }
 
 
@@ -13526,7 +14093,7 @@ const void* g_steam_input_vtbl[64] = {
 // 'not available' elsewhere. Never a stub that fakes success.
 const void* g_steam_friends017_vtbl[128] = {
     (const void*)&st_friends_GetPersonaName,  // 0 GetPersonaName
-    (const void*)&steam_noop_zero,  // 1 SetPersonaName
+    (const void*)&st_friends_SetPersonaName,  // 1 SetPersonaName
     (const void*)&st_friends_GetPersonaState,  // 2 GetPersonaState
     (const void*)&st_friends_GetFriendCount,  // 3 GetFriendCount
     (const void*)&st_friends_GetFriendByIndex,  // 4 GetFriendByIndex

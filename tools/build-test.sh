@@ -608,6 +608,15 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_steamworks_full.cpp "$out/libtrt.a" \
   -o "$out/test_steamworks_full"
+
+# --- 11d. Wave 2 Steamworks + NVAPI hardening ------------------------------
+# SteamUserStats011/012 layout, stats/achievement callback delivery, cloud
+# quota/async/streamed writes, DLC + language queries, SetPersonaName, overlay
+# and gamepad-text dismissal events, SteamInput001/002 layout, NVAPI answers.
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_steam_nvapi_w2.cpp "$out/libtrt.a" \
+  -o "$out/test_steam_nvapi_w2"
+"$out/test_steam_nvapi_w2"
 "$out/test_steamworks_full"
 
 # --- 12. winmm timing: the clock games schedule their frames on -------------
