@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,6 +32,7 @@ constexpr int k_e_invalidarg = (int)0x80070057u;
 constexpr int k_e_outofmemory = (int)0x8007000Eu;
 constexpr int k_e_notimpl = (int)0x80004001u;
 constexpr int k_dxgi_error_unsupported = (int)0x887A0004u;
+constexpr int k_dxgi_error_device_hung = (int)0x887A0006u;
 
 constexpr u32 k_fl_9_1 = 0x9100;
 constexpr u32 k_fl_11_0 = 0xb000;
@@ -153,6 +155,7 @@ std::unordered_set<void*> g_live_rootsigs;
 std::unordered_set<void*> g_live_psos;
 std::unordered_set<void*> g_live_cmdlists;
 std::unordered_set<void*> g_live_fences;
+std::unordered_set<void*> g_live_allocs;
 std::unordered_map<u64, d3d12_simple_child*> g_pso_cache;
 
 // log-once gate for recording-level success lines / soft warnings (the
@@ -177,6 +180,7 @@ static bool is_live_resource(const void* p);
 static bool is_live_root_sig(const void* p);
 static bool is_live_pso(const void* p);
 static bool is_live_cmdlist(const void* p);
+static bool is_live_alloc(const void* p);
 static d3d12_desc_heap* resolve_gpu_handle(u64 h, u32* out_idx,
                                            const char* api, char* reason,
                                            size_t reason_sz);
@@ -247,6 +251,79 @@ struct d3d12_placed_footprint_t {
   u32 depth;
   u32 row_pitch;
 };
+
+struct d3d12_alloc_info1_t {
+  u64 offset;
+  u64 alignment;
+  u64 size_in_bytes;
+};
+static_assert(sizeof(d3d12_alloc_info1_t) == 24, "D3D12_RESOURCE_ALLOCATION_INFO1 is 24 bytes");
+
+struct d3d12_range_t {
+  u64 begin;
+  u64 end;
+};
+static_assert(sizeof(d3d12_range_t) == 16, "D3D12_RANGE is 16 bytes");
+
+struct dxgi_format_metrics_t {
+  u32 block_bytes;  // bytes per pixel (uncompressed) or per 4x4 block (BC)
+  u32 block_dim;    // 1 for uncompressed, 4 for BC1..BC7
+  u8 planes;        // 1 normal, 2 for depth-stencil/NV12
+  bool is_depth;
+};
+
+static dxgi_format_metrics_t dxgi_format_metrics(u32 fmt) {
+  switch (fmt) {
+    // 128-bit (16 Bpp) RGBA32
+    case 1: case 2: case 3: case 4:
+      return {16, 1, 1, false};
+    // 96-bit (12 Bpp) RGB32
+    case 5: case 6: case 7: case 8:
+      return {12, 1, 1, false};
+    // 64-bit (8 Bpp) RGBA16 / RG32
+    case 9: case 10: case 11: case 12: case 13: case 14:
+    case 15: case 16: case 17: case 18:
+      return {8, 1, 1, false};
+    // 64-bit depth+stencil D32_FLOAT_S8X24_UINT
+    case 19: case 20: case 21: case 22:
+      return {8, 1, 2, true};
+    // 32-bit (4 Bpp) R10G10B10A2 / R11G11B10 / RGBA8 / RG16 / R32 / BGRA8
+    case 23: case 24: case 25: case 26: case 27: case 28: case 29: case 30:
+    case 31: case 32: case 33: case 34: case 35: case 36: case 37: case 38:
+    case 39: case 41: case 42: case 43:
+    case 87: case 88: case 90: case 91: case 92: case 93:
+      return {4, 1, 1, false};
+    // 32-bit depth D32_FLOAT (40)
+    case 40:
+      return {4, 1, 1, true};
+    // 32-bit depth+stencil D24_UNORM_S8_UINT (44..47)
+    case 44: case 45: case 46: case 47:
+      return {4, 1, 2, true};
+    // 16-bit (2 Bpp) RG8 / R16 / B5G6R5 / B5G5R5A1
+    case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 56:
+    case 57: case 58: case 59: case 85: case 86:
+      return {2, 1, 1, false};
+    // 16-bit depth D16_UNORM (55)
+    case 55:
+      return {2, 1, 1, true};
+    // 8-bit (1 Bpp) R8 / A8
+    case 60: case 61: case 62: case 63: case 64: case 65:
+      return {1, 1, 1, false};
+    // BC1 (70..72), BC4 (79..81): 8 bytes per 4x4 block
+    case 70: case 71: case 72: case 79: case 80: case 81:
+      return {8, 4, 1, false};
+    // BC2 (73..75), BC3 (76..78), BC5 (82..84), BC6H (94..96), BC7 (97..99): 16 bytes per 4x4 block
+    case 73: case 74: case 75: case 76: case 77: case 78:
+    case 82: case 83: case 84: case 94: case 95: case 96:
+    case 97: case 98: case 99:
+      return {16, 4, 1, false};
+    // NV12 (103)
+    case 103:
+      return {1, 1, 2, false};
+    default:
+      return {4, 1, 1, false};
+  }
+}
 
 // ---- Sprint-2: byte-exact mirrors of the guest-visible descriptor/PSO structs
 // (sizes+offsets compiler-verified against the xwin SDK d3d12.h under the
@@ -1175,15 +1252,41 @@ struct fence_waiter {
   u64 event_handle;
 };
 
+struct multi_fence_waiter {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<std::pair<d3d12_fence*, u64>> targets;
+  bool wait_any = false;
+  u64 event_handle = 0;
+  bool signaled = false;
+
+  bool is_satisfied() const;
+};
+
 struct d3d12_fence : com_base {
   std::mutex mu;
   std::atomic<u64> completed{0};
   u32 flags = 0;  // D3D12_FENCE_FLAGS from CreateFence (Fence1::GetCreationFlags)
   std::vector<fence_waiter> waiters;
+  std::vector<std::shared_ptr<multi_fence_waiter>> multi_waiters;
   // SetEventOnCompletion(value, NULL) blocks the caller until the value is
   // reached (documented D3D12 behaviour); fence_notify wakes these waiters.
   std::condition_variable cv;
 };
+
+bool multi_fence_waiter::is_satisfied() const {
+  if (targets.empty()) return true;
+  if (wait_any) {
+    for (const auto& t : targets) {
+      if (t.first->completed.load() >= t.second) return true;
+    }
+    return false;
+  }
+  for (const auto& t : targets) {
+    if (t.first->completed.load() < t.second) return false;
+  }
+  return true;
+}
 
 void fence_destroy(com_base* b) {
   {
@@ -1200,6 +1303,7 @@ static bool is_live_fence(const void* p) {
 
 void fence_notify(d3d12_fence* f, u64 value) {
   std::vector<u64> ready;
+  std::vector<std::shared_ptr<multi_fence_waiter>> multi_check;
   {
     std::lock_guard<std::mutex> lk(f->mu);
     const u64 prev = f->completed.load();
@@ -1214,8 +1318,39 @@ void fence_notify(d3d12_fence* f, u64 value) {
         ++it;
       }
     }
+    auto mit = f->multi_waiters.begin();
+    while (mit != f->multi_waiters.end()) {
+      multi_check.push_back(*mit);
+      ++mit;
+    }
   }
   f->cv.notify_all();
+  for (auto& mw : multi_check) {
+    u64 ev_to_signal = 0;
+    {
+      std::lock_guard<std::mutex> mlk(mw->mu);
+      if (!mw->signaled && mw->is_satisfied()) {
+        mw->signaled = true;
+        ev_to_signal = mw->event_handle;
+      }
+    }
+    if (ev_to_signal) ready.push_back(ev_to_signal);
+    mw->cv.notify_all();
+  }
+  // Prune already-signaled multi_waiters from this fence.
+  {
+    std::lock_guard<std::mutex> lk(f->mu);
+    auto mit = f->multi_waiters.begin();
+    while (mit != f->multi_waiters.end()) {
+      bool done = false;
+      {
+        std::lock_guard<std::mutex> mlk((*mit)->mu);
+        done = (*mit)->signaled;
+      }
+      if (done) mit = f->multi_waiters.erase(mit);
+      else ++mit;
+    }
+  }
   for (u64 ev : ready) trt_SetEvent(ev);
 }
 
@@ -1382,9 +1517,22 @@ struct d3d12_resource : com_base {
   d3d12_resource_desc_t desc{};
   d3d12_heap_props_t heap_props{};
   u32 heap_flags = 0;
+  u32 current_state = 0;
   u64 gpu_va = 0;
+  std::mutex map_mu;
+  std::unordered_map<u32, u32> map_counts;
+  std::unordered_map<u32, d3d12_range_t> last_read_range;
+  std::unordered_map<u32, d3d12_range_t> last_written_range;
   std::vector<u8> backing;
 };
+
+static u32 resource_subresource_count(const d3d12_resource_desc_t& d) {
+  if (d.dimension == 1) return 1u;  // BUFFER always has exactly 1 subresource
+  const u32 mips = d.mip_levels ? (u32)d.mip_levels : 1u;
+  const u32 slices = (d.dimension == 4) ? 1u : (d.depth_or_array ? (u32)d.depth_or_array : 1u);
+  const auto fm = dxgi_format_metrics(d.format);
+  return mips * slices * (u32)fm.planes;
+}
 
 void resource_destroy(com_base* b) {
   auto* r = (d3d12_resource*)b;
@@ -1404,21 +1552,56 @@ size_t estimate_res_bytes(const d3d12_resource_desc_t& d) {
 }
 
 int TRT_GUEST_ABI res_map(void* self, u32 subres, const void* read_range, void** ppData) {
-  (void)subres; (void)read_range;
   auto* r = (d3d12_resource*)self;
   if (!ppData) {
     view_fail("ID3D12Resource::Map", "ppData is null");
     return k_e_invalidarg;
   }
+  const u32 max_sub = resource_subresource_count(r->desc);
+  if (subres >= max_sub) {
+    char reason[128];
+    snprintf(reason, sizeof(reason),
+             "Subresource %u >= subresource count %u", subres, max_sub);
+    view_fail("ID3D12Resource::Map", reason);
+    return k_e_invalidarg;
+  }
+  d3d12_range_t rr{0, 0};
+  if (read_range) {
+    rr = *(const d3d12_range_t*)read_range;
+    if (rr.end < rr.begin) {
+      view_fail("ID3D12Resource::Map", "pReadRange End < Begin");
+      return k_e_invalidarg;
+    }
+  }
+  std::lock_guard<std::mutex> lk(r->map_mu);
   if (r->backing.empty()) {
     const size_t sz = estimate_res_bytes(r->desc);
     r->backing.resize(sz ? sz : 256);
   }
-  if (ppData) *ppData = r->backing.data();
+  ++r->map_counts[subres];
+  r->last_read_range[subres] = rr;
+  *ppData = r->backing.data();
   return k_s_ok;
 }
 
-void TRT_GUEST_ABI res_unmap(void*, u32, const void*) {}
+void TRT_GUEST_ABI res_unmap(void* self, u32 subres, const void* written_range) {
+  auto* r = (d3d12_resource*)self;
+  if (written_range) {
+    const auto wr = *(const d3d12_range_t*)written_range;
+    if (wr.end < wr.begin) {
+      view_fail("ID3D12Resource::Unmap", "pWrittenRange End < Begin");
+      return;
+    }
+    std::lock_guard<std::mutex> lk(r->map_mu);
+    r->last_written_range[subres] = wr;
+    auto it = r->map_counts.find(subres);
+    if (it != r->map_counts.end() && it->second > 0) --it->second;
+    return;
+  }
+  std::lock_guard<std::mutex> lk(r->map_mu);
+  auto it = r->map_counts.find(subres);
+  if (it != r->map_counts.end() && it->second > 0) --it->second;
+}
 
 d3d12_resource_desc_t* TRT_GUEST_ABI res_get_desc(void* self, d3d12_resource_desc_t* ret) {
   if (ret) *ret = ((d3d12_resource*)self)->desc;
@@ -1773,7 +1956,18 @@ struct d3d12_alloc : com_base {
   u32 type = 0;
   std::atomic<u32> reset_count{0};
 };
-void alloc_destroy(com_base* b) { delete (d3d12_alloc*)b; }
+void alloc_destroy(com_base* b) {
+  {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    g_live_allocs.erase(b);
+  }
+  delete (d3d12_alloc*)b;
+}
+static bool is_live_alloc(const void* p) {
+  if (!p) return false;
+  std::lock_guard<std::mutex> lk(g_live_mu);
+  return g_live_allocs.count(const_cast<void*>(p)) != 0;
+}
 int TRT_GUEST_ABI alloc_reset(void* self) {
   ++((d3d12_alloc*)self)->reset_count;
   return k_s_ok;
@@ -1850,11 +2044,26 @@ struct d3d12_cmd_list : com_base {
   // Pipeline, IA, RS, OM, Query, and Marker state recorded per call.
   u32 topology = 0;
   u32 viewport_count = 0;
+  d3d12_viewport_t viewports[16]{};
   d3d12_viewport_t viewport0{};
   u32 scissor_count = 0;
+  d3d12_rect_t scissors[16]{};
   d3d12_rect_t scissor0{};
   float blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   u32 stencil_ref = 0;
+  u32 back_stencil_ref = 0;
+  float depth_bounds_min = 0.0f;
+  float depth_bounds_max = 1.0f;
+  u32 view_instance_mask = 0;
+  u32 shading_rate = 0;
+  float depth_bias = 0.0f;
+  float depth_bias_clamp = 0.0f;
+  float slope_scaled_depth_bias = 0.0f;
+  u32 ib_strip_cut_value = 0;
+  bool in_render_pass = false;
+  u32 render_passes = 0;
+  u32 indirect_execs = 0;
+  void* bound_alloc = nullptr;
   void* bound_pso = nullptr;
   void* gfx_rootsig = nullptr;
   void* comp_rootsig = nullptr;
@@ -1897,11 +2106,25 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->root_cbvs.clear();
   cl->topology = 0;
   cl->viewport_count = 0;
+  memset(cl->viewports, 0, sizeof(cl->viewports));
   cl->viewport0 = {};
   cl->scissor_count = 0;
+  memset(cl->scissors, 0, sizeof(cl->scissors));
   cl->scissor0 = {};
   cl->blend_factor[0] = cl->blend_factor[1] = cl->blend_factor[2] = cl->blend_factor[3] = 1.0f;
   cl->stencil_ref = 0;
+  cl->back_stencil_ref = 0;
+  cl->depth_bounds_min = 0.0f;
+  cl->depth_bounds_max = 1.0f;
+  cl->view_instance_mask = 0;
+  cl->shading_rate = 0;
+  cl->depth_bias = 0.0f;
+  cl->depth_bias_clamp = 0.0f;
+  cl->slope_scaled_depth_bias = 0.0f;
+  cl->ib_strip_cut_value = 0;
+  cl->in_render_pass = false;
+  cl->render_passes = 0;
+  cl->indirect_execs = 0;
   cl->bound_pso = pso;
   cl->gfx_rootsig = nullptr;
   cl->comp_rootsig = nullptr;
@@ -1921,8 +2144,17 @@ static void cmdlist_clear_recorded_state(d3d12_cmd_list* cl, void* pso) {
   cl->predication_va = 0;
 }
 int TRT_GUEST_ABI cmd_reset(void* self, void* alloc, void* pso) {
-  if (!alloc) return k_e_invalidarg;
+  if (!alloc || !is_live_alloc(alloc)) {
+    view_fail("cl Reset", !alloc ? "pAllocator is null"
+                                 : "pAllocator was not created by this device");
+    return k_e_invalidarg;
+  }
+  if (pso && !is_live_pso(pso)) {
+    view_fail("cl Reset", "pInitialState was not created by this device");
+    return k_e_invalidarg;
+  }
   auto* cl = (d3d12_cmd_list*)self;
+  cl->bound_alloc = alloc;
   cl->closed = false;
   cmdlist_clear_recorded_state(cl, pso);
   return k_s_ok;
@@ -2019,6 +2251,15 @@ void TRT_GUEST_ABI cmd_barrier(void* self, u32 n, const void* barriers) {
       }
     }
   }
+  // Apply validated transition states (D3D12_RESOURCE_BARRIER_TYPE_TRANSITION == 0).
+  // In D3D12_RESOURCE_TRANSITION_BARRIER: p0=pResource, low32(p1)=Subresource,
+  // high32(p1)=StateBefore, s0=StateAfter.
+  for (u32 i = 0; i < n; ++i) {
+    if (b[i].type == 0 && b[i].p0 && (b[i].flags & 1u) == 0) {
+      auto* res = (d3d12_resource*)b[i].p0;
+      res->current_state = b[i].s0;
+    }
+  }
   cl->barriers += n;
 }
 void TRT_GUEST_ABI cmd_clear_rtv(void* self, u64, const void*, u32, const void*) { ++((d3d12_cmd_list*)self)->clears; }
@@ -2028,13 +2269,27 @@ void TRT_GUEST_ABI cmd_ia_set_topo(void* self, u32 topo) {
 }
 void TRT_GUEST_ABI cmd_rs_set_viewports(void* self, u32 n, const d3d12_viewport_t* vps) {
   auto* cl = (d3d12_cmd_list*)self;
+  if (n > 16u || (n > 0 && !vps)) {
+    view_fail("cl RSSetViewports", n > 16u ? "NumViewports > 16" : "pViewports is null");
+    return;
+  }
   cl->viewport_count = n;
-  if (n && vps) cl->viewport0 = vps[0];
+  if (n && vps) {
+    memcpy(cl->viewports, vps, n * sizeof(d3d12_viewport_t));
+    cl->viewport0 = vps[0];
+  }
 }
 void TRT_GUEST_ABI cmd_rs_set_scissors(void* self, u32 n, const d3d12_rect_t* rects) {
   auto* cl = (d3d12_cmd_list*)self;
+  if (n > 16u || (n > 0 && !rects)) {
+    view_fail("cl RSSetScissorRects", n > 16u ? "NumRects > 16" : "pRects is null");
+    return;
+  }
   cl->scissor_count = n;
-  if (n && rects) cl->scissor0 = rects[0];
+  if (n && rects) {
+    memcpy(cl->scissors, rects, n * sizeof(d3d12_rect_t));
+    cl->scissor0 = rects[0];
+  }
 }
 void TRT_GUEST_ABI cmd_om_set_blend_factor(void* self, const float* bf) {
   auto* cl = (d3d12_cmd_list*)self;
@@ -2175,6 +2430,25 @@ void TRT_GUEST_ABI cmd_begin_event(void* self, u32, const void*, u32) {
 void TRT_GUEST_ABI cmd_end_event(void* self) {
   auto* cl = (d3d12_cmd_list*)self;
   if (cl->event_depth > 0) --cl->event_depth;
+}
+void TRT_GUEST_ABI cmd_execute_indirect(void* self, void* cmd_sig, u32 max_count,
+                                        void* arg_buf, u64 arg_off,
+                                        void* count_buf, u64 count_off) {
+  (void)arg_off; (void)count_off;
+  auto* cl = (d3d12_cmd_list*)self;
+  if (!cmd_sig || !arg_buf || !is_live_resource(arg_buf)) {
+    view_fail("cl ExecuteIndirect",
+              !cmd_sig ? "pCommandSignature is null"
+                       : (!arg_buf ? "pArgumentBuffer is null"
+                                   : "pArgumentBuffer was not created by this device"));
+    return;
+  }
+  if (count_buf && !is_live_resource(count_buf)) {
+    view_fail("cl ExecuteIndirect", "pCountBuffer was not created by this device");
+    return;
+  }
+  ++cl->indirect_execs;
+  if (max_count > 0) ++cl->draws;
 }
 
 // ---- command-list copies + descriptor/root slots (0-based vtbl slots) ------
@@ -2446,14 +2720,47 @@ void TRT_GUEST_ABI cmd_set_graphics_root_cbv(void* self, u32 slot, u64 va) {
 // ABI-correct arities verified against the xwin SDK d3d12.h vtbl declarations.
 void TRT_GUEST_ABI gcl_atomic_copy_uint(void*, void*, u32, u64, const void*, u32, u32, u32) { gcl_stub_log(0, "AtomicCopyBufferUINT"); }
 void TRT_GUEST_ABI gcl_atomic_copy_uint64(void*, void*, u32, u64, const void*, u32, u32, u32) { gcl_stub_log(1, "AtomicCopyBufferUINT64"); }
-void TRT_GUEST_ABI gcl_om_set_depth_bounds(void*, float, float, float) { gcl_stub_log(2, "OMSetDepthBounds"); }
+void TRT_GUEST_ABI gcl_om_set_depth_bounds(void* self, float min_v, float max_v) {
+  auto* cl = (d3d12_cmd_list*)self;
+  cl->depth_bounds_min = min_v;
+  cl->depth_bounds_max = max_v;
+}
 void TRT_GUEST_ABI gcl_set_sample_positions(void*, u32, u32, const void*, const void*) { gcl_stub_log(3, "SetSamplePositions"); }
-void TRT_GUEST_ABI gcl_resolve_subresource_region(void*, void*, u32, u32, void*, u32, u32, u32, u32, u32) { gcl_stub_log(4, "ResolveSubresourceRegion"); }
-void TRT_GUEST_ABI gcl_set_view_instance_mask(void*, u32, u32) { gcl_stub_log(5, "SetViewInstanceMask"); }
-void TRT_GUEST_ABI gcl_write_buffer_immediate(void*, u32, const void*, u32, u32) { gcl_stub_log(6, "WriteBufferImmediate"); }
+void TRT_GUEST_ABI gcl_resolve_subresource_region(void* self, void* dst, u32, u32, u32, void* src, u32, const void*, u32, u32) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (!dst || !src || !is_live_resource(dst) || !is_live_resource(src)) {
+    view_fail("cl ResolveSubresourceRegion", "dst or src resource is null or foreign");
+    return;
+  }
+  ++cl->resolves;
+}
+void TRT_GUEST_ABI gcl_set_view_instance_mask(void* self, u32 mask) {
+  ((d3d12_cmd_list*)self)->view_instance_mask = mask;
+}
+void TRT_GUEST_ABI gcl_write_buffer_immediate(void* self, u32 count, const void* params, const void*) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (count > 0 && !params) {
+    view_fail("cl WriteBufferImmediate", "Count > 0 but pParams is null");
+    return;
+  }
+  if (count > 0) ++cl->copies;
+}
 void TRT_GUEST_ABI gcl_set_protected_resource_session(void*, void*) { gcl_stub_log(7, "SetProtectedResourceSession"); }
-void TRT_GUEST_ABI gcl_begin_render_pass(void*, u32, const void*, const void*, const void*, u32) { gcl_stub_log(8, "BeginRenderPass"); }
-void TRT_GUEST_ABI gcl_end_render_pass(void*) { gcl_stub_log(9, "EndRenderPass"); }
+void TRT_GUEST_ABI gcl_begin_render_pass(void* self, u32 num_rts, const void* rts, const void* ds, u32) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (num_rts > 0 && !rts) {
+    view_fail("cl BeginRenderPass", "NumRenderTargets > 0 but pRenderTargets is null");
+    return;
+  }
+  cl->in_render_pass = true;
+  ++cl->render_passes;
+  cl->rtv_count = num_rts;
+  cl->dsv_bound = (ds != nullptr);
+}
+void TRT_GUEST_ABI gcl_end_render_pass(void* self) {
+  auto* cl = (d3d12_cmd_list*)self;
+  cl->in_render_pass = false;
+}
 void TRT_GUEST_ABI gcl_initialize_meta_command(void*, void*, const void*, const void*, u32) { gcl_stub_log(10, "InitializeMetaCommand"); }
 void TRT_GUEST_ABI gcl_execute_meta_command(void*, void*, const void*, const void*, u32) { gcl_stub_log(11, "ExecuteMetaCommand"); }
 void TRT_GUEST_ABI gcl_build_rtas(void*, const void*, u32, const void*) { gcl_stub_log(12, "BuildRaytracingAccelerationStructure"); }
@@ -2461,13 +2768,36 @@ void TRT_GUEST_ABI gcl_emit_rtas_postbuild(void*, const void*, u32, void*) { gcl
 void TRT_GUEST_ABI gcl_copy_rtas(void*, void*, void*, void*) { gcl_stub_log(14, "CopyRaytracingAccelerationStructure"); }
 void TRT_GUEST_ABI gcl_set_pipeline_state1(void*, void*) { gcl_stub_log(15, "SetPipelineState1"); }
 void TRT_GUEST_ABI gcl_dispatch_rays(void*, const void*, const void*, const void*) { gcl_stub_log(16, "DispatchRays"); }
-void TRT_GUEST_ABI gcl_rs_set_shading_rate(void*, u32, u32) { gcl_stub_log(17, "RSSetShadingRate"); }
+void TRT_GUEST_ABI gcl_rs_set_shading_rate(void* self, u32 base_rate, const u32*) {
+  ((d3d12_cmd_list*)self)->shading_rate = base_rate;
+}
 void TRT_GUEST_ABI gcl_rs_set_shading_rate_image(void*, void*) { gcl_stub_log(18, "RSSetShadingRateImage"); }
-void TRT_GUEST_ABI gcl_dispatch_mesh(void*, u32, u32, const void*) { gcl_stub_log(19, "DispatchMesh"); }
-void TRT_GUEST_ABI gcl_barrier(void*, u32, const void*) { gcl_stub_log(20, "Barrier"); }
-void TRT_GUEST_ABI gcl_om_set_front_back_stencil_ref(void*, u32, u32, u32) { gcl_stub_log(21, "OMSetFrontAndBackStencilRef"); }
-void TRT_GUEST_ABI gcl_rs_set_depth_bias(void*, float, float, u32, u32) { gcl_stub_log(22, "RSSetDepthBias"); }
-void TRT_GUEST_ABI gcl_ia_set_index_buffer_strip_cut(void*, u32) { gcl_stub_log(23, "IASetIndexBufferStripCutValue"); }
+void TRT_GUEST_ABI gcl_dispatch_mesh(void* self, u32, u32, u32) {
+  ++((d3d12_cmd_list*)self)->dispatches;
+}
+void TRT_GUEST_ABI gcl_barrier(void* self, u32 num_groups, const void* groups) {
+  auto* cl = (d3d12_cmd_list*)self;
+  if (num_groups == 0) return;
+  if (!groups) {
+    view_fail("cl Barrier", "NumBarrierGroups > 0 but pBarrierGroups is null");
+    return;
+  }
+  cl->barriers += num_groups;
+}
+void TRT_GUEST_ABI gcl_om_set_front_back_stencil_ref(void* self, u32 front, u32 back) {
+  auto* cl = (d3d12_cmd_list*)self;
+  cl->stencil_ref = front;
+  cl->back_stencil_ref = back;
+}
+void TRT_GUEST_ABI gcl_rs_set_depth_bias(void* self, float bias, float clamp, float slope) {
+  auto* cl = (d3d12_cmd_list*)self;
+  cl->depth_bias = bias;
+  cl->depth_bias_clamp = clamp;
+  cl->slope_scaled_depth_bias = slope;
+}
+void TRT_GUEST_ABI gcl_ia_set_index_buffer_strip_cut(void* self, u32 val) {
+  ((d3d12_cmd_list*)self)->ib_strip_cut_value = val;
+}
 
 // BUG-6 QI chain: IUnknown + Object + DeviceChild + CommandList +
 // GraphicsCommandList base + versions 1-9 (vtbl covers all 84 slots).
@@ -2561,7 +2891,7 @@ const void* g_cmdlist_vtbl[84] = {
     (const void*)&cmd_set_marker,             // 56 SetMarker
     (const void*)&cmd_begin_event,            // 57 BeginEvent
     (const void*)&cmd_end_event,              // 58 EndEvent
-    (const void*)&cmd_draw_inst,       // 59 ExecuteIndirect
+    (const void*)&cmd_execute_indirect,// 59 ExecuteIndirect
     // ---- ID3D12GraphicsCommandList1..9 extensions (slots 60-83) ------------
     // Logged no-ops: the slot EXISTS (ABI-correct arity) so versioned QI can
     // succeed without the game calling off the end of the vtbl; the render
@@ -2810,6 +3140,7 @@ int d3d12_vtbl_selfcheck(void) {
 struct d3d12_device : com_base {
   u32 max_fl = k_fl_12_1;
   d3d12_luid_t luid{0x1337u, 0};
+  std::atomic<int> removed_reason{0};
 };
 
 void device_destroy(com_base* b) { delete (d3d12_device*)b; }
@@ -2861,6 +3192,10 @@ int TRT_GUEST_ABI dev_create_alloc(void* self, u32 type, const void*, void** out
   a->device = (d3d12_device*)self;
   a->destroy_fn = &alloc_destroy;
   a->type = type;
+  {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    g_live_allocs.insert(a);
+  }
   *out_alloc = a;
   return k_s_ok;
 }
@@ -3261,12 +3596,23 @@ int TRT_GUEST_ABI dev_create_pso_stream(void* self,
 
 int TRT_GUEST_ABI dev_create_cmdlist(void* self, u32, u32 type, void* alloc,
                                      void* pso, const void*, void** out_cl) {
-  if (!alloc || !out_cl) return k_e_invalidarg;
+  if (!out_cl) return k_e_invalidarg;
+  *out_cl = nullptr;
+  if (!alloc || !is_live_alloc(alloc)) {
+    view_fail("CreateCommandList", !alloc ? "pCommandAllocator is null"
+                                          : "pCommandAllocator was not created by this device");
+    return k_e_invalidarg;
+  }
+  if (pso && !is_live_pso(pso)) {
+    view_fail("CreateCommandList", "pInitialState was not created by this device");
+    return k_e_invalidarg;
+  }
   auto* cl = new d3d12_cmd_list();
   cl->vtbl = g_cmdlist_vtbl;
   cl->device = (d3d12_device*)self;
   cl->destroy_fn = &cmdlist_destroy;
   cl->type = type;
+  cl->bound_alloc = alloc;
   cl->bound_pso = pso;
   {
     std::lock_guard<std::mutex> lk(g_live_mu);
@@ -3294,45 +3640,179 @@ int TRT_GUEST_ABI dev_create_cmdlist1(void* self, u32, u32 type, u32,
 }
 
 int TRT_GUEST_ABI dev_check_feature(void* self, u32 feature, void* data, u32 sz) {
-  if (!data) return k_e_invalidarg;
+  if (!data || sz == 0) return k_e_invalidarg;
   auto* d = (d3d12_device*)self;
-  if (feature == 0 && sz >= 16) {
-    // D3D12_FEATURE_D3D12_OPTIONS: clean conservative baseline + resource binding tier 3
-    memset(data, 0, sz);
-    ((u32*)data)[2] = 3;  // ResourceBindingTier = TIER_3
-    return k_s_ok;
-  }
-  if (feature == 2 && sz >= 8 && sz < 24) {
-    // D3D12_FEATURE_DATA_FEATURE_LEVELS is 24 bytes; MaxSupportedFeatureLevel
-    // sits at offset 16, so a smaller buffer would be written past its end.
-    return k_e_invalidarg;
-  }
-  if (feature == 2 && sz >= 24) {
-    // D3D12_FEATURE_FEATURE_LEVELS
-    struct fl_data { u32 num; const u32* list; u32 max_fl; };
-    auto* fl = (fl_data*)data;
-    u32 best = 0;
-    if (fl->list) {
-      for (u32 i = 0; i < fl->num; ++i)
-        if (fl->list[i] <= d->max_fl && fl->list[i] > best) best = fl->list[i];
+  switch (feature) {
+    case 0: {  // D3D12_FEATURE_D3D12_OPTIONS
+      if (sz < 16) return k_e_invalidarg;
+      memset(data, 0, sz);
+      u32* p = (u32*)data;
+      p[2] = 3;  // ResourceBindingTier = TIER_3
+      if (sz >= 28) {
+        p[3] = 3;  // ConservativeRasterizationTier = TIER_3
+        p[4] = 3;  // TiledResourcesTier = TIER_3
+        p[6] = 3;  // MinPrecisionSupport = 10_BIT | 16_BIT
+      }
+      if (sz >= 44) {
+        p[9] = 1;   // StandardSwizzle64KBSupported
+        p[10] = 2;  // ResourceHeapTier = TIER_2
+      }
+      return k_s_ok;
     }
-    fl->max_fl = best ? best : d->max_fl;
-    return best ? k_s_ok : k_dxgi_error_unsupported;
+    case 1: {  // D3D12_FEATURE_ARCHITECTURE (16 bytes: NodeIndex, Tile, UMA, CacheCoherentUMA)
+      if (sz < 16) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      p[1] = 0;  // TileBasedRenderer
+      p[2] = 0;  // UMA
+      p[3] = 0;  // CacheCoherentUMA
+      return k_s_ok;
+    }
+    case 2: {  // D3D12_FEATURE_FEATURE_LEVELS (24 bytes)
+      if (sz < 24) return k_e_invalidarg;
+      struct fl_data { u32 num; const u32* list; u32 max_fl; };
+      auto* fl = (fl_data*)data;
+      u32 best = 0;
+      if (fl->list) {
+        for (u32 i = 0; i < fl->num; ++i)
+          if (fl->list[i] <= d->max_fl && fl->list[i] > best) best = fl->list[i];
+      }
+      fl->max_fl = best ? best : d->max_fl;
+      return best ? k_s_ok : k_dxgi_error_unsupported;
+    }
+    case 3: {  // D3D12_FEATURE_FORMAT_SUPPORT (12 bytes: Format, Support1, Support2)
+      if (sz < 12) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      const u32 fmt = p[0];
+      if (fmt == 0 || fmt > 190u) return k_e_invalidarg;
+      const auto fm = dxgi_format_metrics(fmt);
+      // Support1: BUFFER|IA_VERTEX|IA_INDEX|TEX1D|TEX2D|TEX3D|TEXCUBE|SHADER_LOAD|SHADER_SAMPLE|MIP|CPU_LOCKABLE|DISPLAY
+      u32 s1 = 0x00000001u | 0x00000002u | 0x00000004u | 0x00000010u |
+               0x00000020u | 0x00000040u | 0x00000080u | 0x00000100u |
+               0x00000200u | 0x00001000u | 0x00020000u | 0x00080000u;
+      u32 s2 = 0;
+      if (fm.is_depth) {
+        s1 |= 0x00010000u;  // D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL
+      } else if (fm.block_dim == 1) {
+        s1 |= 0x00004000u | 0x00008000u;  // RENDER_TARGET | BLENDABLE
+        s2 |= 0x00000040u | 0x00000080u;  // UAV_TYPED_LOAD | UAV_TYPED_STORE
+      }
+      p[1] = s1;
+      p[2] = s2;
+      return k_s_ok;
+    }
+    case 4: {  // D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS (16 bytes)
+      if (sz < 16) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      const u32 fmt = p[0];
+      const u32 samples = p[1];
+      if (fmt == 0 || fmt > 190u) return k_e_invalidarg;
+      p[3] = (samples == 1 || samples == 2 || samples == 4 || samples == 8) ? 1u : 0u;
+      return k_s_ok;
+    }
+    case 5: {  // D3D12_FEATURE_FORMAT_INFO (8 bytes: u32 Format, u8 PlaneCount)
+      if (sz < 8) return k_e_invalidarg;
+      u32 fmt = *(const u32*)data;
+      u8* out = (u8*)data + 4;
+      *out = (fmt == 0 || fmt > 190u) ? 0u : dxgi_format_metrics(fmt).planes;
+      return k_s_ok;
+    }
+    case 6: {  // D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT (8 bytes)
+      if (sz < 8) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      p[0] = 40u;  // MaxGPUVirtualAddressBitsPerResource
+      p[1] = 40u;  // MaxGPUVirtualAddressBitsPerProcess
+      return k_s_ok;
+    }
+    case 7: {  // D3D12_FEATURE_SHADER_MODEL (4 bytes)
+      if (sz < 4) return k_e_invalidarg;
+      u32* sm = (u32*)data;
+      if (*sm > 0x65u) *sm = 0x65u;
+      return k_s_ok;
+    }
+    case 8: {  // D3D12_FEATURE_D3D12_OPTIONS1 (24 bytes)
+      if (sz < 24) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      p[0] = 1;   // WaveOps
+      p[1] = 32;  // WaveLaneCountMin
+      p[2] = 64;  // WaveLaneCountMax
+      p[3] = 64;  // TotalLaneCount
+      p[4] = 1;   // ExpandedComputeResourceStates
+      p[5] = 1;   // Int64ShaderOps
+      return k_s_ok;
+    }
+    case 12: {  // D3D12_FEATURE_ROOT_SIGNATURE (4 bytes)
+      if (sz < 4) return k_e_invalidarg;
+      u32* rs = (u32*)data;
+      if (*rs > 2u) *rs = 2u;  // ROOT_SIGNATURE_VERSION_1_1
+      return k_s_ok;
+    }
+    case 16: {  // D3D12_FEATURE_ARCHITECTURE1 (20 bytes)
+      if (sz < 20) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      p[1] = 0;  // TileBasedRenderer
+      p[2] = 0;  // UMA
+      p[3] = 0;  // CacheCoherentUMA
+      p[4] = 1;  // IsolatedMMU
+      return k_s_ok;
+    }
+    case 18: {  // D3D12_FEATURE_D3D12_OPTIONS2 (8 bytes)
+      if (sz < 8) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      p[0] = 1;  // DepthBoundsTestSupported
+      p[1] = 1;  // ProgrammableSamplePositionsTier
+      return k_s_ok;
+    }
+    case 19: {  // D3D12_FEATURE_SHADER_CACHE (4 bytes)
+      if (sz < 4) return k_e_invalidarg;
+      *(u32*)data = 3u;  // SINGLE_PSO | LIBRARY
+      return k_s_ok;
+    }
+    case 20: {  // D3D12_FEATURE_COMMAND_QUEUE_PRIORITY (12 bytes)
+      if (sz < 12) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      const u32 prio = p[1];
+      p[2] = (prio == 0u || prio == 100u || prio == 10000u) ? 1u : 0u;
+      return k_s_ok;
+    }
+    case 21: {  // D3D12_FEATURE_D3D12_OPTIONS3 (24 bytes)
+      if (sz < 24) return k_e_invalidarg;
+      memset(data, 0, sz);
+      u32* p = (u32*)data;
+      p[0] = 1;    // CopyQueueTimestampQueriesSupported
+      p[1] = 1;    // CastingFullyTypedFormatSupported
+      p[2] = 0x7u; // WriteBufferImmediateSupportFlags
+      p[3] = 1;    // ViewInstancingTier = TIER_1
+      p[4] = 1;    // BarycentricsSupported
+      return k_s_ok;
+    }
+    case 23: {  // D3D12_FEATURE_D3D12_OPTIONS4 (12 bytes)
+      if (sz < 12) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      p[0] = 1;  // MSAA64KBAlignedTextureSupported
+      p[1] = 1;  // SharedResourceCompatibilityTier
+      p[2] = 1;  // Native16BitShaderOpsSupported
+      return k_s_ok;
+    }
+    case 27: {  // D3D12_FEATURE_D3D12_OPTIONS5 (12 bytes)
+      if (sz < 12) return k_e_invalidarg;
+      u32* p = (u32*)data;
+      p[0] = 1;  // SRVOnlyTiledResourceTier3
+      p[1] = 2;  // RenderPassesTier = TIER_2
+      p[2] = 0;  // RaytracingTier = NOT_SUPPORTED (truthful offline)
+      return k_s_ok;
+    }
+    case 41: {  // D3D12_FEATURE_D3D12_OPTIONS12 (16 bytes)
+      if (sz < 16) return k_e_invalidarg;
+      memset(data, 0, sz);
+      u32* p = (u32*)data;
+      p[1] = 1;  // EnhancedBarriersSupported
+      p[2] = 1;  // RelaxedFormatCastingSupported
+      return k_s_ok;
+    }
+    default:
+      memset(data, 0, sz);
+      return k_s_ok;
   }
-  if (feature == 7 && sz >= 4) {
-    // D3D12_FEATURE_SHADER_MODEL
-    u32* sm = (u32*)data;
-    if (*sm > 0x65u) *sm = 0x65u;
-    return k_s_ok;
-  }
-  if (feature == 12 && sz >= 4) {
-    // D3D12_FEATURE_ROOT_SIGNATURE: ROOT_SIGNATURE_VERSION_1_1 (0x2)
-    u32* rs = (u32*)data;
-    if (*rs > 2u) *rs = 2u;
-    return k_s_ok;
-  }
-  memset(data, 0, sz);
-  return k_s_ok;
 }
 
 int TRT_GUEST_ABI dev_create_descheap(void* self, const d3d12_heap_desc_info_t* desc,
@@ -3977,9 +4457,75 @@ void TRT_GUEST_ABI dev_copy_descriptors_simple(void* self, u32 num, u64 dst,
   d3d12_log_once(22, line);
 }
 
-// Device slot 42 = GetResourceTiling: void return, kept as a logged no-op
-// (tiled-resource tiling queries are not part of this sprint).
-void TRT_GUEST_ABI dev_view_noop(void*) {}
+struct d3d12_packed_mip_info_t {
+  u8 num_standard_mips;
+  u8 num_packed_mips;
+  u32 num_tiles_for_packed_mips;
+  u32 start_tile_index_in_overall_resource;
+};
+struct d3d12_tile_shape_t {
+  u32 width_in_texels;
+  u32 height_in_texels;
+  u32 depth_in_texels;
+};
+struct d3d12_subres_tiling_t {
+  u32 width_in_tiles;
+  u16 height_in_tiles;
+  u16 depth_in_tiles;
+  u32 start_tile_index_in_overall_resource;
+};
+
+void TRT_GUEST_ABI dev_get_resource_tiling(
+    void*, void* res_ptr, u32* num_tiles_total,
+    d3d12_packed_mip_info_t* packed_mip_desc,
+    d3d12_tile_shape_t* std_tile_shape, u32* num_subres_tilings,
+    u32 first_subres, d3d12_subres_tiling_t* subres_tilings) {
+  u64 w = 1, h = 1;
+  u32 mips = 1, fmt = 28;
+  if (res_ptr && is_live_resource(res_ptr)) {
+    const auto& d = ((const d3d12_resource*)res_ptr)->desc;
+    w = d.width ? d.width : 1;
+    h = d.height ? d.height : 1;
+    mips = d.mip_levels ? (u32)d.mip_levels : 1u;
+    fmt = d.format;
+  }
+  const auto fm = dxgi_format_metrics(fmt);
+  // 64KB standard tile shape for common 2D textures.
+  const u32 tile_w = (fm.block_bytes >= 16 && fm.block_dim == 1) ? 64u : 128u;
+  const u32 tile_h = (fm.block_bytes >= 8 && fm.block_dim == 1) ? 64u : 128u;
+  const u32 wt = (u32)((w + tile_w - 1) / tile_w);
+  const u32 ht = (u32)((h + tile_h - 1) / tile_h);
+  const u32 total_tiles = (wt ? wt : 1u) * (ht ? ht : 1u);
+  if (num_tiles_total) *num_tiles_total = total_tiles;
+  if (packed_mip_desc) {
+    packed_mip_desc->num_standard_mips = (u8)(mips > 255u ? 255u : mips);
+    packed_mip_desc->num_packed_mips = 0;
+    packed_mip_desc->num_tiles_for_packed_mips = 0;
+    packed_mip_desc->start_tile_index_in_overall_resource = total_tiles;
+  }
+  if (std_tile_shape) {
+    std_tile_shape->width_in_texels = tile_w;
+    std_tile_shape->height_in_texels = tile_h;
+    std_tile_shape->depth_in_texels = 1;
+  }
+  if (num_subres_tilings) {
+    const u32 req = *num_subres_tilings;
+    const u32 avail = (first_subres < mips) ? (mips - first_subres) : 0u;
+    const u32 write_n = (req < avail) ? req : avail;
+    *num_subres_tilings = avail;
+    if (subres_tilings) {
+      for (u32 i = 0; i < write_n; ++i) {
+        const u32 mip = first_subres + i;
+        const u64 mw = (mip < 32 && (w >> mip)) ? (w >> mip) : 1u;
+        const u64 mh = (mip < 32 && (h >> mip)) ? (h >> mip) : 1u;
+        subres_tilings[i].width_in_tiles = (u32)((mw + tile_w - 1) / tile_w);
+        subres_tilings[i].height_in_tiles = (u16)((mh + tile_h - 1) / tile_h);
+        subres_tilings[i].depth_in_tiles = 1;
+        subres_tilings[i].start_tile_index_in_overall_resource = 0;
+      }
+    }
+  }
+}
 
 int TRT_GUEST_ABI dev_create_rootsig(void* self, u32, const void* blob, u64 len,
                                      const void*, void** out_rs) {
@@ -4029,37 +4575,98 @@ int TRT_GUEST_ABI dev_create_rootsig(void* self, u32, const void* blob, u64 len,
   return k_s_ok;
 }
 
-d3d12_alloc_info_t* TRT_GUEST_ABI dev_alloc_info(void*, d3d12_alloc_info_t* ret,
-                                                 u32, u32 count,
-                                                 const d3d12_resource_desc_t* descs) {
+static void compute_single_resource_alloc(const d3d12_resource_desc_t& d,
+                                          u64* out_size, u64* out_align) {
+  const u64 align = d.alignment ? d.alignment
+                    : ((d.sample_count > 1) ? (4ULL * 1024ULL * 1024ULL) : 65536ULL);
+  u64 sz = 0;
+  if (d.dimension == 1) {  // BUFFER
+    sz = d.width ? d.width : 1ULL;
+  } else {
+    const auto fm = dxgi_format_metrics(d.format);
+    const u64 w0 = d.width ? d.width : 1ULL;
+    const u64 h0 = d.height ? d.height : 1ULL;
+    const u32 depth0 = d.depth_or_array ? (u32)d.depth_or_array : 1u;
+    const u32 mips = d.mip_levels ? (u32)d.mip_levels : 1u;
+    const u32 samples = d.sample_count ? d.sample_count : 1u;
+    const u32 array_slices = (d.dimension == 4) ? 1u : depth0;
+    u64 per_slice = 0;
+    for (u32 m = 0; m < mips; ++m) {
+      const u64 mw = (m < 32 && (w0 >> m)) ? (w0 >> m) : 1ULL;
+      const u64 mh = (m < 32 && (h0 >> m)) ? (h0 >> m) : 1ULL;
+      const u64 md = (d.dimension == 4)
+                         ? ((m < 32 && (depth0 >> m)) ? (u64)(depth0 >> m) : 1ULL)
+                         : 1ULL;
+      const u64 bw = (mw + fm.block_dim - 1) / fm.block_dim;
+      const u64 bh = (mh + fm.block_dim - 1) / fm.block_dim;
+      per_slice += bw * bh * md * fm.block_bytes * samples;
+    }
+    sz = per_slice * array_slices;
+  }
+  const u64 aligned_sz = sz ? ((sz + align - 1ULL) & ~(align - 1ULL)) : align;
+  *out_size = aligned_sz;
+  *out_align = align;
+}
+
+d3d12_alloc_info_t* TRT_GUEST_ABI dev_alloc_info1(void*, d3d12_alloc_info_t* ret,
+                                                  u32, u32 count,
+                                                  const d3d12_resource_desc_t* descs,
+                                                  d3d12_alloc_info1_t* info1_out) {
   if (!ret) return ret;
   u64 total = 0;
+  u64 max_align = 65536ULL;
   for (u32 i = 0; i < count; ++i) {
-    u64 w = descs ? (descs[i].width ? descs[i].width : 1) : 64;
-    u64 h = descs ? (descs[i].height ? descs[i].height : 1) : 1;
-    u64 sz = (descs && descs[i].dimension == 1) ? w : (w * h * 4ULL);
-    total += (sz + 65535ULL) & ~65535ULL;
+    u64 rsz = 65536ULL, ralign = 65536ULL;
+    if (descs) compute_single_resource_alloc(descs[i], &rsz, &ralign);
+    if (ralign > max_align) max_align = ralign;
+    total = (total + ralign - 1ULL) & ~(ralign - 1ULL);
+    if (info1_out) {
+      info1_out[i].offset = total;
+      info1_out[i].alignment = ralign;
+      info1_out[i].size_in_bytes = rsz;
+    }
+    total += rsz;
   }
   ret->size_in_bytes = total ? total : 65536ULL;
-  ret->alignment = 65536ULL;
+  ret->alignment = max_align;
   return ret;
 }
 
+d3d12_alloc_info_t* TRT_GUEST_ABI dev_alloc_info(void* self, d3d12_alloc_info_t* ret,
+                                                 u32 visible_mask, u32 count,
+                                                 const d3d12_resource_desc_t* descs) {
+  return dev_alloc_info1(self, ret, visible_mask, count, descs, nullptr);
+}
+
 d3d12_heap_props_t* TRT_GUEST_ABI dev_custom_heap(void*, d3d12_heap_props_t* ret,
-                                                  u32, u32 heap_type) {
+                                                  u32 node_mask, u32 heap_type) {
   if (!ret) return ret;
   memset(ret, 0, sizeof(*ret));
-  ret->type = heap_type;
-  ret->cpu_page_prop = (heap_type == 2) ? 2 : 1;
-  ret->memory_pool = 1;
-  ret->creation_node_mask = 1;
-  ret->visible_node_mask = 1;
+  // Per D3D12 spec, GetCustomHeapProperties always returns D3D12_HEAP_TYPE_CUSTOM (4)
+  // describing the equivalent custom heap properties for DEFAULT(1)/UPLOAD(2)/READBACK(3).
+  ret->type = 4;  // D3D12_HEAP_TYPE_CUSTOM
+  if (heap_type == 1) {         // DEFAULT
+    ret->cpu_page_prop = 1;     // NOT_AVAILABLE
+    ret->memory_pool = 2;       // L1 (discrete VRAM)
+  } else if (heap_type == 2) {  // UPLOAD
+    ret->cpu_page_prop = 2;     // WRITE_COMBINE
+    ret->memory_pool = 1;       // L0 (system RAM)
+  } else if (heap_type == 3) {  // READBACK
+    ret->cpu_page_prop = 3;     // WRITE_BACK
+    ret->memory_pool = 1;       // L0 (system RAM)
+  } else {
+    ret->cpu_page_prop = 0;     // UNKNOWN
+    ret->memory_pool = 0;       // UNKNOWN
+  }
+  const u32 mask = node_mask ? node_mask : 1u;
+  ret->creation_node_mask = mask;
+  ret->visible_node_mask = mask;
   return ret;
 }
 
 int TRT_GUEST_ABI dev_create_resource(void* self, const d3d12_heap_props_t* props,
                                       u32 heap_flags, const d3d12_resource_desc_t* desc,
-                                      u32, const void*, const void*, void** out_res) {
+                                      u32 init_state, const void*, const void*, void** out_res) {
   if (!desc || !out_res) return k_e_invalidarg;
   auto* r = new d3d12_resource();
   r->vtbl = g_resource_vtbl;
@@ -4068,6 +4675,7 @@ int TRT_GUEST_ABI dev_create_resource(void* self, const d3d12_heap_props_t* prop
   r->desc = *desc;
   if (props) r->heap_props = *props;
   r->heap_flags = heap_flags;
+  r->current_state = init_state;
   const u64 sz = estimate_res_bytes(*desc);
   r->gpu_va = g_next_va.fetch_add(((sz + 65535ULL) & ~65535ULL) + 65536ULL);
   {
@@ -4132,7 +4740,70 @@ int TRT_GUEST_ABI dev_create_fence(void* self, u64 init_val, u32 flags,
 }
 
 int TRT_GUEST_ABI dev_residency(void*, u32, void* const*) { return k_s_ok; }
-int TRT_GUEST_ABI dev_removed_reason(void*) { return k_s_ok; }
+int TRT_GUEST_ABI dev_removed_reason(void* self) {
+  return ((d3d12_device*)self)->removed_reason.load();
+}
+
+int TRT_GUEST_ABI dev_set_event_multi_fence(void*, void* const* fences,
+                                            const u64* values, u32 num_fences,
+                                            u32 flags, void* hEvent) {
+  if (num_fences == 0 || !fences || !values) return k_e_invalidarg;
+  for (u32 i = 0; i < num_fences; ++i) {
+    if (!fences[i] || !is_live_fence(fences[i])) {
+      view_fail("SetEventOnMultipleFenceCompletion", "fence pointer is null or foreign");
+      return k_e_invalidarg;
+    }
+  }
+  auto mw = std::make_shared<multi_fence_waiter>();
+  mw->wait_any = (flags & 1u) != 0;  // D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY == 1
+  mw->event_handle = (u64)(uintptr_t)hEvent;
+  mw->targets.reserve(num_fences);
+  for (u32 i = 0; i < num_fences; ++i) {
+    mw->targets.push_back({(d3d12_fence*)fences[i], values[i]});
+  }
+  if (mw->is_satisfied()) {
+    if (mw->event_handle) trt_SetEvent(mw->event_handle);
+    return k_s_ok;
+  }
+  // Register the waiter on each participating fence.
+  for (u32 i = 0; i < num_fences; ++i) {
+    auto* f = (d3d12_fence*)fences[i];
+    std::lock_guard<std::mutex> lk(f->mu);
+    f->multi_waiters.push_back(mw);
+  }
+  // Re-check after registration in case a fence signaled concurrently.
+  bool already_done = false;
+  {
+    std::lock_guard<std::mutex> mlk(mw->mu);
+    if (!mw->signaled && mw->is_satisfied()) {
+      mw->signaled = true;
+      already_done = true;
+    }
+  }
+  if (already_done) {
+    if (mw->event_handle) trt_SetEvent(mw->event_handle);
+    return k_s_ok;
+  }
+  if (!mw->event_handle) {
+    std::unique_lock<std::mutex> mlk(mw->mu);
+    mw->cv.wait(mlk, [&mw] { return mw->signaled || mw->is_satisfied(); });
+  }
+  return k_s_ok;
+}
+
+int TRT_GUEST_ABI dev_enqueue_make_resident(void*, u32, u32 num_objects,
+                                            void* const* objects, void* fence,
+                                            u64 fence_value) {
+  if (num_objects > 0 && !objects) return k_e_invalidarg;
+  if (fence) {
+    if (!is_live_fence(fence)) {
+      view_fail("EnqueueMakeResident", "pFenceToSignal is not a live bridge fence");
+      return k_e_invalidarg;
+    }
+    fence_notify((d3d12_fence*)fence, fence_value);
+  }
+  return k_s_ok;
+}
 
 void TRT_GUEST_ABI dev_footprints(void*, const d3d12_resource_desc_t* desc,
                                   u32 first_sub, u32 num_sub, u64 base_off,
@@ -4140,32 +4811,47 @@ void TRT_GUEST_ABI dev_footprints(void*, const d3d12_resource_desc_t* desc,
                                   u32* num_rows, u64* row_bytes, u64* total_bytes) {
   const u32 w = (desc && desc->width) ? (u32)desc->width : 1u;
   const u32 h = (desc && desc->height) ? desc->height : 1u;
-  const u32 bpp = (desc && desc->dimension == 1) ? 1u : 4u;
-  const u32 rb = w * bpp;
-  const u32 pitch = (rb + 255u) & ~255u;
+  const u32 depth0 = (desc && desc->dimension == 4 && desc->depth_or_array)
+                         ? (u32)desc->depth_or_array
+                         : 1u;
+  const bool is_buf = (desc && desc->dimension == 1);
+  const auto fm = is_buf ? dxgi_format_metrics_t{1, 1, 1, false}
+                         : dxgi_format_metrics(desc ? desc->format : 28u);
+  const u32 mips = (desc && desc->mip_levels > 1) ? (u32)desc->mip_levels : 0u;
   u64 off = base_off;
   for (u32 i = 0; i < num_sub; ++i) {
-    const u32 mip = first_sub + i;
+    const u32 sub = first_sub + i;
+    // If mip_levels > 1 and subresource is within the normal mip/array range,
+    // decompose into (mip = sub % mips); otherwise treat sub as mip index
+    // (preserving safe clamp for mip >= 32).
+    const u32 mip = (mips > 1 && sub < mips * (desc->depth_or_array ? (u32)desc->depth_or_array : 1u))
+                        ? (sub % mips)
+                        : sub;
     // Shifting a 32-bit value by >= 32 is undefined; a mip past 31 is 1x1.
     const u32 mw = (mip < 32 && (w >> mip)) ? (w >> mip) : 1u;
-    const u32 mh = (desc && desc->dimension == 1) ? 1u
-                   : ((mip < 32 && (h >> mip)) ? (h >> mip) : 1u);
-    const u32 mrb = mw * bpp;
-    const u32 mpitch = (mrb + 255u) & ~255u;
+    const u32 mh = is_buf ? 1u : ((mip < 32 && (h >> mip)) ? (h >> mip) : 1u);
+    const u32 md = (desc && desc->dimension == 4)
+                       ? ((mip < 32 && (depth0 >> mip)) ? (depth0 >> mip) : 1u)
+                       : 1u;
+    const u32 bw = (mw + fm.block_dim - 1u) / fm.block_dim;
+    const u32 bh = is_buf ? 1u : ((mh + fm.block_dim - 1u) / fm.block_dim);
+    const u64 mrb = (u64)bw * fm.block_bytes;
+    const u32 mpitch = (u32)((mrb + 255ULL) & ~255ULL);
     if (layouts) {
       layouts[i].offset = off;
       layouts[i].format = desc ? desc->format : 0;
       layouts[i].width = mw;
       layouts[i].height = mh;
-      layouts[i].depth = 1;
+      layouts[i].depth = md;
       layouts[i].row_pitch = mpitch;
     }
-    if (num_rows) num_rows[i] = mh;
+    if (num_rows) num_rows[i] = bh;
     if (row_bytes) row_bytes[i] = mrb;
-    off += (u64)mpitch * mh;
-    off = (off + 511ULL) & ~511ULL;
+    const u64 sub_size = (u64)mpitch * bh * md;
+    off += sub_size;
+    if (i + 1 < num_sub) off = (off + 511ULL) & ~511ULL;
   }
-  if (total_bytes) *total_bytes = off ? (off - base_off) : (u64)pitch * h;
+  if (total_bytes) *total_bytes = (num_sub > 0) ? (off - base_off) : 0ULL;
 }
 
 // ID3D12QueryHeap: slot 8 is GetDesc (returns D3D12_QUERY_HEAP_DESC, 12
@@ -4247,8 +4933,10 @@ int TRT_GUEST_ABI dev_unimpl_named(void*, const char* name) {
 int TRT_GUEST_ABI dev_create_lifetime_tracker(void*, void*, const void*, void**) {
   return dev_unimpl_named(nullptr, "ID3D12Device5::CreateLifetimeTracker");
 }
-void TRT_GUEST_ABI dev_remove_device(void*) {
-  trt_core_log("d3d12: ID3D12Device5::RemoveDevice called");
+void TRT_GUEST_ABI dev_remove_device(void* self) {
+  auto* d = (d3d12_device*)self;
+  d->removed_reason.store(k_dxgi_error_device_hung);
+  trt_core_log("d3d12: ID3D12Device5::RemoveDevice called -> DXGI_ERROR_DEVICE_HUNG");
 }
 int TRT_GUEST_ABI dev_enum_meta_cmds(void*, u32* num, void*) {
   if (num) *num = 0;
@@ -4297,9 +4985,8 @@ int TRT_GUEST_ABI dev_create_prot_res1(void*, const void*, const void*, void**) 
 d3d12_alloc_info_t* TRT_GUEST_ABI dev_alloc_info2(void* self, d3d12_alloc_info_t* ret,
                                                   u32 visible_mask, u32 count,
                                                   const d3d12_resource_desc_t* descs,
-                                                  void* info1_out) {
-  (void)info1_out;
-  return dev_alloc_info(self, ret, visible_mask, count, descs);
+                                                  d3d12_alloc_info1_t* info1_out) {
+  return dev_alloc_info1(self, ret, visible_mask, count, descs, info1_out);
 }
 int TRT_GUEST_ABI dev_create_resource2(void* self, const d3d12_heap_props_t* props,
                                        u32 heap_flags, const d3d12_resource_desc_t* desc,
@@ -4380,21 +5067,21 @@ const void* g_device_vtbl[76] = {
     (const void*)&dev_create_query_heap,// 39 CreateQueryHeap
     (const void*)&dev_ok,               // 40 SetStablePowerState
     (const void*)&dev_create_cmdsig,    // 41 CreateCommandSignature
-    (const void*)&dev_view_noop,        // 42 GetResourceTiling
+    (const void*)&dev_get_resource_tiling, // 42 GetResourceTiling
     (const void*)&dev_get_luid,         // 43 GetAdapterLuid
     (const void*)&dev_unimpl,           // 44 CreatePipelineLibrary
-    (const void*)&dev_ok,               // 45 SetEventOnMultipleFenceCompletion
+    (const void*)&dev_set_event_multi_fence, // 45 SetEventOnMultipleFenceCompletion
     (const void*)&dev_ok,               // 46 SetResidencyPriority
     (const void*)&dev_create_pso_stream,  // 47 CreatePipelineState
     (const void*)&dev_unimpl,           // 48 OpenExistingHeapFromAddress
     (const void*)&dev_unimpl,           // 49 OpenExistingHeapFromFileMapping
-    (const void*)&dev_ok,               // 50 EnqueueMakeResident
+    (const void*)&dev_enqueue_make_resident, // 50 EnqueueMakeResident
     (const void*)&dev_create_cmdlist1,  // 51 CreateCommandList1
     (const void*)&dev_unimpl,           // 52 CreateProtectedResourceSession
     (const void*)&dev_create_resource1, // 53 CreateCommittedResource1
     (const void*)&dev_create_heap1,     // 54 CreateHeap1
     (const void*)&dev_unimpl,           // 55 CreateReservedResource1
-    (const void*)&dev_alloc_info,       // 56 GetResourceAllocationInfo1
+    (const void*)&dev_alloc_info1,      // 56 GetResourceAllocationInfo1
     // ---- ID3D12Device5..9 (slots 57-75) ----------------------------------
     (const void*)&dev_create_lifetime_tracker,     // 57 Device5 CreateLifetimeTracker
     (const void*)&dev_remove_device,               // 58 Device5 RemoveDevice
@@ -4594,6 +5281,41 @@ u32 trt_d3d12_cmdlist_queries(void* obj) {
 }
 u32 trt_d3d12_cmdlist_bundles(void* obj) {
   return obj ? ((d3d12_cmd_list*)obj)->bundles_executed : 0;
+}
+u32 trt_d3d12_cmdlist_barriers(void* obj) {
+  return obj ? ((d3d12_cmd_list*)obj)->barriers : 0;
+}
+u32 trt_d3d12_cmdlist_render_passes(void* obj) {
+  return obj ? ((d3d12_cmd_list*)obj)->render_passes : 0;
+}
+int trt_d3d12_cmdlist_depth_bounds(void* obj, float* out_min, float* out_max) {
+  if (!obj) return -1;
+  const auto* cl = (const d3d12_cmd_list*)obj;
+  if (out_min) *out_min = cl->depth_bounds_min;
+  if (out_max) *out_max = cl->depth_bounds_max;
+  return 0;
+}
+int trt_d3d12_cmdlist_stencil_refs(void* obj, unsigned* out_front, unsigned* out_back) {
+  if (!obj) return -1;
+  const auto* cl = (const d3d12_cmd_list*)obj;
+  if (out_front) *out_front = cl->stencil_ref;
+  if (out_back) *out_back = cl->back_stencil_ref;
+  return 0;
+}
+int trt_d3d12_resource_map_count(void* obj, unsigned subresource) {
+  if (!obj || !is_live_resource(obj)) return -1;
+  auto* r = (d3d12_resource*)obj;
+  std::lock_guard<std::mutex> lk(r->map_mu);
+  auto it = r->map_counts.find(subresource);
+  return it != r->map_counts.end() ? (int)it->second : 0;
+}
+unsigned trt_d3d12_resource_state(void* obj) {
+  if (!obj || !is_live_resource(obj)) return 0xffffffffu;
+  return ((const d3d12_resource*)obj)->current_state;
+}
+unsigned trt_d3d12_alloc_reset_count(void* obj) {
+  if (!obj || !is_live_alloc(obj)) return 0xffffffffu;
+  return ((const d3d12_alloc*)obj)->reset_count.load();
 }
 
 int trt_d3d12_is_queue(void* obj) {

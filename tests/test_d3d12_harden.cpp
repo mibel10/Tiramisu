@@ -393,6 +393,359 @@ int main() {
           "SerializeRootSignature still rejects address mode 6");
   }
 
+
+  // ---- 13. CheckFeatureSupport extended feature queries ----------------------
+  {
+    // OPTIONS (0)
+    u32 opts[20]{};
+    int hr = ((feat_fn)dvt[13])(dev, 0, opts, sizeof(opts));
+    CHECK(hr == 0 && opts[2] == 3 && opts[3] == 3 && opts[4] == 3 && opts[10] == 2,
+          "CheckFeatureSupport(OPTIONS) -> BindingTier3, ConsRast3, Tiled3, HeapTier2");
+    hr = ((feat_fn)dvt[13])(dev, 0, opts, 8);
+    CHECK((u32)hr == k_einval, "CheckFeatureSupport(OPTIONS, size 8) -> E_INVALIDARG");
+
+    // ARCHITECTURE (1) & ARCHITECTURE1 (16)
+    u32 arch1[5] = {0, 99, 99, 99, 0};
+    hr = ((feat_fn)dvt[13])(dev, 16, arch1, sizeof(arch1));
+    CHECK(hr == 0 && arch1[1] == 0 && arch1[2] == 0 && arch1[4] == 1,
+          "CheckFeatureSupport(ARCHITECTURE1) -> discrete + IsolatedMMU=1");
+
+    // FORMAT_SUPPORT (3): RGBA8 (28) vs D32_FLOAT (40) vs UNKNOWN (0)
+    u32 fs_rgba[3] = {28, 0, 0};
+    hr = ((feat_fn)dvt[13])(dev, 3, fs_rgba, sizeof(fs_rgba));
+    CHECK(hr == 0 && (fs_rgba[1] & 0x4000u) != 0 && (fs_rgba[2] & 0xC0u) == 0xC0u,
+          "CheckFeatureSupport(FORMAT_SUPPORT, RGBA8) -> RT + UAV typed load/store");
+    u32 fs_d32[3] = {40, 0, 0};
+    hr = ((feat_fn)dvt[13])(dev, 3, fs_d32, sizeof(fs_d32));
+    CHECK(hr == 0 && (fs_d32[1] & 0x10000u) != 0 && (fs_d32[1] & 0x4000u) == 0,
+          "CheckFeatureSupport(FORMAT_SUPPORT, D32_FLOAT) -> DEPTH_STENCIL, not RT");
+    u32 fs_unk[3] = {0, 0, 0};
+    hr = ((feat_fn)dvt[13])(dev, 3, fs_unk, sizeof(fs_unk));
+    CHECK((u32)hr == k_einval,
+          "CheckFeatureSupport(FORMAT_SUPPORT, UNKNOWN) -> E_INVALIDARG");
+
+    // MULTISAMPLE_QUALITY_LEVELS (4)
+    u32 msaa[4] = {28, 4, 0, 0};
+    hr = ((feat_fn)dvt[13])(dev, 4, msaa, sizeof(msaa));
+    CHECK(hr == 0 && msaa[3] == 1,
+          "CheckFeatureSupport(MULTISAMPLE_QUALITY_LEVELS, 4x) -> NumQualityLevels=1");
+    u32 msaa3[4] = {28, 3, 0, 99};
+    hr = ((feat_fn)dvt[13])(dev, 4, msaa3, sizeof(msaa3));
+    CHECK(hr == 0 && msaa3[3] == 0,
+          "CheckFeatureSupport(MULTISAMPLE_QUALITY_LEVELS, 3x) -> NumQualityLevels=0");
+
+    // FORMAT_INFO (5)
+    struct fmt_info_pod { u32 fmt; u8 planes; u8 pad[3]; };
+    fmt_info_pod fi_rgba{28, 0, {0, 0, 0}};
+    fmt_info_pod fi_d24s8{45, 0, {0, 0, 0}};
+    hr = ((feat_fn)dvt[13])(dev, 5, &fi_rgba, sizeof(fi_rgba));
+    int hr2 = ((feat_fn)dvt[13])(dev, 5, &fi_d24s8, sizeof(fi_d24s8));
+    CHECK(hr == 0 && fi_rgba.planes == 1 && hr2 == 0 && fi_d24s8.planes == 2,
+          "CheckFeatureSupport(FORMAT_INFO) -> RGBA8=1 plane, D24S8=2 planes");
+
+    // GPU_VIRTUAL_ADDRESS_SUPPORT (6) & OPTIONS1 (8) & OPTIONS5 (27) & OPTIONS12 (41)
+    u32 va_sup[2]{};
+    hr = ((feat_fn)dvt[13])(dev, 6, va_sup, sizeof(va_sup));
+    CHECK(hr == 0 && va_sup[0] == 40 && va_sup[1] == 40,
+          "CheckFeatureSupport(GPU_VA_SUPPORT) -> 40/40 bits");
+    u32 opts1[6]{};
+    hr = ((feat_fn)dvt[13])(dev, 8, opts1, sizeof(opts1));
+    CHECK(hr == 0 && opts1[0] == 1 && opts1[1] == 32 && opts1[2] == 64 && opts1[5] == 1,
+          "CheckFeatureSupport(OPTIONS1) -> WaveOps=1, 32..64 lanes, Int64=1");
+    u32 opts5[3]{};
+    hr = ((feat_fn)dvt[13])(dev, 27, opts5, sizeof(opts5));
+    CHECK(hr == 0 && opts5[1] == 2 && opts5[2] == 0,
+          "CheckFeatureSupport(OPTIONS5) -> RenderPassesTier=2, RaytracingTier=0");
+    u32 opts12[4]{};
+    hr = ((feat_fn)dvt[13])(dev, 41, opts12, sizeof(opts12));
+    CHECK(hr == 0 && opts12[1] == 1 && opts12[2] == 1,
+          "CheckFeatureSupport(OPTIONS12) -> EnhancedBarriers=1, RelaxedCasting=1");
+  }
+
+  // ---- 14. GetResourceAllocationInfo / 1 / 2 ---------------------------------
+  {
+    struct alloc_info_pod { u64 size_in_bytes; u64 alignment; };
+    struct alloc_info1_pod { u64 offset; u64 alignment; u64 size_in_bytes; };
+    using alloc_info_fn = alloc_info_pod* (TRT_STDCALL *)(void*, alloc_info_pod*, u32, u32, const resource_desc_pod*);
+    using alloc_info1_fn = alloc_info_pod* (TRT_STDCALL *)(void*, alloc_info_pod*, u32, u32, const resource_desc_pod*, alloc_info1_pod*);
+
+    resource_desc_pod descs[3]{};
+    // 256x256 RGBA8 (4 bpp) -> 262144 bytes (4 * 64KB)
+    descs[0].dimension = 3; descs[0].width = 256; descs[0].height = 256;
+    descs[0].depth_or_array = 1; descs[0].mip_levels = 1; descs[0].format = 28; descs[0].sample_count = 1;
+    // 256x256 BC1 (8 bytes / 4x4 block -> 64*64*8 = 32768 -> 64KB aligned)
+    descs[1].dimension = 3; descs[1].width = 256; descs[1].height = 256;
+    descs[1].depth_or_array = 1; descs[1].mip_levels = 1; descs[1].format = 71; descs[1].sample_count = 1;
+    // 256x256 RGBA8 4x MSAA -> 4MB alignment
+    descs[2].dimension = 3; descs[2].width = 256; descs[2].height = 256;
+    descs[2].depth_or_array = 1; descs[2].mip_levels = 1; descs[2].format = 28; descs[2].sample_count = 4;
+
+    alloc_info_pod ai{};
+    alloc_info1_pod per[3]{};
+    ((alloc_info1_fn)dvt[56])(dev, &ai, 0, 3, descs, per);
+    CHECK(per[0].offset == 0 && per[0].size_in_bytes == 262144ULL && per[0].alignment == 65536ULL,
+          "GetResourceAllocationInfo1[0] RGBA8 256x256 -> off=0, size=256KB, align=64KB");
+    CHECK(per[1].offset == 262144ULL && per[1].size_in_bytes == 65536ULL,
+          "GetResourceAllocationInfo1[1] BC1 256x256 -> off=256KB, size=64KB");
+    CHECK(per[2].alignment == 4194304ULL && per[2].offset == 4194304ULL &&
+              ai.alignment == 4194304ULL && ai.size_in_bytes == 8388608ULL,
+          "GetResourceAllocationInfo1[2] 4x MSAA -> 4MB aligned offset & total=8MB");
+
+    alloc_info_pod ai2{};
+    alloc_info1_pod per2[2]{};
+    ((alloc_info1_fn)dvt[68])(dev, &ai2, 0, 2, descs, per2);
+    CHECK(per2[0].size_in_bytes == 262144ULL && per2[1].offset == 262144ULL &&
+              ai2.size_in_bytes == 327680ULL,
+          "GetResourceAllocationInfo2 populates per-resource info1 array");
+    alloc_info_pod ai0{};
+    ((alloc_info_fn)dvt[25])(dev, &ai0, 0, 2, descs);
+    CHECK(ai0.size_in_bytes == 327680ULL && ai0.alignment == 65536ULL,
+          "GetResourceAllocationInfo matches total size & alignment");
+  }
+
+  // ---- 15. GetCopyableFootprints BC formats, mip/array, and 3D depth ---------
+  {
+    // BC1 64x64: 16x16 blocks * 8 bytes = 128 row_bytes, 256 row_pitch, 16 rows
+    resource_desc_pod bc1{};
+    bc1.dimension = 3; bc1.width = 64; bc1.height = 64; bc1.depth_or_array = 1;
+    bc1.mip_levels = 1; bc1.format = 71; bc1.sample_count = 1;
+    footprint_pod lay[4]{};
+    u32 rows[4]{}; u64 rb[4]{}; u64 total = 0;
+    ((fp_fn)dvt[38])(dev, &bc1, 0, 1, 0, lay, rows, rb, &total);
+    CHECK(rows[0] == 16 && rb[0] == 128 && lay[0].row_pitch == 256 && total == 4096,
+          "GetCopyableFootprints(BC1 64x64) -> 16 block rows, 128 B/row, pitch=256, total=4096");
+
+    // 2D array (2 slices x 2 mips) RGBA8 128x128: sub 0=128, sub 1=64, sub 2=128 (slice 1 mip 0)
+    resource_desc_pod arr{};
+    arr.dimension = 3; arr.width = 128; arr.height = 128; arr.depth_or_array = 2;
+    arr.mip_levels = 2; arr.format = 28; arr.sample_count = 1;
+    ((fp_fn)dvt[38])(dev, &arr, 0, 3, 0, lay, rows, rb, &total);
+    CHECK(lay[0].width == 128 && lay[1].width == 64 && lay[2].width == 128 &&
+              (lay[1].offset % 512) == 0 && (lay[2].offset % 512) == 0,
+          "GetCopyableFootprints(2D array mips) decomposes mip & array slice + 512B align");
+
+    // 3D texture 32x32x8 with 2 mips: mip 0 depth=8, mip 1 depth=4
+    resource_desc_pod tex3d{};
+    tex3d.dimension = 4; tex3d.width = 32; tex3d.height = 32; tex3d.depth_or_array = 8;
+    tex3d.mip_levels = 2; tex3d.format = 28; tex3d.sample_count = 1;
+    ((fp_fn)dvt[38])(dev, &tex3d, 0, 2, 0, lay, rows, rb, &total);
+    CHECK(lay[0].depth == 8 && lay[1].depth == 4 && lay[1].width == 16,
+          "GetCopyableFootprints(Texture3D) halves depth per mip");
+  }
+
+  // ---- 16. GetCustomHeapProperties -------------------------------------------
+  {
+    using custom_heap_fn = heap_props_pod* (TRT_STDCALL *)(void*, heap_props_pod*, u32, u32);
+    heap_props_pod def_hp{}, up_hp{}, rb_hp{};
+    ((custom_heap_fn)dvt[26])(dev, &def_hp, 1, 1);
+    ((custom_heap_fn)dvt[26])(dev, &up_hp, 1, 2);
+    ((custom_heap_fn)dvt[26])(dev, &rb_hp, 2, 3);
+    CHECK(def_hp.type == 4 && def_hp.cpu_page == 1 && def_hp.pool == 2,
+          "GetCustomHeapProperties(DEFAULT) -> CUSTOM, NOT_AVAILABLE, L1");
+    CHECK(up_hp.type == 4 && up_hp.cpu_page == 2 && up_hp.pool == 1,
+          "GetCustomHeapProperties(UPLOAD) -> CUSTOM, WRITE_COMBINE, L0");
+    CHECK(rb_hp.type == 4 && rb_hp.cpu_page == 3 && rb_hp.pool == 1 &&
+              rb_hp.create_mask == 2 && rb_hp.visible_mask == 2,
+          "GetCustomHeapProperties(READBACK, mask=2) -> CUSTOM, WRITE_BACK, L0, mask=2");
+  }
+
+  // ---- 17. GetNodeCount + GetDeviceRemovedReason / RemoveDevice --------------
+  {
+    using node_cnt_fn = u32 (TRT_STDCALL *)(void*);
+    using removed_fn = int (TRT_STDCALL *)(void*);
+    using remove_dev_fn = void (TRT_STDCALL *)(void*);
+    CHECK(((node_cnt_fn)dvt[7])(dev) == 1u, "GetNodeCount() == 1");
+    CHECK(((removed_fn)dvt[37])(dev) == 0, "fresh device GetDeviceRemovedReason() == S_OK");
+
+    void* dev2 = nullptr;
+    int hr = trt_D3D12CreateDevice(nullptr, 0xc000, nullptr, &dev2);
+    const void** dvt2 = *(const void***)dev2;
+    ((remove_dev_fn)dvt2[58])(dev2);
+    int reason = ((removed_fn)dvt2[37])(dev2);
+    CHECK(hr == 0 && (u32)reason == 0x887A0006u,
+          "RemoveDevice() sets GetDeviceRemovedReason() -> DXGI_ERROR_DEVICE_HUNG");
+    CHECK(((removed_fn)dvt[37])(dev) == 0,
+          "RemoveDevice() on dev2 does not affect primary dev");
+    using rel_fn = u32 (TRT_STDCALL *)(void*);
+    ((rel_fn)dvt2[2])(dev2);
+  }
+
+  // ---- 18. ID3D12Resource::Map / Unmap subresource & range tracking ----------
+  void* res_buf = nullptr;
+  {
+    heap_props_pod hp{}; hp.type = 2;
+    resource_desc_pod bd{};
+    bd.dimension = 1; bd.width = 1024; bd.height = 1; bd.depth_or_array = 1;
+    bd.mip_levels = 1; bd.sample_count = 1;
+    ((commit_fn)dvt[27])(dev, &hp, 0, &bd, 0, nullptr, nullptr, &res_buf);
+    struct range_pod { u64 begin; u64 end; };
+    using unmap_fn = void (TRT_GUEST_ABI *)(void*, u32, const void*);
+    const void** rvt = vtbl_of(res_buf);
+    void* p = nullptr;
+    // Buffer has 1 subresource -> subresource 1 is invalid
+    int hr_sub = ((map_fn)rvt[8])(res_buf, 1, nullptr, &p);
+    CHECK((u32)hr_sub == k_einval,
+          "ID3D12Resource::Map(buffer, subres=1) -> E_INVALIDARG");
+    // Inverted read range -> E_INVALIDARG
+    range_pod bad_rng{100, 50};
+    int hr_rng = ((map_fn)rvt[8])(res_buf, 0, &bad_rng, &p);
+    CHECK((u32)hr_rng == k_einval,
+          "ID3D12Resource::Map(End < Begin) -> E_INVALIDARG");
+    // Nested Map / Unmap refcounting
+    int before = trt_d3d12_resource_map_count(res_buf, 0);
+    range_pod good_rng{0, 64};
+    int hr_m1 = ((map_fn)rvt[8])(res_buf, 0, &good_rng, &p);
+    int after1 = trt_d3d12_resource_map_count(res_buf, 0);
+    ((unmap_fn)rvt[9])(res_buf, 0, &good_rng);
+    int after_u1 = trt_d3d12_resource_map_count(res_buf, 0);
+    CHECK(hr_m1 == 0 && after1 == before + 1 && after_u1 == before,
+          "ID3D12Resource::Map/Unmap tracks per-subresource map count");
+  }
+
+  // ---- 19. EnqueueMakeResident + SetEventOnMultipleFenceCompletion -----------
+  {
+    using enq_res_fn = int (TRT_STDCALL *)(void*, u32, u32, void* const*, void*, u64);
+    using multi_fence_fn = int (TRT_STDCALL *)(void*, void* const*, const u64*, u32, u32, void*);
+    using fget_fn = u64 (TRT_STDCALL *)(void*);
+    using fsig_fn = int (TRT_STDCALL *)(void*, u64);
+
+    void *fa = nullptr, *fb = nullptr;
+    ((cf_fn)dvt[36])(dev, 0, 0, nullptr, &fa);
+    ((cf_fn)dvt[36])(dev, 0, 0, nullptr, &fb);
+    const void** fvt_a = *(const void***)fa;
+    const void** fvt_b = *(const void***)fb;
+
+    // EnqueueMakeResident signals fence
+    int hr_enq = ((enq_res_fn)dvt[50])(dev, 0, 1, &res_buf, fa, 5);
+    CHECK(hr_enq == 0 && ((fget_fn)fvt_a[8])(fa) == 5,
+          "EnqueueMakeResident signals pFenceToSignal to requested value");
+    int bogus_fence = 0;
+    int hr_bad = ((enq_res_fn)dvt[50])(dev, 0, 1, &res_buf, &bogus_fence, 6);
+    CHECK((u32)hr_bad == k_einval,
+          "EnqueueMakeResident rejects foreign fence with E_INVALIDARG");
+
+    // Multi-fence ALL wait with NULL event blocks until both fences reach targets
+    void* fences[2] = {fa, fb};
+    u64 vals[2] = {10, 20};
+    std::atomic<bool> done{false};
+    std::thread mw_thr([&] {
+      int r = ((multi_fence_fn)dvt[45])(dev, fences, vals, 2, 0 /*ALL*/, nullptr);
+      if (r == 0) done.store(true);
+    });
+    ((fsig_fn)fvt_a[10])(fa, 10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    bool still_waiting = !done.load();
+    ((fsig_fn)fvt_b[10])(fb, 20);
+    mw_thr.join();
+    CHECK(still_waiting && done.load(),
+          "SetEventOnMultipleFenceCompletion(ALL, NULL) waits for both fences");
+
+    // Multi-fence ANY wait unblocks as soon as one fence reaches target
+    u64 vals_any[2] = {30, 40};
+    std::atomic<bool> done_any{false};
+    std::thread mw_any([&] {
+      int r = ((multi_fence_fn)dvt[45])(dev, fences, vals_any, 2, 1 /*ANY*/, nullptr);
+      if (r == 0) done_any.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ((fsig_fn)fvt_a[10])(fa, 30);
+    mw_any.join();
+    CHECK(done_any.load(),
+          "SetEventOnMultipleFenceCompletion(ANY, NULL) unblocks when one fence completes");
+  }
+
+  // ---- 20. Allocator reset, Barrier state transitions, ExecuteIndirect, GCL1..9
+  {
+    using alloc_reset_fn = int (TRT_STDCALL *)(void*);
+    using cl_reset_fn = int (TRT_STDCALL *)(void*, void*, void*);
+    using cl_close_fn = int (TRT_STDCALL *)(void*);
+    using cl_exec_ind_fn = void (TRT_STDCALL *)(void*, void*, u32, void*, u64, void*, u64);
+    using cl_depth_bounds_fn = void (TRT_STDCALL *)(void*, float, float);
+    using cl_begin_rp_fn = void (TRT_STDCALL *)(void*, u32, const void*, const void*, u32);
+    using cl_end_rp_fn = void (TRT_STDCALL *)(void*);
+    using cl_fb_stencil_fn = void (TRT_STDCALL *)(void*, u32, u32);
+    using cl_enh_barrier_fn = void (TRT_STDCALL *)(void*, u32, const void*);
+    using create_cmdsig_fn = int (TRT_STDCALL *)(void*, const void*, void*, const void*, void**);
+
+    const void** avt = *(const void***)alloc;
+    u32 rc0 = trt_d3d12_alloc_reset_count(alloc);
+    int hr_ar = ((alloc_reset_fn)avt[8])(alloc);
+    CHECK(hr_ar == 0 && trt_d3d12_alloc_reset_count(alloc) == rc0 + 1,
+          "ID3D12CommandAllocator::Reset increments reset_count");
+
+    int bogus_alloc = 0;
+    const void** cvt = *(const void***)cl;
+    int hr_bad_reset = ((cl_reset_fn)cvt[10])(cl, &bogus_alloc, nullptr);
+    CHECK((u32)hr_bad_reset == k_einval,
+          "GraphicsCommandList::Reset rejects foreign allocator with E_INVALIDARG");
+    ((cl_close_fn)cvt[9])(cl);
+    int hr_good_reset = ((cl_reset_fn)cvt[10])(cl, alloc, nullptr);
+    CHECK(hr_good_reset == 0, "GraphicsCommandList::Reset succeeds with live allocator");
+
+    // Barrier state transition updates resource current_state
+    barrier_pod tr{};
+    tr.type = 0; tr.flags = 0; tr.p0 = res_buf; tr.p1 = nullptr; tr.s0 = 4 /*RENDER_TARGET*/;
+    ((barrier_fn)cvt[26])(cl, 1, &tr);
+    CHECK(trt_d3d12_resource_state(res_buf) == 4u && trt_d3d12_cmdlist_barriers(cl) == 1u,
+          "ResourceBarrier(TRANSITION) updates resource state and barrier count");
+
+    // ExecuteIndirect (slot 59)
+    void* cmdsig = nullptr;
+    ((create_cmdsig_fn)dvt[41])(dev, nullptr, nullptr, nullptr, &cmdsig);
+    u32 draws_before = trt_d3d12_cmdlist_draws(cl);
+    ((cl_exec_ind_fn)cvt[59])(cl, cmdsig, 4, res_buf, 0, nullptr, 0);
+    CHECK(trt_d3d12_cmdlist_draws(cl) == draws_before + 1,
+          "ExecuteIndirect (slot 59) validates args and records draw");
+
+    // GCL1..9 stateful methods
+    ((cl_depth_bounds_fn)cvt[62])(cl, 0.25f, 0.75f);
+    float dmin = 0.0f, dmax = 0.0f;
+    trt_d3d12_cmdlist_depth_bounds(cl, &dmin, &dmax);
+    CHECK(dmin == 0.25f && dmax == 0.75f, "OMSetDepthBounds records min/max");
+
+    u8 dummy_rt[32]{};
+    ((cl_begin_rp_fn)cvt[68])(cl, 1, dummy_rt, nullptr, 0);
+    ((cl_end_rp_fn)cvt[69])(cl);
+    CHECK(trt_d3d12_cmdlist_render_passes(cl) == 1u && trt_d3d12_cmdlist_rtv_count(cl) == 1u,
+          "BeginRenderPass/EndRenderPass tracks render pass & RTV count");
+
+    u8 dummy_bg[16]{};
+    ((cl_enh_barrier_fn)cvt[80])(cl, 2, dummy_bg);
+    CHECK(trt_d3d12_cmdlist_barriers(cl) == 3u,
+          "GCL7::Barrier records enhanced barrier groups");
+
+    ((cl_fb_stencil_fn)cvt[81])(cl, 7, 13);
+    unsigned sfront = 0, sback = 0;
+    trt_d3d12_cmdlist_stencil_refs(cl, &sfront, &sback);
+    CHECK(sfront == 7u && sback == 13u,
+          "GCL8::OMSetFrontAndBackStencilRef records front & back refs");
+  }
+
+  // ---- 21. GetResourceTiling (slot 42) ---------------------------------------
+  {
+    struct packed_mip_pod { u8 std_mips; u8 packed_mips; u32 packed_tiles; u32 start_tile; };
+    struct tile_shape_pod { u32 w; u32 h; u32 d; };
+    struct subres_tiling_pod { u32 wt; u16 ht; u16 dt; u32 start_tile; };
+    using tiling_fn = void (TRT_STDCALL *)(void*, void*, u32*, packed_mip_pod*, tile_shape_pod*,
+                                           u32*, u32, subres_tiling_pod*);
+    heap_props_pod hp{}; hp.type = 1;
+    resource_desc_pod td{};
+    td.dimension = 3; td.width = 512; td.height = 512; td.depth_or_array = 1;
+    td.mip_levels = 2; td.format = 28; td.sample_count = 1;
+    void* tex = nullptr;
+    ((commit_fn)dvt[27])(dev, &hp, 0, &td, 0, nullptr, nullptr, &tex);
+
+    u32 total_tiles = 0;
+    packed_mip_pod pm{};
+    tile_shape_pod ts{};
+    u32 nsub = 2;
+    subres_tiling_pod st[2]{};
+    ((tiling_fn)dvt[42])(dev, tex, &total_tiles, &pm, &ts, &nsub, 0, st);
+    CHECK(total_tiles == 16 && ts.w == 128 && ts.h == 128 && ts.d == 1 &&
+              pm.std_mips == 2 && nsub == 2 && st[0].wt == 4 && st[1].wt == 2,
+          "GetResourceTiling populates tile count, 128x128x1 shape, and per-mip tilings");
+  }
+
   printf("checks=%d failures=%d\n", g_checks, g_failures);
   printf(g_failures ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n", g_failures);
   return g_failures ? 1 : 0;

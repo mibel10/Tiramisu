@@ -120,6 +120,13 @@ unsigned trt_d3d12_cmdlist_scissor_count(void* cmdlist);
 unsigned trt_d3d12_cmdlist_draws(void* cmdlist);
 unsigned trt_d3d12_cmdlist_queries(void* cmdlist);
 unsigned trt_d3d12_cmdlist_bundles(void* cmdlist);
+unsigned trt_d3d12_cmdlist_barriers(void* cmdlist);
+unsigned trt_d3d12_cmdlist_render_passes(void* cmdlist);
+int trt_d3d12_cmdlist_depth_bounds(void* cmdlist, float* out_min, float* out_max);
+int trt_d3d12_cmdlist_stencil_refs(void* cmdlist, unsigned* out_front, unsigned* out_back);
+int trt_d3d12_resource_map_count(void* resource, unsigned subresource);
+unsigned trt_d3d12_resource_state(void* resource);
+unsigned trt_d3d12_alloc_reset_count(void* alloc);
 
 // Root-signature layout recovered from the blob CreateRootSignature accepted.
 // Non-zero only for a blob this bridge serialized (a hand-authored or
