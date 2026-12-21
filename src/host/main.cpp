@@ -239,7 +239,7 @@ inline bool delete_dir_recursive_host(const std::string& path) {
 
 // dashboard settings screen state (rows mirror longan::host_settings;
 // the string/int buffers are edited here, applied via settings_store)
-longan::ui_setting g_set_rows[longan::k_feedback_setting_row + 1];
+longan::ui_setting g_set_rows[longan::k_settings_total_rows];
 int g_set_count = 0;
 int g_set_selected = 0;
 longan::ui_screen g_screen = longan::UI_SHELF;
@@ -2813,6 +2813,7 @@ const wchar_t* k_cap_choices[4] = {L"0", L"30", L"60", L"120"};
 const wchar_t* k_theme_choices[9] = {
     L"Champagne", L"Azure", L"Crimson", L"Emerald",
     L"Ultraviolet", L"Sunset", L"Sakura", L"Ghost", L"Graphite"};
+const wchar_t* k_title_background_choices[] = {L"Off", L"Banner", L"Full screen"};
 const wchar_t* k_bg_style_choices[8] = {
     L"Waves", L"Gradient", L"Solid", L"Aurora",
     L"Starfield", L"Particles", L"Plasma", L"Neon Grid"};
@@ -2955,7 +2956,7 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].value, k_theme_choices[std::clamp(s.theme_preset, 0, 8)]);
   ++i;
   // 23 Background style
-  wcscpy(g_set_rows[i].label, L"Background");
+  wcscpy(g_set_rows[i].label, L"Theme background");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
   g_set_rows[i].is_int = false;
   wcscpy(g_set_rows[i].value, k_bg_style_choices[std::clamp(s.bg_style, 0, 7)]);
@@ -2970,7 +2971,7 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].label, L"Background animation");
   set_bool(g_set_rows[i], s.bg_motion);
   ++i;
-  wcscpy(g_set_rows[i].label, L"Animations");
+  wcscpy(g_set_rows[i].label, L"Motion editor");
   wcscpy(g_set_rows[i].value, L"Open");
   g_set_rows[i].is_choice = true;
   ++i;
@@ -3071,7 +3072,12 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].label, L"Send feedback");
   wcscpy(g_set_rows[i].value, L"Open");
   ++i;
-  g_set_count = i;
+  auto& art = g_set_rows[longan::k_title_background_row];
+  art = {};
+  wcscpy(art.label, L"Title background");
+  wcscpy(art.value, k_title_background_choices[std::clamp(s.title_background, 0, 2)]);
+  art.is_choice = true;
+  g_set_count = longan::k_settings_total_rows;
 }
 
 // Apply the current row buffers back into host_settings and persist.
@@ -3123,6 +3129,9 @@ void apply_settings_rows() {
         if (wcscmp(r.value, k_bg_style_choices[k]) == 0) { s.bg_style = k; break; }
     } else if (i == 24) {
       s.bg_brightness = _wtoi(r.value);
+    } else if (i == longan::k_title_background_row) {
+      for (int k = 0; k < 3; ++k)
+        if (wcscmp(r.value, k_title_background_choices[k]) == 0) s.title_background = k;
     } else if (i == 25) {
       s.bg_motion = (wcscmp(r.value, L"1") == 0);
     } else if (i == 27) {
@@ -3227,6 +3236,10 @@ bool edit_setting_row(int dir) {
     if (g_set_selected == 13) { list = k_cap_choices; count = 4; }
     else if (g_set_selected == 19) { list = k_tex_choices; count = 4; }
     else if (g_set_selected == 22) { list = k_theme_choices; count = 9; }
+    else if (g_set_selected == longan::k_title_background_row) {
+      list = k_title_background_choices;
+      count = int(std::size(k_title_background_choices));
+    }
     else if (g_set_selected == 23) { list = k_bg_style_choices; count = 8; }
     else if (g_set_selected == 30) { list = k_tfx_mode_choices; count = 4; }
     else if (g_set_selected == 31) { list = k_tfx_res_choices; count = 4; }
@@ -3269,7 +3282,7 @@ static void TRT_GUEST_ABI host_builtin_log_u32(unsigned tag, unsigned value) {
   longan::log_line(line);
 }
 static unsigned TRT_GUEST_ABI host_builtin_query_build(void) {
-  return 0x00020000u;  // runtime ABI 0.2 (package manifest 0.2.56.0)
+  return 0x00020000u;  // runtime ABI 0.2 (package manifest 0.2.57.0)
 }
 
 #ifdef _WIN32

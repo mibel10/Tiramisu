@@ -59,7 +59,7 @@ bool draw_game_title(const std::string& key, float x, float y, float w, float h)
 }
 
 winrt::com_ptr<ID2D1LinearGradientBrush> backdrop_mask, backdrop_left, backdrop_top, shelf_shade;
-winrt::com_ptr<ID2D1LinearGradientBrush> banner_floor, library_wash;
+winrt::com_ptr<ID2D1LinearGradientBrush> banner_floor, library_wash, full_art_shade;
 
 // Fade art into a still field first. Only reveal the animated theme past the
 // lower edge of the image, even on high-brightness Waves and during crossfades.
@@ -74,23 +74,27 @@ void shade_banner_base(float height) {
     g_ctx->FillRectangle(D2D1::RectF(0,0,g_w,end),b);
 }
 
-void draw_home_backdrop() {
-  if (g_selected < 0 || g_selected >= int(g_games.size())) return;
-  const auto& key = g_games[g_selected].key_utf8;
+void draw_home_backdrop(int index, int mode) {
+  if (!mode || index < 0 || index >= int(g_games.size())) return;
+  const auto& key = g_games[index].key_utf8;
   auto* art = get_hero_bitmap(key);
   const bool library = g_screen == UI_LIBRARY;
-  if (!art && library) art = get_cover_bitmap(key);
+  if (!art) art = get_cover_bitmap(key);
   if (!art) return;
-  const float h = banner_height(key, sy(library ? 356 : 552));
+  const bool full = mode == 2;
+  const float h = banner_height(key, full ? g_h : sy(library ? 356 : 552));
 
   const D2D1_GRADIENT_STOP fade[] = {
       {0, D2D1::ColorF(1,1,1,1)}, {.64f, D2D1::ColorF(1,1,1,1)}, {1, D2D1::ColorF(1,1,1,0)}};
   const auto bounds = D2D1::RectF(0, 0, g_w, h);
-  auto* mask = position_gradient(backdrop_mask, fade, {0,0}, {0,h});
-  if (!mask) return;
-  shade_banner_base(h);
-  g_ctx->PushLayer(D2D1::LayerParameters1(bounds, nullptr, D2D1_ANTIALIAS_MODE_ALIASED,
+  // A full-screen bitmap is already opaque. Skip the intermediate layer in this mode.
+  if (!full) {
+    auto* mask = position_gradient(backdrop_mask, fade, {0,0}, {0,h});
+    if (!mask) return;
+    shade_banner_base(h);
+    g_ctx->PushLayer(D2D1::LayerParameters1(bounds, nullptr, D2D1_ANTIALIAS_MODE_ALIASED,
       D2D1::IdentityMatrix(), 1, mask, D2D1_LAYER_OPTIONS1_NONE), nullptr);
+  }
   auto draw = [&](ID2D1Bitmap* image, float opacity) {
     const auto size = image->GetSize();
     const float scale = std::max(g_w / size.width, h / size.height);
@@ -100,8 +104,10 @@ void draw_home_backdrop() {
     g_ctx->DrawBitmap(image, &bounds, opacity, D2D1_INTERPOLATION_MODE_LINEAR, &src);
   };
   ID2D1Bitmap* previous = nullptr;
-  if (g_hero_xfade_t < 1 && !g_hero_prev_key.empty())
+  if (g_hero_xfade_t < 1 && !g_hero_prev_key.empty()) {
     previous = get_hero_bitmap(g_hero_prev_key);
+    if (!previous) previous = get_cover_bitmap(g_hero_prev_key);
+  }
   if (previous) draw(previous, 1);
   draw(art, previous ? ease_out_quart(g_hero_xfade_t) : 1);
   const D2D1_GRADIENT_STOP lr[] = {
@@ -120,8 +126,18 @@ void draw_home_backdrop() {
     if (auto* b = position_gradient(library_wash, shade, {0,0}, {g_w,0}))
       g_ctx->FillRectangle(bounds,b);
   }
-  g_ctx->PopLayer();
-
+  if (!full) {
+    g_ctx->PopLayer();
+  } else {
+    // Keep details visible in the art while grounding text and focus rings on snow/sky.
+    const D2D1_GRADIENT_STOP bottom[] = {
+        {0.f,D2D1::ColorF(.025f,.028f,.045f,0.f)},
+        {.32f,D2D1::ColorF(.025f,.028f,.045f,.52f)},
+        {.65f,D2D1::ColorF(.025f,.028f,.045f,.70f)},
+        {1.f,D2D1::ColorF(.025f,.028f,.045f,.94f)}};
+    if (auto* b = position_gradient(full_art_shade, bottom, {0,sy(library ? 120 : 296)}, {0,h}))
+      g_ctx->FillRectangle(bounds,b);
+  }
 }
 
 // A constant luminance floor under the shelf protects the labels on bright artwork.

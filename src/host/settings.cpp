@@ -159,6 +159,7 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"record_fps", &host_settings::record_fps},
     {"theme_preset", &host_settings::theme_preset},
     {"bg_style", &host_settings::bg_style},
+    {"title_background", &host_settings::title_background},
     {"bg_brightness", &host_settings::bg_brightness},
 };
 constexpr dashboard_setting<std::string> dashboard_text[] = {
@@ -481,6 +482,7 @@ std::string host_settings::to_ini() const {
            "theme_preset=%d\nbg_style=%d\nbg_brightness=%d\n",
            theme_preset, bg_style, bg_brightness);
   s += buf;
+  s += "title_background=" + std::to_string(title_background) + "\n";
   s += bg_motion ? "bg_motion=1\n" : "bg_motion=0\n";
   s += startup_animation ? "startup_animation=1\n" : "startup_animation=0\n";
   return s;
@@ -627,6 +629,8 @@ int host_settings::apply_ini(const std::string& text) {
       bg_style = clampi(parse_ini_int(val), 0, 7);
     } else if (key == "bg_brightness") {
       bg_brightness = clampi(parse_ini_int(val), 50, 100);
+    } else if (key == "title_background") {
+      title_background = clampi(parse_ini_int(val), 0, 2);
     } else if (key == "bg_motion") {
       bg_motion = (val == "1" || val == "true");
     } else if (key == "startup_animation") {
@@ -671,7 +675,7 @@ static std::string settings_environment_ini() {
       "record_height",  "record_fps",
       "mod_profile",    "mod_path",           "mods_enabled",
       "theme_preset",   "bg_style",           "bg_brightness",
-      "bg_motion", "startup_animation"};
+      "bg_motion", "title_background", "startup_animation"};
   std::string text;
   for (const char* key : k_keys) {
     std::string env = "TIRAMISU_";
@@ -1341,6 +1345,11 @@ bool apply_dashboard_settings(std::string_view input, host_settings& settings) {
           for (int k = 0; k < trt_theme_count(); ++k) {
             if (text == trt_theme_at(k).name) { updated.theme_preset = k; break; }
           }
+        } else if (key == "title_background") {
+          if (text == "Off") updated.title_background = 0;
+          else if (text == "Banner") updated.title_background = 1;
+          else if (text == "Full screen") updated.title_background = 2;
+          else return false;
         } else if (key == "bg_style") {
           static const char* const k_bg_names[8] = {
               "Waves", "Gradient", "Solid", "Aurora",
@@ -1377,6 +1386,7 @@ bool apply_dashboard_settings(std::string_view input, host_settings& settings) {
   }
   skip_json_space(input);
   if (!input.empty()) return false;
+  updated.title_background = clampi(updated.title_background, 0, 2);
   settings = std::move(updated);
   return true;
 }
@@ -1726,6 +1736,11 @@ int trt_settings_bg_style() {
 int trt_settings_bg_brightness() {
   std::lock_guard<std::mutex> lk(g_mu);
   return g_live.bg_brightness;
+}
+
+int trt_settings_title_background() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.title_background;
 }
 
 bool trt_settings_bg_motion() {
