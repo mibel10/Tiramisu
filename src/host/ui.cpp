@@ -2139,7 +2139,7 @@ steam_screen_layout get_steam_layout() {
   l.cnt_h = l.bot_y - l.cnt_y;
 
   l.lib_cols = 5;
-  l.lib_gap = sx(24.0f);
+  l.lib_gap = sx(32.0f);
   l.lib_card_w = (l.cnt_w - 4.0f * l.lib_gap) / (float)l.lib_cols;
   l.lib_card_h = l.lib_card_w * 1.5f;  // 2:3 Steam portrait capsule
   l.lib_label_h = sy(26.0f);

@@ -64,6 +64,9 @@ int main() {
             d.deferred_vmem_threshold_mb == 16 && !d.startup_animation,
         "defaults with no settings.ini present");
 
+  CHECK(d.theme_preset == 0 && d.bg_style == 0 && d.bg_motion,
+        "new profiles use Champagne and animated Waves");
+
   // 2. store -> save -> load round-trip
   longan::host_settings s{};
   s.auto_launch = "Sekiro";
@@ -79,6 +82,9 @@ int main() {
   s.steam_auth = false;
   s.show_qr = false;
   s.startup_animation = true;
+  s.theme_preset = 8;
+  s.bg_style = 2;
+  s.bg_motion = false;
   s.log_lines = 30;
   s.deferred_vmem_threshold_mb = 32;
   longan::settings_store(s, root);
@@ -93,6 +99,9 @@ int main() {
             !r.steam_auth && !r.show_qr && r.log_lines == 30 &&
             r.win11_personality && r.deferred_vmem_threshold_mb == 32 && r.startup_animation,
         "round-trip restores every field");
+
+  CHECK(r.theme_preset == 8 && r.bg_style == 2 && !r.bg_motion,
+        "existing Graphite and reduced background motion preferences survive reload");
 
   // 3. bridge getters see the same values
   int mj = 0, mn = 0, bd = 0;
