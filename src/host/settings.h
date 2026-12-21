@@ -104,8 +104,8 @@ struct host_settings {
   bool mods_enabled = true;            // master toggle for mod overlays
 
   // ---- theme & background ----
-  int theme_preset = 8;                // 0..8, index into the theme table
-  int bg_style = 2;                    // 0=Waves, 1=Gradient, 2=Solid, 3=Aurora, 4=Starfield, 5=Particles, 6=Plasma, 7=Neon Grid
+  int theme_preset = 0;                // 0..8, index into the theme table
+  int bg_style = 0;                    // 0=Waves, 1=Gradient, 2=Solid, 3=Aurora, 4=Starfield, 5=Particles, 6=Plasma, 7=Neon Grid
   int bg_brightness = 100;             // 50..100 percent
   bool bg_motion = true;               // animate background shader
   bool startup_animation = false;     // enter the dashboard directly by default

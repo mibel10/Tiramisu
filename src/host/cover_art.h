@@ -42,6 +42,11 @@ bool cover_art_get_hero_bgra(const std::string& game_name,
                              std::vector<uint8_t>* out_bgra, unsigned* out_w,
                              unsigned* out_h, uint64_t* out_version);
 
+// Transparent title logo, if available. No fallback to opaque cover art.
+bool cover_art_get_wordmark_bgra(const std::string& game_name,
+                             std::vector<uint8_t>* out_bgra, unsigned* out_w,
+                             unsigned* out_h, uint64_t* out_version);
+
 // Return cached cover file path on disk (for serving via webxfer /api/cover).
 std::string cover_art_disk_path(const std::string& game_name);
 

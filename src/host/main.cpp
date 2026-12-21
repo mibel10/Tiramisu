@@ -2810,9 +2810,9 @@ void steam_begin() {
 const wchar_t* k_input_choices[4] = {L"auto", L"controller", L"kbm",
                                      L"pad2kbm"};
 const wchar_t* k_cap_choices[4] = {L"0", L"30", L"60", L"120"};
-const wchar_t* k_theme_choices[8] = {
+const wchar_t* k_theme_choices[9] = {
     L"Champagne", L"Azure", L"Crimson", L"Emerald",
-    L"Ultraviolet", L"Sunset", L"Sakura", L"Ghost"};
+    L"Ultraviolet", L"Sunset", L"Sakura", L"Ghost", L"Graphite"};
 const wchar_t* k_bg_style_choices[8] = {
     L"Waves", L"Gradient", L"Solid", L"Aurora",
     L"Starfield", L"Particles", L"Plasma", L"Neon Grid"};
@@ -2952,7 +2952,7 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].label, L"Color theme");
   g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
   g_set_rows[i].is_int = false;
-  wcscpy(g_set_rows[i].value, k_theme_choices[std::clamp(s.theme_preset, 0, 7)]);
+  wcscpy(g_set_rows[i].value, k_theme_choices[std::clamp(s.theme_preset, 0, 8)]);
   ++i;
   // 23 Background style
   wcscpy(g_set_rows[i].label, L"Background");
@@ -3116,7 +3116,7 @@ void apply_settings_rows() {
     } else if (i == 20) s.fsb_decode = (wcscmp(r.value, L"1") == 0);
     else if (i == 21) s.crash_report = (wcscmp(r.value, L"1") == 0);
     else if (i == 22) {
-      for (int k = 0; k < 8; ++k)
+      for (int k = 0; k < 9; ++k)
         if (wcscmp(r.value, k_theme_choices[k]) == 0) { s.theme_preset = k; break; }
     } else if (i == 23) {
       for (int k = 0; k < 8; ++k)
@@ -3226,7 +3226,7 @@ bool edit_setting_row(int dir) {
     int count = 4;
     if (g_set_selected == 13) { list = k_cap_choices; count = 4; }
     else if (g_set_selected == 19) { list = k_tex_choices; count = 4; }
-    else if (g_set_selected == 22) { list = k_theme_choices; count = 8; }
+    else if (g_set_selected == 22) { list = k_theme_choices; count = 9; }
     else if (g_set_selected == 23) { list = k_bg_style_choices; count = 8; }
     else if (g_set_selected == 30) { list = k_tfx_mode_choices; count = 4; }
     else if (g_set_selected == 31) { list = k_tfx_res_choices; count = 4; }
@@ -3269,7 +3269,7 @@ static void TRT_GUEST_ABI host_builtin_log_u32(unsigned tag, unsigned value) {
   longan::log_line(line);
 }
 static unsigned TRT_GUEST_ABI host_builtin_query_build(void) {
-  return 0x00020000u;  // runtime ABI 0.2 (package manifest 0.2.54.0)
+  return 0x00020000u;  // runtime ABI 0.2 (package manifest 0.2.55.0)
 }
 
 #ifdef _WIN32

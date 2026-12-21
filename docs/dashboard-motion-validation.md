@@ -5,7 +5,7 @@ the live draft. The five tiles below the Home preview use the same D3D11 shaders
 as the dashboard. Interactions, Motion, Advanced, and Presets edit the same draft.
 Apply persists it. Cancel discards it. Saving a preset writes its own slot.
 
-An initial install uses the Graphite theme and a solid background. Existing
+An initial install uses the Champagne theme with animated Waves. Existing
 theme and background selections keep their stored values. The animation
 modules preserve the Home feature, library and storage widgets,
 Continue Playing cards, and the five dashboard tabs. The host suspends motion

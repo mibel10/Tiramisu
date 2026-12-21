@@ -42,6 +42,7 @@ struct fetch_job {
   std::string game_dir;
   uint32_t appid = 0;
   bool portrait = false;
+  bool logo = false;
 };
 
 std::mutex g_mu;
@@ -49,6 +50,7 @@ std::string g_covers_dir;
 std::unordered_map<std::string, cover_entry> g_cache;
 std::unordered_map<std::string, cover_entry> g_hero_cache;
 std::unordered_map<std::string, cover_entry> g_portrait_cache;
+std::unordered_map<std::string, cover_entry> g_wordmarks;
 std::set<std::string> g_queued;
 std::set<std::string> g_portrait_queued;
 std::deque<fetch_job> g_jobs;
@@ -321,6 +323,55 @@ bool try_load_local_hero(const std::string& game_name,
   return false;
 }
 
+// Optional transparent title art. Never search by title just to get a logo.
+// Disk I/O, decoding and network requests all run on the existing art worker.
+void load_wordmark(const fetch_job& job) {
+  std::string dir;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    dir = g_covers_dir;
+  }
+  const std::string path = dir.empty() ? "" : dir + "\\" + sanitize_key(job.game_name) + "_logo.png";
+  std::vector<uint8_t> raw;
+  const auto decode = [&](const std::string& source) {
+    std::vector<uint8_t> pixels;
+    unsigned w = 0, h = 0;
+    if (!decode_to_bgra(raw.data(), raw.size(), &pixels, &w, &h) || !w || !h) return false;
+    // Keep the title cache small even with a very large library.
+    const unsigned stride = std::max({1u, (w + 511) / 512, (h + 255) / 256});
+    const unsigned dw = (w + stride - 1) / stride, dh = (h + stride - 1) / stride;
+    std::vector<uint8_t> scaled(dw * dh * 4);
+    for (unsigned y = 0; y < dh; ++y)
+      for (unsigned x = 0; x < dw; ++x)
+        std::copy_n(pixels.data() + 4 * (y * stride * w + x * stride), 4,
+                    scaled.data() + 4 * (y * dw + x));
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto& logo = g_wordmarks[lower_key(job.game_name)];
+    logo.bgra = std::move(scaled);
+    logo.w = dw;
+    logo.h = dh;
+    logo.disk_path = source;
+    ++logo.version;
+    return true;
+  };
+  if (!job.game_dir.empty()) {
+    for (auto suffix : {"\\.tiramisu\\logo.png", "\\logo.png"}) {
+      const auto local = job.game_dir + suffix;
+      if (read_file_bytes(local, &raw) && decode(local)) return;
+    }
+  }
+  if (!path.empty() && read_file_bytes(path, &raw) && decode(path)) return;
+  if (!job.appid || job.appid == 480) return;
+  if (!http_get_bytes("https://cdn.cloudflare.steamstatic.com/steam/apps/" +
+                      std::to_string(job.appid) + "/logo.png", &raw) || !decode(path)) return;
+  if (!path.empty()) {
+    if (FILE* f = fopen(path.c_str(), "wb")) {
+      fwrite(raw.data(), 1, raw.size(), f);
+      fclose(f);
+    }
+  }
+}
+
 void cover_worker_loop() {
   winrt::init_apartment(winrt::apartment_type::multi_threaded);
   while (true) {
@@ -335,6 +386,10 @@ void cover_worker_loop() {
       g_jobs.pop_front();
     }
 
+    if (job.logo) {
+      load_wordmark(job);
+      continue;
+    }
     if (job.portrait) {
       if (try_load_local_portrait(job.game_name)) continue;
       if (job.appid > 0 && job.appid != 480) {
@@ -379,7 +434,10 @@ void cover_worker_loop() {
 
     const bool have_cover = try_load_local_cover(job.game_name, job.game_dir);
     const bool have_hero = try_load_local_hero(job.game_name, job.game_dir);
-    if (have_cover && have_hero) continue;
+    if (have_cover && have_hero) {
+      load_wordmark(job);
+      continue;
+    }
 
     // Resolve Steam AppID (ignore 0 and Spacewar 480 placeholder)
     uint32_t resolved_id = (job.appid > 0 && job.appid != 480) ? job.appid : 0;
@@ -542,6 +600,10 @@ void cover_worker_loop() {
       }
     }
 
+    if (!job.game_dir.empty()) {
+      std::lock_guard<std::mutex> lk(g_mu);
+      g_jobs.push_back({job.game_name, job.game_dir, resolved_id, false, true});
+    }
     // 2) Ultra-HD Hero Banner art (1920x620 library_hero.jpg -> 1920x1080 screenshot -> page_bg_raw)
     if (!have_hero && resolved_id > 0) {
       const std::string id_s = std::to_string(resolved_id);
@@ -598,6 +660,7 @@ void cover_art_reset_queue() {
   g_portrait_queued.clear();
   g_cache.clear();
   g_hero_cache.clear();
+  g_wordmarks.clear();
   g_portrait_cache.clear();
 }
 
@@ -624,11 +687,12 @@ void cover_art_request(const std::string& game_name,
   // Fast synchronous disk check for both card & HD hero
   const bool local_cov = try_load_local_cover(game_name, game_dir);
   const bool local_hero = try_load_local_hero(game_name, game_dir);
-  if (local_cov && local_hero) return;
+  const bool logo_only = local_cov && local_hero;
+  if (logo_only && game_dir.empty()) return;
 
   {
     std::lock_guard<std::mutex> lk(g_mu);
-    g_jobs.push_back({game_name, game_dir, steam_appid, false});
+    g_jobs.push_back({game_name, game_dir, steam_appid, false, logo_only});
   }
   if (!g_worker_started.exchange(true)) {
     std::thread(cover_worker_loop).detach();
@@ -715,6 +779,22 @@ bool cover_art_get_portrait_bgra(const std::string& key,
   if (out_h) *out_h = it->second.h;
   if (out_bgra) *out_bgra = it->second.bgra;
   return true;
+}
+
+bool cover_art_get_wordmark_bgra(const std::string& game_name,
+                             std::vector<uint8_t>* out_bgra, unsigned* out_w,
+                             unsigned* out_h, uint64_t* out_version) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  const std::string key = lower_key(game_name);
+  auto hit = g_wordmarks.find(key);
+  if (hit != g_wordmarks.end() && !hit->second.bgra.empty()) {
+    if (out_version) *out_version = hit->second.version;
+    if (out_w) *out_w = hit->second.w;
+    if (out_h) *out_h = hit->second.h;
+    if (out_bgra) *out_bgra = hit->second.bgra;
+    return true;
+  }
+  return false;
 }
 
 bool cover_art_get_hero_bgra(const std::string& game_name,

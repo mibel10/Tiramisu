@@ -1,0 +1,95 @@
+// Device-owned geometry is created once and released along with the UI brushes.
+#include "dashboard_icons.inl"
+winrt::com_ptr<ID2D1PathGeometry> section_icons[7];
+void draw_section_icon(int i, float x, float y, ID2D1Brush* brush) {
+  static constexpr const unsigned char* paths[] = {
+      kSection0, kSection1, kSection2, kSection3, kSection4, kSection5, kSection6};
+  if (i < 0 || i >= int(std::size(paths)) || !g_factory) return;
+  auto& icon = section_icons[i];
+  if (!icon) {
+    winrt::com_ptr<ID2D1PathGeometry> geom;
+    winrt::com_ptr<ID2D1GeometrySink> sink;
+    if (FAILED(g_factory->CreatePathGeometry(geom.put())) || FAILED(geom->Open(sink.put()))) return;
+    sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+    auto* p = paths[i];
+    auto point = [&]() {
+      const D2D1_POINT_2F pt{p[0] * .1f, p[1] * .1f};
+      p += 2;
+      return pt;
+    };
+    while (*p) {
+      switch (*p++) {
+        case 1: sink->BeginFigure(point(), D2D1_FIGURE_BEGIN_FILLED); break;
+        case 2: sink->AddLine(point()); break;
+        case 3: {
+          const D2D1_BEZIER_SEGMENT curve{point(), point(), point()};
+          sink->AddBezier(&curve);
+          break;
+        }
+        case 4: sink->EndFigure(D2D1_FIGURE_END_CLOSED); break;
+        default: return;
+      }
+    }
+    if (FAILED(sink->Close())) return;
+    icon = std::move(geom);
+  }
+  motion_transform place(D2D1::Matrix3x2F::Scale(sc(.88f), sc(.88f)) *
+                         D2D1::Matrix3x2F::Translation(x, y));
+  g_ctx->FillGeometry(icon.get(), brush);
+}
+
+std::unordered_map<std::string, gpu_cover> title_bitmaps;
+bool draw_game_title(const std::string& key, float x, float y, float w, float h) {
+  if (title_bitmaps.size() >= 8 && !title_bitmaps.count(key)) {
+    auto it = title_bitmaps.begin();
+    if (it->second.bmp) it->second.bmp->Release();
+    title_bitmaps.erase(it);
+  }
+  auto* bmp = get_cached_art_bitmap(key, title_bitmaps, cover_art_get_wordmark_bgra);
+  if (!bmp) return false;
+  auto size = bmp->GetSize();
+  const float scale = std::min(w / size.width, h / size.height);
+  D2D1_RECT_F dst{x, y + h - size.height * scale, x + size.width * scale, y + h};
+  g_ctx->DrawBitmap(bmp, &dst, 1.f, D2D1_INTERPOLATION_MODE_LINEAR);
+  return true;
+}
+
+winrt::com_ptr<ID2D1LinearGradientBrush> backdrop_mask, backdrop_left, backdrop_top;
+void draw_home_backdrop() {
+  if (g_selected < 0 || g_selected >= int(g_games.size())) return;
+  const auto& key = g_games[g_selected].key_utf8;
+  auto* art = get_hero_bitmap(key);
+  if (!art) return;
+  const float h = sy(552);
+  // A feathered opacity mask reveals the user's animated background below the game.
+  const D2D1_GRADIENT_STOP fade[] = {
+      {0, D2D1::ColorF(1,1,1,1)}, {.64f, D2D1::ColorF(1,1,1,1)}, {1, D2D1::ColorF(1,1,1,0)}};
+  const auto bounds = D2D1::RectF(0, 0, g_w, h);
+  auto* mask = position_gradient(backdrop_mask, fade, {0,0}, {0,h});
+  if (!mask) return;
+  g_ctx->PushLayer(D2D1::LayerParameters1(bounds, nullptr, D2D1_ANTIALIAS_MODE_ALIASED,
+      D2D1::IdentityMatrix(), 1, mask, D2D1_LAYER_OPTIONS1_NONE), nullptr);
+  auto draw = [&](ID2D1Bitmap* image, float opacity) {
+    const auto size = image->GetSize();
+    const float scale = std::max(g_w / size.width, h / size.height);
+    const float dx = (size.width - g_w / scale) * .5f;
+    const float dy = (size.height - h / scale) * .5f;
+    const D2D1_RECT_F src{dx, dy, size.width - dx, size.height - dy};
+    g_ctx->DrawBitmap(image, &bounds, opacity, D2D1_INTERPOLATION_MODE_LINEAR, &src);
+  };
+  ID2D1Bitmap* previous = nullptr;
+  if (g_hero_xfade_t < 1 && !g_hero_prev_key.empty())
+    previous = get_hero_bitmap(g_hero_prev_key);
+  if (previous) draw(previous, 1);
+  draw(art, previous ? ease_out_quart(g_hero_xfade_t) : 1);
+  const D2D1_GRADIENT_STOP lr[] = {
+      {0,D2D1::ColorF(.025f,.028f,.045f,.93f)}, {.22f,D2D1::ColorF(.025f,.028f,.045f,.73f)},
+      {.65f,D2D1::ColorF(.025f,.028f,.045f,.03f)}, {1,D2D1::ColorF(.025f,.028f,.045f,.07f)}};
+  const D2D1_GRADIENT_STOP top[] = {
+      {0,D2D1::ColorF(.025f,.028f,.045f,.94f)}, {.40f,D2D1::ColorF(.025f,.028f,.045f,.69f)},
+      {1,D2D1::ColorF(.025f,.028f,.045f,0)}};
+  if (auto* b = position_gradient(backdrop_left, lr, {0,0}, {g_w,0})) g_ctx->FillRectangle(bounds,b);
+  if (auto* b = position_gradient(backdrop_top, top, {0,0}, {0,sy(184)})) g_ctx->FillRectangle(bounds,b);
+  g_ctx->PopLayer();
+  track_hero_art(key, 0, 0, g_w, h);
+}
