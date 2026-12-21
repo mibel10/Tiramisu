@@ -197,7 +197,20 @@ static void test_dpad_and_stick_repeater() {
         "D-pad strictly overrides left stick");
 }
 
+static void test_tool_grid() {
+  using longan::tool_neighbor;
+  for (int i = 0; i < 8; ++i) {
+    CHECK(tool_neighbor(i, 8, true, -1, 0) == i - i % 2, "left stays on row");
+    CHECK(tool_neighbor(i, 8, true, 1, 0) == i - i % 2 + 1, "right stays on row");
+    CHECK(tool_neighbor(i, 8, true, 0, 1) == (i < 6 ? i + 2 : i), "down stays in column");
+    CHECK(tool_neighbor(i, 8, true, 0, -1) == (i >= 2 ? i - 2 : i), "up stays in column");
+    CHECK(tool_neighbor(i, 8, false, 1, 0) == i, "mods ignore horizontal input");
+    CHECK(tool_neighbor(i, 8, false, 0, 1) == std::min(i + 1, 7), "mods advance one row");
+  }
+}
+
 int main() {
+  test_tool_grid();
   test_launch_failure_modal();
   test_settings_100pct_reachability_and_scroll();
   test_dpad_and_stick_repeater();

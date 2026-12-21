@@ -1,9 +1,12 @@
 // Device-owned geometry is created once and released along with the UI brushes.
 #include "dashboard_icons.inl"
-winrt::com_ptr<ID2D1PathGeometry> section_icons[7];
-void draw_section_icon(int i, float x, float y, ID2D1Brush* brush) {
+winrt::com_ptr<ID2D1PathGeometry> section_icons[18];
+void draw_section_icon(int i, float x, float y, ID2D1Brush* brush, float size = 21.12f) {
   static constexpr const unsigned char* paths[] = {
-      kSection0, kSection1, kSection2, kSection3, kSection4, kSection5, kSection6};
+      kSection0, kSection1, kSection2, kSection3, kSection4, kSection5, kSection6,
+      kSection7, kSection8, kSection9, kSection10, kSection11, kSection12, kSection13,
+      kSection14, kSection15, kSection16, kSection17};
+  static_assert(std::size(paths) == std::size(section_icons));
   if (i < 0 || i >= int(std::size(paths)) || !g_factory) return;
   auto& icon = section_icons[i];
   if (!icon) {
@@ -33,7 +36,7 @@ void draw_section_icon(int i, float x, float y, ID2D1Brush* brush) {
     if (FAILED(sink->Close())) return;
     icon = std::move(geom);
   }
-  motion_transform place(D2D1::Matrix3x2F::Scale(sc(.88f), sc(.88f)) *
+  motion_transform place(D2D1::Matrix3x2F::Scale(sc(size / 24.f), sc(size / 24.f)) *
                          D2D1::Matrix3x2F::Translation(x, y));
   g_ctx->FillGeometry(icon.get(), brush);
 }
@@ -56,18 +59,36 @@ bool draw_game_title(const std::string& key, float x, float y, float w, float h)
 }
 
 winrt::com_ptr<ID2D1LinearGradientBrush> backdrop_mask, backdrop_left, backdrop_top, shelf_shade;
+winrt::com_ptr<ID2D1LinearGradientBrush> banner_floor, library_wash;
+
+// Fade art into a still field first. Only reveal the animated theme past the
+// lower edge of the image, even on high-brightness Waves and during crossfades.
+void shade_banner_base(float height) {
+  const D2D1_GRADIENT_STOP stops[] = {
+      {0.f, D2D1::ColorF(.03f,.035f,.05f,1.f)},
+      {.80f, D2D1::ColorF(.03f,.035f,.05f,1.f)},
+      {.90f, D2D1::ColorF(.03f,.035f,.05f,.53f)},
+      {1.f, D2D1::ColorF(.03f,.035f,.05f,0.f)}};
+  const float end = height * 1.25f;
+  if (auto* b = position_gradient(banner_floor, stops, {0,0}, {0,end}))
+    g_ctx->FillRectangle(D2D1::RectF(0,0,g_w,end),b);
+}
+
 void draw_home_backdrop() {
   if (g_selected < 0 || g_selected >= int(g_games.size())) return;
   const auto& key = g_games[g_selected].key_utf8;
   auto* art = get_hero_bitmap(key);
+  const bool library = g_screen == UI_LIBRARY;
+  if (!art && library) art = get_cover_bitmap(key);
   if (!art) return;
-  const float h = sy(552);
-  // A feathered opacity mask reveals the user's animated background below the game.
+  const float h = banner_height(key, sy(library ? 356 : 552));
+
   const D2D1_GRADIENT_STOP fade[] = {
       {0, D2D1::ColorF(1,1,1,1)}, {.64f, D2D1::ColorF(1,1,1,1)}, {1, D2D1::ColorF(1,1,1,0)}};
   const auto bounds = D2D1::RectF(0, 0, g_w, h);
   auto* mask = position_gradient(backdrop_mask, fade, {0,0}, {0,h});
   if (!mask) return;
+  shade_banner_base(h);
   g_ctx->PushLayer(D2D1::LayerParameters1(bounds, nullptr, D2D1_ANTIALIAS_MODE_ALIASED,
       D2D1::IdentityMatrix(), 1, mask, D2D1_LAYER_OPTIONS1_NONE), nullptr);
   auto draw = [&](ID2D1Bitmap* image, float opacity) {
@@ -91,8 +112,16 @@ void draw_home_backdrop() {
       {1,D2D1::ColorF(.025f,.028f,.045f,0)}};
   if (auto* b = position_gradient(backdrop_left, lr, {0,0}, {g_w,0})) g_ctx->FillRectangle(bounds,b);
   if (auto* b = position_gradient(backdrop_top, top, {0,0}, {0,sy(184)})) g_ctx->FillRectangle(bounds,b);
+  if (library) {
+    const D2D1_GRADIENT_STOP shade[] = {
+        {0.f,D2D1::ColorF(.025f,.028f,.045f,.65f)},
+        {.51f,D2D1::ColorF(.025f,.028f,.045f,.65f)},
+        {.70f,D2D1::ColorF(.025f,.028f,.045f,.02f)}};
+    if (auto* b = position_gradient(library_wash, shade, {0,0}, {g_w,0}))
+      g_ctx->FillRectangle(bounds,b);
+  }
   g_ctx->PopLayer();
-  track_hero_art(key, 0, 0, g_w, h);
+
 }
 
 // A constant luminance floor under the shelf protects the labels on bright artwork.

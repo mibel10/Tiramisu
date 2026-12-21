@@ -12,6 +12,15 @@
 
 namespace longan {
 
+// Root tools use two columns. Mod lists stay vertical, including eight-item lists.
+inline int tool_neighbor(int index, int count, bool grid, int dx, int dy) {
+  if (!dy && grid && ((dx < 0 && index % 2 == 0) || (dx > 0 && index % 2 == 1)))
+    return index;
+  const int next = index + (grid ? (dy ? 2 * dy : dx) : dy);
+  return next >= 0 && next < count ? next : index;
+}
+
+
 // ============================================================================
 // 1. Responsive Console-Standard D-Pad & Left-Stick Navigation Repeater
 // ============================================================================

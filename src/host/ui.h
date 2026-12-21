@@ -179,8 +179,7 @@ struct ui_tool_item {
 void ui_set_tools(const std::vector<ui_tool_item>& tools, int selected,
                   std::wstring last_result);
 void ui_set_tools_title(std::wstring title);
-void ui_tools_nav_up();
-void ui_tools_nav_down();
+void ui_tools_move(int dx, int dy);
 int ui_tools_selected();
 
 // One editable setting row on the Settings screen

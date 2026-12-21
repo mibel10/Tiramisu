@@ -3269,7 +3269,7 @@ static void TRT_GUEST_ABI host_builtin_log_u32(unsigned tag, unsigned value) {
   longan::log_line(line);
 }
 static unsigned TRT_GUEST_ABI host_builtin_query_build(void) {
-  return 0x00020000u;  // runtime ABI 0.2 (package manifest 0.2.55.0)
+  return 0x00020000u;  // runtime ABI 0.2 (package manifest 0.2.56.0)
 }
 
 #ifdef _WIN32
@@ -3888,16 +3888,14 @@ struct tiramisu_host
 
     longan::ui_set_tools_title(L"Console Tools");
     std::vector<longan::ui_tool_item> items = {
-        {L"Mods", L"Toggle per-game mods, profiles & master switch", L"OPEN"},
-        {L"Rescan Game Library", L"Internal and accessible USB game folders", L"RUN"},
-        {L"Refresh Game Cover Art", L"Refresh available cover art", L"RUN"},
-        {L"Run Runtime Self-Test", L"Verify PE64 loader & syscall hooks", L"RUN"},
-        {L"Gamepad-as-Mouse Mode", L"Right stick moves cursor (R3 / F1)",
-         g_mouse_mode ? L"ON" : L"OFF"},
-        {L"Keyboard Cursor Mode", L"Arrows/Numpad move cursor (F8)",
-         g_kbd_mouse_mode ? L"ON" : L"OFF"},
-        {L"Open On-Screen Keyboard", L"Show Xbox virtual keyboard", L"OPEN"},
-        {L"Refresh Storage & Health", L"Update disk space & system diagnostics", L"RUN"},
+        {L"Mods", L"Game profiles and switches", L"OPEN"},
+        {L"Scan library", L"Find games on SSD and USB", L"RUN"},
+        {L"Cover art", L"Refresh game artwork", L"RUN"},
+        {L"Runtime test", L"Check PE64 and system hooks", L"RUN"},
+        {L"Stick pointer", L"Right stick  ·  R3 or F1", g_mouse_mode ? L"ON" : L"OFF"},
+        {L"Keyboard pointer", L"Arrows or numpad  ·  F8", g_kbd_mouse_mode ? L"ON" : L"OFF"},
+        {L"On-screen keyboard", L"Open the Xbox keyboard", L"OPEN"},
+        {L"Storage & health", L"Update space and diagnostics", L"RUN"},
     };
     longan::ui_set_tools(items, longan::ui_tools_selected(), g_tool_result);
   }
@@ -6159,10 +6157,8 @@ struct tiramisu_host
             } else if (!want_back) b_btn = false;
           }
         } else if (!g_guest_running.load() && g_screen == longan::UI_TOOLS) {
-          // Tools / Transfer / Logs screen: U/D select tool, A run tool,
-          // X/Y scroll log up/down, B Home
-          if (step_up) longan::ui_tools_nav_up();
-          if (step_dn) longan::ui_tools_nav_down();
+          if (step_up || step_dn || step_lt || step_rt)
+            longan::ui_tools_move(int(step_rt) - int(step_lt), int(step_dn) - int(step_up));
           if (want_go && !a_btn) {
             a_btn = true;
             run_console_tool(longan::ui_tools_selected());
