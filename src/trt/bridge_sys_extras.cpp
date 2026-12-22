@@ -3810,6 +3810,744 @@ static int TRT_STDCALL sysx_NdrServerCall(void* rpc_msg) {
   return 1722;  // RPC_S_SERVER_UNAVAILABLE
 }
 
+
+// ---- R8 rpcrt4 depth (2026-12-22) ----------------------------------------
+// String-binding compose/parse and binding-handle bookkeeping are pure
+// local work and are REAL. Anything that would touch a network, an
+// endpoint mapper, or an RPC server honestly fails with the documented
+// RPC_S_* code: there is no RPC server and no second process in Xbox
+// Dev Mode, and a fake "connected" binding would send the guest down a
+// path that crashes later with no name attached. Windows itself does
+// not connect in RpcBindingFromStringBinding either — the failure
+// surface is endpoint resolution / call time, which is where ours is.
+// RPC_STATUS codes: 0 OK, 87 ERROR_INVALID_PARAMETER,
+// 1700 RPC_S_INVALID_STRING_BINDING, 1702 RPC_S_INVALID_BINDING,
+// 1703 RPC_S_PROTSEQ_NOT_SUPPORTED, 1705 RPC_S_INVALID_STRING_UUID,
+// 1706 RPC_S_INVALID_ENDPOINT_FORMAT, 1715 RPC_S_NOT_LISTENING,
+// 1717 RPC_S_UNKNOWN_IF, 1718 RPC_S_NO_BINDINGS,
+// 1722 RPC_S_SERVER_UNAVAILABLE, 1744 RPC_S_PROTSEQ_NOT_FOUND,
+// 1746 RPC_S_BINDING_HAS_NO_AUTH, 1725 RPC_S_NO_CALL_ACTIVE,
+// 1764 RPC_S_CANNOT_SUPPORT.
+extern "C" void TRT_STDCALL trt_RaiseException(u32 code, u32 flags,
+                                               u32 count, u64* args);
+
+static void sysx_rpc_log_once(std::atomic<bool>& flag, const char* line) {
+  if (!flag.exchange(true, std::memory_order_relaxed)) trt_core_log(line);
+}
+
+static int TRT_STDCALL sysx_UuidCreateNil(void* out) {
+  if (!out) return 87;
+  memset(out, 0, 16);
+  return 0;
+}
+
+// Narrow core for string bindings. Wide entry points convert through
+// UTF-8 so non-ASCII endpoint names (pipe names) round-trip exactly
+// instead of being mangled by a 7-bit narrowing.
+static char* sysx_rpc_w2n(const u16* w) {
+  if (!w) return nullptr;
+  size_t cap = 16, len = 0;
+  char* buf = (char*)malloc(cap);
+  if (!buf) return nullptr;
+  for (size_t i = 0; w[i]; ++i) {
+    u32 cp = w[i];
+    if (cp >= 0xD800 && cp <= 0xDBFF && w[i + 1] >= 0xDC00 &&
+        w[i + 1] <= 0xDFFF) {
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (w[i + 1] - 0xDC00);
+      ++i;
+    }
+    char enc[4];
+    int n;
+    if (cp < 0x80) { enc[0] = (char)cp; n = 1; }
+    else if (cp < 0x800) {
+      enc[0] = (char)(0xC0 | (cp >> 6));
+      enc[1] = (char)(0x80 | (cp & 0x3F)); n = 2;
+    } else if (cp < 0x10000) {
+      enc[0] = (char)(0xE0 | (cp >> 12));
+      enc[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+      enc[2] = (char)(0x80 | (cp & 0x3F)); n = 3;
+    } else {
+      enc[0] = (char)(0xF0 | (cp >> 18));
+      enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+      enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+      enc[3] = (char)(0x80 | (cp & 0x3F)); n = 4;
+    }
+    if (len + (size_t)n + 1 > cap) {
+      cap = (len + (size_t)n + 1) * 2;
+      char* nb = (char*)realloc(buf, cap);
+      if (!nb) { free(buf); return nullptr; }
+      buf = nb;
+    }
+    memcpy(buf + len, enc, (size_t)n);
+    len += (size_t)n;
+  }
+  buf[len] = 0;
+  return buf;
+}
+static u16* sysx_rpc_n2w(const char* s) {
+  if (!s) return nullptr;
+  size_t cap = strlen(s) + 1;
+  u16* buf = (u16*)malloc(cap * sizeof(u16));
+  if (!buf) return nullptr;
+  size_t o = 0;
+  for (size_t i = 0; s[i];) {
+    unsigned char c = (unsigned char)s[i];
+    u32 cp;
+    int n;
+    if (c < 0x80) { cp = c; n = 1; }
+    else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+    else { cp = c; n = 1; }  // stray byte: pass through, never drop
+    bool ok = n > 1;
+    for (int k = 1; k < n; ++k) {
+      unsigned char cc = (unsigned char)s[i + (size_t)k];
+      if ((cc & 0xC0) != 0x80) { ok = false; break; }
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    if (!ok && n > 1) { cp = c; n = 1; }
+    i += (size_t)n;
+    if (cp >= 0x10000) {
+      cp -= 0x10000;
+      buf[o++] = (u16)(0xD800 + (cp >> 10));
+      buf[o++] = (u16)(0xDC00 + (cp & 0x3FF));
+    } else {
+      buf[o++] = (u16)cp;
+    }
+  }
+  buf[o] = 0;
+  return buf;
+}
+static char* sysx_rpc_dup(const char* s) {
+  if (!s) s = "";
+  size_t n = strlen(s) + 1;
+  char* p = (char*)malloc(n);
+  if (p) memcpy(p, s, n);
+  return p;
+}
+static char* sysx_rpc_dup_range(const char* s, size_t n) {
+  char* p = (char*)malloc(n + 1);
+  if (p) { memcpy(p, s, n); p[n] = 0; }
+  return p;
+}
+static bool sysx_uuid_is_nil_bytes(const u8* g) {
+  for (int i = 0; i < 16; ++i)
+    if (g[i]) return false;
+  return true;
+}
+// Format a GUID struct as 36-char text into buf[37] (same order as
+// UuidToStringA; factored here only for compose, not a second parser).
+static void sysx_uuid_format(const u8* g, char* buf) {
+  const u32 d1 = (u32)g[0] | ((u32)g[1] << 8) | ((u32)g[2] << 16) |
+                 ((u32)g[3] << 24);
+  const u32 d2 = (u32)g[4] | ((u32)g[5] << 8);
+  const u32 d3 = (u32)g[6] | ((u32)g[7] << 8);
+  snprintf(buf, 37, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+           d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14],
+           g[15]);
+}
+
+// Compose core: [ObjectUUID@]ProtSeq:NetworkAddr[Endpoint,Options].
+// Nil object UUID omits the prefix (Windows behavior). Options without
+// an endpoint compose as "[,options]" so Parse recovers both fields.
+static int sysx_rpc_compose_core(const void* obj_uuid, const char* protseq,
+                                 const char* addr, const char* endpoint,
+                                 const char* options, char** out) {
+  if (!out) return 87;
+  *out = nullptr;
+  if (!protseq || !protseq[0]) return 1700;
+  char uuid_part[40] = "";
+  if (obj_uuid && !sysx_uuid_is_nil_bytes((const u8*)obj_uuid)) {
+    sysx_uuid_format((const u8*)obj_uuid, uuid_part);
+    strcat(uuid_part, "@");
+  }
+  const char* a = addr ? addr : "";
+  size_t cap = strlen(uuid_part) + strlen(protseq) + strlen(a) +
+               (endpoint ? strlen(endpoint) : 0) +
+               (options ? strlen(options) : 0) + 8;
+  char* buf = (char*)malloc(cap);
+  if (!buf) return 8;  // ERROR_NOT_ENOUGH_MEMORY
+  if (endpoint || options) {
+    snprintf(buf, cap, "%s%s:%s[%s%s%s]", uuid_part, protseq, a,
+             endpoint ? endpoint : "", options ? "," : "",
+             options ? options : "");
+  } else {
+    snprintf(buf, cap, "%s%s:%s", uuid_part, protseq, a);
+  }
+  *out = buf;
+  return 0;
+}
+static int TRT_STDCALL sysx_RpcStringBindingComposeA(
+    const void* obj_uuid, const char* protseq, const char* addr,
+    const char* endpoint, const char* options, char** out) {
+  return sysx_rpc_compose_core(obj_uuid, protseq, addr, endpoint, options,
+                               out);
+}
+static int TRT_STDCALL sysx_RpcStringBindingComposeW(
+    const void* obj_uuid, const u16* protseq, const u16* addr,
+    const u16* endpoint, const u16* options, u16** out) {
+  if (!out) return 87;
+  *out = nullptr;
+  char* p = sysx_rpc_w2n(protseq);
+  char* a = sysx_rpc_w2n(addr);
+  char* e = sysx_rpc_w2n(endpoint);
+  char* o = sysx_rpc_w2n(options);
+  char* narrow = nullptr;
+  int rc = sysx_rpc_compose_core(obj_uuid, p, a, e, o, &narrow);
+  free(p); free(a); free(e); free(o);
+  if (rc == 0) {
+    *out = sysx_rpc_n2w(narrow);
+    if (!*out) rc = 8;
+  }
+  free(narrow);
+  return rc;
+}
+
+// Parse core. On error every requested out is nulled and nothing leaks.
+// No '@' prefix -> nil object UUID. No brackets -> empty endpoint and
+// options strings (Windows behavior, both allocated).
+static int sysx_rpc_parse_core(const char* binding, u8* uuid_out,
+                               char** protseq_out, char** addr_out,
+                               char** endpoint_out, char** options_out) {
+  if (uuid_out) memset(uuid_out, 0, 16);
+  if (protseq_out) *protseq_out = nullptr;
+  if (addr_out) *addr_out = nullptr;
+  if (endpoint_out) *endpoint_out = nullptr;
+  if (options_out) *options_out = nullptr;
+  if (!binding || !binding[0]) return 1700;
+  const char* colon = strchr(binding, ':');
+  if (!colon) return 1700;
+  const char* at = strchr(binding, '@');
+  const char* protseq_start = binding;
+  u8 uuid[16] = {};
+  if (at && at < colon) {
+    char uuid_text[64];
+    size_t n = (size_t)(at - binding);
+    if (n >= sizeof(uuid_text)) return 1705;
+    memcpy(uuid_text, binding, n);
+    uuid_text[n] = 0;
+    int rc = sysx_uuid_parse(uuid_text, uuid);
+    if (rc != 0) return rc;
+    protseq_start = at + 1;
+  }
+  if (colon == protseq_start) return 1700;  // empty protseq
+  const char* rest = colon + 1;
+  const char* bracket = strchr(rest, '[');
+  const char* addr_end = bracket ? bracket : rest + strlen(rest);
+  char* endpoint = nullptr;
+  char* options = nullptr;
+  if (bracket) {
+    const char* close = strchr(bracket, ']');
+    if (!close) return 1706;
+    if (close[1] != 0) return 1706;  // trailing junk after ']'
+    const char* comma = nullptr;
+    for (const char* q = bracket + 1; q < close; ++q)
+      if (*q == ',') { comma = q; break; }
+    if (comma) {
+      endpoint = sysx_rpc_dup_range(bracket + 1,
+                                    (size_t)(comma - (bracket + 1)));
+      options = sysx_rpc_dup_range(comma + 1, (size_t)(close - (comma + 1)));
+    } else {
+      endpoint = sysx_rpc_dup_range(bracket + 1,
+                                    (size_t)(close - (bracket + 1)));
+      options = sysx_rpc_dup("");
+    }
+    if (!endpoint || !options) {
+      free(endpoint); free(options);
+      return 8;
+    }
+  } else {
+    endpoint = sysx_rpc_dup("");
+    options = sysx_rpc_dup("");
+    if (!endpoint || !options) {
+      free(endpoint); free(options);
+      return 8;
+    }
+  }
+  char* protseq = sysx_rpc_dup_range(protseq_start,
+                                     (size_t)(colon - protseq_start));
+  char* addr = sysx_rpc_dup_range(rest, (size_t)(addr_end - rest));
+  if (!protseq || !addr) {
+    free(protseq); free(addr); free(endpoint); free(options);
+    return 8;
+  }
+  if (uuid_out) memcpy(uuid_out, uuid, 16);
+  if (protseq_out) *protseq_out = protseq; else free(protseq);
+  if (addr_out) *addr_out = addr; else free(addr);
+  if (endpoint_out) *endpoint_out = endpoint; else free(endpoint);
+  if (options_out) *options_out = options; else free(options);
+  return 0;
+}
+static int TRT_STDCALL sysx_RpcStringBindingParseA(
+    const char* binding, void** obj_uuid_out, char** protseq_out,
+    char** addr_out, char** endpoint_out, char** options_out) {
+  u8 uuid[16];
+  int rc = sysx_rpc_parse_core(binding, uuid, protseq_out, addr_out,
+                               endpoint_out, options_out);
+  if (obj_uuid_out) {
+    *obj_uuid_out = nullptr;
+    if (rc == 0) {
+      // Windows really allocates the UUID; caller frees via RpcStringFree.
+      void* p = malloc(16);
+      if (!p) return 8;
+      memcpy(p, uuid, 16);
+      *obj_uuid_out = p;
+    }
+  }
+  return rc;
+}
+static int TRT_STDCALL sysx_RpcStringBindingParseW(
+    const u16* binding, void** obj_uuid_out, u16** protseq_out,
+    u16** addr_out, u16** endpoint_out, u16** options_out) {
+  if (obj_uuid_out) *obj_uuid_out = nullptr;
+  if (protseq_out) *protseq_out = nullptr;
+  if (addr_out) *addr_out = nullptr;
+  if (endpoint_out) *endpoint_out = nullptr;
+  if (options_out) *options_out = nullptr;
+  char* narrow = sysx_rpc_w2n(binding);
+  u8 uuid[16];
+  char *p = nullptr, *a = nullptr, *e = nullptr, *o = nullptr;
+  int rc = sysx_rpc_parse_core(narrow, uuid, &p, &a, &e, &o);
+  free(narrow);
+  if (rc != 0) return rc;
+  if (obj_uuid_out) {
+    void* m = malloc(16);
+    if (!m) { free(p); free(a); free(e); free(o); return 8; }
+    memcpy(m, uuid, 16);
+    *obj_uuid_out = m;
+  }
+  if (protseq_out) *protseq_out = sysx_rpc_n2w(p);
+  if (addr_out) *addr_out = sysx_rpc_n2w(a);
+  if (endpoint_out) *endpoint_out = sysx_rpc_n2w(e);
+  if (options_out) *options_out = sysx_rpc_n2w(o);
+  free(p); free(a); free(e); free(o);
+  return 0;
+}
+
+// ---- Binding handle: bookkeeping real, network honest-fail -------------
+static const char* const k_sysx_rpc_protseqs[] = {
+    "ncalrpc",     "ncacn_ip_tcp", "ncacn_np",    "ncacn_http",
+    "ncacn_nb_tcp", "ncadg_ip_udp", "ncacn_spx",  "ncacn_vns_spp",
+    "ncacn_at_dsp", "ncacn_nb_nb",  "ncacn_nb_ipx",
+};
+static bool sysx_rpc_protseq_known(const char* p) {
+  if (!p) return false;
+  for (const char* k : k_sysx_rpc_protseqs) {
+    const char* x = p;
+    const char* y = k;
+    while (*x && *y) {
+      char cx = *x, cy = *y;
+      if (cx >= 'A' && cx <= 'Z') cx = (char)(cx - 'A' + 'a');
+      if (cx != cy) break;
+      ++x; ++y;
+    }
+    if (!*x && !*y) return true;
+  }
+  return false;
+}
+struct sysx_rpc_binding {
+  u32 magic;  // 'TRPC'
+  u8 uuid[16];
+  char* protseq;
+  char* addr;
+  char* endpoint;
+  char* options;
+};
+static const u32 k_sysx_rpc_magic = 0x43505254u;
+static sysx_rpc_binding* sysx_rpc_validate(void* h) {
+  if (!h) return nullptr;
+  auto* b = (sysx_rpc_binding*)h;
+  return b->magic == k_sysx_rpc_magic ? b : nullptr;
+}
+static void sysx_rpc_binding_destroy(sysx_rpc_binding* b) {
+  if (!b) return;
+  b->magic = 0;
+  free(b->protseq); free(b->addr); free(b->endpoint); free(b->options);
+  free(b);
+}
+static int sysx_rpc_from_string_core(const char* binding, void** out) {
+  if (!out) return 87;
+  *out = nullptr;
+  u8 uuid[16];
+  char *p = nullptr, *a = nullptr, *e = nullptr, *o = nullptr;
+  int rc = sysx_rpc_parse_core(binding, uuid, &p, &a, &e, &o);
+  if (rc != 0) return rc;
+  if (!sysx_rpc_protseq_known(p)) {
+    static std::atomic<bool> logged{false};
+    sysx_rpc_log_once(logged,
+        "[rpcrt4] RpcBindingFromStringBinding -> RPC_S_PROTSEQ_NOT_SUPPORTED "
+        "(1703): unknown protocol sequence");
+    free(p); free(a); free(e); free(o);
+    return 1703;
+  }
+  auto* b = (sysx_rpc_binding*)calloc(1, sizeof(sysx_rpc_binding));
+  if (!b) { free(p); free(a); free(e); free(o); return 8; }
+  b->magic = k_sysx_rpc_magic;
+  memcpy(b->uuid, uuid, 16);
+  b->protseq = p; b->addr = a; b->endpoint = e; b->options = o;
+  *out = b;
+  return 0;
+}
+static int TRT_STDCALL sysx_RpcBindingFromStringBindingA(const char* binding,
+                                                         void** out) {
+  return sysx_rpc_from_string_core(binding, out);
+}
+static int TRT_STDCALL sysx_RpcBindingFromStringBindingW(const u16* binding,
+                                                         void** out) {
+  if (!out) return 87;
+  *out = nullptr;
+  char* narrow = sysx_rpc_w2n(binding);
+  int rc = sysx_rpc_from_string_core(narrow, out);
+  free(narrow);
+  return rc;
+}
+static int sysx_rpc_to_string_core(void* handle, char** out) {
+  if (!out) return 87;
+  *out = nullptr;
+  sysx_rpc_binding* b = sysx_rpc_validate(handle);
+  if (!b) return 1702;
+  return sysx_rpc_compose_core(b->uuid, b->protseq, b->addr,
+                               b->endpoint[0] || b->options[0]
+                                   ? b->endpoint : nullptr,
+                               b->options[0] ? b->options : nullptr, out);
+}
+static int TRT_STDCALL sysx_RpcBindingToStringBindingA(void* handle,
+                                                       char** out) {
+  return sysx_rpc_to_string_core(handle, out);
+}
+static int TRT_STDCALL sysx_RpcBindingToStringBindingW(void* handle,
+                                                       u16** out) {
+  if (!out) return 87;
+  *out = nullptr;
+  char* narrow = nullptr;
+  int rc = sysx_rpc_to_string_core(handle, &narrow);
+  if (rc == 0) {
+    *out = sysx_rpc_n2w(narrow);
+    if (!*out) rc = 8;
+  }
+  free(narrow);
+  return rc;
+}
+static int TRT_STDCALL sysx_RpcBindingFree(void** handle) {
+  if (!handle) return 87;
+  if (!*handle) return 0;  // freeing a null binding is OK on Windows
+  sysx_rpc_binding* b = sysx_rpc_validate(*handle);
+  if (!b) return 1702;  // not ours: do not free guest memory
+  sysx_rpc_binding_destroy(b);
+  *handle = nullptr;
+  return 0;
+}
+static int TRT_STDCALL sysx_RpcBindingCopy(void* src, void** dst) {
+  if (!dst) return 87;
+  *dst = nullptr;
+  sysx_rpc_binding* b = sysx_rpc_validate(src);
+  if (!b) return 1702;
+  auto* c = (sysx_rpc_binding*)calloc(1, sizeof(sysx_rpc_binding));
+  if (!c) return 8;
+  c->magic = k_sysx_rpc_magic;
+  memcpy(c->uuid, b->uuid, 16);
+  c->protseq = sysx_rpc_dup(b->protseq);
+  c->addr = sysx_rpc_dup(b->addr);
+  c->endpoint = sysx_rpc_dup(b->endpoint);
+  c->options = sysx_rpc_dup(b->options);
+  if (!c->protseq || !c->addr || !c->endpoint || !c->options) {
+    sysx_rpc_binding_destroy(c);
+    return 8;
+  }
+  *dst = c;
+  return 0;
+}
+static int TRT_STDCALL sysx_RpcBindingReset(void* handle) {
+  // Windows drops the resolved endpoint so the next call re-resolves;
+  // the string binding is kept. We never resolve, so a truthful no-op.
+  return sysx_rpc_validate(handle) ? 0 : 1702;
+}
+static int TRT_STDCALL sysx_RpcBindingInqObject(void* handle, void* out) {
+  if (!out) return 87;
+  sysx_rpc_binding* b = sysx_rpc_validate(handle);
+  if (!b) return 1702;
+  memcpy(out, b->uuid, 16);
+  return 0;
+}
+static int TRT_STDCALL sysx_RpcBindingSetObject(void* handle,
+                                                const void* uuid) {
+  sysx_rpc_binding* b = sysx_rpc_validate(handle);
+  if (!b) return 1702;
+  if (uuid) memcpy(b->uuid, uuid, 16);
+  else memset(b->uuid, 0, 16);
+  return 0;
+}
+static int sysx_rpc_set_auth_core(void* handle) {
+  if (!sysx_rpc_validate(handle)) return 1702;
+  static std::atomic<bool> logged{false};
+  sysx_rpc_log_once(logged,
+      "[rpcrt4] RpcBindingSetAuthInfo -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC transport to authenticate over");
+  return 1764;
+}
+static int TRT_STDCALL sysx_RpcBindingSetAuthInfoA(void* h, const char*,
+                                                   u32, u32, void*, u32) {
+  return sysx_rpc_set_auth_core(h);
+}
+static int TRT_STDCALL sysx_RpcBindingSetAuthInfoW(void* h, const u16*,
+                                                   u32, u32, void*, u32) {
+  return sysx_rpc_set_auth_core(h);
+}
+static int sysx_rpc_inq_auth_core(void* handle, void** princ, u32* level,
+                                  u32* svc, void** ident, u32* authz) {
+  if (princ) *princ = nullptr;
+  if (level) *level = 0;
+  if (svc) *svc = 0;
+  if (ident) *ident = nullptr;
+  if (authz) *authz = 0;
+  if (!sysx_rpc_validate(handle)) return 1702;
+  return 1746;  // RPC_S_BINDING_HAS_NO_AUTH: SetAuthInfo never succeeds
+}
+static int TRT_STDCALL sysx_RpcBindingInqAuthInfoA(void* h, char** princ,
+                                                   u32* level, u32* svc,
+                                                   void** ident, u32* authz) {
+  return sysx_rpc_inq_auth_core(h, (void**)princ, level, svc, ident, authz);
+}
+static int TRT_STDCALL sysx_RpcBindingInqAuthInfoW(void* h, u16** princ,
+                                                   u32* level, u32* svc,
+                                                   void** ident, u32* authz) {
+  return sysx_rpc_inq_auth_core(h, (void**)princ, level, svc, ident, authz);
+}
+static int TRT_STDCALL sysx_RpcEpResolveBinding(void* handle, void* if_spec) {
+  (void)if_spec;
+  if (!sysx_rpc_validate(handle)) return 1702;
+  static std::atomic<bool> logged{false};
+  sysx_rpc_log_once(logged,
+      "[rpcrt4] RpcEpResolveBinding -> RPC_S_SERVER_UNAVAILABLE (1722): "
+      "no endpoint mapper / RPC server in Dev Mode");
+  return 1722;
+}
+static int TRT_STDCALL sysx_RpcNetworkIsProtseqValidA(const char* protseq) {
+  return sysx_rpc_protseq_known(protseq) ? 0 : 1744;
+}
+static int TRT_STDCALL sysx_RpcNetworkIsProtseqValidW(const u16* protseq) {
+  char* narrow = sysx_rpc_w2n(protseq);
+  int rc = sysx_rpc_protseq_known(narrow) ? 0 : 1744;
+  free(narrow);
+  return rc;
+}
+// RPC_PROTSEQ_VECTOR { u32 Count; char* Protseq[Count]; } as one block;
+// our magic rides in the x64 padding after Count so VectorFree can tell
+// our vector from guest memory. Listing a protseq means we accept the
+// string in a binding, NOT that a call over it can succeed.
+static int sysx_rpc_inq_protseqs_core(void** out, bool wide) {
+  if (!out) return 87;
+  *out = nullptr;
+  const u32 count =
+      (u32)(sizeof(k_sysx_rpc_protseqs) / sizeof(k_sysx_rpc_protseqs[0]));
+  size_t str_bytes = 0;
+  for (u32 i = 0; i < count; ++i)
+    str_bytes += (strlen(k_sysx_rpc_protseqs[i]) + 1) * (wide ? 2 : 1);
+  size_t header = 8 + (size_t)count * sizeof(void*);
+  char* block = (char*)calloc(1, header + str_bytes);
+  if (!block) return 8;
+  memcpy(block, &count, 4);
+  memcpy(block + 4, &k_sysx_rpc_magic, 4);
+  char* cursor = block + header;
+  for (u32 i = 0; i < count; ++i) {
+    void* slot = cursor;
+    memcpy(block + 8 + (size_t)i * sizeof(void*), &slot, sizeof(void*));
+    if (wide) {
+      u16* w = sysx_rpc_n2w(k_sysx_rpc_protseqs[i]);
+      size_t n = (strlen(k_sysx_rpc_protseqs[i]) + 1) * 2;
+      memcpy(cursor, w, n);
+      free(w);
+      cursor += n;
+    } else {
+      size_t n = strlen(k_sysx_rpc_protseqs[i]) + 1;
+      memcpy(cursor, k_sysx_rpc_protseqs[i], n);
+      cursor += n;
+    }
+  }
+  *out = block;
+  return 0;
+}
+static int TRT_STDCALL sysx_RpcNetworkInqProtseqsA(void** out) {
+  return sysx_rpc_inq_protseqs_core(out, false);
+}
+static int TRT_STDCALL sysx_RpcNetworkInqProtseqsW(void** out) {
+  return sysx_rpc_inq_protseqs_core(out, true);
+}
+static int TRT_STDCALL sysx_RpcProtseqVectorFree(void** vec) {
+  if (!vec) return 87;
+  if (!*vec) return 0;
+  u32 magic = 0;
+  memcpy(&magic, (char*)*vec + 4, 4);
+  if (magic != k_sysx_rpc_magic) return 1702;
+  free(*vec);
+  *vec = nullptr;
+  return 0;
+}
+
+// ---- NDR client call: raise like a real failed RPC call -----------------
+// Generated MIDL stubs wrap calls in RpcTryExcept; a failed call RAISES
+// an SEH exception whose code is the RPC status. Returning nullptr/0
+// would fake success and crash the guest at a deref with no name.
+static void TRT_STDCALL sysx_RpcRaiseException(i32 status) {
+  trt_RaiseException((u32)status, 0, 0, nullptr);
+}
+static void* sysx_ndr_client_fail(const char* name) {
+  static std::atomic<bool> logged{false};
+  (void)name;
+  sysx_rpc_log_once(logged,
+      "[rpcrt4] NdrClientCall -> raise RPC_S_SERVER_UNAVAILABLE (1722): "
+      "no RPC server / endpoint mapper in Dev Mode");
+  sysx_RpcRaiseException(1722);
+  return nullptr;  // reached only if a guest handler caught the raise
+}
+// Variadic cdecl on x86 (caller cleans; registered in lookup_cdecl),
+// single convention on x64. Guest varargs are never read.
+static void* TRT_GUEST_ABI sysx_NdrClientCall(void* stub, u8* fmt, ...) {
+  (void)stub; (void)fmt;
+  return sysx_ndr_client_fail("NdrClientCall");
+}
+static void* TRT_GUEST_ABI sysx_NdrClientCall2(void* stub, u8* fmt, ...) {
+  (void)stub; (void)fmt;
+  return sysx_ndr_client_fail("NdrClientCall2");
+}
+static void* TRT_GUEST_ABI sysx_NdrClientCall3(void* stub, u32 proc,
+                                               void* ret, ...) {
+  (void)stub; (void)proc; (void)ret;
+  return sysx_ndr_client_fail("NdrClientCall3");
+}
+static void* TRT_GUEST_ABI sysx_NdrClientCall4(void* stub, u8* fmt, ...) {
+  (void)stub; (void)fmt;
+  return sysx_ndr_client_fail("NdrClientCall4");
+}
+static void* TRT_GUEST_ABI sysx_NdrAsyncClientCall(void* stub, u8* fmt,
+                                                   ...) {
+  (void)stub; (void)fmt;
+  return sysx_ndr_client_fail("NdrAsyncClientCall");
+}
+static void* TRT_GUEST_ABI sysx_Ndr64AsyncClientCall(void* stub, u8* fmt,
+                                                     ...) {
+  (void)stub; (void)fmt;
+  return sysx_ndr_client_fail("Ndr64AsyncClientCall");
+}
+static int sysx_ndr_server_fail(void) {
+  static std::atomic<bool> logged{false};
+  sysx_rpc_log_once(logged,
+      "[rpcrt4] NdrServerCall -> RPC_S_SERVER_UNAVAILABLE (1722): "
+      "no RPC server in Dev Mode");
+  return 1722;
+}
+static int TRT_STDCALL sysx_NdrServerCall2(void* rpc_msg) {
+  (void)rpc_msg;
+  return sysx_ndr_server_fail();
+}
+static int TRT_STDCALL sysx_NdrAsyncServerCall(void* rpc_msg) {
+  (void)rpc_msg;
+  return sysx_ndr_server_fail();
+}
+static int TRT_STDCALL sysx_NdrServerCallAll(void* rpc_msg) {
+  (void)rpc_msg;
+  return sysx_ndr_server_fail();
+}
+
+// MIDL stub allocator pair: plain heap, real. Generated stubs allocate
+// [out] params with MIDL_user_allocate and the caller frees them.
+static void* TRT_GUEST_ABI sysx_MIDL_user_allocate(u64 size) {
+  return malloc(size ? (size_t)size : 1);
+}
+static void TRT_GUEST_ABI sysx_MIDL_user_free(void* p) { free(p); }
+
+// ---- RpcServer* / RpcMgmt*: no RPC server in Dev Mode -------------------
+static int sysx_rpc_server_unsupported(const char* line) {
+  static std::atomic<bool> logged{false};
+  sysx_rpc_log_once(logged, line);
+  return 1764;  // RPC_S_CANNOT_SUPPORT
+}
+static int TRT_STDCALL sysx_RpcServerUseProtseqEpA(const char*, u32,
+                                                   const char*, void*) {
+  return sysx_rpc_server_unsupported(
+      "[rpcrt4] RpcServerUseProtseqEp -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC server in Dev Mode");
+}
+static int TRT_STDCALL sysx_RpcServerUseProtseqEpW(const u16*, u32,
+                                                   const u16*, void*) {
+  return sysx_rpc_server_unsupported(
+      "[rpcrt4] RpcServerUseProtseqEp -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC server in Dev Mode");
+}
+static int TRT_STDCALL sysx_RpcServerUseProtseqA(const char*, u32, void*) {
+  return sysx_rpc_server_unsupported(
+      "[rpcrt4] RpcServerUseProtseq -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC server in Dev Mode");
+}
+static int TRT_STDCALL sysx_RpcServerUseProtseqW(const u16*, u32, void*) {
+  return sysx_rpc_server_unsupported(
+      "[rpcrt4] RpcServerUseProtseq -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC server in Dev Mode");
+}
+static int TRT_STDCALL sysx_RpcServerRegisterIf(void*, void*, void*) {
+  return sysx_rpc_server_unsupported(
+      "[rpcrt4] RpcServerRegisterIf -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC server in Dev Mode");
+}
+static int TRT_STDCALL sysx_RpcServerRegisterIf2(void*, void*, void*, u32,
+                                                 u32, u32, void*) {
+  return sysx_rpc_server_unsupported(
+      "[rpcrt4] RpcServerRegisterIf2 -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC server in Dev Mode");
+}
+static int TRT_STDCALL sysx_RpcServerUnregisterIf(void*, void*, i32) {
+  return 1717;  // RPC_S_UNKNOWN_IF: nothing was ever registered
+}
+static int TRT_STDCALL sysx_RpcServerListen(u32, u32, i32) {
+  return sysx_rpc_server_unsupported(
+      "[rpcrt4] RpcServerListen -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC server in Dev Mode");
+}
+static int TRT_STDCALL sysx_RpcServerInqBindings(void** out) {
+  if (!out) return 87;
+  *out = nullptr;
+  return 1718;  // RPC_S_NO_BINDINGS
+}
+static int TRT_STDCALL sysx_RpcMgmtIsServerListening(void* binding) {
+  (void)binding;  // null = local server; either way nothing listens
+  return 1715;    // RPC_S_NOT_LISTENING
+}
+static int TRT_STDCALL sysx_RpcMgmtStopServerListening(void* binding) {
+  (void)binding;
+  return 1715;
+}
+static int TRT_STDCALL sysx_RpcMgmtWaitServerListen(void) {
+  // Windows blocks until the server stops; we never listen, so the
+  // honest non-hanging answer is NOT_LISTENING immediately.
+  return 1715;
+}
+static int TRT_STDCALL sysx_RpcMgmtInqStats(void* binding, void** out) {
+  (void)binding;
+  if (!out) return 87;
+  *out = nullptr;
+  return 1722;
+}
+static int TRT_STDCALL sysx_RpcImpersonateClient(void* binding) {
+  (void)binding;
+  return sysx_rpc_server_unsupported(
+      "[rpcrt4] RpcImpersonateClient -> RPC_S_CANNOT_SUPPORT (1764): "
+      "no RPC client to impersonate");
+}
+static int TRT_STDCALL sysx_RpcRevertToSelf(void) {
+  // We never impersonate, so already-self is truthful success, not a
+  // fake: there is no impersonation state to revert.
+  return 0;
+}
+static int TRT_STDCALL sysx_RpcTestCancel(void) {
+  return 1725;  // RPC_S_NO_CALL_ACTIVE: no call is ever active
+}
+static int TRT_STDCALL sysx_RpcBindingVectorFree(void** vec) {
+  if (!vec) return 87;
+  if (!*vec) return 0;
+  return 1702;  // we never produce binding vectors; not ours to free
+}
+
+
 // ---- icuuc.dll / icu.dll (run 82, horizon-launcher) ----
 // Windows system ICU (icuuc.dll) ustring surface. horizon-launcher's sole
 // missing import was u_strlen; the rest of the ustring family is the same
@@ -5105,6 +5843,62 @@ int trt_bridge_register_sys_extras(void) {
       {"RpcStringFreeW", (void*)&sysx_RpcStringFreeW},
       {"RpcStringFreeA", (void*)&sysx_RpcStringFreeA},
       {"NdrServerCall", (void*)&sysx_NdrServerCall},
+      {"UuidCreateNil", (void*)&sysx_UuidCreateNil},
+      {"StringToUuidA", (void*)&sysx_UuidFromStringA},
+      {"StringToUuidW", (void*)&sysx_UuidFromStringW},
+      {"RpcStringBindingComposeA", (void*)&sysx_RpcStringBindingComposeA},
+      {"RpcStringBindingComposeW", (void*)&sysx_RpcStringBindingComposeW},
+      {"RpcStringBindingParseA", (void*)&sysx_RpcStringBindingParseA},
+      {"RpcStringBindingParseW", (void*)&sysx_RpcStringBindingParseW},
+      {"RpcBindingFromStringBindingA", (void*)&sysx_RpcBindingFromStringBindingA},
+      {"RpcBindingFromStringBindingW", (void*)&sysx_RpcBindingFromStringBindingW},
+      {"RpcBindingToStringBindingA", (void*)&sysx_RpcBindingToStringBindingA},
+      {"RpcBindingToStringBindingW", (void*)&sysx_RpcBindingToStringBindingW},
+      {"RpcBindingFree", (void*)&sysx_RpcBindingFree},
+      {"RpcBindingCopy", (void*)&sysx_RpcBindingCopy},
+      {"RpcBindingReset", (void*)&sysx_RpcBindingReset},
+      {"RpcBindingInqObject", (void*)&sysx_RpcBindingInqObject},
+      {"RpcBindingSetObject", (void*)&sysx_RpcBindingSetObject},
+      {"RpcBindingSetAuthInfoA", (void*)&sysx_RpcBindingSetAuthInfoA},
+      {"RpcBindingSetAuthInfoW", (void*)&sysx_RpcBindingSetAuthInfoW},
+      {"RpcBindingInqAuthInfoA", (void*)&sysx_RpcBindingInqAuthInfoA},
+      {"RpcBindingInqAuthInfoW", (void*)&sysx_RpcBindingInqAuthInfoW},
+      {"RpcEpResolveBinding", (void*)&sysx_RpcEpResolveBinding},
+      {"RpcNetworkIsProtseqValidA", (void*)&sysx_RpcNetworkIsProtseqValidA},
+      {"RpcNetworkIsProtseqValidW", (void*)&sysx_RpcNetworkIsProtseqValidW},
+      {"RpcNetworkInqProtseqsA", (void*)&sysx_RpcNetworkInqProtseqsA},
+      {"RpcNetworkInqProtseqsW", (void*)&sysx_RpcNetworkInqProtseqsW},
+      {"RpcProtseqVectorFreeA", (void*)&sysx_RpcProtseqVectorFree},
+      {"RpcProtseqVectorFreeW", (void*)&sysx_RpcProtseqVectorFree},
+      {"RpcRaiseException", (void*)&sysx_RpcRaiseException},
+      {"NdrClientCall", (void*)&sysx_NdrClientCall},
+      {"NdrClientCall2", (void*)&sysx_NdrClientCall2},
+      {"NdrClientCall3", (void*)&sysx_NdrClientCall3},
+      {"NdrClientCall4", (void*)&sysx_NdrClientCall4},
+      {"NdrAsyncClientCall", (void*)&sysx_NdrAsyncClientCall},
+      {"Ndr64AsyncClientCall", (void*)&sysx_Ndr64AsyncClientCall},
+      {"NdrServerCall2", (void*)&sysx_NdrServerCall2},
+      {"NdrAsyncServerCall", (void*)&sysx_NdrAsyncServerCall},
+      {"NdrServerCallAll", (void*)&sysx_NdrServerCallAll},
+      {"MIDL_user_allocate", (void*)&sysx_MIDL_user_allocate},
+      {"MIDL_user_free", (void*)&sysx_MIDL_user_free},
+      {"RpcServerUseProtseqEpA", (void*)&sysx_RpcServerUseProtseqEpA},
+      {"RpcServerUseProtseqEpW", (void*)&sysx_RpcServerUseProtseqEpW},
+      {"RpcServerUseProtseqA", (void*)&sysx_RpcServerUseProtseqA},
+      {"RpcServerUseProtseqW", (void*)&sysx_RpcServerUseProtseqW},
+      {"RpcServerRegisterIf", (void*)&sysx_RpcServerRegisterIf},
+      {"RpcServerRegisterIf2", (void*)&sysx_RpcServerRegisterIf2},
+      {"RpcServerUnregisterIf", (void*)&sysx_RpcServerUnregisterIf},
+      {"RpcServerListen", (void*)&sysx_RpcServerListen},
+      {"RpcServerInqBindings", (void*)&sysx_RpcServerInqBindings},
+      {"RpcMgmtIsServerListening", (void*)&sysx_RpcMgmtIsServerListening},
+      {"RpcMgmtStopServerListening", (void*)&sysx_RpcMgmtStopServerListening},
+      {"RpcMgmtWaitServerListen", (void*)&sysx_RpcMgmtWaitServerListen},
+      {"RpcMgmtInqStats", (void*)&sysx_RpcMgmtInqStats},
+      {"RpcImpersonateClient", (void*)&sysx_RpcImpersonateClient},
+      {"RpcRevertToSelf", (void*)&sysx_RpcRevertToSelf},
+      {"RpcTestCancel", (void*)&sysx_RpcTestCancel},
+      {"RpcBindingVectorFree", (void*)&sysx_RpcBindingVectorFree},
   };
   trt_module_register("rpcrt4.dll", TRT_ROUTE_BUILTIN, k_rpcrt4,
                       (int)(sizeof(k_rpcrt4) / sizeof(k_rpcrt4[0])));

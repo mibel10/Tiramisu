@@ -2969,6 +2969,25 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"rpcrt4","UuidHash",2},{"rpcrt4","UuidCompare",3},
         {"rpcrt4","RpcStringFreeW",1},{"rpcrt4","RpcStringFreeA",1},
         {"rpcrt4","NdrServerCall",1},
+        {"rpcrt4","UuidCreateNil",1},{"rpcrt4","StringToUuidA",2},{"rpcrt4","StringToUuidW",2},
+        {"rpcrt4","RpcStringBindingComposeA",6},{"rpcrt4","RpcStringBindingComposeW",6},{"rpcrt4","RpcStringBindingParseA",6},
+        {"rpcrt4","RpcStringBindingParseW",6},{"rpcrt4","RpcBindingFromStringBindingA",2},{"rpcrt4","RpcBindingFromStringBindingW",2},
+        {"rpcrt4","RpcBindingToStringBindingA",2},{"rpcrt4","RpcBindingToStringBindingW",2},{"rpcrt4","RpcBindingFree",1},
+        {"rpcrt4","RpcBindingCopy",2},{"rpcrt4","RpcBindingReset",1},{"rpcrt4","RpcBindingInqObject",2},
+        {"rpcrt4","RpcBindingSetObject",2},{"rpcrt4","RpcBindingSetAuthInfoA",6},{"rpcrt4","RpcBindingSetAuthInfoW",6},
+        {"rpcrt4","RpcBindingInqAuthInfoA",6},{"rpcrt4","RpcBindingInqAuthInfoW",6},{"rpcrt4","RpcEpResolveBinding",2},
+        {"rpcrt4","RpcNetworkIsProtseqValidA",1},{"rpcrt4","RpcNetworkIsProtseqValidW",1},{"rpcrt4","RpcNetworkInqProtseqsA",1},
+        {"rpcrt4","RpcNetworkInqProtseqsW",1},{"rpcrt4","RpcProtseqVectorFreeA",1},{"rpcrt4","RpcProtseqVectorFreeW",1},
+        {"rpcrt4","RpcRaiseException",1},{"rpcrt4","NdrClientCall",2},{"rpcrt4","NdrClientCall2",2},
+        {"rpcrt4","NdrClientCall3",3},{"rpcrt4","NdrClientCall4",2},{"rpcrt4","NdrAsyncClientCall",2},
+        {"rpcrt4","Ndr64AsyncClientCall",2},{"rpcrt4","NdrServerCall2",1},{"rpcrt4","NdrAsyncServerCall",1},
+        {"rpcrt4","NdrServerCallAll",1},{"rpcrt4","MIDL_user_allocate",1},{"rpcrt4","MIDL_user_free",1},
+        {"rpcrt4","RpcServerUseProtseqEpA",4},{"rpcrt4","RpcServerUseProtseqEpW",4},{"rpcrt4","RpcServerUseProtseqA",3},
+        {"rpcrt4","RpcServerUseProtseqW",3},{"rpcrt4","RpcServerRegisterIf",3},{"rpcrt4","RpcServerRegisterIf2",7},
+        {"rpcrt4","RpcServerUnregisterIf",3},{"rpcrt4","RpcServerListen",3},{"rpcrt4","RpcServerInqBindings",1},
+        {"rpcrt4","RpcMgmtIsServerListening",1},{"rpcrt4","RpcMgmtStopServerListening",1},{"rpcrt4","RpcMgmtWaitServerListen",0},
+        {"rpcrt4","RpcMgmtInqStats",2},{"rpcrt4","RpcImpersonateClient",1},{"rpcrt4","RpcRevertToSelf",0},
+        {"rpcrt4","RpcTestCancel",0},{"rpcrt4","RpcBindingVectorFree",1},
         // propsys (PropVariantTo* family + property store)
         {"propsys","PropVariantClear",1},{"propsys","PropVariantToUInt32",2},
         {"propsys","PropVariantToInt32",2},{"propsys","PropVariantToUInt64",2},
@@ -4063,6 +4082,10 @@ static int lookup_cdecl(const char* module, const char* symbol) {
     static const char* k_cdecl[] = {
         "printf", "fprintf", "sprintf", "snprintf", "_snprintf", "vsprintf",
         "TraceMessage",  // advapi32 WINAPIV: cdecl variadic, caller cleans
+        "NdrClientCall", "NdrClientCall2", "NdrClientCall3",
+        "NdrClientCall4", "NdrAsyncClientCall",
+        "Ndr64AsyncClientCall",  // rpcrt4 MIDL stubs: cdecl variadic
+        "MIDL_user_allocate", "MIDL_user_free",  // rpcrt4: cdecl
         "vprintf", "scanf", "fscanf", "sscanf", "malloc", "calloc", "realloc",
         "free", "wsprintfA", "wsprintfW", "wvsprintfA", "wvsprintfW", nullptr};
     for (int i = 0; k_cdecl[i]; i++)
