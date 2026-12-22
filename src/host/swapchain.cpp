@@ -20,6 +20,7 @@
 #include "../trt/tfx_policy.h"
 #include "../trt/fsr1/tfx_fsr1_embedded.h"
 #include "../trt/fsr3_fg/tfx_fg_embedded.h"
+#include "../trt/fsr3_fg/tfx_fg_dxbc_embedded.h"
 #include "../trt/input.h"
 #include "../trt/bridge_img.h"
 #include <algorithm>
@@ -1764,6 +1765,36 @@ bool compile_tfx_cs(const char* macro_name, winrt::com_ptr<ID3D11ComputeShader>&
                                                  nullptr, out_cs.put()));
 }
 
+// Bytecode-first FG kernel creation. The console runtime D3DCompile of
+// tfx_fg.hlsl fails (generated frames stay zero), so the 11 kernels ship as
+// precompiled cs_5_0 DXBC (tools/gen_tfx_fg_dxbc.py). Runtime HLSL compile
+// remains only as a fallback if CreateComputeShader rejects a blob, which
+// keeps the previous behaviour as the worst case instead of a new failure.
+bool create_tfx_cs(const char* macro_name,
+                   winrt::com_ptr<ID3D11ComputeShader>& out_cs) {
+  for (size_t i = 0; i < k_tfx_fg_dxbc_kernel_count; ++i) {
+    const auto& entry = k_tfx_fg_dxbc_kernels[i];
+    if (strcmp(entry.macro, macro_name) != 0) continue;
+    const HRESULT hr = g_device->CreateComputeShader(entry.data, entry.len,
+                                                     nullptr, out_cs.put());
+    char line[256];
+    if (SUCCEEDED(hr)) {
+      snprintf(line, sizeof(line),
+               "tfx: FG kernel %s created from precompiled DXBC (%zu bytes)",
+               macro_name, entry.len);
+      longan::log_line(line);
+      return true;
+    }
+    snprintf(line, sizeof(line),
+             "tfx: FG kernel %s precompiled DXBC rejected (0x%08lx), "
+             "falling back to runtime HLSL compile",
+             macro_name, static_cast<unsigned long>(hr));
+    longan::log_line(line);
+    break;
+  }
+  return compile_tfx_cs(macro_name, out_cs);
+}
+
 bool create_dyn_cbuf(u32 bytes, winrt::com_ptr<ID3D11Buffer>& out_buf) {
   D3D11_BUFFER_DESC bd{};
   bd.ByteWidth = bytes;
@@ -1779,7 +1810,7 @@ bool ensure_d3d11_tfx_fg_pipe() {
   // Bounded retry instead of latching the first failure forever: a build
   // attempted on the very first present at launch can fail transiently.
   // A deterministic shader failure latches after 3 attempts instead of
-  // paying 11 D3DCompile calls on every present.
+  // paying 11 shader creations (plus any HLSL fallback compiles) per present.
   constexpr u32 kTfxFgPipeMaxAttempts = 3u;
   const auto now = std::chrono::steady_clock::now();
   if (g_tfx_fg.pipe_attempts >= kTfxFgPipeMaxAttempts) return false;
@@ -1794,17 +1825,17 @@ bool ensure_d3d11_tfx_fg_pipe() {
     return false;
   }
 
-  if (!compile_tfx_cs("TFX_FG_PASS_PREPARE_LUMA", g_tfx_fg.cs_prepare_luma) ||
-      !compile_tfx_cs("TFX_FG_PASS_LUMA_PYRAMID", g_tfx_fg.cs_luma_pyramid) ||
-      !compile_tfx_cs("TFX_FG_PASS_GENERATE_SCD_HISTOGRAM", g_tfx_fg.cs_scd_histogram) ||
-      !compile_tfx_cs("TFX_FG_PASS_COMPUTE_SCD_DIVERGENCE", g_tfx_fg.cs_scd_divergence) ||
-      !compile_tfx_cs("TFX_FG_PASS_COMPUTE_OF", g_tfx_fg.cs_compute_of) ||
-      !compile_tfx_cs("TFX_FG_PASS_FILTER_OF", g_tfx_fg.cs_filter_of) ||
-      !compile_tfx_cs("TFX_FG_PASS_SCALE_OF", g_tfx_fg.cs_scale_of) ||
-      !compile_tfx_cs("TFX_FG_PASS_OF_VECTOR_FIELD", g_tfx_fg.cs_of_vector_field) ||
-      !compile_tfx_cs("TFX_FG_PASS_FRAME_INTERPOLATION", g_tfx_fg.cs_frame_interp) ||
-      !compile_tfx_cs("TFX_FG_PASS_INPAINTING_PYRAMID", g_tfx_fg.cs_inpaint_pyr) ||
-      !compile_tfx_cs("TFX_FG_PASS_INPAINTING", g_tfx_fg.cs_inpainting))
+  if (!create_tfx_cs("TFX_FG_PASS_PREPARE_LUMA", g_tfx_fg.cs_prepare_luma) ||
+      !create_tfx_cs("TFX_FG_PASS_LUMA_PYRAMID", g_tfx_fg.cs_luma_pyramid) ||
+      !create_tfx_cs("TFX_FG_PASS_GENERATE_SCD_HISTOGRAM", g_tfx_fg.cs_scd_histogram) ||
+      !create_tfx_cs("TFX_FG_PASS_COMPUTE_SCD_DIVERGENCE", g_tfx_fg.cs_scd_divergence) ||
+      !create_tfx_cs("TFX_FG_PASS_COMPUTE_OF", g_tfx_fg.cs_compute_of) ||
+      !create_tfx_cs("TFX_FG_PASS_FILTER_OF", g_tfx_fg.cs_filter_of) ||
+      !create_tfx_cs("TFX_FG_PASS_SCALE_OF", g_tfx_fg.cs_scale_of) ||
+      !create_tfx_cs("TFX_FG_PASS_OF_VECTOR_FIELD", g_tfx_fg.cs_of_vector_field) ||
+      !create_tfx_cs("TFX_FG_PASS_FRAME_INTERPOLATION", g_tfx_fg.cs_frame_interp) ||
+      !create_tfx_cs("TFX_FG_PASS_INPAINTING_PYRAMID", g_tfx_fg.cs_inpaint_pyr) ||
+      !create_tfx_cs("TFX_FG_PASS_INPAINTING", g_tfx_fg.cs_inpainting))
     return false;
 
   if (!create_dyn_cbuf(sizeof(trt_tfx_fg_cb_of), g_tfx_fg.cb_of) ||
@@ -1826,7 +1857,14 @@ bool ensure_d3d11_tfx_fg_pipe() {
   }
 
   g_tfx_fg.ready = true;
-  longan::log_line("tfx: FSR 3.1 optical-flow + frame-interpolation compute pipeline ready");
+  {
+    char line[512];
+    snprintf(line, sizeof(line),
+             "tfx: FSR 3.1 optical-flow + frame-interpolation compute "
+             "pipeline ready (DXBC compiler: %s; source fingerprint %.16s)",
+             k_tfx_fg_dxbc_compiler, k_tfx_fg_dxbc_source_fingerprint);
+    longan::log_line(line);
+  }
   return true;
 }
 

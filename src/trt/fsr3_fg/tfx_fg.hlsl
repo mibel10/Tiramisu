@@ -375,13 +375,13 @@ cbuffer cbFI_HUD : register(b2)
     FfxInt32x4 tfxHudRects[8];
 };
 
-const FfxFloat32x2 Jitter()                     { return fJitter; }
-const FfxFloat32x2 MotionVectorScale()          { return fMotionVectorScale; }
-const FfxInt32x2   InterpolationRectBase()      { return interpolationRectBase; }
-const FfxInt32x2   InterpolationRectSize()      { return interpolationRectSize; }
-const FfxInt32x2   RenderSize()                 { return renderSize; }
-const FfxInt32x2   DisplaySize()                { return displaySize; }
-const FfxBoolean   Reset()                      { return reset != 0; }
+FfxFloat32x2 Jitter()                     { return fJitter; }
+FfxFloat32x2 MotionVectorScale()          { return fMotionVectorScale; }
+FfxInt32x2   InterpolationRectBase()      { return interpolationRectBase; }
+FfxInt32x2   InterpolationRectSize()      { return interpolationRectSize; }
+FfxInt32x2   RenderSize()                 { return renderSize; }
+FfxInt32x2   DisplaySize()                { return displaySize; }
+FfxBoolean   Reset()                      { return reset != 0; }
 FfxFloat32x4 DeviceToViewSpaceTransformFactors(){ return fDeviceToViewDepth; }
 FfxInt32x2   GetOpticalFlowSize()               { return max(FfxInt32x2(1, 1), (displaySize + opticalFlowBlockSize - 1) / opticalFlowBlockSize); }
 FfxInt32x2   GetOpticalFlowSize2()              { return GetOpticalFlowSize(); }
