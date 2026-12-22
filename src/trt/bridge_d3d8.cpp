@@ -60,6 +60,7 @@ namespace {
 constexpr int D3D_OK_ = 0;
 constexpr int D3DERR_INVALIDCALL_ = (int)0x8876086C;
 constexpr int D3DERR_NOTIMPL_ = (int)0x8876086A;
+constexpr int D3DERR_OUTOFVIDEOMEMORY_ = (int)0x8876017C;
 
 void log_line(const char* s) { trt_core_log(s); }
 
@@ -91,6 +92,8 @@ struct d8_obj {
   d8_obj* parent;   // container (texture / cube / volume texture)
   u8* cpu;          // CPU backing store base for this object
   u32 cpu_bytes;
+  u64 charged;      // governor GPU charge held by the CPU store
+  u32 charged_class;
   d8_priv* priv;
 };
 d8_obj g_pool[k_max_objs];
@@ -259,16 +262,59 @@ void obj_release_storage(d8_obj* o) {
   if (o->owns_cpu && o->cpu) free(o->cpu);
   o->cpu = nullptr;
   o->cpu_bytes = 0;
+  if (o->charged) {
+    trt_mem_budget_discharge_gpu(o->charged_class, o->charged);
+    o->charged = 0;
+  }
   priv_free_all(o);
 }
-// allocate CPU backing for a resource (zero-filled, like a fresh D3D surface)
-void obj_attach_cpu(d8_obj* o, u32 bytes) {
+u32 d8_gpu_class_for_kind(u32 kind) {
+  switch (kind) {
+    case 2: case 3: return TRT_GPU_CLASS_BUFFER;   // vb / ib
+    case 4: return TRT_GPU_CLASS_SURFACE;          // surface / RT / DS
+    default: return TRT_GPU_CLASS_TEXTURE;         // tex / cube / volume
+  }
+}
+// Allocate CPU backing for a resource (zero-filled, like a fresh D3D
+// surface), charged to the memory governor first: the store is real
+// RAM on the unified console pool. Returns false on governor refusal
+// (named D3DERR_OUTOFVIDEOMEMORY at the create site) or calloc failure
+// — the old shape silently handed back a null store with S_OK.
+// Re-attach (Reset resizing implicit surfaces) discharges the old
+// charge before making the new one.
+bool obj_attach_cpu(d8_obj* o, u32 bytes) {
   if (!bytes) bytes = 4;
+  if (o->charged) {
+    trt_mem_budget_discharge_gpu(o->charged_class, o->charged);
+    o->charged = 0;
+  }
+  const u32 cls = d8_gpu_class_for_kind(o->kind);
+  if (trt_mem_budget_charge_gpu(cls, bytes) != 0) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "d3d8: CPU backing store of %u bytes refused by the memory "
+             "governor -> D3DERR_OUTOFVIDEOMEMORY",
+             bytes);
+    trt_core_log(line);
+    o->cpu = nullptr;
+    o->cpu_bytes = 0;
+    o->owns_cpu = 0;
+    o->bytes = bytes;
+    return false;
+  }
   o->cpu = (u8*)calloc(1, bytes);
   o->cpu_bytes = o->cpu ? bytes : 0;
   o->owns_cpu = o->cpu ? 1u : 0u;
   o->bytes = bytes;
+  if (!o->cpu) {
+    trt_mem_budget_discharge_gpu(cls, bytes);
+    return false;
+  }
+  o->charged = bytes;
+  o->charged_class = cls;
+  return true;
 }
+
 
 }  // namespace
 
@@ -294,6 +340,14 @@ static inline const d3d9_hooks& hooks() {
   static const d3d9_hooks k_none{};
   const d3d9_hooks* h = trt_d3d9_hooks_get();
   return h ? *h : k_none;
+}
+
+void d8_rollback_create(d8_obj* o, u32 hnd) {
+  if (hnd) {
+    if (hooks().release) hooks().release(hnd, hooks().user);
+    if (gpu_at(hnd)) g_gpu[hnd - 1].alive = 0;
+  }
+  if (o) obj_free(o);
 }
 
 // ---- IUnknown ----
@@ -590,7 +644,10 @@ int TRT_GUEST_ABI dev8_CreateTexture(void*, u32 w, u32 h, u32 levels, u32 usage,
   o->levels = lv;
   o->usage = usage;
   o->pool = pool;
-  obj_attach_cpu(o, store_bytes(1, w, h, 1, fmt, lv));
+  if (!obj_attach_cpu(o, store_bytes(1, w, h, 1, fmt, lv))) {
+    d8_rollback_create(o, hnd);
+    return D3DERR_OUTOFVIDEOMEMORY_;
+  }
   *out = o;
   char line[160];
   snprintf(line, sizeof(line), "d3d8: CreateTexture(%ux%u fmt=%u) -> h%u", w,
@@ -613,7 +670,10 @@ int TRT_GUEST_ABI dev8_CreateCubeTexture(void*, u32 edge, u32 levels, u32 usage,
   o->levels = lv;
   o->usage = usage;
   o->pool = pool;
-  obj_attach_cpu(o, store_bytes(5, edge, edge, 1, fmt, lv));
+  if (!obj_attach_cpu(o, store_bytes(5, edge, edge, 1, fmt, lv))) {
+    d8_rollback_create(o, hnd);
+    return D3DERR_OUTOFVIDEOMEMORY_;
+  }
   *out = o;
   return D3D_OK_;
 }
@@ -634,7 +694,10 @@ int TRT_GUEST_ABI dev8_CreateVolumeTexture(void*, u32 w, u32 h, u32 depth,
   o->levels = lv;
   o->usage = usage;
   o->pool = pool;
-  obj_attach_cpu(o, store_bytes(6, w, h, depth, fmt, lv));
+  if (!obj_attach_cpu(o, store_bytes(6, w, h, depth, fmt, lv))) {
+    d8_rollback_create(o, hnd);
+    return D3DERR_OUTOFVIDEOMEMORY_;
+  }
   *out = o;
   return D3D_OK_;
 }
@@ -652,7 +715,10 @@ int TRT_GUEST_ABI dev8_CreateVertexBuffer(void*, u32 bytes, u32 usage, u32 fvf,
   o->pool = pool;
   o->fvf = fvf;
   o->fmt = 100;  // D3DFMT_VERTEXDATA
-  obj_attach_cpu(o, bytes);
+  if (!obj_attach_cpu(o, bytes)) {  // d8 vb/ib governor refusal
+    d8_rollback_create(o, hnd);
+    return D3DERR_OUTOFVIDEOMEMORY_;
+  }
   *out = o;
   return D3D_OK_;
 }
@@ -669,7 +735,10 @@ int TRT_GUEST_ABI dev8_CreateIndexBuffer(void*, u32 bytes, u32 usage, u32 fmt,
   o->usage = usage;
   o->pool = pool;
   o->fmt = fmt ? fmt : 101u;  // D3DFMT_INDEX16
-  obj_attach_cpu(o, bytes);
+  if (!obj_attach_cpu(o, bytes)) {  // d8 vb/ib governor refusal
+    d8_rollback_create(o, hnd);
+    return D3DERR_OUTOFVIDEOMEMORY_;
+  }
   *out = o;
   return D3D_OK_;
 }
@@ -678,7 +747,10 @@ d8_obj* make_surface(u32 hnd, u32 w, u32 h, u32 fmt, u32 usage, u32 pool) {
   if (!o) return nullptr;
   o->usage = usage;
   o->pool = pool;
-  obj_attach_cpu(o, level_bytes(w, h, 1, fmt, 0));
+  if (!obj_attach_cpu(o, level_bytes(w, h, 1, fmt, 0))) {
+    obj_free(o);
+    return nullptr;  // governor refusal already logged, named
+  }
   return o;
 }
 int TRT_GUEST_ABI dev8_CreateRenderTarget(void*, u32 w, u32 h, u32 fmt,
@@ -742,6 +814,7 @@ struct d8_shader {
   u32 decl_dwords;
   u32* code;
   u32 code_dwords;
+  u64 charged;  // governor GPU shader charge (decl + code copies)
 };
 d8_shader g_shaders[k_max_shaders];
 float g_vs_const[256][4] = {};
@@ -799,6 +872,17 @@ int TRT_GUEST_ABI dev8_CreateVertexShader(void*, const u32* declaration,
   d8_shader* sh = shader_lookup(h, 0);
   sh->decl_dwords = shader_copy_until(declaration, 0xFFFFFFFFu, 256, &sh->decl);
   sh->code_dwords = shader_copy_until(code, 0x0000FFFFu, 4096, &sh->code);
+  sh->charged = (u64)(sh->decl_dwords + sh->code_dwords) * 4u;
+  if (trt_mem_budget_charge_gpu(TRT_GPU_CLASS_SHADER, sh->charged) != 0) {
+    free(sh->decl);
+    free(sh->code);
+    sh->decl = nullptr;
+    sh->code = nullptr;
+    sh->charged = 0;
+    sh->alive = 0;
+    *out = 0;
+    return D3DERR_OUTOFVIDEOMEMORY_;
+  }
   *out = h;
   char line[96];
   snprintf(line, sizeof(line), "d3d8: CreateVertexShader -> h%u", h);
@@ -811,6 +895,15 @@ int TRT_GUEST_ABI dev8_CreatePixelShader(void*, const u32* code, u32* out) {
   if (!h) return D3DERR_NOTIMPL_;
   d8_shader* sh = shader_lookup(h, 1);
   sh->code_dwords = shader_copy_until(code, 0x0000FFFFu, 4096, &sh->code);
+  sh->charged = (u64)sh->code_dwords * 4u;
+  if (trt_mem_budget_charge_gpu(TRT_GPU_CLASS_SHADER, sh->charged) != 0) {
+    free(sh->code);
+    sh->code = nullptr;
+    sh->charged = 0;
+    sh->alive = 0;
+    *out = 0;
+    return D3DERR_OUTOFVIDEOMEMORY_;
+  }
   *out = h;
   char line[96];
   snprintf(line, sizeof(line), "d3d8: CreatePixelShader -> h%u", h);
@@ -843,6 +936,10 @@ int shader_delete(u32 handle, u32 is_ps) {
   if (!sh) return D3DERR_INVALIDCALL_;
   if (sh->refs) --sh->refs;
   if (!sh->refs) {
+    if (sh->charged) {
+      trt_mem_budget_discharge_gpu(TRT_GPU_CLASS_SHADER, sh->charged);
+      sh->charged = 0;
+    }
     free(sh->decl);
     free(sh->code);
     sh->decl = nullptr;
@@ -1334,7 +1431,17 @@ u32 TRT_GUEST_ABI dev8_GetAvailableTextureMem(void*) {
   if (avail > (512ULL << 20)) avail = 512ULL << 20;
   return (u32)avail;
 }
-int TRT_GUEST_ABI dev8_ResourceManagerDiscardBytes(void*, u32) {
+int TRT_GUEST_ABI dev8_ResourceManagerDiscardBytes(void*, u32 bytes) {
+  // No separate managed pool here (resources are guest-owned), so the
+  // honest discard is the governor's cache evictors: real bytes freed
+  // and logged, not a silent no-op success.
+  const u64 reclaimed = trt_mem_budget_pressure_evict_now(90);
+  char line[160];
+  snprintf(line, sizeof(line),
+           "d3d8: ResourceManagerDiscardBytes(%u) reclaimed %llu KB via "
+           "governor cache evictors",
+           bytes, (unsigned long long)(reclaimed / 1024ULL));
+  trt_core_log(line);
   return D3D_OK_;
 }
 

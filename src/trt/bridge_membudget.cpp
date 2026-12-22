@@ -18,6 +18,18 @@
 //   PE image SizeOfImage at map / unmap    (pe_loader.cpp)
 //   CRT malloc/calloc/realloc/free family  (bridge_msvcrt.cpp)
 //   Anonymous mapping backing buffers      (bridge_mem.cpp)
+//   GPU resources (charge_gpu subclass): D3D9 texture/cube/volume/RT/DS/
+//   VB/IB footprints + guest shaders + offscreen surfaces
+//   (bridge_d3d9.cpp), D3D8 CPU backing stores (bridge_d3d8.cpp),
+//   Vulkan vkAllocateMemory device memory + the SPIR-V->HLSL shader
+//   compile cache (bridge_vulkan.cpp, pressure-evictable).
+//   NOT charged (parked, named): D3D11/DXGI proxy resources and D3D12
+//   heaps/resources — real host COM objects handed to the guest whose
+//   Release we do not intercept, so charging without a discharge path
+//   would leak the ledger; D3D8's backend copy beside its CPU store;
+//   D3D9's lazy cpu_copy lock mirror (bounded by level 0, footprint
+//   charged once); FMOD PCM cache (evictor frees real bytes but the
+//   cache is uncharged, so a 100% retry cannot succeed through it).
 //
 // A SECOND ledger tracks virtual-address-space reservations (MEM_RESERVE
 // without commit, thread-stack reserves, and every committed byte's VA —
@@ -57,6 +69,11 @@ std::atomic<u64> g_mapped{0};      // the mapped-view subclass of g_committed
 std::atomic<u64> g_file_view{0};   // file-backed read-only views (VA only)
 std::atomic<u64> g_peak{0};
 std::atomic<u64> g_refusals{0};
+
+std::atomic<u64> g_gpu{0};          // GPU subclass of g_committed
+std::atomic<u64> g_gpu_class[5]{};  // texture/buffer/surface/shader/devmem
+std::atomic<u64> g_gpu_peak{0};
+std::atomic<u64> g_gpu_refusals{0};
 
 std::atomic<u64> g_va_reserved{0};  // VA reservations (reserve + commit + stacks)
 std::atomic<u64> g_va_peak{0};
@@ -286,6 +303,60 @@ void trt_mem_budget_discharge_commit(u64 bytes) {
   }
 }
 
+// ---- GPU subclass ledger ----
+// One charge, two views: charge_common puts the bytes on the shared
+// commit ledger (budget, soft levels, pressure evictors and the named
+// 1455 refusal all apply exactly as for VirtualAlloc), and the class
+// counters record which GPU resource class holds them. Discharge must
+// name the same class and byte count the charge used; the discharge()
+// tripwire clamps and logs if a caller frees more than it charged.
+u32 gpu_class_clamp(u32 cls) { return cls < 5u ? cls : 4u; }
+const char* gpu_class_name(u32 cls) {
+  switch (gpu_class_clamp(cls)) {
+    case 0: return "GPU texture";
+    case 1: return "GPU buffer";
+    case 2: return "GPU surface";
+    case 3: return "GPU shader/cache";
+    default: return "GPU device memory";
+  }
+}
+
+int trt_mem_budget_charge_gpu(u32 cls, u64 bytes) {
+  if (!bytes) return 0;
+  cls = gpu_class_clamp(cls);
+  if (charge_common(gpu_class_name(cls), bytes) != 0) {
+    g_gpu_refusals.fetch_add(1);
+    return -1;  // 1455 already set + named refusal already logged
+  }
+  const u64 total = g_gpu.fetch_add(bytes) + bytes;
+  g_gpu_class[cls].fetch_add(bytes);
+  u64 p = g_gpu_peak.load();
+  while (total > p && !g_gpu_peak.compare_exchange_weak(p, total)) {}
+  return 0;
+}
+
+void trt_mem_budget_discharge_gpu(u32 cls, u64 bytes) {
+  if (!bytes) return;
+  cls = gpu_class_clamp(cls);
+  discharge(g_gpu_class[cls], bytes, gpu_class_name(cls));
+  discharge(g_gpu, bytes, "GPU total");
+  trt_mem_budget_discharge_commit(bytes);  // shared ledger + soft re-arm
+}
+
+u64 trt_mem_budget_gpu_bytes(void) { return g_gpu.load(); }
+u64 trt_mem_budget_gpu_class_bytes(u32 cls) {
+  return g_gpu_class[gpu_class_clamp(cls)].load();
+}
+u64 trt_mem_budget_gpu_peak(void) { return g_gpu_peak.load(); }
+u64 trt_mem_budget_gpu_refusals(void) { return g_gpu_refusals.load(); }
+
+u64 trt_mem_budget_pressure_evict_now(int level_pct) {
+  if (level_pct < 80) level_pct = 80;
+  if (level_pct > 100) level_pct = 100;
+  return run_pressure_callbacks(level_pct, g_committed.load(),
+                                get_active_budget_bytes());
+}
+
 // A file-backed read-only view charges VA only: its pages ARE the file's
 // clean page cache, the kernel drops them under pressure for free and re-faults
 // them from the SSD. Counting them as commit would charge a streaming game for
@@ -417,6 +488,8 @@ u64 trt_mem_budget_pressure_reclaimed(void) {
 void trt_mem_budget_reset(void) {
   const u64 committed = g_committed.exchange(0);
   const u64 mapped = g_mapped.exchange(0);
+  g_gpu.store(0);
+  for (auto& c : g_gpu_class) c.store(0);
   g_file_view.store(0);
   const u64 va = g_va_reserved.exchange(0);
   g_soft80.store(false);
@@ -451,6 +524,8 @@ void trt_mem_budget_report(char* line, unsigned cap) {
   snprintf(line, cap,
            "memory budget: %llu/%llu MB committed (%llu MB mapped views, "
            "%llu MB file-backed page cache, peak %llu MB, %llu refusals; "
+           "GPU %llu MB [tex %llu buf %llu surf %llu shader %llu devmem "
+           "%llu, peak %llu MB, %llu refusals]; "
            "VA %llu/%llu MB reserved, peak %llu MB, %llu refusals)",
            (unsigned long long)(committed / (1024ULL * 1024ULL)),
            (unsigned long long)(budget / (1024ULL * 1024ULL)),
@@ -458,6 +533,14 @@ void trt_mem_budget_report(char* line, unsigned cap) {
            (unsigned long long)(g_file_view.load() / (1024ULL * 1024ULL)),
            (unsigned long long)(g_peak.load() / (1024ULL * 1024ULL)),
            (unsigned long long)g_refusals.load(),
+           (unsigned long long)(g_gpu.load() / (1024ULL * 1024ULL)),
+           (unsigned long long)(g_gpu_class[0].load() / (1024ULL * 1024ULL)),
+           (unsigned long long)(g_gpu_class[1].load() / (1024ULL * 1024ULL)),
+           (unsigned long long)(g_gpu_class[2].load() / (1024ULL * 1024ULL)),
+           (unsigned long long)(g_gpu_class[3].load() / (1024ULL * 1024ULL)),
+           (unsigned long long)(g_gpu_class[4].load() / (1024ULL * 1024ULL)),
+           (unsigned long long)(g_gpu_peak.load() / (1024ULL * 1024ULL)),
+           (unsigned long long)g_gpu_refusals.load(),
            (unsigned long long)(g_va_reserved.load() / (1024ULL * 1024ULL)),
            (unsigned long long)(budget_va_bytes_once() / (1024ULL * 1024ULL)),
            (unsigned long long)(g_va_peak.load() / (1024ULL * 1024ULL)),

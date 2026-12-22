@@ -567,6 +567,33 @@ u64 trt_mem_budget_va_peak(void);
 u64 trt_mem_budget_va_refusals(void);
 int trt_mem_budget_charge_commit(u64 bytes);
 void trt_mem_budget_discharge_commit(u64 bytes);
+// GPU subclass of the same ledger (bridge_membudget.cpp): textures,
+// buffers, surfaces, shaders/shader-cache and Vulkan device memory on
+// the unified console pool. A GPU charge is a commit charge (same
+// budget, same 80/90/100% pressure evictors, same named 1455 refusal);
+// the per-class counters exist so telemetry can say WHERE the budget
+// went. Classes >= TRT_GPU_CLASS_COUNT clamp to DEVICE_MEMORY.
+#define TRT_GPU_CLASS_TEXTURE 0u
+#define TRT_GPU_CLASS_BUFFER 1u
+#define TRT_GPU_CLASS_SURFACE 2u
+#define TRT_GPU_CLASS_SHADER 3u
+#define TRT_GPU_CLASS_DEVICE_MEMORY 4u
+#define TRT_GPU_CLASS_COUNT 5u
+int trt_mem_budget_charge_gpu(u32 cls, u64 bytes);
+void trt_mem_budget_discharge_gpu(u32 cls, u64 bytes);
+u64 trt_mem_budget_gpu_bytes(void);
+u64 trt_mem_budget_gpu_class_bytes(u32 cls);
+u64 trt_mem_budget_gpu_peak(void);
+u64 trt_mem_budget_gpu_refusals(void);
+// Run the registered pressure evictors now (level 80/90/100 semantics);
+// returns real reclaimed bytes. For guest-facing eviction entry points
+// (D3D9 EvictManagedResources / D3D8 ResourceManagerDiscardBytes).
+u64 trt_mem_budget_pressure_evict_now(int level_pct);
+int trt_mem_budget_register_pressure_cb(u64 (*cb)(int level_pct,
+                                                  u64 committed, u64 budget));
+void trt_mem_budget_unregister_pressure_cb(u64 (*cb)(int level_pct,
+                                                     u64 committed,
+                                                     u64 budget));
 int trt_mem_budget_charge_map(u64 bytes);
 void trt_mem_budget_discharge_map(u64 bytes);
 void trt_mem_budget_report(char* line, unsigned cap);

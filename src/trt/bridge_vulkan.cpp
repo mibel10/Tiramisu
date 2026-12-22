@@ -116,9 +116,102 @@ struct cache_key_h {
   }
 };
 static std::mutex g_mu;
-static std::unordered_map<cache_key, spirv_compile_result, cache_key_h> g_cache;
+// Governor-charged entries (bridge_membudget.cpp, GPU shader class):
+// the cache is real RAM on the unified pool and was previously
+// unbounded and uncharged. Each entry charges its held bytes
+// (HLSL + log + entry name + io/binding vectors + overhead) and the
+// pressure evictor below frees oldest-first, discharging exactly what
+// was charged — so a 100% refusal retry can succeed through it.
+struct cache_entry {
+  spirv_compile_result result;
+  u64 charged = 0;
+  u64 seq = 0;  // insertion order for oldest-first eviction
+};
+static std::unordered_map<cache_key, cache_entry, cache_key_h> g_cache;
+static u64 g_cache_bytes = 0;
+static u64 g_cache_seq = 0;
 static bool g_enabled = true;   // default matches settings default
 static bool g_checked = false;
+
+u64 entry_bytes(const spirv_compile_result& r) {
+  return (u64)r.hlsl.size() + (u64)r.log.size() +
+         (u64)r.entry_name.size() +
+         (u64)r.inputs.size() * sizeof(spirv_io_desc) +
+         (u64)r.outputs.size() * sizeof(spirv_io_desc) +
+         (u64)r.bindings.size() * sizeof(spirv_binding_desc) + 64u;
+}
+
+// Evict oldest entries until reclaimed >= target (or cache empty).
+// Caller holds g_mu. Returns real freed (charged) bytes.
+u64 evict_oldest_locked(u64 target) {
+  u64 reclaimed = 0;
+  while (reclaimed < target && !g_cache.empty()) {
+    auto oldest = g_cache.begin();
+    for (auto it = g_cache.begin(); it != g_cache.end(); ++it) {
+      if (it->second.seq < oldest->second.seq) oldest = it;
+    }
+    const u64 charged = oldest->second.charged;
+    g_cache.erase(oldest);  // frees the HLSL/log/vector storage
+    g_cache_bytes -= charged;
+    trt_mem_budget_discharge_gpu(TRT_GPU_CLASS_SHADER, charged);
+    reclaimed += charged;
+  }
+  return reclaimed;
+}
+
+u64 pressure_evict_cb(int level_pct, u64 /*committed*/, u64 budget) {
+  std::unique_lock<std::mutex> lk(g_mu, std::try_to_lock);
+  if (!lk.owns_lock() || g_cache.empty()) return 0;
+  // 80%: shed half the cache (capped at 10% of budget); 90%: shed
+  // three quarters (capped at 20%); 100%: everything, so the refused
+  // charge retry has the best chance to fit.
+  u64 target;
+  if (level_pct >= 100) {
+    target = ~0ULL;
+  } else if (level_pct >= 90) {
+    target = g_cache_bytes * 3 / 4;
+    if (target > budget / 5) target = budget / 5;
+  } else {
+    target = g_cache_bytes / 2;
+    if (target > budget / 10) target = budget / 10;
+  }
+  return evict_oldest_locked(target);
+}
+
+void ensure_pressure_cb() {
+  static const bool s_reg =
+      (trt_mem_budget_register_pressure_cb(&pressure_evict_cb), true);
+  (void)s_reg;
+}
+
+// Insert with governor charge. Charge happens WITHOUT g_mu held so
+// the 100% pressure path can evict this very cache (try_lock in the
+// callback) instead of refusing against its own bytes. A refused
+// charge means the cache simply bypasses: the compile result is
+// still returned to the caller, just not memoised.
+bool cache_insert(const cache_key& k, const spirv_compile_result& r) {
+  ensure_pressure_cb();
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_cache.find(k) != g_cache.end()) return true;
+  }
+  const u64 bytes = entry_bytes(r);
+  if (trt_mem_budget_charge_gpu(TRT_GPU_CLASS_SHADER, bytes) != 0) {
+    return false;  // named refusal logged by the governor
+  }
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (g_cache.find(k) != g_cache.end()) {
+    trt_mem_budget_discharge_gpu(TRT_GPU_CLASS_SHADER, bytes);
+    return true;  // raced insert won; our charge is returned
+  }
+  cache_entry e;
+  e.result = r;
+  e.charged = bytes;
+  e.seq = ++g_cache_seq;
+  g_cache.emplace(k, std::move(e));
+  g_cache_bytes += bytes;
+  return true;
+}
 
 static void check_enabled() {
   if (g_checked) return;
@@ -169,7 +262,7 @@ static bool spirv_cache_lookup(const u32* words, u32 wc, spirv_stage st,
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_cache.find(k);
     if (it != g_cache.end()) {
-      *out = it->second;
+      *out = it->second.result;
       return true;
     }
   }
@@ -178,11 +271,8 @@ static bool spirv_cache_lookup(const u32* words, u32 wc, spirv_stage st,
   spirv_compile_result disk;
   if (!spirv_cache_load(spirv_cache_key(words, wc, st, name, specs, spec_n), &disk))
     return false;
-  {
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_cache.emplace(k, disk);
-  }
-  *out = std::move(disk);
+  *out = disk;
+  cache_insert(k, disk);  // charged; bypasses silently if refused
   return true;
 }
 static void spirv_cache_store(const u32* words, u32 wc, spirv_stage st,
@@ -192,12 +282,35 @@ static void spirv_cache_store(const u32* words, u32 wc, spirv_stage st,
   if (!g_enabled) return;
   const cache_key k{fnv1a(words, wc), (u32)st,
                     spec_fnv(specs, spec_n) ^ (u64)(uintptr_t)name};
-  {
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_cache.emplace(k, cr);
-  }
+  cache_insert(k, cr);  // charged; bypasses silently if refused
   // Persist so the next launch skips this translation entirely.
   spirv_cache_save(spirv_cache_key(words, wc, st, name, specs, spec_n), cr);
+}
+
+// Shader-cache counters + trim + test seed (same shape as the FMOD PCM
+// cache hooks): telemetry reads bytes/entries, trim frees oldest-first
+// down to a byte ceiling and returns real reclaimed bytes.
+extern "C" u64 trt_vk_shader_cache_bytes(void) {
+  std::lock_guard<std::mutex> lk(vkshader_cache::g_mu);
+  return vkshader_cache::g_cache_bytes;
+}
+extern "C" u64 trt_vk_shader_cache_entries(void) {
+  std::lock_guard<std::mutex> lk(vkshader_cache::g_mu);
+  return (u64)vkshader_cache::g_cache.size();
+}
+extern "C" u64 trt_vk_shader_cache_trim(u64 keep_bytes) {
+  std::unique_lock<std::mutex> lk(vkshader_cache::g_mu, std::try_to_lock);
+  if (!lk.owns_lock()) return 0;
+  if (vkshader_cache::g_cache_bytes <= keep_bytes) return 0;
+  return vkshader_cache::evict_oldest_locked(
+      vkshader_cache::g_cache_bytes - keep_bytes);
+}
+extern "C" int trt_vk_shader_cache_test_seed(int slot, u64 bytes) {
+  spirv_compile_result r;
+  r.ok = true;
+  r.hlsl.assign((size_t)bytes, 'x');
+  const vkshader_cache::cache_key k{0x5eed0000ull + (u64)(u32)slot, 0, 0};
+  return vkshader_cache::cache_insert(k, r) ? 0 : -1;
 }
 #include <chrono>
 #include <initializer_list>
@@ -2011,6 +2124,23 @@ i32 TRT_GUEST_ABI trt_vkQueuePresentKHR(void*, const vk_present_info* pi) {
 i32 TRT_GUEST_ABI trt_vkAllocateMemory(void* dev_v, const vk_mem_alloc_info* ai,
                                        const void*, u64* pMem) {
   if (!ai || !pMem) return VK_ERROR_OUT_OF_HOST_MEMORY_V;
+  // Governor: device memory is a commitment against the unified
+  // console pool whether or not a host vector backs it yet (the
+  // backend allocation lands at bind time on the same pool). Charge
+  // allocationSize once — the <=16MB host vector is a mirror of the
+  // same memory, not a second allocation — and refuse with the named
+  // VK_ERROR_OUT_OF_DEVICE_MEMORY the guest's allocator handles.
+  // Images/buffers bound to this memory are not charged again.
+  if (trt_mem_budget_charge_gpu(TRT_GPU_CLASS_DEVICE_MEMORY,
+                                ai->allocationSize) != 0) {
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "[vulkan] vkAllocateMemory size=%llu refused by the memory "
+             "governor -> VK_ERROR_OUT_OF_DEVICE_MEMORY",
+             (unsigned long long)ai->allocationSize);
+    trt_core_log(buf);
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY_V;
+  }
   std::lock_guard<std::mutex> lk(g_vk_mu);
   vk_device_obj* d = dev_from(dev_v);
   u64 id = d->next_h++;
@@ -2078,6 +2208,7 @@ void TRT_GUEST_ABI trt_vkFreeMemory(void* dev_v, u64 mem, const void*) {
           -(long long)it->second.data.size(), std::memory_order_relaxed);
       g_vk_alloc_live_bytes.fetch_sub(freed, std::memory_order_relaxed);
       g_vk_alloc_live_n.fetch_sub(1, std::memory_order_relaxed);
+      trt_mem_budget_discharge_gpu(TRT_GPU_CLASS_DEVICE_MEMORY, freed);
       if (freed >= g_vk_biggest_alloc_bytes.load(std::memory_order_relaxed)) {
         u64 biggest = 0;
         for (const auto& kv : d->mems) {

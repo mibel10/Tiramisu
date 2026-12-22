@@ -1072,8 +1072,8 @@ extern "C" void trt_video_set_app_mem_mb(u64 mb);
 // Brown-line diagnostics: report guest/app memory at boot stages.
 void log_guest_memory(const char* stage) {
   constexpr u64 mib = 1024ULL * 1024ULL;
-  char budget[192];
-  char line[320];
+  char budget[384];
+  char line[512];
   trt_mem_budget_report(budget, sizeof(budget));
   try {
     using winrt::Windows::System::MemoryManager;
