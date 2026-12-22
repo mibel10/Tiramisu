@@ -460,6 +460,9 @@ u32 TRT_GUEST_ABI nt_NtQueryInformationFile(void* h, void* iosb_ptr,
   return k_status_not_implemented;
 }
 
+extern "C" void trt_telemetry_funnel_save(void) __attribute__((weak));
+extern "C" int trt_file_is_save_path(void* h) __attribute__((weak));
+
 u32 TRT_GUEST_ABI nt_NtWriteFile(void* h, void* ev, void* apc, void* apc_ctx,
                                  void* iosb_ptr, const void* buf, u32 len,
                                  const i64* byte_offset, void* key) {
@@ -483,6 +486,10 @@ u32 TRT_GUEST_ABI nt_NtWriteFile(void* h, void* ev, void* apc, void* apc_ctx,
     fseek(os, (long)*byte_offset, SEEK_SET);
   }
   const size_t wrote = (buf && len) ? fwrite(buf, 1, len, os) : 0;
+  if (wrote > 0 && trt_telemetry_funnel_save && trt_file_is_save_path &&
+      trt_file_is_save_path(h)) {
+    trt_telemetry_funnel_save();
+  }
   if (iosb) { iosb->status = k_status_ok; iosb->info = (u64)wrote; }
   return k_status_ok;
 }

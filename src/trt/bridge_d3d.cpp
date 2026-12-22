@@ -54,6 +54,8 @@ extern "C" int TRT_STDCALL trt_SetEvent(u64 handle);
 extern "C" int TRT_STDCALL trt_ResetEvent(u64 handle);
 extern "C" void trt_telemetry_progress(const char* name) __attribute__((weak));
 extern "C" void trt_telemetry_perf_present(void) __attribute__((weak));
+extern "C" void trt_telemetry_funnel_present(int generated)
+    __attribute__((weak));
 #if defined(__clang__) || defined(__GNUC__)
 extern "C" int trt_settings_tfx_upscale_int(void) __attribute__((weak));
 extern "C" int trt_settings_tfx_mode_int(void) __attribute__((weak));
@@ -1406,13 +1408,17 @@ void record_gfx_hr(const char* prefix, u32 hr) {
   trt_telemetry_gfx_error(buf);
 }
 
-void record_present(u32 flags, int hr) {
+// generated=true only for the frame-gen interpolated present call site
+// below: funnel first_present/sustained count real guest presents only.
+void record_present(u32 flags, int hr, bool generated = false) {
   if (flags & 1u /* DXGI_PRESENT_TEST */) return;
   // Frame-time histogram + first-present phase (perf audit fix #1).
   // Covers D3D11/FNA/GL presents funnelled here, incl. FG-generated
   // frames (presented cadence); D3D9/VK/GDI presents do not reach this
   // hook today, same limitation as the presents counter.
   if (hr == 0 && trt_telemetry_perf_present) trt_telemetry_perf_present();
+  if (hr == 0 && trt_telemetry_funnel_present)
+    trt_telemetry_funnel_present(generated ? 1 : 0);
   if (static_cast<u32>(hr) == 0x887A0005u /* DXGI_ERROR_DEVICE_REMOVED */) {
     record_gfx_hr("device_removed", static_cast<u32>(hr));
   }
@@ -1838,7 +1844,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
         std::lock_guard<std::mutex> lock(g_guest_pacer_mu);
         trt_tfx_pacer_record_display(&g_tfx_pacer, gen_disp_ns);
       }
-      record_present(safe_flags, gen_p_hr);
+      record_present(safe_flags, gen_p_hr, true);
     } else if (fg_hr < 0) {
       g_fg_has_prev.store(false, std::memory_order_release);
       record_tfx_pass_stats(tfx_cfg, gen_desc, false, false, &frame_snap);

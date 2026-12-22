@@ -198,6 +198,54 @@ void telemetry_perf_io(bool write, uint64_t bytes, uint64_t duration_us);
 // 0-5 "perf:..." lines; empty when the session recorded no perf data.
 std::vector<std::string> telemetry_perf_summary();
 
+// Guest funnel (2026-12-22, telemetry Slice 3): furthest boot/play stage
+// reached, stage timestamps (ms since telemetry_begin_session,
+// first-mark-wins), and saturating activity counters. Counts/timestamps/
+// labels only -- never input contents, save filenames, window titles, or
+// frame/audio content. Fields ride the existing crash_report opt-in gate
+// (records are only assembled/queued when opted in). A record assembled
+// with no session begun carries NO funnel keys (old schema), so absence
+// keeps meaning "not measured"; once a session begins the counters are
+// always emitted (0 = measured, none happened), which is what separates
+// measured-no from not-measurable downstream. Stage timing for
+// loader_done/first_present/clean_exit has no reserved top-level key and
+// rides perf:ph / session_secs; funnel_stage still records reach.
+// Sustained = >=300 REAL counted presents spanning >=10 s from the first
+// real present; frame-gen generated presents are excluded (the bridge
+// tags them, see record_present in bridge_d3d.cpp).
+enum class funnel_stage {
+  process_start = 0,
+  loader_done,
+  window,
+  first_present,
+  sustained,
+  input,
+  audio,
+  save,
+  clean_exit,
+};
+inline constexpr uint32_t k_telemetry_funnel_input_cap = 10000;
+inline constexpr uint32_t k_telemetry_funnel_save_cap = 1000;
+inline constexpr uint64_t k_telemetry_funnel_sustained_presents = 300;
+inline constexpr int64_t k_telemetry_funnel_sustained_span_ms = 10000;
+// First mark wins. Marks before telemetry_begin_session are ignored.
+void telemetry_funnel_mark(funnel_stage stage);
+void telemetry_funnel_mark_ms(funnel_stage stage, int64_t ms);  // test seam
+// One successful counted present; generated=true (frame-gen) never counts
+// toward first_present/sustained.
+void telemetry_funnel_present(bool generated);
+void telemetry_funnel_present_ms(bool generated, int64_t ms);  // test seam
+// One guest input read that returned real activity (idle polls excluded
+// by the callers); saturating counter + first-input stage mark.
+void telemetry_funnel_input();
+void telemetry_funnel_input_ms(int64_t ms);  // test seam
+// First non-silent audio buffer submitted to the host sink.
+void telemetry_funnel_audio();
+bool telemetry_funnel_audio_started();
+// One guest write under a save/profile directory (no filename recorded).
+void telemetry_funnel_save();
+void telemetry_funnel_save_ms(int64_t ms);  // test seam
+
 // Random per-install UUID v4 at LocalState\telemetry\anon_id.txt.
 // Returns empty when opted_in is false or local_state is empty.
 std::string telemetry_get_or_create_anon_id(const std::string& local_state,
@@ -243,6 +291,12 @@ void trt_telemetry_perf_present(void);
 void trt_telemetry_perf_io(int write, uint64_t bytes, uint64_t duration_us);
 void trt_telemetry_perf_shader(uint64_t duration_us, int ok);
 void trt_telemetry_perf_shader_cache(int hit);
+void trt_telemetry_funnel_window(void);
+void trt_telemetry_funnel_present(int generated);
+void trt_telemetry_funnel_input(void);
+void trt_telemetry_funnel_audio(void);
+int trt_telemetry_funnel_audio_started(void);
+void trt_telemetry_funnel_save(void);
 }
 
 #endif

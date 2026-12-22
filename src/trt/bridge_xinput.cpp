@@ -154,6 +154,8 @@ void keystroke_poll(u32 index) {
 
 }  // namespace
 
+extern "C" void trt_telemetry_funnel_input(void) __attribute__((weak));
+
 extern "C" {
 
 u32 TRT_GUEST_ABI trt_XInputGetState(u32 user_index, void* state_out) {
@@ -186,6 +188,14 @@ u32 TRT_GUEST_ABI trt_XInputGetState(u32 user_index, void* state_out) {
              pad.lx, pad.ly);
     xinputlog::line(line);
   }
+  // Funnel input: only reads returning real activity (button, trigger
+  // past threshold, or stick past the XInput deadzone). A connected pad
+  // polling neutral is an idle poll and never counts.
+  const bool active =
+      pad.buttons != 0 || pad.tl > 30 || pad.tr > 30 ||
+      pad.lx > 7849 || pad.lx < -7849 || pad.ly > 7849 || pad.ly < -7849 ||
+      pad.rx > 8689 || pad.rx < -8689 || pad.ry > 8689 || pad.ry < -8689;
+  if (active && trt_telemetry_funnel_input) trt_telemetry_funnel_input();
   return k_err_success;
 }
 

@@ -122,6 +122,27 @@ int main() {
           "queue stays empty when opted out");
   }
 
+  // 2b. Funnel: no session begun => old schema, no funnel keys at all
+  // (absence = not measured; must not read as measured-zero).
+  {
+    longan::telemetry_launch_input li;
+    li.game = "NoSessionGame";
+    li.exe = "nosession.exe";
+    li.phase = longan::launch_phase::none;
+    li.outcome = longan::launch_outcome::host_abort;
+    li.code = 1;
+    CHECK(longan::telemetry_record_launch(local_state, true, li),
+          "funnel: no-session launch queued");
+    const auto files = longan::telemetry_queue_files(local_state);
+    const std::string json = files.empty() ? "" : slurp(files.back());
+    CHECK(json.find("funnel_stage") == std::string::npos &&
+              json.find("input_count") == std::string::npos &&
+              json.find("audio_started") == std::string::npos &&
+              json.find("save_count") == std::string::npos,
+          "funnel: no-session record carries no funnel keys");
+    longan::telemetry_purge_queue(local_state);
+  }
+
   // 3. Random UUID v4 anon_id persistence
   const std::string uuid1 = longan::telemetry_get_or_create_anon_id(local_state, true);
   const std::string uuid2 = longan::telemetry_get_or_create_anon_id(local_state, true);
@@ -1365,6 +1386,155 @@ int main() {
     }
     CHECK(fp_set, "perf: present hook stamps first-present phase");
     CHECK(io_seen && sh_seen, "perf: C hooks feed IO/shader counters");
+  }
+
+  // Funnel (Slice 3): stage serialization, always-emit counters,
+  // sustained boundary, saturation, opt-in, clean vs nonzero exit.
+  {
+    auto funnel_last_json = [&]() {
+      const auto files = longan::telemetry_queue_files(local_state);
+      return files.empty() ? std::string() : slurp(files.back());
+    };
+    auto funnel_launch = [&](longan::launch_outcome outcome, uint32_t code) {
+      longan::telemetry_purge_queue(local_state);
+      longan::telemetry_launch_input li;
+      li.game = "FunnelGame";
+      li.exe = "funnel.exe";
+      li.phase = longan::launch_phase::native_entry;
+      li.outcome = outcome;
+      li.code = code;
+      CHECK(longan::telemetry_record_launch(local_state, true, li),
+            "funnel: launch queued");
+      return funnel_last_json();
+    };
+
+    // Measured-zero: session begun, nothing happened, nonzero exit.
+    longan::telemetry_begin_session("FunnelGame", "funnel.exe");
+    std::string json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+    CHECK(json.find("\"funnel_stage\":\"process_start\"") != std::string::npos,
+          "funnel: initial stage is process_start");
+    CHECK(json.find("\"input_count\":0") != std::string::npos &&
+              json.find("\"audio_started\":0") != std::string::npos &&
+              json.find("\"save_count\":0") != std::string::npos,
+          "funnel: zero counters always emitted");
+    CHECK(json.find("stage_input_ms") == std::string::npos &&
+              json.find("stage_audio_ms") == std::string::npos &&
+              json.find("stage_save_ms") == std::string::npos &&
+              json.find("stage_window_ms") == std::string::npos,
+          "funnel: unreached stage timestamps absent");
+    CHECK(json.find("\"label\"") == std::string::npos,
+          "funnel: label reserved, not emitted");
+
+    // Full funnel, first-mark-wins, generated present excluded.
+    longan::telemetry_begin_session("FunnelGame", "funnel.exe");
+    longan::telemetry_perf_mark_phase_ms(longan::perf_phase::load, 100);
+    longan::telemetry_funnel_mark_ms(longan::funnel_stage::window, 200);
+    longan::telemetry_funnel_mark_ms(longan::funnel_stage::window, 999);
+    longan::telemetry_funnel_present_ms(true, 250);   // generated: no count
+    longan::telemetry_funnel_present_ms(false, 300);  // first real present
+    longan::telemetry_funnel_input_ms(400);
+    longan::telemetry_funnel_input_ms(450);
+    longan::telemetry_funnel_mark_ms(longan::funnel_stage::audio, 500);
+    longan::telemetry_funnel_save_ms(600);
+    longan::telemetry_funnel_save_ms(650);
+    json = funnel_launch(longan::launch_outcome::returned, 0);
+    CHECK(json.find("\"funnel_stage\":\"clean_exit\"") != std::string::npos,
+          "funnel: clean exit is furthest stage");
+    CHECK(json.find("\"stage_window_ms\":200") != std::string::npos,
+          "funnel: first mark wins (window)");
+    CHECK(json.find("\"stage_input_ms\":400") != std::string::npos &&
+              json.find("\"stage_audio_ms\":500") != std::string::npos &&
+              json.find("\"stage_save_ms\":600") != std::string::npos,
+          "funnel: stage timestamps serialized");
+    CHECK(json.find("\"input_count\":2") != std::string::npos &&
+              json.find("\"audio_started\":1") != std::string::npos &&
+              json.find("\"save_count\":2") != std::string::npos,
+          "funnel: counters serialized");
+    CHECK(json.find("stage_loader_ms") == std::string::npos &&
+              json.find("stage_first_present_ms") == std::string::npos &&
+              json.find("stage_clean_exit_ms") == std::string::npos,
+          "funnel: no invented keys outside the allowlist");
+    const auto prog = longan::telemetry_session_progress();
+    auto has_ms = [&](const char* m) {
+      for (const auto& p : prog) if (p == m) return true;
+      return false;
+    };
+    CHECK(has_ms("window") && has_ms("input") && has_ms("audio") &&
+              has_ms("save") && has_ms("clean_exit"),
+          "funnel: progress milestones emitted");
+
+    // Sustained boundary: 299 real + generated flood = no; 300th before
+    // 10 s span = not yet; span reaching 10 s = sustained, marked once.
+    longan::telemetry_begin_session("FunnelGame", "funnel.exe");
+    longan::telemetry_funnel_present_ms(false, 0);
+    for (int i = 0; i < 298; ++i)
+      longan::telemetry_funnel_present_ms(false, 5000);
+    for (int i = 0; i < 500; ++i)
+      longan::telemetry_funnel_present_ms(true, 20000);  // generated flood
+    json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+    CHECK(json.find("stage_sustained_ms") == std::string::npos &&
+              json.find("\"funnel_stage\":\"first_present\"") !=
+                  std::string::npos,
+          "funnel: 299 real presents (+generated) is not sustained");
+    longan::telemetry_funnel_present_ms(false, 5000);  // 300th, span 5 s
+    json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+    CHECK(json.find("stage_sustained_ms") == std::string::npos,
+          "funnel: 300 presents inside 10 s is not yet sustained");
+    longan::telemetry_funnel_present_ms(false, 10000);  // span reaches 10 s
+    longan::telemetry_funnel_present_ms(false, 11000);
+    json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+    CHECK(json.find("\"stage_sustained_ms\":10000") != std::string::npos &&
+              json.find("\"funnel_stage\":\"sustained\"") !=
+                  std::string::npos,
+          "funnel: sustained at 10 s span, first mark wins");
+
+    // Saturation caps + record size.
+    longan::telemetry_begin_session("FunnelGame", "funnel.exe");
+    for (uint32_t i = 0; i < longan::k_telemetry_funnel_input_cap + 5; ++i)
+      longan::telemetry_funnel_input_ms(100);
+    for (uint32_t i = 0; i < longan::k_telemetry_funnel_save_cap + 5; ++i)
+      longan::telemetry_funnel_save_ms(200);
+    json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+    CHECK(json.find("\"input_count\":10000") != std::string::npos &&
+              json.find("\"save_count\":1000") != std::string::npos,
+          "funnel: counters saturate at caps");
+    CHECK(json.size() <= longan::k_telemetry_max_record_bytes,
+          "funnel: record within 16 KB cap");
+
+    // Crash record carries funnel reached; nonzero exit keeps stage.
+    longan::telemetry_begin_session("FunnelGame", "funnel.exe");
+    trt_telemetry_funnel_window();
+    longan::telemetry_funnel_input_ms(123);
+    longan::telemetry_purge_queue(local_state);
+    longan::telemetry_crash_input ci;
+    ci.game = "FunnelGame";
+    ci.exe = "funnel.exe";
+    ci.fault_code = 0xc0000005u;
+    ci.phase = longan::launch_phase::native_entry;
+    CHECK(longan::telemetry_record_crash(local_state, true, ci),
+          "funnel: crash queued");
+    json = funnel_last_json();
+    CHECK(json.find("\"funnel_stage\":\"input\"") != std::string::npos &&
+              json.find("\"stage_input_ms\":123") != std::string::npos &&
+              json.find("stage_window_ms") != std::string::npos,
+          "funnel: crash record carries stage reached");
+    json = funnel_launch(longan::launch_outcome::guest_exit, 127);
+    CHECK(json.find("\"funnel_stage\":\"input\"") != std::string::npos &&
+              json.find("clean_exit") == std::string::npos,
+          "funnel: nonzero exit keeps prior stage, no clean_exit");
+
+    // Opt-in off: nothing queued even with funnel marks.
+    longan::telemetry_begin_session("FunnelGame", "funnel.exe");
+    longan::telemetry_funnel_input_ms(10);
+    longan::telemetry_launch_input li;
+    li.game = "FunnelGame";
+    li.exe = "funnel.exe";
+    li.phase = longan::launch_phase::native_entry;
+    li.outcome = longan::launch_outcome::returned;
+    li.code = 0;
+    CHECK(!longan::telemetry_record_launch(local_state, false, li) &&
+              longan::telemetry_queue_count(local_state) == 0,
+          "funnel: opt-in off queues nothing");
   }
 
   system((std::string("rm -rf ") + root_tmpl).c_str());

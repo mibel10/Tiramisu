@@ -30,7 +30,8 @@ const maximal = {
   label: 'CRASHED', funnel_stage: 'sustained', stage_window_ms: 100,
   stage_input_ms: 200, stage_audio_ms: 300, stage_save_ms: 400,
   stage_sustained_ms: 10000, input_count: 42, audio_started: 1,
-  save_count: 2, presents_d3d9: 0, presents_vk: 0, presents_gdi: 0,
+  save_count: 2, hung: 0, no_progress_secs: 10, heartbeat_stale_secs: 0,
+  presents_d3d9: 0, presents_vk: 0, presents_gdi: 0,
   presents_d3d12: 0, presents_generated: 3600, res_w: 1920, res_h: 1080,
 };
 
@@ -62,6 +63,57 @@ test('unknown and privacy-rail keys are dropped', () => {
     'screenshot', 'username', 'totally_unknown']) {
     assert.equal(k in out, false, `key must be dropped: ${k}`);
   }
+});
+
+test('funnel + heartbeat keys at cap values survive intact', () => {
+  const out = cleanRecord({
+    kind: 'launch', funnel_stage: 'clean_exit',
+    stage_window_ms: 86400000, stage_sustained_ms: 10000,
+    stage_input_ms: 0, stage_audio_ms: 1, stage_save_ms: 2,
+    input_count: 10000, audio_started: 1, save_count: 1000,
+    hung: 1, no_progress_secs: 86400, heartbeat_stale_secs: 86400,
+  });
+  assert.ok(out);
+  assert.equal(out.funnel_stage, 'clean_exit');
+  assert.equal(out.stage_window_ms, 86400000);
+  assert.equal(out.input_count, 10000);
+  assert.equal(out.save_count, 1000);
+  assert.equal(out.hung, 1);
+  assert.equal(out.no_progress_secs, 86400);
+  assert.equal(out.heartbeat_stale_secs, 86400);
+});
+
+test('funnel/heartbeat validation drops out-of-contract values', () => {
+  const out = cleanRecord({
+    kind: 'launch', funnel_stage: 'teleported', label: 'x'.repeat(40),
+    stage_window_ms: -1, stage_input_ms: 86400001, stage_audio_ms: 1.5,
+    stage_save_ms: 'soon', input_count: 999999, save_count: -3,
+    audio_started: 2, hung: 2, no_progress_secs: 86401,
+    heartbeat_stale_secs: -1,
+  });
+  assert.ok(out);
+  for (const k of ['funnel_stage', 'stage_window_ms', 'stage_input_ms',
+    'stage_audio_ms', 'stage_save_ms', 'save_count', 'audio_started',
+    'hung', 'no_progress_secs', 'heartbeat_stale_secs']) {
+    assert.equal(k in out, false, `key must be dropped: ${k}`);
+  }
+  // Counters clamp to the saturating cap (guest semantics), label to 32.
+  assert.equal(out.input_count, 10000);
+  assert.equal(out.label.length, 32);
+});
+
+test('measured-zero funnel/heartbeat counters are kept (not dropped)', () => {
+  const out = cleanRecord({
+    kind: 'launch', funnel_stage: 'process_start', input_count: 0,
+    audio_started: 0, save_count: 0, hung: 0, no_progress_secs: 0,
+    heartbeat_stale_secs: 0,
+  });
+  assert.ok(out);
+  assert.equal(out.funnel_stage, 'process_start');
+  assert.equal(out.input_count, 0);
+  assert.equal(out.audio_started, 0);
+  assert.equal(out.save_count, 0);
+  assert.equal(out.hung, 0);
 });
 
 test('non-launch/crash kinds rejected', () => {

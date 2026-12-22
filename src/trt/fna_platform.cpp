@@ -90,6 +90,8 @@ void TiramisuFNA_GetDisplaySize(int32_t* w, int32_t* h) {
   if (h) *h = (int32_t)dh;
 }
 
+extern "C" void trt_telemetry_funnel_input(void) __attribute__((weak));
+
 int32_t TiramisuFNA_PollEvent(int32_t* message, int64_t* wparam,
                               int64_t* lparam) {
   fna_trace("PollEvent");
@@ -110,6 +112,13 @@ int32_t TiramisuFNA_PollEvent(int32_t* message, int64_t* wparam,
   *message = (int32_t)m.message;
   *wparam = (int64_t)m.wparam;
   *lparam = (int64_t)m.lparam;
+  // Funnel input: guest dequeued a real keydown event (which key is
+  // never recorded).
+  if ((m.message == 0x0100u /*WM_KEYDOWN*/ ||
+       m.message == 0x0104u /*WM_SYSKEYDOWN*/) &&
+      trt_telemetry_funnel_input) {
+    trt_telemetry_funnel_input();
+  }
   return 1;
 }
 
@@ -126,6 +135,7 @@ void TiramisuFNA_GetMouseState(int32_t* x, int32_t* y, int32_t* buttons) {
   if (x) *x = (int32_t)mx;
   if (y) *y = (int32_t)my;
   if (buttons) *buttons = bits;
+  if (bits && trt_telemetry_funnel_input) trt_telemetry_funnel_input();
 }
 
 void TiramisuFNA_GetMouseDelta(int32_t* dx, int32_t* dy) {
@@ -192,6 +202,14 @@ int32_t TiramisuFNA_GetPadState(int32_t index, int32_t* lx, int32_t* ly,
   if (buttons) *buttons = (int32_t)word;
   if (tl) *tl = (int32_t)trt_pad_trigger_n(idx, 0);
   if (tr) *tr = (int32_t)trt_pad_trigger_n(idx, 1);
+  // Funnel input: only active pad state (idle neutral polls excluded).
+  const bool active =
+      word != 0 || (tl && *tl > 30) || (tr && *tr > 30) ||
+      (lx && (*lx > 7849 || *lx < -7849)) ||
+      (ly && (*ly > 7849 || *ly < -7849)) ||
+      (rx && (*rx > 8689 || *rx < -8689)) ||
+      (ry && (*ry > 8689 || *ry < -8689));
+  if (active && trt_telemetry_funnel_input) trt_telemetry_funnel_input();
   return 1;
 }
 

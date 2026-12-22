@@ -2915,6 +2915,43 @@ static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
 
 extern "C" void trt_telemetry_perf_io(int write, u64 bytes, u64 duration_us)
     __attribute__((weak));
+extern "C" void trt_telemetry_funnel_save(void) __attribute__((weak));
+
+namespace {
+bool funnel_is_save_vpath(const char* vpath) {
+  if (!vpath) return false;
+  auto starts_ci = [](const char* s, const char* prefix) {
+    for (; *prefix; ++s, ++prefix) {
+      char a = *s, b = *prefix;
+      if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+      if (a == '/') a = '\\';
+      if (a != b) return false;
+    }
+    return true;
+  };
+  static const char* const k_save_prefixes[] = {
+      "C:\\users\\player\\Documents\\",
+      "C:\\users\\player\\Saved Games\\",
+      "C:\\users\\player\\AppData\\Roaming\\",
+      "C:\\users\\player\\AppData\\LocalLow\\",
+      "C:\\users\\player\\AppData\\Local\\",
+  };
+  if (starts_ci(vpath, "C:\\users\\player\\AppData\\Local\\Temp\\"))
+    return false;
+  for (const char* prefix : k_save_prefixes) {
+    if (starts_ci(vpath, prefix)) return true;
+  }
+  return false;
+}
+}  // namespace
+
+// For NtWriteFile (bridge_ntdll.cpp), which bypasses file_xfer_timed.
+extern "C" int trt_file_is_save_path(void* h) {
+  std::lock_guard<std::mutex> lk(g_files_mu);
+  file_rec* rec = file_at_locked(h);
+  return (rec && funnel_is_save_vpath(rec->vpath)) ? 1 : 0;
+}
 
 // Timed wrapper: IO counters (perf audit fix #1) around the one transfer
 // implementation behind ReadFile/WriteFile/ReadFileEx/WriteFileEx.
@@ -2927,6 +2964,10 @@ static int file_xfer_timed(void* h, void* buf, u32 bytes, int is_write,
   const auto t0 = std::chrono::steady_clock::now();
   const int ok = file_xfer_impl(h, buf, bytes, is_write, overlapped, n_out,
                                 io_err_out, completion_out);
+  if (ok && is_write && n_out && *n_out > 0 && trt_telemetry_funnel_save &&
+      trt_file_is_save_path(h)) {
+    trt_telemetry_funnel_save();
+  }
   if (trt_telemetry_perf_io) {
     const u64 us = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::microseconds>(

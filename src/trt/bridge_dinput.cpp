@@ -761,6 +761,8 @@ int TRT_GUEST_ABI dd_Unacquire(void* self) {
   return DI_OK_;
 }
 
+extern "C" void trt_telemetry_funnel_input(void) __attribute__((weak));
+
 // GetDeviceState: the state a game actually polls
 int TRT_GUEST_ABI dd_GetDeviceState(void* self, u32 size, void* buf) {
   dinput_device* d = (dinput_device*)self;
@@ -787,6 +789,12 @@ int TRT_GUEST_ABI dd_GetDeviceState(void* self, u32 size, void* buf) {
     if (trt_mouse_button(2)) st.rgbButtons[2] = 0x80;
     if (trt_mouse_button(3)) st.rgbButtons[3] = 0x80;
     if (trt_mouse_button(4)) st.rgbButtons[4] = 0x80;
+    // Funnel input: mouse motion/buttons/wheel actually returned.
+    if ((st.lX || st.lY || st.lZ || st.rgbButtons[0] || st.rgbButtons[1] ||
+         st.rgbButtons[2] || st.rgbButtons[3] || st.rgbButtons[4]) &&
+        trt_telemetry_funnel_input) {
+      trt_telemetry_funnel_input();
+    }
     memcpy(buf, &st, size < sizeof(st) ? (size_t)size : sizeof(st));
     return DI_OK_;
   }
@@ -823,6 +831,10 @@ int TRT_GUEST_ABI dd_GetDeviceState(void* self, u32 size, void* buf) {
     }
     if (trt_pad_trigger_n(pad, 0) > 64) j.rgbButtons[10] = 0x80u;
     if (trt_pad_trigger_n(pad, 1) > 64) j.rgbButtons[11] = 0x80u;
+    // Funnel input: any button/POV/trigger actually returned.
+    bool active = pov != 0xFFFFFFFFu;
+    for (int i = 0; i < 12; ++i) active = active || j.rgbButtons[i] != 0;
+    if (active && trt_telemetry_funnel_input) trt_telemetry_funnel_input();
     const size_t copy_sz = size < sizeof(j) ? (size_t)size : sizeof(j);
     memcpy(buf, &j, copy_sz);
     return DI_OK_;
@@ -841,6 +853,15 @@ int TRT_GUEST_ABI dd_GetDeviceState(void* self, u32 size, void* buf) {
                   "dinput: keyboard GetDeviceState #%u return=%02x space=%02x z=%02x",
                   read_no + 1, state[0x1c], state[0x39], state[0x2c]);
     log_line(line);
+  }
+  // Funnel input: any key down in the returned keyboard state.
+  if (trt_telemetry_funnel_input) {
+    for (int i = 0; i < 256; ++i) {
+      if (state[i]) {
+        trt_telemetry_funnel_input();
+        break;
+      }
+    }
   }
   memcpy(buf, state, sizeof(state));
   return DI_OK_;

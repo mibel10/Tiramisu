@@ -96,11 +96,31 @@ extern "C" void trt_audio_set_voice_hook(trt_audio_voice_submit_fn fn,
   g_voice_user = user;
 }
 
+extern "C" void trt_telemetry_funnel_audio(void) __attribute__((weak));
+extern "C" int trt_telemetry_funnel_audio_started(void)
+    __attribute__((weak));
+
+// Central guest-audio sink: XAudio/WASAPI/DSound/FMOD/Wwise/Miles/OpenAL
+// bridges all submit PCM here. Funnel audio stage = first NON-SILENT
+// buffer submitted (capped scan; content never recorded). A stream of
+// pure silence (the known Unity silent-buffer case) does not mark it.
 extern "C" int trt_audio_submit_voice(u64 voice_id, const void* pcm, u32 bytes,
                                       u32 rate, u32 channels,
                                       u32 bytes_per_sample, u32 is_float,
                                       float volume) {
   if (!bytes) return 0;
+  if (pcm && trt_telemetry_funnel_audio &&
+      !(trt_telemetry_funnel_audio_started &&
+        trt_telemetry_funnel_audio_started())) {
+    const u8* p = static_cast<const u8*>(pcm);
+    const u32 scan = bytes < 65536u ? bytes : 65536u;
+    for (u32 i = 0; i < scan; ++i) {
+      if (p[i]) {
+        trt_telemetry_funnel_audio();
+        break;
+      }
+    }
+  }
   if (g_voice_hook) {
     g_voice_hook(voice_id, pcm, bytes, rate, channels, bytes_per_sample,
                  is_float, volume, g_voice_user);

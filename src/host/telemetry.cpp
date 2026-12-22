@@ -123,6 +123,53 @@ std::atomic<uint64_t> g_perf_io_write_bytes{0};
 std::atomic<uint64_t> g_perf_io_us{0};
 std::atomic<uint64_t> g_perf_io_max_us{0};
 
+// Guest funnel state (Slice 3). Atomics only, like perf: present/input/
+// write hot paths must not take g_session_mu except for the one-time
+// progress milestone when a stage is first marked. Inactive until the
+// first telemetry_begin_session, so no-session records stay old-schema.
+std::atomic<bool> g_funnel_active{false};
+std::atomic<int> g_funnel_furthest{0};
+std::array<std::atomic<int64_t>, 9> g_funnel_stage_ms{};
+std::atomic<uint32_t> g_funnel_input_count{0};
+std::atomic<uint32_t> g_funnel_save_count{0};
+std::atomic<bool> g_funnel_audio_started{false};
+std::atomic<uint64_t> g_funnel_real_presents{0};
+std::atomic<int64_t> g_funnel_first_present_ms{-1};
+
+void funnel_reset() {
+  g_funnel_furthest.store(0, std::memory_order_relaxed);
+  for (auto& s : g_funnel_stage_ms) s.store(-1, std::memory_order_relaxed);
+  g_funnel_stage_ms[0].store(0, std::memory_order_relaxed);
+  g_funnel_input_count.store(0, std::memory_order_relaxed);
+  g_funnel_save_count.store(0, std::memory_order_relaxed);
+  g_funnel_audio_started.store(false, std::memory_order_relaxed);
+  g_funnel_real_presents.store(0, std::memory_order_relaxed);
+  g_funnel_first_present_ms.store(-1, std::memory_order_relaxed);
+  g_funnel_active.store(true, std::memory_order_relaxed);
+}
+
+const char* funnel_stage_name(int stage) {
+  static const char* const k_names[9] = {
+      "process_start", "loader_done", "window",   "first_present",
+      "sustained",     "input",       "audio",    "save",
+      "clean_exit"};
+  return (stage >= 0 && stage < 9) ? k_names[stage] : "process_start";
+}
+
+// Progress milestone corroborating a stage, or nullptr when the stage
+// rides another line (loader/first-present timing: perf:ph).
+const char* funnel_milestone(int stage) {
+  switch (stage) {
+    case 2: return "window";
+    case 4: return "sustained";
+    case 5: return "input";
+    case 6: return "audio";
+    case 7: return "save";
+    case 8: return "clean_exit";
+    default: return nullptr;
+  }
+}
+
 void perf_atomic_max(std::atomic<uint64_t>& slot, uint64_t value) {
   uint64_t cur = slot.load(std::memory_order_relaxed);
   while (value > cur &&
@@ -441,6 +488,18 @@ struct telemetry_record_fields {
   std::vector<std::string> backtrace;
   uint32_t session_launches = 0;
   int64_t ts = 0;
+  // Guest funnel (Slice 3). funnel_present=false (no session begun)
+  // serializes NO funnel keys: old schema, not measured.
+  bool funnel_present = false;
+  std::string funnel_stage;
+  int64_t stage_window_ms = -1;
+  int64_t stage_sustained_ms = -1;
+  int64_t stage_input_ms = -1;
+  int64_t stage_audio_ms = -1;
+  int64_t stage_save_ms = -1;
+  uint32_t input_count = 0;
+  int audio_started = 0;
+  uint32_t save_count = 0;
 };
 
 void append_json_string_array(std::string& json, const char* key,
@@ -500,6 +559,12 @@ std::string sanitize_short_field(std::string_view raw, size_t max_len) {
 // as a priority "fault:acc=" event (main.cpp). Older reports can lack
 // newer fields. Coordinate future key changes with the ingest allowlist
 // in the same change; reserved funnel/render keys are listed server-side.
+// Guest funnel (2026-12-22, Slice 3) emits the reserved funnel keys
+// (funnel_stage, stage_window/sustained/input/audio/save_ms, input_count,
+// audio_started, save_count) -- all in the Slice 1 ingest allowlist.
+// `label` stays reserved and is NOT emitted. No stage_loader_ms /
+// stage_first_present_ms / stage_clean_exit_ms keys exist; that timing
+// rides perf:ph load=/fp= and session_secs.
 // Perf instrumentation (2026-12-22) adds NO new top-level keys: its
 // "perf:..." summary lines ride the allowlisted progress/last_events
 // arrays (append_perf_summary), so no allowlist change is needed for it.
@@ -525,6 +590,23 @@ std::string serialize_record_raw(const telemetry_record_fields& r) {
   json += ",\"app_mem_mb\":";     json += std::to_string(r.app_mem_mb);
   json += ",\"peak_mem_mb\":";    json += std::to_string(r.peak_mem_mb);
   json += ",\"presents\":";       json += std::to_string(r.presents);
+  if (r.funnel_present) {
+    json += ",\"funnel_stage\":\""; json += json_escape(r.funnel_stage); json += '"';
+    auto stage_ms = [&json](const char* key, int64_t v) {
+      if (v < 0) return;  // absent = measured, not reached
+      if (v > 86400000) v = 86400000;  // 24 h cap, matches ingest
+      json += ",\""; json += key; json += "\":"; json += std::to_string(v);
+    };
+    stage_ms("stage_window_ms", r.stage_window_ms);
+    stage_ms("stage_sustained_ms", r.stage_sustained_ms);
+    stage_ms("stage_input_ms", r.stage_input_ms);
+    stage_ms("stage_audio_ms", r.stage_audio_ms);
+    stage_ms("stage_save_ms", r.stage_save_ms);
+    // Counters always emitted once a session began (0 = measured, none).
+    json += ",\"input_count\":";   json += std::to_string(r.input_count);
+    json += ",\"audio_started\":"; json += std::to_string(r.audio_started ? 1 : 0);
+    json += ",\"save_count\":";    json += std::to_string(r.save_count);
+  }
   json += ",\"settings\":\"";     json += json_escape(r.settings);     json += '"';
   json += ",\"fault_code\":\"";   json += json_escape(r.fault_code);   json += '"';
   json += ",\"fault_module\":\""; json += json_escape(r.fault_module); json += '"';
@@ -954,6 +1036,7 @@ void telemetry_begin_session(const std::string& game, const std::string& exe) {
   g_session_gfx_errors_idx.clear();
   g_session_progress.clear();
   g_session_progress_seen.clear();
+  funnel_reset();
   g_session_events.clear();
   g_session_last_dbg.clear();
   g_session_exc.clear();
@@ -1101,6 +1184,93 @@ void telemetry_mark_progress(const std::string& milestone) {
   note_event_locked("ms:" + clean);
 }
 
+namespace {
+// ms since begin_session on the perf clock (same t0: perf_reset runs in
+// telemetry_begin_session before funnel_reset).
+int64_t funnel_now_ms() {
+  const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - g_perf_start)
+                         .count();
+  return ms > 0 ? ms : 0;
+}
+void funnel_saturating_inc(std::atomic<uint32_t>& counter, uint32_t cap) {
+  uint32_t cur = counter.load(std::memory_order_relaxed);
+  while (cur < cap &&
+         !counter.compare_exchange_weak(cur, cur + 1,
+                                        std::memory_order_relaxed)) {
+  }
+}
+}  // namespace
+
+void telemetry_funnel_mark_ms(funnel_stage stage, int64_t ms) {
+  if (!g_funnel_active.load(std::memory_order_relaxed) || ms < 0) return;
+  const int idx = static_cast<int>(stage);
+  if (idx < 0 || idx >= 9) return;
+  if (stage == funnel_stage::audio)
+    g_funnel_audio_started.store(true, std::memory_order_relaxed);
+  int64_t expected = -1;
+  const bool first = g_funnel_stage_ms[idx].compare_exchange_strong(
+      expected, ms, std::memory_order_relaxed);
+  int cur = g_funnel_furthest.load(std::memory_order_relaxed);
+  while (idx > cur && !g_funnel_furthest.compare_exchange_weak(
+                           cur, idx, std::memory_order_relaxed)) {
+  }
+  if (first) {
+    if (const char* milestone = funnel_milestone(idx))
+      telemetry_mark_progress(milestone);
+  }
+}
+
+void telemetry_funnel_mark(funnel_stage stage) {
+  telemetry_funnel_mark_ms(stage, funnel_now_ms());
+}
+
+void telemetry_funnel_present_ms(bool generated, int64_t ms) {
+  if (!g_funnel_active.load(std::memory_order_relaxed) || ms < 0) return;
+  // Frame-gen generated presents are not guest rendering progress: they
+  // never set first_present and never count toward sustained. The bridge
+  // tags the generated present call site (bridge_d3d.cpp record_present).
+  if (generated) return;
+  int64_t expected = -1;
+  if (g_funnel_first_present_ms.compare_exchange_strong(
+          expected, ms, std::memory_order_relaxed)) {
+    telemetry_funnel_mark_ms(funnel_stage::first_present, ms);
+  }
+  const uint64_t count =
+      g_funnel_real_presents.fetch_add(1, std::memory_order_relaxed) + 1;
+  const int64_t first = g_funnel_first_present_ms.load(std::memory_order_relaxed);
+  if (count >= k_telemetry_funnel_sustained_presents && first >= 0 &&
+      ms - first >= k_telemetry_funnel_sustained_span_ms) {
+    telemetry_funnel_mark_ms(funnel_stage::sustained, ms);
+  }
+}
+
+void telemetry_funnel_present(bool generated) {
+  telemetry_funnel_present_ms(generated, funnel_now_ms());
+}
+
+void telemetry_funnel_input_ms(int64_t ms) {
+  if (!g_funnel_active.load(std::memory_order_relaxed)) return;
+  funnel_saturating_inc(g_funnel_input_count, k_telemetry_funnel_input_cap);
+  telemetry_funnel_mark_ms(funnel_stage::input, ms);
+}
+
+void telemetry_funnel_input() { telemetry_funnel_input_ms(funnel_now_ms()); }
+
+void telemetry_funnel_audio() { telemetry_funnel_mark(funnel_stage::audio); }
+
+bool telemetry_funnel_audio_started() {
+  return g_funnel_audio_started.load(std::memory_order_relaxed);
+}
+
+void telemetry_funnel_save_ms(int64_t ms) {
+  if (!g_funnel_active.load(std::memory_order_relaxed)) return;
+  funnel_saturating_inc(g_funnel_save_count, k_telemetry_funnel_save_cap);
+  telemetry_funnel_mark_ms(funnel_stage::save, ms);
+}
+
+void telemetry_funnel_save() { telemetry_funnel_save_ms(funnel_now_ms()); }
+
 void telemetry_record_exception(uint32_t code) {
   char buf[16];
   snprintf(buf, sizeof(buf), "0x%08x", static_cast<unsigned>(code));
@@ -1119,6 +1289,8 @@ void telemetry_record_exception(uint32_t code) {
 
 void telemetry_perf_mark_phase_ms(perf_phase phase, int64_t ms) {
   if (!g_perf_active.load(std::memory_order_relaxed) || ms < 0) return;
+  if (phase == perf_phase::load)
+    telemetry_funnel_mark_ms(funnel_stage::loader_done, ms);
   auto& slot = g_perf_phase_ms[static_cast<size_t>(phase)];
   int64_t expected = -1;
   slot.compare_exchange_strong(expected, ms, std::memory_order_relaxed);
@@ -1280,6 +1452,25 @@ std::vector<std::string> telemetry_perf_summary() {
 }
 
 namespace {
+// Snapshot funnel state into a record. No session begun => funnel_present
+// stays false and no funnel keys serialize (old schema). Crash and launch
+// records for one launch read the same atomics, so twin records carry
+// identical funnel fields as far as they were reached.
+void fill_funnel(telemetry_record_fields& r) {
+  if (!g_funnel_active.load(std::memory_order_relaxed)) return;
+  r.funnel_present = true;
+  r.funnel_stage =
+      funnel_stage_name(g_funnel_furthest.load(std::memory_order_relaxed));
+  r.stage_window_ms = g_funnel_stage_ms[2].load(std::memory_order_relaxed);
+  r.stage_sustained_ms = g_funnel_stage_ms[4].load(std::memory_order_relaxed);
+  r.stage_input_ms = g_funnel_stage_ms[5].load(std::memory_order_relaxed);
+  r.stage_audio_ms = g_funnel_stage_ms[6].load(std::memory_order_relaxed);
+  r.stage_save_ms = g_funnel_stage_ms[7].load(std::memory_order_relaxed);
+  r.input_count = g_funnel_input_count.load(std::memory_order_relaxed);
+  r.audio_started = g_funnel_audio_started.load(std::memory_order_relaxed) ? 1 : 0;
+  r.save_count = g_funnel_save_count.load(std::memory_order_relaxed);
+}
+
 // Merge the perf summary into a record's progress/last_events within their
 // caps. Progress keeps its earliest milestones; last_events sheds ordinary
 // events first and then trailing perf lines -- priority diagnostics that
@@ -2059,6 +2250,7 @@ bool telemetry_record_crash(const std::string& local_state, bool opted_in,
     r.last_api = telemetry_session_last_api();
     r.guard_hit = telemetry_session_guard_hit();
     r.loaded_modules = telemetry_session_loaded_modules();
+    fill_funnel(r);
     r.include_backtrace = true;
     r.backtrace.reserve(std::min(in.backtrace.size(), k_telemetry_max_backtrace));
     for (const auto& raw_frame : in.backtrace) {
@@ -2172,6 +2364,11 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
         telemetry_note_event(ev);
       }
     }
+    if ((in.outcome == launch_outcome::returned ||
+         in.outcome == launch_outcome::guest_exit) &&
+        in.code == 0) {
+      telemetry_funnel_mark(funnel_stage::clean_exit);
+    }
     r.progress = telemetry_session_progress();
     r.last_events = telemetry_session_last_events();
     append_perf_summary(r.progress, r.last_events);
@@ -2181,6 +2378,7 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
     r.presents = trt_telemetry_presents();
     r.last_api = telemetry_session_last_api();
     r.exit_gpa = telemetry_session_exit_gpa();
+    fill_funnel(r);
     r.guard_hit = telemetry_session_guard_hit();
     r.loaded_modules = telemetry_session_loaded_modules();
     if (!in.backtrace.empty()) {
@@ -2314,6 +2512,24 @@ void trt_telemetry_exception(uint32_t code) {
 }
 
 void trt_telemetry_perf_present(void) { longan::telemetry_perf_present(); }
+
+void trt_telemetry_funnel_window(void) {
+  longan::telemetry_funnel_mark(longan::funnel_stage::window);
+}
+
+void trt_telemetry_funnel_present(int generated) {
+  longan::telemetry_funnel_present(generated != 0);
+}
+
+void trt_telemetry_funnel_input(void) { longan::telemetry_funnel_input(); }
+
+void trt_telemetry_funnel_audio(void) { longan::telemetry_funnel_audio(); }
+
+int trt_telemetry_funnel_audio_started(void) {
+  return longan::telemetry_funnel_audio_started() ? 1 : 0;
+}
+
+void trt_telemetry_funnel_save(void) { longan::telemetry_funnel_save(); }
 
 void trt_telemetry_perf_io(int write, uint64_t bytes, uint64_t duration_us) {
   longan::telemetry_perf_io(write != 0, bytes, duration_us);

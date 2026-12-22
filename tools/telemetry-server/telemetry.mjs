@@ -45,14 +45,20 @@ const STR_FIELDS = ["kind", "anon_id", "app_version", "console", "game", "exe",
   "label", "funnel_stage"];
 const NUM_FIELDS = ["v", "os_build", "code", "session_launches", "ts",
   "session_secs", "app_mem_mb", "peak_mem_mb", "presents", "thread_id",
-  // RESERVED for funnel/render slices (not yet emitted by the guest;
-  // counts/timestamps/labels only, per the privacy rail):
-  // stage_*_ms = ms since session begin when the stage was first reached
-  // (boolean stages also get a count where meaningful); presents_* split
-  // the D3D11/FNA-only "presents" by backend plus generated frames;
-  // res_w/res_h = swapchain resolution.
+  // Funnel keys (guest emits since Slice 3, 2026-12-22; counts/
+  // timestamps/labels only, per the privacy rail): stage_*_ms = ms since
+  // session begin when the stage was first reached (absent = measured,
+  // not reached; counters always emitted once a session began).
+  // presents_* split the D3D11/FNA-only "presents" by backend plus
+  // generated frames (render slice, reserved); res_w/res_h = swapchain
+  // resolution.
   "stage_window_ms", "stage_input_ms", "stage_audio_ms", "stage_save_ms",
   "stage_sustained_ms", "input_count", "audio_started", "save_count",
+  // RESERVED heartbeat keys (Slice 5 guest emit; reserved here BEFORE the
+  // guest emits so they are never silently dropped): hung 0/1,
+  // no_progress_secs / heartbeat_stale_secs 0..86400, always emitted once
+  // the heartbeat schema ships (0 = measured, no hang).
+  "hung", "no_progress_secs", "heartbeat_stale_secs",
   "presents_d3d9", "presents_vk", "presents_gdi", "presents_d3d12",
   "presents_generated", "res_w", "res_h"];
 
@@ -128,6 +134,34 @@ function cleanRecord(obj) {
   }
   for (const k of NUM_FIELDS) {
     if (typeof obj[k] === "number" && Number.isFinite(obj[k])) out[k] = obj[k];
+  }
+  // Funnel/heartbeat validation (Slice 3): enum whitelist + caps.
+  // Out-of-contract values are dropped (counters clamp to their
+  // saturating cap, matching guest semantics); a dropped key reads as
+  // not-measured downstream, never as a fabricated stage.
+  const FUNNEL_STAGES = new Set(["process_start", "loader_done", "window",
+    "first_present", "sustained", "input", "audio", "save", "clean_exit"]);
+  if ("funnel_stage" in out && !FUNNEL_STAGES.has(out.funnel_stage)) {
+    delete out.funnel_stage;
+  }
+  if (typeof out.label === "string") out.label = out.label.slice(0, 32);
+  for (const k of ["stage_window_ms", "stage_sustained_ms", "stage_input_ms",
+                   "stage_audio_ms", "stage_save_ms"]) {
+    if (k in out && (!Number.isInteger(out[k]) || out[k] < 0 ||
+                     out[k] > 86400000)) delete out[k];
+  }
+  for (const [k, cap] of [["input_count", 10000], ["save_count", 1000]]) {
+    if (k in out) {
+      if (!Number.isInteger(out[k]) || out[k] < 0) delete out[k];
+      else if (out[k] > cap) out[k] = cap;
+    }
+  }
+  for (const k of ["audio_started", "hung"]) {
+    if (k in out && out[k] !== 0 && out[k] !== 1) delete out[k];
+  }
+  for (const k of ["no_progress_secs", "heartbeat_stale_secs"]) {
+    if (k in out && (!Number.isInteger(out[k]) || out[k] < 0 ||
+                     out[k] > 86400)) delete out[k];
   }
   // fault_regs (2026-12-22 instrumentation): guest caps at 512 chars, so it
   // cannot ride the generic 160-char STR_FIELDS cap without truncation.

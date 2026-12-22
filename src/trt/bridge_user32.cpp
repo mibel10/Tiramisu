@@ -242,6 +242,9 @@ static bool is_builtin_class(const u16* cls) {
   return false;
 }
 
+extern "C" void trt_telemetry_funnel_window(void) __attribute__((weak));
+extern "C" void trt_telemetry_funnel_input(void) __attribute__((weak));
+
 void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
                                       const u16* title, u32 style,
                                       int x, int y, int w, int h,
@@ -431,6 +434,13 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
       trt_msg_post_to(hwnd, 0x0006u /*WM_ACTIVATE*/, 1 /*WA_ACTIVE*/, 0);
       trt_msg_post_to(hwnd, 0x0007u /*WM_SETFOCUS*/, 0, 0);
     }
+  }
+  // Funnel window stage: first successfully created top-level guest
+  // window (not message-only, not a child control, not host UI -- this
+  // bridge only serves guest calls). Title/class never recorded.
+  if (!is_message_only && !parent && !(style & 0x40000000u /*WS_CHILD*/) &&
+      trt_telemetry_funnel_window) {
+    trt_telemetry_funnel_window();
   }
   return (void*)(uintptr_t)hwnd;
 }
@@ -744,11 +754,17 @@ static void log_key_poll(const char* api, int vk, i16 state) {
 i16 TRT_STDCALL trt_GetAsyncKeyState(int vk) {
   const i16 state = trt_key_async((u16)vk);
   log_key_poll("GetAsyncKeyState", vk, state);
+  // Funnel input: count only reads returning a key actually down
+  // (idle polls excluded; which key is never recorded).
+  if ((state & (i16)0x8000) && trt_telemetry_funnel_input)
+    trt_telemetry_funnel_input();
   return state;
 }
 i16 TRT_STDCALL trt_GetKeyState(int vk) {
   const i16 state = trt_key_sync((u16)vk);
   log_key_poll("GetKeyState", vk, state);
+  if ((state & (i16)0x8000) && trt_telemetry_funnel_input)
+    trt_telemetry_funnel_input();
   return state;
 }
 
@@ -785,6 +801,17 @@ int TRT_STDCALL trt_GetKeyboardState(u8* state) {
              "input: GetKeyboardState #%u enter=%02x space=%02x z=%02x",
              read_no + 1, state[13], state[32], state[90]);
     log_line(line);
+  }
+  // Funnel input: any key down in the returned state (not the guest-set
+  // override). Also fires via TranslateMessage's internal call, which
+  // only runs on a real guest keydown message.
+  if (!t_kbd_override_active && trt_telemetry_funnel_input) {
+    for (int i = 0; i < TRT_MAX_VK; ++i) {
+      if (state[i] & 0x80) {
+        trt_telemetry_funnel_input();
+        break;
+      }
+    }
   }
   return 1;
 }
