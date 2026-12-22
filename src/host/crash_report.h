@@ -22,6 +22,11 @@ struct crash_report_input {
   std::string settings_ini; // settings in force at the fault
   std::string census_json;  // shader census (what the title was asking for)
   std::string log_tail;     // recent log lines, before the fault
+  std::string game;         // title that faulted, may be empty
+  // LocalState-relative per-game log (logs/<slug>.log) holding only this
+  // title's lines; the bundle references it so a reader can pull the full
+  // title-scoped log, not just the tail embedded here.
+  std::string game_log;
 };
 
 // LocalState\crash directory the reports live in.

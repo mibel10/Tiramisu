@@ -15,6 +15,17 @@ std::string log_open(const std::string& package_path);
 // The LocalState directory log_open resolved (empty before log_open).
 const std::string& log_local_state();
 void log_line(const char* line);
+// Per-game log tee: while a title runs, every line also lands in
+// LocalState\logs\<title-slug>.log (launch_guard.h: 2 MB rotation, newest
+// 20 titles kept), so a crash bundle references a file with only that
+// title's lines. log_set_game("") / log_clear_game() ends the tee.
+void log_set_game(const std::string& game);
+void log_clear_game();
+// LocalState-relative per-game log of the running title ("" when idle),
+// e.g. "logs/celeste-1a2b3c.log" — what crash reports quote.
+std::string log_game_log_rel();
+// Tail of the running title's per-game log (0 = none/idle).
+size_t log_read_game_disk_tail(char* out, size_t cap);
 // Read the last bytes of the on-disk log (tiramisu.log) — evidence that
 // survives a crash. Returns the byte count written to out (0 = no file).
 size_t log_read_disk_tail(char* out, size_t cap);

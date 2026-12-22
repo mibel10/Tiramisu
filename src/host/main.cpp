@@ -29,6 +29,7 @@
 #include "tfx_hotkey.h"
 #include "crash_report.h"
 #include "launch_failure.h"
+#include "launch_guard.h"
 #include "launch_verdict.h"
 #include "launch_stage.h"
 #include "telemetry.h"
@@ -176,6 +177,7 @@ struct pending_launch_request {
   std::string name;
   std::string directory;  // Steam launches match the validated install path.
   std::string executable;
+  bool safe_mode = false;  // crash-loop guard retry: TFX/mods off, default profile
 };
 pending_launch_request g_pending_launch;
 
@@ -1721,9 +1723,14 @@ static void report_guest_fault(const guest_fault_snapshot& fault) {
     }
     rep.settings_ini = longan::settings_get().to_ini();
     rep.census_json = spirv_census_json();
+    rep.game = g_running_game_name;
+    rep.game_log = longan::log_game_log_rel();
     char tail[8192];
     tail[0] = 0;
-    longan::log_get_recent(tail, sizeof(tail));
+    // The per-game log tail is this title's lines only; the global ring
+    // is the fallback when no tee is running.
+    if (!longan::log_read_game_disk_tail(tail, sizeof(tail)))
+      longan::log_get_recent(tail, sizeof(tail));
     rep.log_tail = tail;
     const std::string rep_path =
         longan::crash_report_write(g_local_state, rep);
@@ -2059,7 +2066,8 @@ static const wchar_t* const s_disable_dlls[] = {
 
 guest_run_result run_game(const std::string& name, const std::string& exe,
                           const std::string& game_dir,
-                          const std::string& image = std::string()) {
+                          const std::string& image = std::string(),
+                          bool safe_mode = false) {
   struct launch_profile_scope {
     ~launch_profile_scope() {
       longan::settings_clear_profile();
@@ -2180,7 +2188,14 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   std::string fallback_mod_path;
   {
     const int stub = longan::settings_write_profile_stub(titles_dir, name);
+    // Safe mode is armed before the profile loads: rebuild_live_settings
+    // then skips needs/profile overrides and forces TFX/mods off. The
+    // launch_profile_scope destructor clears it with the profile.
+    longan::settings_set_safe_mode(safe_mode);
     const int prof = longan::settings_load_profile(game_dir, titles_dir);
+    if (safe_mode)
+      longan::log_line("safe mode: TFX and mods off, default profile "
+                       "(per-title overrides skipped)");
     // A per-title profile may flip fsb_decode or the quality tier, so the
     // bridge knobs are re-pushed after the profile lands.
     apply_bridge_launch_settings();
@@ -4376,6 +4391,11 @@ struct tiramisu_host
   // Home/Library shows afterwards, and the file on disk is what lets a
   // launch that took the whole app down explain itself on the next boot.
   longan::launch_failure g_last_failure;
+  // Crash-loop streak (launch_guard.h), seeded from the on-disk record at
+  // boot and updated on every failure, so the safe-mode offer works even
+  // with crash-report opt-out (in-memory only then). A clean run clears it.
+  longan::crash_streak g_crash_streak;
+  bool g_launch_safe_mode = false;  // the launch in flight is a safe retry
   // The failed record on disk when the current launch started. Starting a
   // launch overwrites that record with "running", so the support decision
   // needs the previous failure saved aside first (see note_launch_started).
@@ -4437,20 +4457,45 @@ struct tiramisu_host
     const longan::launch_support_evidence ev = support_evidence_for(game, code);
     g_last_failure.support = longan::launch_support_decide(ev);
     g_last_failure.support_why = longan::launch_support_line(g_last_failure.support, ev);
+    const longan::crash_loop_decision loop = longan::crash_loop_on_failure(
+        g_crash_streak, game, code, host_fault, g_launch_safe_mode);
+    g_crash_streak = loop.streak;
+    g_last_failure.streak_count = loop.streak.count;
+    g_last_failure.streak_key = loop.streak.fault_key;
+    g_last_failure.safe_mode_offered = loop.offer_safe_mode;
+    g_last_failure.safe_mode_used = g_launch_safe_mode;
+    g_last_failure.game_log = longan::game_log_rel_path(game);
+    if (loop.offer_safe_mode) {
+      char sline[256];
+      snprintf(sline, sizeof(sline),
+               "crash loop: %s failed the same way %d times; safe-mode "
+               "retry offered (per-game log %s)",
+               game.c_str(), loop.streak.count,
+               g_last_failure.game_log.c_str());
+      longan::log_line(sline);
+    }
     if (!longan::trt_settings_crash_report()) {
       // No privacy opt-in means nothing about this launch goes to disk; the
       // card still explains the session that is still in memory.
       longan::ui_launch_failure_show(game, detail, code, host_fault,
-                                     g_last_failure.support_why);
+                                     g_last_failure.support_why,
+                                     g_last_failure.safe_mode_offered,
+                                     g_last_failure.safe_mode_used,
+                                     g_last_failure.streak_count);
       return;
     }
     longan::launch_failure_store(g_local_state, longan::launch_failure_state::failed,
                                  g_last_failure);
     longan::ui_launch_failure_show(game, detail, code, host_fault,
-                                   g_last_failure.support_why);
+                                   g_last_failure.support_why,
+                                   g_last_failure.safe_mode_offered,
+                                   g_last_failure.safe_mode_used,
+                                   g_last_failure.streak_count);
   }
 
-  void note_launch_started(const std::string& game) {
+  void note_launch_started(const std::string& game, bool safe_mode = false) {
+    g_launch_safe_mode = safe_mode;
+    longan::log_set_game(game);  // tee this title's lines to its own log
     longan::ui_launch_failure_clear();  // the next launch replaces the card
     // Save the failure this launch replaces before the "running" store
     // below overwrites it; the support decision reads it back.
@@ -4468,9 +4513,30 @@ struct tiramisu_host
         g_prev_clean_failure = prev;
       else
         g_prev_clean_failure = {};
+      // A dismissed card keeps its streak (opt-in only, see the dismissal
+      // store): dismissing the card is not fixing the crash loop.
+      if (prev_state == longan::launch_failure_state::dismissed &&
+          prev.streak_count > 0 && g_crash_streak.count == 0) {
+        g_crash_streak.game = prev.game;
+        g_crash_streak.fault_key = prev.streak_key;
+        g_crash_streak.count = prev.streak_count;
+        g_crash_streak.safe_mode_tried = prev.safe_mode_used;
+      }
+    }
+    // Seed the streak from the record this launch replaces when memory
+    // has none (first launch after boot): the repeat may span reboots.
+    if (g_crash_streak.count == 0 && g_prev_failure.streak_count > 0) {
+      g_crash_streak.game = g_prev_failure.game;
+      g_crash_streak.fault_key = g_prev_failure.streak_key;
+      g_crash_streak.count = g_prev_failure.streak_count;
+      g_crash_streak.safe_mode_tried = g_prev_failure.safe_mode_used;
     }
     g_last_failure = {};
     g_last_failure.game = game;
+    g_last_failure.safe_mode_used = safe_mode;
+    g_last_failure.streak_count = g_crash_streak.count;
+    g_last_failure.streak_key = g_crash_streak.fault_key;
+    g_last_failure.game_log = longan::game_log_rel_path(game);
     if (!longan::trt_settings_crash_report()) return;
     longan::launch_failure_store(g_local_state, longan::launch_failure_state::running,
                                  g_last_failure);
@@ -4484,6 +4550,23 @@ struct tiramisu_host
     if (!longan::launch_failure_load(g_local_state, &state, &failure)) return;
     if (state == longan::launch_failure_state::running) {
       failure.host_fault = true;
+      // The host died with the game: that is one more identical failure
+      // in the streak the running record carried.
+      {
+        longan::crash_streak prev;
+        prev.game = failure.game;
+        prev.fault_key = failure.streak_key;
+        prev.count = failure.streak_count;
+        const longan::crash_loop_decision loop =
+            longan::crash_loop_on_failure(prev, failure.game, failure.code,
+                                          true, failure.safe_mode_used);
+        g_crash_streak = loop.streak;
+        failure.streak_count = loop.streak.count;
+        failure.streak_key = loop.streak.fault_key;
+        failure.safe_mode_offered = loop.offer_safe_mode;
+        if (failure.game_log.empty())
+          failure.game_log = longan::game_log_rel_path(failure.game);
+      }
       // The host died with the game: decide the support status now, from
       // the same evidence remember_launch_failure would have used.
       const longan::launch_support_evidence ev =
@@ -4495,7 +4578,10 @@ struct tiramisu_host
                                      failure);
       g_last_failure = failure;
       longan::ui_launch_failure_show(failure.game, failure.detail, failure.code, true,
-                                     failure.support_why);
+                                     failure.support_why,
+                                     failure.safe_mode_offered,
+                                     failure.safe_mode_used,
+                                     failure.streak_count);
       longan::log_line("launch: previous session ended with the host (failure card restored)");
     } else if (state == longan::launch_failure_state::failed) {
       g_last_failure = failure;
@@ -4509,8 +4595,15 @@ struct tiramisu_host
             longan::launch_support_decide(ev);
         support_why = longan::launch_support_line(status, ev);
       }
+      g_crash_streak.game = failure.game;
+      g_crash_streak.fault_key = failure.streak_key;
+      g_crash_streak.count = failure.streak_count;
+      g_crash_streak.safe_mode_tried = failure.safe_mode_used;
       longan::ui_launch_failure_show(failure.game, failure.detail, failure.code,
-                                     failure.host_fault, support_why);
+                                     failure.host_fault, support_why,
+                                     failure.safe_mode_offered,
+                                     failure.safe_mode_used,
+                                     failure.streak_count);
     }
   }
 
@@ -4530,8 +4623,11 @@ struct tiramisu_host
       }
       break;
     }
-    g_pending_launch = {name, {}, {}};
-    longan::ui_toast(L"Launching " + u82ws(name) + L"…", 3.0f);
+    const bool safe = g_last_failure.safe_mode_offered;
+    g_pending_launch = {name, {}, {}, safe};
+    longan::ui_toast(L"Launching " + u82ws(name) +
+                         (safe ? L" in safe mode…" : L"…"),
+                     3.0f);
     longan::ui_launch_failure_clear();
   }
 
@@ -4548,6 +4644,11 @@ struct tiramisu_host
       lines.push_back(L"Crash reports land in LocalState\\crash when a launch fails");
       lines.push_back(L"with \"Anonymous crash & launch reports\" enabled in Settings.");
       lines.push_back(L"");
+      if (!g_last_failure.game_log.empty()) {
+        lines.push_back(L"Per-game log (this title's lines only): LocalState\\" +
+                        u82ws(g_last_failure.game_log));
+        lines.push_back(L"");
+      }
       lines.push_back(L"This launch reported:");
       lines.push_back(u82ws(longan::launch_failure_code_line(g_last_failure)));
     } else {
@@ -5932,12 +6033,19 @@ struct tiramisu_host
             // Resolve the running marker even for a zero-frame return.
             if (longan::trt_settings_crash_report())
               longan::launch_record_return(g_local_state, reportable_game, trt_telemetry_presents());
+            if (_stricmp(g_crash_streak.game.c_str(), reportable_game.c_str()) == 0)
+              g_crash_streak = {};  // it booted: the loop is broken
             reportable_game.clear();
           }
         }
         if (longan::ui_launch_failure_take_dismissed())
-          longan::launch_failure_store(g_local_state,
-                                       longan::launch_failure_state::dismissed, {});
+          // Preserve the streak across a reboot only under the same
+          // crash-report opt-in that wrote the failure record; opted out,
+          // the dismissal record stays empty as before.
+          longan::launch_failure_store(
+              g_local_state, longan::launch_failure_state::dismissed,
+              longan::trt_settings_crash_report() ? g_last_failure
+                                                  : longan::launch_failure{});
         longan::ui_feedback_poll();
         // Surface a pending update notification once the launcher is idle
         // and no other modal owns the screen.
@@ -6694,8 +6802,12 @@ struct tiramisu_host
                 }
               }
               set_guest_status("running " + ge.name + "…");
-              g_guest_input_mode = longan::resolve_input_mode(
-                  longan::settings_get_global().default_input, ge.input_mode);
+              g_guest_input_mode =
+                  request.safe_mode
+                      ? longan::guest_input_mode::automatic
+                      : longan::resolve_input_mode(
+                            longan::settings_get_global().default_input,
+                            ge.input_mode);
               g_mouse_mode = g_guest_input_mode == longan::guest_input_mode::pad_as_mouse;
               trt_input_release_all();
               poll_host_gamepads(nullptr, nullptr, true);
@@ -6729,13 +6841,14 @@ struct tiramisu_host
               g_running_game_name = want;
               reportable_game = want;
               g_launch_issue_code.store(-1);
-              note_launch_started(want);
+              note_launch_started(want, request.safe_mode);
               g_guest_running.store(true);
               longan::ui_set_running_game(true, u82ws(want));
               const std::string exe = request.executable.empty() ? ge.exe : request.executable;
               const std::string gdir = ge.dir;
               const std::string img = ge.image;
-              g_guest_thread = std::thread([want, exe, gdir, img]() {
+              const bool safe_mode = request.safe_mode;
+              g_guest_thread = std::thread([want, exe, gdir, img, safe_mode]() {
                 // the guest main thread's stack reserve is VA for its
                 // lifetime (1 MB Windows default) — charge it here, where
                 // the thread is created, and discharge it in the tail
@@ -6743,7 +6856,7 @@ struct tiramisu_host
                 // force-kill path resets the whole budget instead)
                 const bool stack_charged =
                     trt_mem_budget_charge_va(1024ull * 1024ull) == 0;
-                const auto gr = run_game(want, exe, gdir, img);
+                const auto gr = run_game(want, exe, gdir, img, safe_mode);
                 char line[192];
                 snprintf(line, sizeof(line), "launch %s: rc=%s (%s)",
                          want.c_str(), trt_errstr(gr.map_rc), gr.detail);
@@ -6762,6 +6875,7 @@ struct tiramisu_host
                 }
                 if (stack_charged)
                   trt_mem_budget_discharge_va(1024ull * 1024ull);
+                longan::log_clear_game();  // end the per-game log tee
                 g_running_game_name.clear();
                 g_guest_running.store(false);
               });

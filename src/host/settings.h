@@ -174,6 +174,13 @@ bool settings_store(const host_settings& s, const std::string& local_state);
 void settings_set_log_sink(void (*sink)(const char*));
 host_settings settings_get_global();
 void settings_clear_profile();
+// Safe mode for one launch (crash-loop guard, launch_guard.h): while set,
+// the live settings are the global defaults with TFX/frame-gen off, mods
+// off, default input and native resolution — per-title profile and needs
+// overrides are skipped entirely. settings_clear_profile() ends it, so it
+// can never leak into the dashboard or the next title. Nothing is persisted.
+void settings_set_safe_mode(bool on);
+bool settings_safe_mode();
 // Apply per-game TFX defaults mined from data/game-needs.json underneath user
 // profile overrides (tiramisu.profile.ini / title.json).
 void settings_set_game_needs_tfx(bool upscale, const std::string& mode,

@@ -85,6 +85,13 @@ std::string launch_failure_explanation(const launch_failure& f) {
 }
 
 std::string launch_failure_advice(const launch_failure& f) {
+  // Crash-loop guard wording outranks the generic retry advice: the card's
+  // Retry button is a safe-mode retry when offered, and the user should
+  // know what that turns off before pressing it.
+  if (f.safe_mode_offered && f.safe_mode_used)
+    return "Safe mode didn't fix this crash. The per-game log has this title's lines only.";
+  if (f.safe_mode_offered)
+    return "This game crashed the same way repeatedly. Retry in safe mode (TFX and mods off, default profile).";
   if (f.host_fault)
     return "Retry. If the app closes again, check that the game is supported.";
   if (f.code == 7 && f.detail.starts_with("NO_BASE ("))
@@ -206,6 +213,15 @@ bool launch_failure_store(const std::string& local_state,
   fprintf(file, "support=%s\n", launch_support_name(failure.support));
   const std::string why = one_line(failure.support_why);
   if (!why.empty()) fprintf(file, "support_why=%s\n", why.c_str());
+  if (failure.streak_count > 0)
+    fprintf(file, "streak=%d\n", failure.streak_count);
+  const std::string streak_key = one_line(failure.streak_key);
+  if (!streak_key.empty())
+    fprintf(file, "streak_key=%s\n", streak_key.c_str());
+  if (failure.safe_mode_offered) fprintf(file, "safe_offer=1\n");
+  if (failure.safe_mode_used) fprintf(file, "safe_used=1\n");
+  const std::string game_log = one_line(failure.game_log);
+  if (!game_log.empty()) fprintf(file, "game_log=%s\n", game_log.c_str());
   const bool ok = fflush(file) == 0 && ferror(file) == 0;
   fclose(file);
   return ok;
@@ -239,6 +255,14 @@ bool launch_failure_load(const std::string& local_state,
     else if (key == "support" && failure)
       failure->support = launch_support_from_name(value);
     else if (key == "support_why" && failure) failure->support_why = value;
+    else if (key == "streak" && failure)
+      failure->streak_count = atoi(value.c_str());
+    else if (key == "streak_key" && failure) failure->streak_key = value;
+    else if (key == "safe_offer" && failure)
+      failure->safe_mode_offered = value != "0";
+    else if (key == "safe_used" && failure)
+      failure->safe_mode_used = value != "0";
+    else if (key == "game_log" && failure) failure->game_log = value;
   }
   fclose(file);
   return saw_version && state && *state != launch_failure_state::none;

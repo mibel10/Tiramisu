@@ -301,6 +301,9 @@ struct launch_failure_card_state {
   uint32_t code = 0;
   bool host_fault = false;
   std::string support_why;  // "Supported — ..." / "Not supported — ..." line
+  bool safe_mode_offered = false;  // Retry is a safe-mode retry (crash loop)
+  bool safe_mode_used = false;
+  int streak_count = 0;
 };
 launch_failure_card_state g_launch_card;
 
@@ -4070,6 +4073,9 @@ void draw_launch_failure_card() {
   f.detail = g_launch_card.detail;
   f.code = g_launch_card.code;
   f.host_fault = g_launch_card.host_fault;
+  f.safe_mode_offered = g_launch_card.safe_mode_offered;
+  f.safe_mode_used = g_launch_card.safe_mode_used;
+  f.streak_count = g_launch_card.streak_count;
 
   const std::wstring game = utf8_to_wstring(f.game);
   const std::wstring what = utf8_to_wstring(launch_failure_explanation(f));
@@ -4113,7 +4119,8 @@ void draw_launch_failure_card() {
                            L"Dismiss", foc == launch_failure_btn::dismiss,
                            ptr_in(l.dismiss_x, l.dismiss_y, l.dismiss_w, l.dismiss_h));
   draw_modal_action_button(l.retry_x, l.retry_y, l.retry_w, l.retry_h,
-                           L"Retry", foc == launch_failure_btn::retry,
+                           g_launch_card.safe_mode_offered ? L"Safe retry" : L"Retry",
+                           foc == launch_failure_btn::retry,
                            ptr_in(l.retry_x, l.retry_y, l.retry_w, l.retry_h));
   draw_modal_action_button(l.log_x, l.log_y, l.log_w, l.log_h,
                            L"View log", foc == launch_failure_btn::view_log,
@@ -4375,6 +4382,9 @@ void draw_launch_loader() {
     f.detail = g_launch_card.detail;
     f.code = snapshot.code != 0 ? snapshot.code : g_launch_card.code;
     f.host_fault = g_launch_card.host_fault;
+    f.safe_mode_offered = g_launch_card.safe_mode_offered;
+    f.safe_mode_used = g_launch_card.safe_mode_used;
+    f.streak_count = g_launch_card.streak_count;
     const std::wstring what = utf8_to_wstring(launch_failure_explanation(f));
     const std::wstring advice = utf8_to_wstring(launch_failure_advice(f));
     const std::wstring code_line = utf8_to_wstring(launch_failure_code_line(f));
@@ -4390,7 +4400,8 @@ void draw_launch_loader() {
                              L"Dismiss", foc == launch_failure_btn::dismiss,
                              ptr_in(l.dismiss_x, l.button_y, l.dismiss_w, l.button_h));
     draw_modal_action_button(l.retry_x, l.button_y, l.retry_w, l.button_h,
-                             L"Retry", foc == launch_failure_btn::retry,
+                             g_launch_card.safe_mode_offered ? L"Safe retry" : L"Retry",
+                             foc == launch_failure_btn::retry,
                              ptr_in(l.retry_x, l.button_y, l.retry_w, l.button_h));
     draw_modal_action_button(l.log_x, l.button_y, l.log_w, l.button_h,
                              L"View log", foc == launch_failure_btn::view_log,
@@ -4512,7 +4523,9 @@ void draw_vector_cursor() {
 // outside the file-local namespace above, because ui.h declares them.
 void ui_launch_failure_show(const std::string& game, const std::string& detail,
                             uint32_t code, bool host_fault,
-                            const std::string& support_why) {
+                            const std::string& support_why,
+                            bool safe_mode_offered, bool safe_mode_used,
+                            int streak_count) {
   g_launch_card.visible = true;
   g_launch_card.dismissed = false;
   g_launch_card.game = game;
@@ -4520,6 +4533,9 @@ void ui_launch_failure_show(const std::string& game, const std::string& detail,
   g_launch_card.code = code;
   g_launch_card.host_fault = host_fault;
   g_launch_card.support_why = support_why;
+  g_launch_card.safe_mode_offered = safe_mode_offered;
+  g_launch_card.safe_mode_used = safe_mode_used;
+  g_launch_card.streak_count = streak_count;
   g_launch_failure_nav.open(g_selected);
 }
 

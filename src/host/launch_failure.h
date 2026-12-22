@@ -56,6 +56,14 @@ struct launch_failure {
   bool host_fault = false;  // the whole app died, not only the guest
   launch_support_status support = launch_support_status::probably_supported;
   std::string support_why;  // the clause for the card, e.g. "needs d3dx9_41.dll"
+  // Crash-loop guard (launch_guard.h): consecutive identical failures of
+  // this title, whether the card offers a safe-mode retry, and whether
+  // this launch itself ran in safe mode.
+  int streak_count = 0;
+  std::string streak_key;  // fault identity the streak counts (launch_guard)
+  bool safe_mode_offered = false;
+  bool safe_mode_used = false;
+  std::string game_log;  // LocalState-relative per-game log, e.g. logs/celeste-1a2b3c.log
 };
 
 // Plain words: what happened in this session.
