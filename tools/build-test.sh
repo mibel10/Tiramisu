@@ -440,6 +440,10 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_reg"
 DRIEC="$out/drive_c"; rm -rf "$DRIEC"; mkdir -p "$DRIEC"
 "$out/test_reg" "$out/guest_reg.exe" "$DRIEC"
+# registry/FS hardening: atomic hive, caps, WOW64, long-path, case-create
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_regfs.cpp "$out/libtrt.a" -lpthread -o "$out/test_regfs"
+"$out/test_regfs"
 
 # --- 10. the engine-API batch: mapping, threads, system info, lifecycle ---
 cat > "$out/engine.def" <<'DEOF'
