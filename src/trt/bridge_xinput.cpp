@@ -6,6 +6,7 @@
 #include "trt.h"
 
 #include <atomic>
+#include <mutex>
 #include <stdio.h>
 #include <string.h>
 
@@ -60,6 +61,96 @@ struct xinput_keystroke {
 };
 
 std::atomic<bool> g_enabled{true};
+
+// XInputGetKeystroke edge queue. Edges are diffed from the same
+// remapped sample GetState serves, at poll time: a title that calls
+// GetKeystroke rarely still receives every press/release since its
+// last call, in order. Buttons plus trigger pulls (VK_PAD_LTRIGGER /
+// RTRIGGER past the XInput trigger threshold); thumbstick directions
+// are not synthesized (their repeat semantics belong to the title).
+struct keystroke_event {
+  u16 vk;
+  u16 flags;  // 1=KEYDOWN, 2=KEYUP
+  u8 user;
+};
+struct keystroke_state {
+  u16 prev_buttons[4] = {};
+  bool prev_lt[4] = {};
+  bool prev_rt[4] = {};
+  keystroke_event queue[64];
+  int head = 0;
+  int count = 0;
+};
+keystroke_state g_keystrokes;
+std::mutex g_keystroke_mu;
+
+constexpr struct {
+  u16 bit;
+  u16 vk;
+} k_pad_keys[] = {
+    {0x0001u, 0x5810u},  // DPAD_UP
+    {0x0002u, 0x5811u},  // DPAD_DOWN
+    {0x0004u, 0x5812u},  // DPAD_LEFT
+    {0x0008u, 0x5813u},  // DPAD_RIGHT
+    {0x0010u, 0x5814u},  // START
+    {0x0020u, 0x5815u},  // BACK
+    {0x0040u, 0x5816u},  // LTHUMB_PRESS
+    {0x0080u, 0x5817u},  // RTHUMB_PRESS
+    {0x0100u, 0x5805u},  // LSHOULDER
+    {0x0200u, 0x5804u},  // RSHOULDER
+    {0x1000u, 0x5800u},  // A
+    {0x2000u, 0x5801u},  // B
+    {0x4000u, 0x5802u},  // X
+    {0x8000u, 0x5803u},  // Y
+};
+
+// Caller holds g_keystroke_mu. A full queue drops the newest edge
+// rather than the oldest: the title is behind either way, and the
+// press it is about to read stays paired with its release order.
+void keystroke_push(u16 vk, bool down, u8 user) {
+  if (g_keystrokes.count >= 64) return;
+  keystroke_event& e =
+      g_keystrokes.queue[(g_keystrokes.head + g_keystrokes.count) % 64];
+  e.vk = vk;
+  e.flags = down ? (u16)1 : (u16)2;
+  e.user = user;
+  ++g_keystrokes.count;
+}
+
+// Caller holds g_keystroke_mu.
+void keystroke_poll(u32 index) {
+  trt_pad_sample state{};
+  if (!trt_pad_read_sample(index, &state)) {
+    // Pad gone: forget its edges and drop anything still queued for it.
+    g_keystrokes.prev_buttons[index] = 0;
+    g_keystrokes.prev_lt[index] = false;
+    g_keystrokes.prev_rt[index] = false;
+    int kept = 0;
+    for (int i = 0; i < g_keystrokes.count; ++i) {
+      const keystroke_event e =
+          g_keystrokes.queue[(g_keystrokes.head + i) % 64];
+      if (e.user != index)
+        g_keystrokes.queue[(g_keystrokes.head + kept++) % 64] = e;
+    }
+    g_keystrokes.count = kept;
+    return;
+  }
+  if (!g_enabled.load(std::memory_order_relaxed)) state.controls = {};
+  const u16 buttons = state.controls.buttons;
+  const u16 changed = (u16)(buttons ^ g_keystrokes.prev_buttons[index]);
+  for (const auto& k : k_pad_keys)
+    if (changed & k.bit)
+      keystroke_push(k.vk, (buttons & k.bit) != 0, (u8)index);
+  const bool lt = state.controls.tl > 30;  // XINPUT_GAMEPAD_TRIGGER_THRESHOLD
+  const bool rt = state.controls.tr > 30;
+  if (lt != g_keystrokes.prev_lt[index])
+    keystroke_push(0x5806u, lt, (u8)index);
+  if (rt != g_keystrokes.prev_rt[index])
+    keystroke_push(0x5807u, rt, (u8)index);
+  g_keystrokes.prev_buttons[index] = buttons;
+  g_keystrokes.prev_lt[index] = lt;
+  g_keystrokes.prev_rt[index] = rt;
+}
 
 }  // namespace
 
@@ -117,7 +208,9 @@ u32 TRT_GUEST_ABI trt_XInputGetCapabilities(u32 user_index, u32 flags,
   c->Type = 1;     // XINPUT_DEVTYPE_GAMEPAD
   c->SubType = 1;  // XINPUT_DEVSUBTYPE_GAMEPAD
   c->Flags = 0;
-  c->Gamepad.wButtons = 0xF3FFu;
+  // Includes Guide (0x0400): reachable when the host feeds it or a
+  // per-title remap maps another button onto it (pad_remap=back=guide).
+  c->Gamepad.wButtons = 0xF7FFu;
   c->Gamepad.bLeftTrigger = 0xFFu;
   c->Gamepad.bRightTrigger = 0xFFu;
   c->Gamepad.sThumbLX = -64;
@@ -151,10 +244,32 @@ u32 TRT_GUEST_ABI trt_XInputGetKeystroke(u32 user_index, u32 reserved,
                                          void* keystroke_out) {
   (void)reserved;
   if (user_index != 0xFFu && !trt_pad_connected(user_index)) {
+    if (user_index < 4) {  // forget the gone pad's edges/queue
+      std::lock_guard<std::mutex> lk(g_keystroke_mu);
+      keystroke_poll(user_index);
+    }
     return k_err_device_not_connected;
   }
-  if (keystroke_out) memset(keystroke_out, 0, sizeof(xinput_keystroke));
-  return k_err_empty;
+  if (!keystroke_out) return k_err_empty;  // never pop into the void
+  std::lock_guard<std::mutex> lk(g_keystroke_mu);
+  if (user_index == 0xFFu) {  // XUSER_INDEX_ANY
+    for (u32 i = 0; i < 4; ++i) keystroke_poll(i);
+  } else {
+    keystroke_poll(user_index);
+  }
+  if (g_keystrokes.count == 0) {
+    memset(keystroke_out, 0, sizeof(xinput_keystroke));
+    return k_err_empty;
+  }
+  const keystroke_event e = g_keystrokes.queue[g_keystrokes.head];
+  g_keystrokes.head = (g_keystrokes.head + 1) % 64;
+  --g_keystrokes.count;
+  xinput_keystroke* ks = (xinput_keystroke*)keystroke_out;
+  memset(ks, 0, sizeof(*ks));
+  ks->VirtualKey = e.vk;
+  ks->Flags = e.flags;
+  ks->UserIndex = e.user;
+  return k_err_success;
 }
 
 u32 TRT_GUEST_ABI trt_XInputGetAudioDeviceIds(u32 user_index, u16* render_id,

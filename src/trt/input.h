@@ -6,6 +6,7 @@
 #define TIRAMISU_INPUT_H
 
 #include "pe.h"
+#include "pad_remap.h"  // per-title controller remap cfg
 
 #define TRT_MAX_VK 256
 

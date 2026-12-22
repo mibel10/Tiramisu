@@ -27,6 +27,7 @@ void trt_settings_os(int*, int*, int*);
 bool trt_settings_write_watch();
 bool trt_settings_pad_vibration();
 int trt_settings_input_deadzone(void);
+int trt_settings_pad_remap_cfg(trt_pad_remap_cfg* out);
 int trt_settings_memory_budget_mb(void);
 int trt_settings_deferred_vmem_threshold_mb(void);
 int trt_settings_audio_buffer_ms();
@@ -138,6 +139,9 @@ int main() {
   s.tfx_disable_camera = true;
   s.tfx_frame_gen = "auto";
   s.frame_rate_cap = 30;
+  s.pad_remap = "a=b";
+  s.pad_invert_ry = true;
+  s.pad_deadzone = 20;
   s.vsync = false;
   longan::settings_store(s, root);
 
@@ -152,6 +156,13 @@ int main() {
         "pad_vibration=false reaches the rumble bridge");
   CHECK(trt_settings_input_deadzone() == 25,
         "input_deadzone=25 reaches the input bridge");
+  trt_pad_remap_cfg remap_cfg{};
+  CHECK(trt_settings_pad_remap_cfg(&remap_cfg) == 1 &&
+            remap_cfg.button_map[12] == 0x2000 && remap_cfg.invert_ry &&
+            remap_cfg.deadzone_pct == 20,
+        "pad remap profile reaches the input bridge");
+  CHECK(trt_settings_pad_remap_cfg(nullptr) == 0,
+        "pad remap hook rejects a null out pointer");
   CHECK(trt_settings_memory_budget_mb() == 3072,
         "memory_budget_mb=3072 reaches the msvcrt allocator");
   CHECK(trt_settings_deferred_vmem_threshold_mb() == 32,

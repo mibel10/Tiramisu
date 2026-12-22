@@ -3189,6 +3189,38 @@ void sync_settings_rows() {
   wcscpy(art.label, L"Title background");
   wcscpy(art.value, k_title_background_choices[std::clamp(s.title_background, 0, 2)]);
   art.is_choice = true;
+  // 40-46 controller remap (guest-facing; dashboard nav is not remapped)
+  auto& swap_sticks = g_set_rows[longan::k_pad_swap_sticks_row];
+  swap_sticks = {};
+  wcscpy(swap_sticks.label, L"Swap sticks in games");
+  set_bool(swap_sticks, s.pad_swap_sticks);
+  auto& invert_ly = g_set_rows[longan::k_pad_invert_ly_row];
+  invert_ly = {};
+  wcscpy(invert_ly.label, L"Invert left stick Y in games");
+  set_bool(invert_ly, s.pad_invert_ly);
+  auto& invert_ry = g_set_rows[longan::k_pad_invert_ry_row];
+  invert_ry = {};
+  wcscpy(invert_ry.label, L"Invert right stick Y in games");
+  set_bool(invert_ry, s.pad_invert_ry);
+  auto& swap_triggers = g_set_rows[longan::k_pad_swap_triggers_row];
+  swap_triggers = {};
+  wcscpy(swap_triggers.label, L"Swap triggers in games");
+  set_bool(swap_triggers, s.pad_swap_triggers);
+  auto& trig_threshold = g_set_rows[longan::k_pad_trigger_threshold_row];
+  trig_threshold = {};
+  wcscpy(trig_threshold.label, L"Trigger threshold (0 = off)");
+  trig_threshold.is_int = true;
+  swprintf(trig_threshold.value, 64, L"%d", s.pad_trigger_threshold);
+  auto& pad_deadzone = g_set_rows[longan::k_pad_deadzone_row];
+  pad_deadzone = {};
+  wcscpy(pad_deadzone.label, L"Pad deadzone in games (%)");
+  pad_deadzone.is_int = true;
+  swprintf(pad_deadzone.value, 64, L"%d", s.pad_deadzone);
+  auto& pad_sensitivity = g_set_rows[longan::k_pad_sensitivity_row];
+  pad_sensitivity = {};
+  wcscpy(pad_sensitivity.label, L"Stick sensitivity in games (%)");
+  pad_sensitivity.is_int = true;
+  swprintf(pad_sensitivity.value, 64, L"%d", s.pad_sensitivity);
   g_set_count = longan::k_settings_total_rows;
 }
 
@@ -3281,6 +3313,20 @@ void apply_settings_rows() {
       if (wcscmp(r.value, k_record_fps_choices[1]) == 0) s.record_fps = 30;
       else if (wcscmp(r.value, k_record_fps_choices[2]) == 0) s.record_fps = 60;
       else s.record_fps = 0;
+    } else if (i == longan::k_pad_swap_sticks_row) {
+      s.pad_swap_sticks = (wcscmp(r.value, L"1") == 0);
+    } else if (i == longan::k_pad_invert_ly_row) {
+      s.pad_invert_ly = (wcscmp(r.value, L"1") == 0);
+    } else if (i == longan::k_pad_invert_ry_row) {
+      s.pad_invert_ry = (wcscmp(r.value, L"1") == 0);
+    } else if (i == longan::k_pad_swap_triggers_row) {
+      s.pad_swap_triggers = (wcscmp(r.value, L"1") == 0);
+    } else if (i == longan::k_pad_trigger_threshold_row) {
+      s.pad_trigger_threshold = _wtoi(r.value);
+    } else if (i == longan::k_pad_deadzone_row) {
+      s.pad_deadzone = _wtoi(r.value);
+    } else if (i == longan::k_pad_sensitivity_row) {
+      s.pad_sensitivity = _wtoi(r.value);
     }
   }
   if (!s.crash_report) longan::telemetry_purge_queue(g_local_state);
@@ -3375,6 +3421,9 @@ bool edit_setting_row(int dir) {
     else if (g_set_selected == 24) { step = 5; lo = 50; hi = 100; }
     else if (g_set_selected == 32) { step = 5; lo = 0; hi = 100; }
     else if (g_set_selected == 36) { step = 1; lo = 1; hi = 50; }
+    else if (g_set_selected == longan::k_pad_trigger_threshold_row) { step = 5; lo = 0; hi = 250; }
+    else if (g_set_selected == longan::k_pad_deadzone_row) { step = 5; lo = 0; hi = 50; }
+    else if (g_set_selected == longan::k_pad_sensitivity_row) { step = 10; lo = 10; hi = 200; }
     int v = _wtoi(r.value) + dir * step;
     if (v < lo) v = lo;
     if (v > hi) v = hi;

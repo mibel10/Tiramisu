@@ -82,7 +82,8 @@ int main() {
   xcaps caps{};
   CHECK(trt_XInputGetCapabilities(0, 0, &caps) == 0, "GetCapabilities succeeds");
   CHECK(caps.type == 1 && caps.subtype == 1, "GetCapabilities reports gamepad type/subtype");
-  CHECK(caps.buttons == 0xF3FFu, "GetCapabilities reports the full button mask");
+  CHECK(caps.buttons == 0xF7FFu,
+        "GetCapabilities reports the full button mask incl. Guide");
   CHECK(caps.vib_l == 0xFFFFu && caps.vib_r == 0xFFFFu,
         "GetCapabilities reports full vibration range");
   CHECK(trt_XInputGetCapabilities(1, 0, &caps) == 1167u,
@@ -99,14 +100,43 @@ int main() {
   CHECK(trt_XInputGetState(0, &st2) == 0 && st2.buttons == 0x1001u,
         "XInputEnable(true) restores GetState");
 
-  // Battery: alkaline, full. Keystroke: no keystroke queued (ERROR_EMPTY).
+  // Battery: alkaline, full. Keystroke edges follow below.
   u8 bat[2] = {};
   CHECK(trt_XInputGetBatteryInformation(0, 0, bat) == 0 && bat[0] == 2 && bat[1] == 3,
         "GetBatteryInformation reports alkaline/full");
   CHECK(trt_XInputGetBatteryInformation(1, 0, bat) == 1167u,
         "GetBatteryInformation pad 1 returns 1167");
-  u8 ks[8] = {};
-  CHECK(trt_XInputGetKeystroke(0, 0, ks) == 4306u, "GetKeystroke returns ERROR_EMPTY (4306)");
+  // Keystroke: edges diffed from the live sample (A + DPadUp held, LT
+  // pulled past threshold, RT at threshold), then ERROR_EMPTY drained.
+  struct xkey {
+    u16 vk, unicode, flags;
+    u8 user, hid;
+  };
+  xkey ks{};
+  CHECK(trt_XInputGetKeystroke(0, 0, &ks) == 0 && ks.vk == 0x5810 &&
+            ks.flags == 1 && ks.user == 0,
+        "GetKeystroke reports DPadUp press");
+  CHECK(trt_XInputGetKeystroke(0, 0, &ks) == 0 && ks.vk == 0x5800 &&
+            ks.flags == 1,
+        "GetKeystroke reports A press");
+  CHECK(trt_XInputGetKeystroke(0, 0, &ks) == 0 && ks.vk == 0x5806 &&
+            ks.flags == 1,
+        "GetKeystroke reports LT pull");
+  CHECK(trt_XInputGetKeystroke(0, 0, &ks) == 4306u,
+        "GetKeystroke returns ERROR_EMPTY (4306) once drained");
+  // Release A, press B: both edges queue, A first (table order).
+  trt_input_pad_state_n(0, true, 1000, -2000, 3000, -4000, 0x2001u, 200u,
+                        30u);
+  CHECK(trt_XInputGetKeystroke(0, 0, &ks) == 0 && ks.vk == 0x5800 &&
+            ks.flags == 2,
+        "GetKeystroke reports A release");
+  CHECK(trt_XInputGetKeystroke(0, 0, &ks) == 0 && ks.vk == 0x5801 &&
+            ks.flags == 1,
+        "GetKeystroke reports B press");
+  CHECK(trt_XInputGetKeystroke(1, 0, &ks) == 1167u,
+        "GetKeystroke pad 1 (disconnected) returns 1167");
+  trt_input_pad_state_n(0, true, 1000, -2000, 3000, -4000, 0x1001u, 200u,
+                        30u);
 
   // Audio device ids: no headset audio, counts zero.
   u16 rid[2] = {0xFFFFu, 0xFFFFu}, cid[2] = {0xFFFFu, 0xFFFFu};

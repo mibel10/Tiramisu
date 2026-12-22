@@ -13,6 +13,18 @@
 #include <string.h>
 #include <stdint.h>
 
+#include "../src/trt/pad_remap.h"
+
+// Test double for the settings weak hook input.cpp resolves: off (0)
+// means identity, exactly like a binary without settings.cpp linked.
+static trt_pad_remap_cfg g_test_remap = trt_pad_remap_identity();
+static bool g_test_remap_on = false;
+extern "C" int trt_settings_pad_remap_cfg(trt_pad_remap_cfg* out) {
+  if (!g_test_remap_on || !out) return 0;
+  *out = g_test_remap;
+  return 1;
+}
+
 extern "C" {
 u16 TRT_STDCALL trt_RegisterClassExW(const void*);
 void* TRT_STDCALL trt_CreateWindowExW(u32, const u16*, const u16*, u32,
@@ -840,6 +852,114 @@ int main() {
             "1000 rapid virtual clicks: 1000 down and 1000 up messages queued");
       CHECK(!trt_msg_pending(), "message ring drained after soak");
     }
+  }
+
+  // ---- controller remap: parse, apply, guest-read transform ----
+  {
+    trt_pad_remap_cfg cfg = trt_pad_remap_identity();
+    CHECK(trt_pad_remap_is_identity(cfg), "remap default config is identity");
+    u16 btns = 0xF3FF;
+    u8 tl = 200, tr = 30;
+    i16 lx = -32768, ly = 32767, rx = 1234, ry = -5678;
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(btns == 0xF3FF && tl == 200 && tr == 30 && lx == -32768 &&
+              ly == 32767 && rx == 1234 && ry == -5678,
+          "identity remap leaves the sample untouched");
+
+    const int applied = trt_pad_remap_parse_buttons(
+        "a=b, B = A ,lb=none,bogus=x,a=zzz,menu=guide", cfg);
+    CHECK(applied == 4, "button map applies valid pairs, skips garbage");
+    CHECK(cfg.button_map[12] == 0x2000 && cfg.button_map[13] == 0x1000 &&
+              cfg.button_map[8] == 0 && cfg.button_map[4] == 0x0400,
+          "button map: a<->b swap, lb disabled, menu->guide");
+    btns = 0x1000;
+    tl = tr = 0;
+    lx = ly = rx = ry = 0;
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(btns == 0x2000, "mapped A reads as B (no chaining)");
+    btns = 0x3100;  // A+B+LB
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(btns == 0x3000, "A+B swap in place, disabled LB dropped");
+
+    cfg = trt_pad_remap_identity();
+    cfg.swap_sticks = true;
+    cfg.invert_ly = true;
+    btns = 0;
+    tl = 10;
+    tr = 250;
+    lx = 1000;
+    ly = 2000;
+    rx = 3000;
+    ry = -4000;
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(lx == 3000 && ly == 4000 && rx == 1000 && ry == 2000,
+          "stick swap + invert guest LY");
+    cfg = trt_pad_remap_identity();
+    cfg.invert_lx = true;
+    lx = -32768;
+    ly = rx = ry = 0;
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(lx == 32767, "invert clamps -32768 to 32767");
+
+    cfg = trt_pad_remap_identity();
+    cfg.deadzone_pct = 50;
+    lx = 16383;
+    ly = 32767;
+    rx = 24575;
+    ry = -32768;
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(lx == 0 && ly == 32767 && rx == 16383 && ry == -32768,
+          "50% deadzone zeroes centre, rescales, keeps full deflection");
+    cfg = trt_pad_remap_identity();
+    cfg.sensitivity_pct = 50;
+    lx = 20000;
+    ly = -20000;
+    rx = 32767;
+    ry = 0;
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(lx == 10000 && ly == -10000 && rx == 16383,
+          "50% sensitivity halves axes");
+
+    cfg = trt_pad_remap_identity();
+    cfg.trigger_threshold = 127;
+    cfg.swap_triggers = true;
+    tl = 255;
+    tr = 127;
+    lx = ly = rx = ry = 0;
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(tl == 0 && tr == 255, "trigger swap, threshold eats at/below");
+    cfg.swap_triggers = false;
+    tl = 191;
+    tr = 0;
+    trt_pad_remap_apply(cfg, &btns, &tl, &tr, &lx, &ly, &rx, &ry);
+    CHECK(tl == 127, "trigger above threshold rescales to full range");
+
+    // Through the guest reads: the XInput sample and the per-control
+    // reads (DInput/GameInput/WinRT/Steam) must agree.
+    trt_input_set_guest_starved(false);
+    trt_input_pad_state_n(0, true, 1000, -2000, 3000, -4000, 0x1000u, 200,
+                          30);
+    trt_pad_sample sample{};
+    CHECK(trt_pad_read_sample(0, &sample) &&
+              sample.controls.buttons == 0x1000 &&
+              sample.controls.lx == 1000,
+          "no remap profile: guest reads are the physical pad");
+    g_test_remap = trt_pad_remap_identity();
+    trt_pad_remap_parse_buttons("a=b", g_test_remap);
+    g_test_remap.invert_ry = true;
+    g_test_remap_on = true;
+    CHECK(trt_pad_read_sample(0, &sample) &&
+              sample.controls.buttons == 0x2000 &&
+              sample.controls.ry == 4000 && sample.controls.lx == 1000,
+          "remap profile applies to the XInput sample read");
+    CHECK(trt_pad_down_n(0, 0x2000) && !trt_pad_down_n(0, 0x1000) &&
+              trt_pad_thumb_n(0, 3) == 4000 &&
+              trt_pad_trigger_n(0, 0) == 200,
+          "remap applies to per-control reads (DInput/GameInput)");
+    g_test_remap_on = false;
+    CHECK(trt_pad_read_sample(0, &sample) &&
+              sample.controls.buttons == 0x1000,
+          "remap off restores physical reads");
   }
 
   printf(failures ? "\nRESULT: %d FAILURES\n" : "\nRESULT: ALL PASS\n",

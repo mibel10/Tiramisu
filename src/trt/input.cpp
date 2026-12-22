@@ -90,6 +90,28 @@ int clamp_axis(i16 v) {  // deadzone from settings (default ~8k), normalize
   return (int)(a * 100 / (32767 - dz));
 }
 
+// Per-title controller remap profile (pad_remap.h); same weak pattern.
+// Missing definition or a 0 return means identity -- existing behaviour.
+int trt_settings_pad_remap_cfg(trt_pad_remap_cfg* out)
+    __attribute__((weak));
+
+// Guest-visible controls for one pad: the physical sample with the
+// active title's remap profile applied. Every guest pad read (XInput
+// sample, DInput/GameInput/WinRT/Steam per-control reads, normalized
+// stick) goes through here so all APIs see the same remapped pad.
+// Caller holds g_input_mu and has handled starved/connected checks.
+static trt_pad_controls remapped_controls(u32 index) {
+  trt_pad_controls c = g.pads[index].sample.controls;
+  if (trt_settings_pad_remap_cfg) {
+    trt_pad_remap_cfg cfg;
+    if (trt_settings_pad_remap_cfg(&cfg) &&
+        !trt_pad_remap_is_identity(cfg))
+      trt_pad_remap_apply(cfg, &c.buttons, &c.tl, &c.tr, &c.lx, &c.ly,
+                          &c.rx, &c.ry);
+  }
+  return c;
+}
+
 // raw-blob feeders (defined below; used by the host-feed section)
 u32 TRT_STDCALL trt_MapVirtualKeyW(u32 code, u32 type);
 void trt_raw_post_mouse(i32 dx, i32 dy, u16 btn_flags, u16 btn_data);
@@ -611,6 +633,7 @@ bool trt_pad_read_sample(u32 index, trt_pad_sample* out) {
   if (!out || !trt_pad_connected(index)) return false;
   *out = g.pads[index].sample;
   if (g_guest_starved) out->controls = {};  // pad stays connected, reads neutral
+  else out->controls = remapped_controls(index);
   return true;
 }
 
@@ -618,7 +641,8 @@ bool trt_pad_down_n(u32 index, u16 bit) {
   if (index >= 4) return false;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (g_guest_starved) return false;
-  return trt_pad_connected(index) && (g.pads[index].sample.controls.buttons & bit) != 0;
+  return trt_pad_connected(index) &&
+         (remapped_controls(index).buttons & bit) != 0;
 }
 
 bool trt_pad_down(u16 bit) { return trt_pad_down_n(0, bit); }
@@ -626,7 +650,7 @@ bool trt_pad_down(u16 bit) { return trt_pad_down_n(0, bit); }
 float trt_pad_stick(int s) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (g_guest_starved) return 0.0f;
-  const auto& p = g.pads[0].sample.controls;
+  const auto p = remapped_controls(0);
   switch (s) {
     case 0: return (float)clamp_axis(p.lx) / 100.0f;
     case 1: return (float)clamp_axis(p.ly) / 100.0f;
@@ -640,7 +664,7 @@ i16 trt_pad_thumb_n(u32 index, int s) {
   if (index >= 4) return 0;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (g_guest_starved) return 0;
-  const auto& p = g.pads[index].sample.controls;
+  const auto p = remapped_controls(index);
   switch (s) {
     case 0: return p.lx;
     case 1: return p.ly;
@@ -656,7 +680,8 @@ u8 trt_pad_trigger_n(u32 index, int t) {
   if (index >= 4) return 0;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (g_guest_starved) return 0;
-  return t == 0 ? g.pads[index].sample.controls.tl : g.pads[index].sample.controls.tr;
+  const auto p = remapped_controls(index);
+  return t == 0 ? p.tl : p.tr;
 }
 
 u8 trt_pad_trigger(int t) { return trt_pad_trigger_n(0, t); }
