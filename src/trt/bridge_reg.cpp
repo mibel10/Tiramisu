@@ -988,7 +988,7 @@ static int get_value(u64 hkey, const u16* subkey, const u16* value, u32 flags,
     if (rc && (flags & 0x20000000u) && cap) memset(data,0,cap); // RRF_ZEROONFAILURE
     return rc;
   };
-  if (flags & ~0x3000ffffu) return failure(50); // no alternate hive views
+  if (flags & ~0x3003ffffu) return failure(50); // RT_* | WOW64 view | NOEXPAND | ZEROONFAILURE
   load_hive();
   reg_key* root = key_for_handle(hkey);
   if (!root) return failure(REG_ERROR_INVALID_HANDLE);
