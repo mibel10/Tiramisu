@@ -65,6 +65,13 @@ std::atomic<u64> g_va_refusals{0};
 std::atomic<bool> g_soft80{false};
 std::atomic<bool> g_soft90{false};
 std::atomic<u64> g_dynamic_budget{0};
+// Job-object memory cap (JOB_OBJECT_LIMIT_PROCESS_MEMORY / _JOB_MEMORY on a
+// job the guest is assigned to; bridge_kernel32_gap.cpp owns the job records
+// and pushes the composed cap here). 0 = no job cap. The effective commit
+// ceiling is min(governor, job cap): the governor is the platform package
+// limit, the job cap is the guest's own tighter limit, and neither may
+// raise the other. Adapter advertisement / get_mb stay governor-based.
+std::atomic<u64> g_job_cap{0};
 
 using pressure_cb_t = u64 (*)(int level_pct, u64 committed, u64 budget);
 constexpr size_t k_max_pressure_cbs = 8;
@@ -128,6 +135,16 @@ u64 get_active_budget_bytes() {
   return budget_bytes_once();
 }
 
+// The ceiling charge_common actually enforces: governor composed with any
+// job-object memory cap (min wins). A cap set below current committed does
+// not kill anything (real Windows fails future allocations); it only makes
+// new charges refuse until committed drops under it.
+u64 effective_budget_bytes() {
+  const u64 gov = get_active_budget_bytes();
+  const u64 cap = g_job_cap.load();
+  return (cap && cap < gov) ? cap : gov;
+}
+
 u64 budget_va_bytes_once() {
   // VA is cheap until it isn't: a game that reserves a runaway reserve loop
   // must hear about it before the address space is gone. 1 TB (1048576 MB)
@@ -154,12 +171,15 @@ void log_refusal(const char* what, u64 bytes) {
   const u64 n = g_refusals.fetch_add(1) + 1;
   if (n != 1 && (n % 100) != 0) return;
   char line[256];
+  const u64 cap = g_job_cap.load();
+  const bool job_binding = cap && cap < get_active_budget_bytes();
   snprintf(line, sizeof(line),
            "[trt] mem: BUDGET REFUSAL #%llu: %s of %llu bytes over the %llu MB "
-           "budget (committed %llu MB) -> ERROR_COMMITMENT_LIMIT (1455); "
+           "%sbudget (committed %llu MB) -> ERROR_COMMITMENT_LIMIT (1455); "
            "guest low-memory path expected",
            (unsigned long long)n, what, (unsigned long long)bytes,
-           (unsigned long long)(get_active_budget_bytes() / (1024ULL * 1024ULL)),
+           (unsigned long long)(effective_budget_bytes() / (1024ULL * 1024ULL)),
+           job_binding ? "job-object memory-cap " : "",
            (unsigned long long)(g_committed.load() / (1024ULL * 1024ULL)));
   trt_core_log(line);
 }
@@ -184,7 +204,7 @@ void log_soft_level(u64 committed, const char* pct) {
            "[trt] mem: %s of the %llu MB budget committed (%llu MB) — "
            "approaching the console Game-package ceiling",
            pct,
-           (unsigned long long)(get_active_budget_bytes() / (1024ULL * 1024ULL)),
+           (unsigned long long)(effective_budget_bytes() / (1024ULL * 1024ULL)),
            (unsigned long long)(committed / (1024ULL * 1024ULL)));
   trt_core_log(line);
 }
@@ -192,7 +212,7 @@ void log_soft_level(u64 committed, const char* pct) {
 // Returns 0 when the charge fits, -1 when it would exceed the budget (the
 // caller must then fail the guest allocation with 1455).
 int charge_common(const char* what, u64 bytes) {
-  const u64 budget = get_active_budget_bytes();
+  const u64 budget = effective_budget_bytes();
   u64 before = g_committed.load();
   u64 after;
   bool tried_reclaim = false;
@@ -276,7 +296,7 @@ void trt_mem_budget_discharge_commit(u64 bytes) {
   // dropping back below a soft level re-arms its warning: a game that
   // streams (alloc/free cycles near the ceiling) must warn again on the
   // next climb, not once per process
-  const u64 budget = get_active_budget_bytes();
+  const u64 budget = effective_budget_bytes();
   const u64 committed = g_committed.load();
   if (committed < (budget / 10) * 8) {
     g_soft80.store(false);
@@ -342,6 +362,25 @@ void trt_mem_budget_discharge_va(u64 bytes) {
 }
 
 u64 trt_mem_budget_bytes(void) { return get_active_budget_bytes(); }
+
+// Job-object memory cap surface (bridge_kernel32_gap.cpp): set the composed
+// cap of every job the guest is assigned to (0 clears). Enforcement is in
+// charge_common via effective_budget_bytes(); this only records the cap.
+void trt_mem_budget_set_job_cap(u64 bytes) {
+  const u64 old = g_job_cap.exchange(bytes);
+  if (old != bytes) {
+    char line[192];
+    snprintf(line, sizeof(line),
+             "[trt] mem: job-object memory cap %s (%llu MB; governor %llu MB, "
+             "effective %llu MB)",
+             bytes ? "set" : "cleared",
+             (unsigned long long)(bytes / (1024ULL * 1024ULL)),
+             (unsigned long long)(get_active_budget_bytes() / (1024ULL * 1024ULL)),
+             (unsigned long long)(effective_budget_bytes() / (1024ULL * 1024ULL)));
+    trt_core_log(line);
+  }
+}
+u64 trt_mem_budget_job_cap(void) { return g_job_cap.load(); }
 
 // Adapter memory advertisement, tied to the governor. The console package
 // budget (default 5120MB) is ONE unified pool for guest CPU commit + GPU
@@ -415,6 +454,7 @@ u64 trt_mem_budget_pressure_reclaimed(void) {
 // a fresh-start fiction the next guest needs, not a true accounting of
 // the process. Peaks and refusal counters are history and are kept.
 void trt_mem_budget_reset(void) {
+  g_job_cap.store(0);  // the dead guest's job assignment dies with it
   const u64 committed = g_committed.exchange(0);
   const u64 mapped = g_mapped.exchange(0);
   g_file_view.store(0);

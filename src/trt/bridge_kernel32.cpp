@@ -4355,6 +4355,20 @@ int TRT_GUEST_ABI trt_CreateProcessW(const u16* app, u16* cmdline, void* proc_at
 
   apply_child_env_block(env, flags);
 
+  // Job ACTIVE_PROCESS limit: a child of a guest in a limited job joins
+  // that job (unless breakaway) and creation fails when it would exceed
+  // the limit — ERROR_NOT_ENOUGH_QUOTA, as on Windows.
+  {
+    extern int trt_job_active_process_would_exceed(u32 create_flags);
+    if (trt_job_active_process_would_exceed(flags)) {
+      if (info_out) memset(info_out, 0, 24);
+      console_log("kernel32: CreateProcessW -> ERROR_NOT_ENOUGH_QUOTA "
+                  "(1816): job ACTIVE_PROCESS limit reached");
+      set_err_for_current_thread(1816);
+      return 0;
+    }
+  }
+
   const std::string target = extract_exe_target(app, cmdline);
   const std::string base = lower_basename(target);
   static std::atomic<u32> g_synth_pid{4100};
@@ -6078,6 +6092,65 @@ static void veh_snapshot_ordered(std::vector<void*>* out) {
   }
 }
 
+// Vectored CONTINUE handlers (AddVectoredContinueHandler): run after an
+// exception has been handled and execution is about to resume — never on
+// the unhandled/terminate path. Separate list + cookie namespace
+// (0x7D00000000+) so removing a VEH cookie here (or vice versa) fails.
+// Semantics: handlers run in registration order (first=1 prepends); each
+// sees the same EXCEPTION_POINTERS and may mutate the context — mutations
+// are visible to later handlers and to resumed execution. Returning
+// EXCEPTION_CONTINUE_EXECUTION (-1) stops the chain and resumes;
+// EXCEPTION_CONTINUE_SEARCH (0) passes to the next handler. A continue
+// handler cannot veto a handled exception: if none returns -1, execution
+// still resumes (real Windows behavior).
+struct vch_rec { void* fn; u64 cookie; bool active; };
+std::deque<vch_rec> g_vchs;
+std::vector<size_t> g_vch_order;
+std::atomic<u64> g_vch_seq{1};
+
+static void vch_snapshot_ordered(std::vector<void*>* out) {
+  std::lock_guard<std::mutex> lk(g_veh_mu);
+  out->clear();
+  out->reserve(g_vch_order.size());
+  for (size_t idx : g_vch_order) {
+    if (idx < g_vchs.size() && g_vchs[idx].active && g_vchs[idx].fn) {
+      out->push_back(g_vchs[idx].fn);
+    }
+  }
+}
+
+// Call guest continue handlers exactly once per handled exception. The
+// list is snapshotted under lock and handlers run WITHOUT the lock (a
+// handler may add/remove handlers). Depth-guarded: an exception raised
+// inside a continue handler that itself gets handled must not re-enter
+// the continue list recursively.
+static thread_local int t_vch_depth = 0;
+static void run_continue_handlers(void* ep) {
+  if (!ep || t_vch_depth > 0) return;
+  std::vector<void*> vchs;
+  vch_snapshot_ordered(&vchs);
+  if (vchs.empty()) return;
+  ++t_vch_depth;
+  for (void* vfn : vchs) {
+    const i32 vres = (i32)trt_call_guest(vfn, (u64)(uintptr_t)ep, 0, 0, 0);
+    if (vres == -1 /*EXCEPTION_CONTINUE_EXECUTION*/) break;
+  }
+  --t_vch_depth;
+}
+
+#ifdef _WIN32
+// On the console the OS owns dispatch: one OS vectored continue handler
+// fans out to the guest list after the OS decides the exception is
+// handled (SEH catch or VEH continue). Registered once, on first guest
+// AddVectoredContinueHandler. Manual run_continue_handlers calls on
+// Win32 are only for paths the OS never sees (RaiseException VEH
+// pre-dispatch returning continue), so there is no double-run.
+static LONG WINAPI trt_win32_os_vch(PEXCEPTION_POINTERS ep) {
+  run_continue_handlers((void*)ep);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 namespace {
 
 trt_image* find_guest_image_for_pc(u64 pc) {
@@ -7319,6 +7392,7 @@ static int dispatch_exception_ctx(trt_ex_record* ex, u8* ctx,
       ssize_t w = ::write(2, dm, strlen(dm)); (void)w;
     }
     if (vres == -1 /*EXCEPTION_CONTINUE_EXECUTION*/ && allow_continue) {
+      run_continue_handlers(&ep);
       return 1;
     }
   }
@@ -7462,6 +7536,8 @@ static int dispatch_exception_ctx(trt_ex_record* ex, u8* ctx,
 
       if (disp == 1 /*ExceptionContinueExecution*/ && allow_continue) {
         // the personality may have rewritten the exception context in place
+        trt_ex_pointers cep = {(u64)(uintptr_t)ex, (u64)(uintptr_t)ctx};
+        run_continue_handlers(&cep);
         return 1;
       }
       if (disp == 3 /*ExceptionCollidedUnwind*/ && dc.control_pc) {
@@ -7820,7 +7896,15 @@ extern "C" __attribute__((used)) void trt_raise_exception_sysv(
   // record BEFORE the runtime terminates (SetUnhandledExceptionFilter
   // semantics: the filter runs, then the process dies either way).
   if (code == 0xe0000001u) trt_mono_log_unhandled_ex(flags, args, count);
-  eh_run_unhandled_filter(ex, ctx);
+  {
+    extern int trt_job_die_on_unhandled(void);
+    if (trt_job_die_on_unhandled()) {
+      boot_log("[trt] eh: JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION set "
+               "-> unhandled filter skipped, terminating");
+    } else {
+      eh_run_unhandled_filter(ex, ctx);
+    }
+  }
   if (trt_boot_raise_trap) trt_boot_raise_trap(code);
   boot_log("kernel32: RaiseException unhandled -> terminating");
   _exit(42);
@@ -7970,7 +8054,7 @@ void TRT_STDCALL trt_RtlUnwind(u64 target, u64 target_ip, void* exrec,
 #endif
 }
 
-extern "C" int trt_run_guest_veh(void* ep) {
+extern "C" int trt_run_guest_veh_ex(void* ep, int run_continue) {
   if (!ep) return 0;
 
   // Match the Linux dispatcher when a guest handler itself faults. The
@@ -7985,11 +8069,17 @@ extern "C" int trt_run_guest_veh(void* ep) {
   veh_snapshot_ordered(&vehs);
   for (void* vfn : vehs) {
     const i32 vres = (i32)trt_call_guest(vfn, (u64)(uintptr_t)ep, 0, 0, 0);
-    if (vres == -1 /*EXCEPTION_CONTINUE_EXECUTION*/) return -1;
+    if (vres == -1 /*EXCEPTION_CONTINUE_EXECUTION*/) {
+      if (run_continue) run_continue_handlers(ep);
+      return -1;
+    }
   }
   return 0;
 }
 
+extern "C" int trt_run_guest_veh(void* ep) {
+  return trt_run_guest_veh_ex(ep, 0);
+}
 extern "C" int trt_dispatch_hw_fault(int sig, void* siginfo_v, void* uctx_v) {
   (void)sig; (void)siginfo_v; (void)uctx_v;
   return 0;
@@ -8022,7 +8112,7 @@ extern "C" int TRT_STDCALL trt_dispatch_win32_exception(void* ep_v) {
   }
   return result;
 #else
-  return trt_run_guest_veh(ep_v);
+  return trt_run_guest_veh_ex(ep_v, 1);
 #endif
 }
 
@@ -8971,7 +9061,7 @@ void TRT_STDCALL trt_RaiseException(u32 code, u32 flags, u32 count, u64* args) {
     ctx.ContextFlags = CONTEXT_FULL;
     ::RtlCaptureContext(&ctx);
     EXCEPTION_POINTERS ep = {&rec, &ctx};
-    if (trt_run_guest_veh(&ep) == -1) return;
+    if (trt_run_guest_veh_ex(&ep, 1) == -1) return;
   }
   ::RaiseException(code, flags, count, (const ULONG_PTR*)(uintptr_t)args);
 #else
@@ -11355,6 +11445,278 @@ u32 TRT_STDCALL trt_RemoveVectoredExceptionHandler(void* handle) {
   return 0;
 }
 
+void* TRT_STDCALL trt_AddVectoredContinueHandler(u32 first, void* handler) {
+  if (!handler) {
+    set_err_for_current_thread(87);  // ERROR_INVALID_PARAMETER
+    return nullptr;
+  }
+#ifdef _WIN32
+  static std::once_flag s_os_vch_once;
+  std::call_once(s_os_vch_once, []() {
+    using pfn_add_vch = PVOID (WINAPI*)(ULONG, PVECTORED_EXCEPTION_HANDLER);
+    HMODULE kb = ::GetModuleHandleW(L"kernelbase.dll");
+    if (!kb) kb = ::GetModuleHandleW(L"kernel32.dll");
+    if (kb) {
+      auto fn = (pfn_add_vch)::GetProcAddress(kb, "AddVectoredContinueHandler");
+      if (fn) fn(0u, &trt_win32_os_vch);
+    }
+  });
+#endif
+  std::lock_guard<std::mutex> lk(g_veh_mu);
+  size_t idx = (size_t)-1;
+  for (size_t i = 0; i < g_vchs.size(); ++i) {
+    if (!g_vchs[i].active) { idx = i; break; }
+  }
+  if (idx == (size_t)-1) {
+    idx = g_vchs.size();
+    g_vchs.push_back({nullptr, 0, false});
+  }
+  const u64 cookie = 0x7D00000000ULL + g_vch_seq.fetch_add(1);
+  g_vchs[idx] = {handler, cookie, true};
+  if (first) g_vch_order.insert(g_vch_order.begin(), idx);
+  else g_vch_order.push_back(idx);
+  return (void*)(uintptr_t)cookie;
+}
+
+u32 TRT_STDCALL trt_RemoveVectoredContinueHandler(void* handle) {
+  const u64 hv = (u64)(uintptr_t)handle;
+  if (hv <= 0x7D00000000ULL || hv >= 0x7E00000000ULL) return 0;
+  std::lock_guard<std::mutex> lk(g_veh_mu);
+  for (size_t i = 0; i < g_vchs.size(); ++i) {
+    if (g_vchs[i].active && g_vchs[i].cookie == hv) {
+      g_vchs[i].active = false;
+      g_vchs[i].fn = nullptr;
+      for (size_t j = 0; j < g_vch_order.size(); ++j) {
+        if (g_vch_order[j] == i) {
+          g_vch_order.erase(g_vch_order.begin() + (ptrdiff_t)j);
+          break;
+        }
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// RtlRestoreContext / NtContinue: resume at a guest CONTEXT. Validation
+// first — a NULL context or zero Rip/Rsp logs named and returns (NtContinue
+// returns STATUS_INVALID_PARAMETER) instead of host-crashing; real Windows
+// faults there, and a named return is the honest non-crash equivalent.
+// ContextFlags groups are honored by merging onto a freshly captured
+// context: CONTROL (Rip/Rsp/EFlags), INTEGER (GPRs), FLOATING_POINT
+// (XMM/MxCsr); flags==0 means full. EFlags is sanitized (arithmetic/DF/AC
+// kept, IF forced on, IOPL/VM cleared) so a guest context cannot wedge
+// the host thread. On success this never returns.
+#if !defined(_WIN32) && defined(__x86_64__)
+void trt_restore_win64_context(const u8* ctx);
+#endif
+// captured = caller's own context (Rip = guest return address, Rsp =
+// guest stack), captured by the naked entry trampolines below. Merging
+// onto it is what makes a non-CONTROL restore return to the guest
+// instead of resuming inside this function (which would loop).
+static int restore_guest_context(void* ctx_v, const char* what,
+                                 const u8* captured) {
+  if (!ctx_v) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "kernel32: %s(NULL context) -> not resumed (named)", what);
+    boot_log(line);
+    return 0;
+  }
+#ifdef _WIN32
+  using pfn_restore = void (WINAPI*)(PCONTEXT, PEXCEPTION_RECORD);
+  static pfn_restore fn = []() -> pfn_restore {
+    HMODULE nt = ::GetModuleHandleW(L"ntdll.dll");
+    return nt ? (pfn_restore)::GetProcAddress(nt, "RtlRestoreContext")
+              : nullptr;
+  }();
+  (void)captured;
+  PCONTEXT c = (PCONTEXT)ctx_v;
+  if (!c->Rip || !c->Rsp) {
+    boot_log("kernel32: RtlRestoreContext with zero Rip/Rsp -> not resumed "
+             "(named)");
+    return 0;
+  }
+  if (!fn) {
+    boot_log("kernel32: RtlRestoreContext unavailable on this OS -> not "
+             "resumed (named gap)");
+    return 0;
+  }
+  fn(c, nullptr);  // never returns on success
+  return 1;
+#elif defined(__x86_64__)
+  const u8* src = (const u8*)ctx_v;
+  u32 flags = 0;
+  memcpy(&flags, src + k_ctx_flags, 4);
+  const bool full = (flags == 0);
+  const bool want_control = full || (flags & 0x00000001u);
+  const bool want_integer = full || (flags & 0x00000002u);
+  const bool want_float = full || (flags & 0x00000008u);
+  if (want_control && (!ctx_rip(src) || !ctx_gpr(src, 4))) {
+    char line[192];
+    snprintf(line, sizeof(line),
+             "kernel32: %s with zero Rip/Rsp -> not resumed (named)", what);
+    boot_log(line);
+    return 0;
+  }
+  alignas(16) u8 merged[k_ctx_size];
+  if (captured) memcpy(merged, captured, k_ctx_size);
+  else trt_RtlCaptureContext(merged);
+  if (want_integer) {
+    const u64 captured_rsp = ctx_gpr(merged, 4);
+    memcpy(merged + k_ctx_rax, src + k_ctx_rax, 16 * 8);
+    // Rsp belongs to CONTEXT_CONTROL, not INTEGER: an integer-only restore
+    // must keep the captured stack or the resume frame is garbage.
+    if (!want_control) ctx_set_gpr(merged, 4, captured_rsp);
+  }
+  if (want_float) {
+    memcpy(merged + k_ctx_xmm0, src + k_ctx_xmm0, 16 * 16);
+    memcpy(merged + 0x34, src + 0x34, 4);    // MxCsr
+    memcpy(merged + 0x118, src + 0x118, 4);
+  }
+  if (want_control) {
+    ctx_set_rip(merged, ctx_rip(src));
+    ctx_set_gpr(merged, 4, ctx_gpr(src, 4));  // Rsp
+    // Keep CF/PF/AF/ZF/SF/TF/DF/OF/NT/AC/ID; force IF=1; clear IOPL/VM/RF/VIF/VIP.
+    const u32 keep = 0x00000001u | 0x00000004u | 0x00000010u | 0x00000040u |
+                     0x00000080u | 0x00000100u | 0x00000400u | 0x00000800u |
+                     0x00004000u | 0x00040000u | 0x00200000u;
+    ctx_set_eflags(merged, (ctx_eflags(src) & keep) | 0x00000200u | 0x2u);
+  }
+  trt_restore_win64_context(merged);  // never returns
+  return 1;
+#else
+  (void)what; (void)captured;
+  boot_log("kernel32: RtlRestoreContext not modeled on this host -> not "
+           "resumed (named gap)");
+  return 0;
+#endif
+}
+
+extern "C" i32 trt_restore_context_impl(void* ctx, const char* what,
+                                        const u8* captured, u32 raise_alert) {
+  if (raise_alert) {
+    static std::atomic<char> once{0};
+    if (!once.exchange(1))
+      boot_log("ntdll: NtContinue(raise_alert=TRUE): APC alert delivery is "
+               "not modeled; context still resumed (named)");
+  }
+  if (!restore_guest_context(ctx, what, captured))
+    return (i32)0xC000000D;  // STATUS_INVALID_PARAMETER
+  return 0;  // unreachable on success
+}
+
+#if !defined(_WIN32) && defined(__x86_64__)
+// Naked entry trampolines: capture the GUEST caller's context (Rip =
+// return address on the guest stack, Rsp = guest stack) into a stack
+// buffer, then call the SysV impl. Capturing from inside the impl would
+// resume inside the impl and loop on non-CONTROL restores.
+#define TRT_CAPTURE_CALLER_CTX_ASM \
+  "pushfq\n" \
+  "subq $0x4E0, %rsp\n" \
+  "movq %rax, 0x78(%rsp)\n" \
+  "movq %rcx, 0x80(%rsp)\n" \
+  "movq %rdx, 0x88(%rsp)\n" \
+  "movq %rbx, 0x90(%rsp)\n" \
+  "leaq 0x4F0(%rsp), %rax\n" \
+  "movq %rax, 0x98(%rsp)\n" \
+  "movq %rbp, 0xA0(%rsp)\n" \
+  "movq %rsi, 0xA8(%rsp)\n" \
+  "movq %rdi, 0xB0(%rsp)\n" \
+  "movq %r8,  0xB8(%rsp)\n" \
+  "movq %r9,  0xC0(%rsp)\n" \
+  "movq %r10, 0xC8(%rsp)\n" \
+  "movq %r11, 0xD0(%rsp)\n" \
+  "movq %r12, 0xD8(%rsp)\n" \
+  "movq %r13, 0xE0(%rsp)\n" \
+  "movq %r14, 0xE8(%rsp)\n" \
+  "movq %r15, 0xF0(%rsp)\n" \
+  "movq 0x4E8(%rsp), %rax\n" \
+  "movq %rax, 0xF8(%rsp)\n" \
+  "movl 0x4E0(%rsp), %eax\n" \
+  "movl %eax, 0x44(%rsp)\n" \
+  "movl $0x10000F, 0x30(%rsp)\n" \
+  "movl $0x1F80, 0x34(%rsp)\n" \
+  "movl $0x1F80, 0x118(%rsp)\n" \
+  "movups %xmm0,  0x1A0(%rsp)\n" \
+  "movups %xmm1,  0x1B0(%rsp)\n" \
+  "movups %xmm2,  0x1C0(%rsp)\n" \
+  "movups %xmm3,  0x1D0(%rsp)\n" \
+  "movups %xmm4,  0x1E0(%rsp)\n" \
+  "movups %xmm5,  0x1F0(%rsp)\n" \
+  "movups %xmm6,  0x200(%rsp)\n" \
+  "movups %xmm7,  0x210(%rsp)\n" \
+  "movups %xmm8,  0x220(%rsp)\n" \
+  "movups %xmm9,  0x230(%rsp)\n" \
+  "movups %xmm10, 0x240(%rsp)\n" \
+  "movups %xmm11, 0x250(%rsp)\n" \
+  "movups %xmm12, 0x260(%rsp)\n" \
+  "movups %xmm13, 0x270(%rsp)\n" \
+  "movups %xmm14, 0x280(%rsp)\n" \
+  "movups %xmm15, 0x290(%rsp)\n"
+__attribute__((naked, used)) void TRT_STDCALL trt_RtlRestoreContext(
+    void* ctx, void* exrec) {
+  asm volatile(
+      TRT_CAPTURE_CALLER_CTX_ASM
+      "movq 0x80(%rsp), %rdi\n"   // ctx
+      "leaq .Lrestore_what(%rip), %rsi\n"
+      "movq %rsp, %rdx\n"         // captured
+      "xorl %ecx, %ecx\n"         // raise_alert = 0
+      "call trt_restore_context_impl\n"
+      "addq $0x4E0, %rsp\n"
+      "popfq\n"
+      "ret\n"
+      ".Lrestore_what: .asciz \"RtlRestoreContext\"\n");
+}
+__attribute__((naked, used)) i32 TRT_STDCALL trt_NtContinue(void* ctx,
+                                                            u8 raise_alert) {
+  asm volatile(
+      TRT_CAPTURE_CALLER_CTX_ASM
+      "movq 0x80(%rsp), %rdi\n"   // ctx
+      "leaq .Lntcontinue_what(%rip), %rsi\n"
+      "movq %rsp, %rdx\n"         // captured
+      "movl 0x88(%rsp), %ecx\n"   // raise_alert (guest rdx)
+      "andl $0xFF, %ecx\n"
+      "call trt_restore_context_impl\n"
+      "addq $0x4E0, %rsp\n"
+      "popfq\n"
+      "ret\n"
+      ".Lntcontinue_what: .asciz \"NtContinue\"\n");
+}
+#undef TRT_CAPTURE_CALLER_CTX_ASM
+#else
+void TRT_STDCALL trt_RtlRestoreContext(void* ctx, void* exrec) {
+  (void)exrec;  // exception record is informational on Windows too
+  trt_restore_context_impl(ctx, "RtlRestoreContext", nullptr, 0);
+}
+i32 TRT_STDCALL trt_NtContinue(void* ctx, u8 raise_alert) {
+  return trt_restore_context_impl(ctx, "NtContinue", nullptr, raise_alert);
+}
+#endif
+
+// RtlRaiseException: dispatch a guest EXCEPTION_RECORD through the same
+// VEH -> SEH -> continue-handler path as RaiseException. A NULL record
+// logs named and returns (Windows faults; we do not host-crash). An
+// unhandled record takes the same terminal path as RaiseException
+// (filter, then terminate) — including the 0xe06d7363 type-name decode,
+// which lives in the RaiseException paths this forwards to.
+void TRT_STDCALL trt_RtlRaiseException(void* record_v) {
+  if (!record_v) {
+    boot_log("ntdll: RtlRaiseException(NULL record) -> ignored (named; "
+             "Windows would fault)");
+    return;
+  }
+  const u8* rec = (const u8*)record_v;
+  u32 code = 0, flags = 0, num = 0;
+  memcpy(&code, rec + 0, 4);
+  memcpy(&flags, rec + 4, 4);
+  memcpy(&num, rec + 24, 4);  // NumberParameters (x64 EXCEPTION_RECORD)
+  if (num > 15) num = 15;
+  u64 args[15] = {};
+  if (num) memcpy(args, rec + 32, num * 8);  // ExceptionInformation[]
+  trt_RaiseException(code, flags, num, args);
+}
+
 u64 TRT_STDCALL trt_CreateEventExW(void* attrs, const u16* name, u32 flags,
                                     u32 access) {
   (void)access;
@@ -12322,6 +12684,9 @@ static const trt_named_fn k_kernel32_fns[] = {
   {"DuplicateHandle", (void*)&trt_DuplicateHandle},
   {"AddVectoredExceptionHandler", (void*)&trt_AddVectoredExceptionHandler},
   {"RemoveVectoredExceptionHandler", (void*)&trt_RemoveVectoredExceptionHandler},
+  {"AddVectoredContinueHandler", (void*)&trt_AddVectoredContinueHandler},
+  {"RemoveVectoredContinueHandler", (void*)&trt_RemoveVectoredContinueHandler},
+  {"RtlRestoreContext", (void*)&trt_RtlRestoreContext},
   {"CreateEventExW", (void*)&trt_CreateEventExW},
   {"CreateEventExA", (void*)&trt_CreateEventExA},
   {"CreateSemaphoreExW", (void*)&trt_CreateSemaphoreExW},

@@ -39,6 +39,8 @@
 #  include <io.h>       // _chsize_s, _get_osfhandle
 #  include <windows.h>
 #else
+#  include <signal.h>     // kill() for TerminateJobObject child
+#  include <sys/resource.h>  // getrusage for job accounting
 #  include <sys/statvfs.h>
 #  include <sys/uio.h>  // process_vm_readv (IsBad*Ptr probe)
 #  include <unistd.h>   // ftruncate
@@ -69,6 +71,7 @@ extern "C" u32 TRT_STDCALL trt_GetLastError(void);
 extern "C" u32 TRT_STDCALL trt_GetTempFileNameW(const u16*, const u16*, u32, u16*);
 extern "C" int TRT_STDCALL trt_CreateDirectoryW(const u16* path, void* sa);
 extern "C" u32 TRT_STDCALL trt_GetCurrentProcessId(void);
+extern "C" void TRT_STDCALL trt_ExitProcess(u32 code);
 extern "C" void* TRT_GUEST_ABI trt_GetStdHandle(u32 handle_id);
 extern "C" int TRT_STDCALL trt_SetWaitableTimer(void* h, const i64* due_time,
                                                 i32 period, void* comp,
@@ -4371,14 +4374,91 @@ int TRT_STDCALL trt_CopyFileFromAppW(const u16* src, const u16* dst, int fail_ex
 // ---- Job objects -----------------------------------------------------------
 // A job is a record + a tagged handle in the kernel32 handle space (the same
 // pattern bridge_mem.cpp uses for map handles: tag high, slot+1 low, stable
-// slots). The guest IS the whole process, so jobs enforce nothing here —
-// limits are recorded and logged so SetInformationJobObject is observable,
-// and the PROCESS_MEMORY flag is a logged no-op.
+// slots). The guest IS the whole process and the only other modeled process
+// is the single CreateProcess child (trt_child_*), so those are the only two
+// assignable processes; anything else fails named instead of fake-assigning.
+//
+// Limit honesty (audit fix 11): every limit is exactly one of
+//   (a) ENFORCED with a named mechanism: PROCESS_MEMORY / JOB_MEMORY via the
+//       membudget ledger (effective ceiling = min(governor, job cap), new
+//       charges refuse with 1455), ACTIVE_PROCESS at Assign/CreateProcess
+//       (1816), KILL_ON_JOB_CLOSE + TerminateJobObject (real child kill;
+//       guest-self assignment really exits, as on Windows),
+//       DIE_ON_UNHANDLED_EXCEPTION (unhandled filter skipped, then die);
+//   (b) STORED + queryable + logged not-enforced: UI restrictions (no window
+//       station to restrict), end-of-job-time action, completion-port
+//       association (stored; no job notifications are ever posted),
+//       BREAKAWAY_OK / SILENT_BREAKAWAY_OK / PRESERVE_JOB_TIME (breakaway is
+//       honored at CreateProcess; preserve has no period to preserve);
+//   (c) SET FAILS honestly (87, named): working-set min/max, per-process /
+//       per-job user-time, affinity / subset-affinity, priority class,
+//       scheduling class, job-memory low/high watermarks, CPU-rate control
+//       (class 15), security limits (class 5) — the runtime cannot throttle
+//       or reprioritize the guest without lying about it.
+// QueryInformationJobObject reads THIS state (trt_QueryInformationJobObject
+// below; bridge_k32_handles.cpp forwards) — set limits read back exactly.
 namespace {
+// JOB_OBJECT_LIMIT_* bits this runtime understands at all.
+constexpr u32 k_limit_workingset = 0x0001u;
+constexpr u32 k_limit_process_time = 0x0002u;
+constexpr u32 k_limit_job_time = 0x0004u;
+constexpr u32 k_limit_active_process = 0x0008u;
+constexpr u32 k_limit_affinity = 0x0010u;
+constexpr u32 k_limit_priority_class = 0x0020u;
+constexpr u32 k_limit_preserve_job_time = 0x0040u;
+constexpr u32 k_limit_scheduling_class = 0x0080u;
+constexpr u32 k_limit_process_memory = 0x0100u;
+constexpr u32 k_limit_job_memory = 0x0200u;
+constexpr u32 k_limit_die_on_unhandled = 0x0400u;
+constexpr u32 k_limit_breakaway_ok = 0x0800u;
+constexpr u32 k_limit_silent_breakaway_ok = 0x1000u;
+constexpr u32 k_limit_kill_on_job_close = 0x2000u;
+constexpr u32 k_limit_subset_affinity = 0x4000u;
+constexpr u32 k_limit_job_memory_low = 0x8000u;
+constexpr u32 k_limit_job_memory_high = 0x10000u;
+constexpr u32 k_limit_known =
+    k_limit_workingset | k_limit_process_time | k_limit_job_time |
+    k_limit_active_process | k_limit_affinity | k_limit_priority_class |
+    k_limit_preserve_job_time | k_limit_scheduling_class |
+    k_limit_process_memory | k_limit_job_memory | k_limit_die_on_unhandled |
+    k_limit_breakaway_ok | k_limit_silent_breakaway_ok |
+    k_limit_kill_on_job_close | k_limit_subset_affinity |
+    k_limit_job_memory_low | k_limit_job_memory_high;
+// Bits whose enforcement the runtime cannot do truthfully: SET fails named.
+constexpr u32 k_limit_unenforceable =
+    k_limit_workingset | k_limit_process_time | k_limit_job_time |
+    k_limit_affinity | k_limit_priority_class | k_limit_scheduling_class |
+    k_limit_subset_affinity | k_limit_job_memory_low |
+    k_limit_job_memory_high;
+
 struct job_rec {
-  u32 limit_flags;          // JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags
-  u64 process_memory_limit; // recorded, never enforced (logged no-op)
-  int assigned;             // AssignProcessToJobObject happened
+  std::string name;          // named-job namespace key (empty = anonymous)
+  int refcount = 1;          // Create/Open handles; last close may kill
+  // JOBOBJECT_BASIC_LIMIT_INFORMATION (stored verbatim for query round-trip)
+  u64 per_process_user_time = 0;
+  u64 per_job_user_time = 0;
+  u32 limit_flags = 0;
+  u64 min_working_set = 0;
+  u64 max_working_set = 0;
+  u32 active_process_limit = 0;
+  u64 affinity = 0;
+  u32 priority_class = 0;
+  u32 scheduling_class = 0;
+  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION tail
+  u64 process_memory_limit = 0;
+  u64 job_memory_limit = 0;
+  u64 peak_memory = 0;       // membudget peak snapshot (guest = whole proc)
+  // Other stored classes
+  u32 ui_restrictions = 0;   // class 4
+  u32 end_of_job_time = 0;   // class 6 (0 terminate / 1 message)
+  u64 completion_key = 0;    // class 7
+  void* completion_port = nullptr;
+  bool has_completion = false;
+  // Assignment: the two modeled processes.
+  bool assigned_self = false;
+  bool assigned_child = false;
+  u32 total_processes = 0;   // ever assigned (accounting)
+  u32 terminated_processes = 0;
 };
 std::mutex g_jobs_mu;
 std::vector<std::unique_ptr<job_rec>> g_jobs;
@@ -4396,12 +4476,85 @@ u32 job_index(void* h) {
 
 u32 job_slot_alloc() {
   for (size_t i = 0; i < g_jobs.size(); ++i)
-    if (!g_jobs[i]) return (u32)i;
+    if (!g_jobs[i]) {
+      g_jobs[i].reset(new job_rec());
+      return (u32)i;
+    }
   if (g_jobs.size() >= 0xFFFF) return k_job_invalid;
-  g_jobs.push_back(std::unique_ptr<job_rec>(new job_rec{0, 0, 0}));
+  g_jobs.push_back(std::unique_ptr<job_rec>(new job_rec()));
   return (u32)(g_jobs.size() - 1);
 }
 
+void* job_handle_of(u32 idx) {
+  return (void*)(uintptr_t)(k_job_handle_tag | (u64)(idx + 1));
+}
+
+// Processes currently in the job: guest self, plus the modeled child only
+// while it is actually running (a terminated child leaves the job).
+u32 job_active_count(const job_rec& j) {
+  u32 n = j.assigned_self ? 1u : 0u;
+  if (j.assigned_child && trt_child_running) ++n;
+  return n;
+}
+
+// This job's memory cap contribution (0 = none): the tighter of the
+// process/job limits whose flags are set. Only counts while the guest
+// itself is assigned — the membudget ledger is the guest's commit; a cap on
+// a child-only job cannot be charged against it truthfully.
+u64 job_self_cap(const job_rec& j) {
+  if (!j.assigned_self) return 0;
+  u64 cap = 0;
+  if ((j.limit_flags & k_limit_process_memory) && j.process_memory_limit)
+    cap = j.process_memory_limit;
+  if ((j.limit_flags & k_limit_job_memory) && j.job_memory_limit)
+    cap = cap ? (cap < j.job_memory_limit ? cap : j.job_memory_limit)
+              : j.job_memory_limit;
+  return cap;
+}
+
+// Recompose the membudget job cap from every job the guest is in (nested
+// jobs: min wins). Caller holds g_jobs_mu.
+void job_recompute_cap_locked() {
+  u64 cap = 0;
+  for (const auto& jp : g_jobs) {
+    if (!jp) continue;
+    const u64 c = job_self_cap(*jp);
+    if (c && (!cap || c < cap)) cap = c;
+  }
+  trt_mem_budget_set_job_cap(cap);
+}
+
+void job_snapshot_peak(job_rec& j) {
+  if (j.assigned_self) {
+    const u64 peak = trt_mem_budget_peak();
+    if (peak > j.peak_memory) j.peak_memory = peak;
+  }
+}
+
+// Terminate the modeled child if it is in this job and running. Returns 1
+// if a running child was terminated. Caller holds g_jobs_mu; the kill is
+// of the guest's own forked/chainloaded child, never a host app.
+int job_terminate_child_locked(job_rec& j, u32 exit_code, const char* why) {
+  if (!j.assigned_child || !trt_child_running || trt_child_pid < 0) return 0;
+  char line[224];
+  snprintf(line, sizeof(line),
+           "kernel32: %s -> terminating job child pid=%d exit=%u", why,
+           trt_child_pid, exit_code);
+  LOG(line);
+#ifdef _WIN32
+  HANDLE hp = ::OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)trt_child_pid);
+  if (hp) {
+    ::TerminateProcess(hp, exit_code);
+    ::CloseHandle(hp);
+  }
+#else
+  ::kill((pid_t)trt_child_pid, SIGKILL);
+#endif
+  trt_child_running = 0;
+  trt_child_exit_code = exit_code;
+  ++j.terminated_processes;
+  return 1;
+}
 // ---- console attach + mitigation + stack guarantee state -------------------
 std::atomic<bool> g_console_attached{false};
 thread_local u32 t_stack_guarantee = 0;
@@ -4423,22 +4576,40 @@ void mit_policy_log(u32 policy, const char* what) {
 
 void* TRT_STDCALL trt_CreateJobObjectW(void* attrs, const u16* name) {
   (void)attrs;
-  char line[224];
-  char nm[64] = "";
-  const int have_name = name && trt_utf16_to_utf8(name, nm, sizeof(nm)) == 0;
+  char line[256];
+  char nm[128] = "";
+  const int have_name =
+      name && trt_utf16_to_utf8(name, nm, sizeof(nm)) == 0 && nm[0];
   std::lock_guard<std::mutex> lk(g_jobs_mu);
+  if (have_name) {
+    // Named namespace is in-process: creating an existing name returns the
+    // existing job + ERROR_ALREADY_EXISTS, exactly like Windows.
+    for (size_t i = 0; i < g_jobs.size(); ++i) {
+      if (g_jobs[i] && g_jobs[i]->name == nm) {
+        ++g_jobs[i]->refcount;
+        snprintf(line, sizeof(line),
+                 "kernel32: CreateJobObjectW(name=%s) -> existing job 0x%llx "
+                 "+ ERROR_ALREADY_EXISTS (183)",
+                 nm, (unsigned long long)(uintptr_t)job_handle_of((u32)i));
+        LOG(line);
+        trt_SetLastError(183);
+        return job_handle_of((u32)i);
+      }
+    }
+  }
   const u32 slot = job_slot_alloc();
   if (slot == k_job_invalid) {
     LOG("kernel32: CreateJobObjectW -> NULL (job table full)");
     trt_SetLastError(8);  // ERROR_NOT_ENOUGH_MEMORY
     return nullptr;
   }
-  const u64 h = k_job_handle_tag | (u64)(slot + 1);
-  snprintf(line, sizeof(line),
-           "kernel32: CreateJobObjectW -> 0x%llx (%s%s)",
+  if (have_name) g_jobs[slot]->name = nm;
+  const u64 h = (u64)(uintptr_t)job_handle_of(slot);
+  snprintf(line, sizeof(line), "kernel32: CreateJobObjectW -> 0x%llx (%s%s)",
            (unsigned long long)h, have_name ? "name=" : "anonymous",
            have_name ? nm : "");
   LOG(line);
+  trt_SetLastError(0);
   return (void*)(uintptr_t)h;
 }
 
@@ -4456,7 +4627,7 @@ void* TRT_STDCALL trt_CreateJobObjectA(void* attrs, const char* name) {
 
 int TRT_STDCALL trt_SetInformationJobObject(void* job, u32 cls, void* info,
                                             u32 cb) {
-  char line[256];
+  char line[320];
   std::lock_guard<std::mutex> lk(g_jobs_mu);
   const u32 idx = job_index(job);
   if (idx == k_job_invalid) {
@@ -4464,47 +4635,123 @@ int TRT_STDCALL trt_SetInformationJobObject(void* job, u32 cls, void* info,
     trt_SetLastError(6);  // ERROR_INVALID_HANDLE
     return 0;
   }
-  // JOBOBJECT_BASIC_LIMIT_INFORMATION (x64, 64 bytes): LimitFlags at +16.
-  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (144 bytes) = basic(64) +
-  // IO_COUNTERS(48) + 4 SIZE_Ts; ProcessMemoryLimit at +112.
   job_rec& j = *g_jobs[idx];
-  if (cls == 2 /*JobObjectBasicLimitInformation*/ && info && cb >= 64) {
-    j.limit_flags = *(const u32*)((const u8*)info + 16);
-    snprintf(line, sizeof(line),
-             "kernel32: SetInformationJobObject(BASIC, cb=%u) -> TRUE "
-             "LimitFlags=0x%x (recorded; the runtime enforces no job limits)",
-             cb, j.limit_flags);
-  } else if (cls == 9 /*JobObjectExtendedLimitInformation*/ && info &&
-             cb >= 144) {
-    j.limit_flags = *(const u32*)((const u8*)info + 16);
-    j.process_memory_limit = *(const u64*)((const u8*)info + 112);
-    if (j.limit_flags & 0x100u /*JOB_OBJECT_LIMIT_PROCESS_MEMORY*/) {
-      snprintf(line, sizeof(line),
-               "kernel32: SetInformationJobObject(EXTENDED, cb=%u) -> TRUE "
-               "LimitFlags=0x%x ProcessMemoryLimit=%llu MiB (logged no-op: "
-               "the runtime enforces no job memory cap)",
-               cb, j.limit_flags,
-               (unsigned long long)(j.process_memory_limit >> 20));
-    } else {
-      snprintf(line, sizeof(line),
-               "kernel32: SetInformationJobObject(EXTENDED, cb=%u) -> TRUE "
-               "LimitFlags=0x%x (recorded; the runtime enforces no job "
-               "limits)", cb, j.limit_flags);
-    }
-  } else {
+  auto fail = [&](const char* why) {
     snprintf(line, sizeof(line),
              "kernel32: SetInformationJobObject(class=%u, cb=%u) -> FALSE "
-             "(unsupported information class; named gap)", cls, cb);
+             "(%s; honest failure, nothing recorded)",
+             cls, cb, why);
     LOG(line);
     trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
     return 0;
+  };
+  if (!info) return fail("NULL information buffer");
+
+  if (cls == 2 || cls == 9) {
+    // BASIC (64): LimitFlags +16. EXTENDED (144) = basic + IO_COUNTERS(48)
+    // + ProcessMemoryLimit +112, JobMemoryLimit +120, peaks +128/+136
+    // (peaks are output-only; guest-supplied values are ignored).
+    const u32 need = (cls == 2) ? 64u : 144u;
+    if (cb < need) return fail("buffer smaller than the limit structure");
+    const u8* p = (const u8*)info;
+    u64 v64[8];
+    memcpy(v64, p, sizeof(v64));  // first 64 bytes, field offsets below
+    const u32 flags = *(const u32*)(p + 16);
+    const u32 active_limit = *(const u32*)(p + 40);
+    u64 proc_mem = j.process_memory_limit;
+    u64 job_mem = j.job_memory_limit;
+    if (cls == 9) {
+      memcpy(&proc_mem, p + 112, 8);
+      memcpy(&job_mem, p + 120, 8);
+    }
+    if (flags & ~k_limit_known) {
+      snprintf(line, sizeof(line),
+               "unknown LimitFlags bits 0x%x", flags & ~k_limit_known);
+      return fail(line);
+    }
+    if (flags & k_limit_unenforceable) {
+      snprintf(line, sizeof(line),
+               "LimitFlags 0x%x asks for working-set/time/affinity/priority/"
+               "scheduling limits the runtime cannot enforce truthfully",
+               flags & k_limit_unenforceable);
+      return fail(line);
+    }
+    if ((flags & k_limit_process_memory) && !proc_mem)
+      return fail("PROCESS_MEMORY flag with ProcessMemoryLimit=0");
+    if ((flags & k_limit_job_memory) && !job_mem)
+      return fail("JOB_MEMORY flag with JobMemoryLimit=0");
+    if ((flags & k_limit_active_process) && !active_limit)
+      return fail("ACTIVE_PROCESS flag with ActiveProcessLimit=0");
+    j.per_process_user_time = v64[0];
+    j.per_job_user_time = v64[1];
+    j.limit_flags = flags;
+    j.min_working_set = v64[3];
+    j.max_working_set = v64[4];
+    j.active_process_limit = active_limit;
+    j.affinity = v64[6];
+    j.priority_class = *(const u32*)(p + 56);
+    j.scheduling_class = *(const u32*)(p + 60);
+    if (cls == 9) {
+      j.process_memory_limit = proc_mem;
+      j.job_memory_limit = job_mem;
+    }
+    job_snapshot_peak(j);
+    job_recompute_cap_locked();
+    const u64 cap = job_self_cap(j);
+    snprintf(line, sizeof(line),
+             "kernel32: SetInformationJobObject(%s, cb=%u) -> TRUE "
+             "LimitFlags=0x%x%s",
+             cls == 2 ? "BASIC" : "EXTENDED", cb, flags,
+             cap ? " (memory cap ENFORCED via membudget; new charges "
+                   "refuse 1455 past it)"
+                 : "");
+    LOG(line);
+    if ((flags & (k_limit_process_memory | k_limit_job_memory)) && !cap) {
+      LOG("kernel32: job memory limit recorded but NOT enforced yet: the "
+          "guest is not assigned to this job (cap arms on AssignProcess)");
+    }
+    return 1;
   }
-  LOG(line);
-  return 1;
+  if (cls == 4) {  // BasicUIRestrictions: one DWORD
+    if (cb < 4) return fail("buffer smaller than UIRestrictionsClass");
+    j.ui_restrictions = *(const u32*)info;
+    snprintf(line, sizeof(line),
+             "kernel32: SetInformationJobObject(UI_RESTRICTIONS=0x%x) -> "
+             "TRUE (stored + queryable; no window station to restrict)",
+             j.ui_restrictions);
+    LOG(line);
+    return 1;
+  }
+  if (cls == 6) {  // EndOfJobTimeInformation: one DWORD (0/1)
+    if (cb < 4) return fail("buffer smaller than EndOfJobTimeInformation");
+    const u32 v = *(const u32*)info;
+    if (v > 1) return fail("EndOfJobTime action must be 0 or 1");
+    j.end_of_job_time = v;
+    snprintf(line, sizeof(line),
+             "kernel32: SetInformationJobObject(END_OF_JOB_TIME=%u) -> TRUE "
+             "(stored + queryable; job-time limits themselves fail named)",
+             v);
+    LOG(line);
+    return 1;
+  }
+  if (cls == 7) {  // AssociateCompletionPortInformation: key + port
+    if (cb < 16) return fail("buffer smaller than AssociateCompletionPort");
+    memcpy(&j.completion_key, info, 8);
+    memcpy(&j.completion_port, (const u8*)info + 8, 8);
+    j.has_completion = true;
+    LOG("kernel32: SetInformationJobObject(ASSOCIATE_COMPLETION_PORT) -> "
+        "TRUE (stored + queryable; no job notifications are posted)");
+    return 1;
+  }
+  if (cls == 15)
+    return fail("CPU-rate control cannot throttle the guest truthfully");
+  if (cls == 5)
+    return fail("security limits are not modeled");
+  return fail("unsupported information class");
 }
 
 int TRT_STDCALL trt_AssignProcessToJobObject(void* job, void* proc) {
-  char line[192];
+  char line[256];
   std::lock_guard<std::mutex> lk(g_jobs_mu);
   const u32 idx = job_index(job);
   if (idx == k_job_invalid) {
@@ -4512,40 +4759,96 @@ int TRT_STDCALL trt_AssignProcessToJobObject(void* job, void* proc) {
     trt_SetLastError(6);
     return 0;
   }
-  g_jobs[idx]->assigned = 1;
+  job_rec& j = *g_jobs[idx];
+  const uintptr_t pv = (uintptr_t)proc;
+  const bool is_self = (pv == (uintptr_t)-1) || (pv == 0xFFFFFFFFu);
+  const bool is_child = !is_self && proc && trt_child_pid >= 0;
+  if (!is_self && !is_child) {
+    snprintf(line, sizeof(line),
+             "kernel32: AssignProcessToJobObject(job=0x%llx, proc=%p) -> "
+             "FALSE (only the guest itself and the modeled child process "
+             "exist to assign)",
+             (unsigned long long)(uintptr_t)job, proc);
+    LOG(line);
+    trt_SetLastError(6);
+    return 0;
+  }
+  const bool already = is_self ? j.assigned_self : j.assigned_child;
+  if (!already && (j.limit_flags & k_limit_active_process) &&
+      job_active_count(j) >= j.active_process_limit) {
+    snprintf(line, sizeof(line),
+             "kernel32: AssignProcessToJobObject(job=0x%llx) -> FALSE "
+             "ERROR_NOT_ENOUGH_QUOTA (1816): ACTIVE_PROCESS limit %u reached",
+             (unsigned long long)(uintptr_t)job, j.active_process_limit);
+    LOG(line);
+    trt_SetLastError(1816);
+    return 0;
+  }
+  if (!already) {
+    if (is_self) j.assigned_self = true; else j.assigned_child = true;
+    ++j.total_processes;
+  }
+  job_snapshot_peak(j);
+  job_recompute_cap_locked();
   snprintf(line, sizeof(line),
-           "kernel32: AssignProcessToJobObject(job=0x%llx, proc=%p) -> TRUE "
-           "(single-process runtime: the guest is the job)",
-           (unsigned long long)(uintptr_t)job, proc);
+           "kernel32: AssignProcessToJobObject(job=0x%llx, %s) -> TRUE%s",
+           (unsigned long long)(uintptr_t)job,
+           is_self ? "guest self" : "modeled child",
+           already ? " (already assigned)" : "");
   LOG(line);
   return 1;
 }
 
 int TRT_STDCALL trt_TerminateJobObject(void* job, u32 exit_code) {
-  char line[160];
-  std::lock_guard<std::mutex> lk(g_jobs_mu);
-  if (job_index(job) == k_job_invalid) {
-    LOG("kernel32: TerminateJobObject -> FALSE (invalid job handle)");
-    trt_SetLastError(6);
-    return 0;
+  char line[256];
+  bool kill_self = false;
+  {
+    std::lock_guard<std::mutex> lk(g_jobs_mu);
+    const u32 idx = job_index(job);
+    if (idx == k_job_invalid) {
+      LOG("kernel32: TerminateJobObject -> FALSE (invalid job handle)");
+      trt_SetLastError(6);
+      return 0;
+    }
+    job_rec& j = *g_jobs[idx];
+    job_terminate_child_locked(j, exit_code, "TerminateJobObject");
+    kill_self = j.assigned_self;
+    if (kill_self) ++j.terminated_processes;
+    snprintf(line, sizeof(line),
+             "kernel32: TerminateJobObject(job=0x%llx, exit=%u) -> TRUE%s",
+             (unsigned long long)(uintptr_t)job, exit_code,
+             kill_self ? " (guest itself is in this job: terminating the "
+                         "guest, as Windows would)"
+                       : "");
+    LOG(line);
   }
-  snprintf(line, sizeof(line),
-           "kernel32: TerminateJobObject(job=0x%llx, exit=%u) -> TRUE "
-           "(logged: the guest process itself is not terminated)",
-           (unsigned long long)(uintptr_t)job, exit_code);
-  LOG(line);
+  if (kill_self) trt_ExitProcess(exit_code);
   return 1;
 }
 
 void* TRT_STDCALL trt_OpenJobObjectW(u32 access, int inherit,
                                      const u16* name) {
   (void)access; (void)inherit;
-  char line[192];
-  char nm[64] = "";
-  const int have_name = name && trt_utf16_to_utf8(name, nm, sizeof(nm)) == 0;
+  char line[256];
+  char nm[128] = "";
+  const int have_name =
+      name && trt_utf16_to_utf8(name, nm, sizeof(nm)) == 0 && nm[0];
+  if (have_name) {
+    std::lock_guard<std::mutex> lk(g_jobs_mu);
+    for (size_t i = 0; i < g_jobs.size(); ++i) {
+      if (g_jobs[i] && g_jobs[i]->name == nm) {
+        ++g_jobs[i]->refcount;
+        snprintf(line, sizeof(line),
+                 "kernel32: OpenJobObjectW(%s) -> 0x%llx (named job found)",
+                 nm, (unsigned long long)(uintptr_t)job_handle_of((u32)i));
+        LOG(line);
+        return job_handle_of((u32)i);
+      }
+    }
+  }
   snprintf(line, sizeof(line),
-           "kernel32: OpenJobObjectW(%s) -> NULL (no named-job namespace in "
-           "the runtime; honest ERROR_FILE_NOT_FOUND)",
+           "kernel32: OpenJobObjectW(%s) -> NULL ERROR_FILE_NOT_FOUND (2): "
+           "no such named job in this process",
            have_name ? nm : "null");
   LOG(line);
   trt_SetLastError(2);  // ERROR_FILE_NOT_FOUND
@@ -4566,32 +4869,40 @@ void* TRT_STDCALL trt_OpenJobObjectA(u32 access, int inherit,
 }
 
 int TRT_STDCALL trt_IsProcessInJob(void* proc, void* job, int* out) {
-  (void)proc;
   char line[192];
   if (!out) {
     trt_SetLastError(87);
     return 0;
   }
+  const uintptr_t pv = (uintptr_t)proc;
+  const bool is_self = (pv == (uintptr_t)-1) || (pv == 0xFFFFFFFFu);
+  std::lock_guard<std::mutex> lk(g_jobs_mu);
   if (!job) {
-    // the probe games run at boot: "am I inside any job?" — the runtime
-    // puts the guest in no job, so the honest answer is FALSE.
-    *out = 0;
-    static std::atomic<char> once{0};
-    if (!once.exchange(1)) {
-      snprintf(line, sizeof(line),
-               "kernel32: IsProcessInJob(NULL job) -> TRUE, *out=FALSE "
-               "(guest runs in no job)");
-      LOG(line);
+    // "am I inside any job?" — answer from real assignment state.
+    int in = 0;
+    for (const auto& jp : g_jobs) {
+      if (!jp) continue;
+      if (is_self ? jp->assigned_self
+                  : (jp->assigned_child && trt_child_running))
+        in = 1;
     }
+    *out = in;
+    snprintf(line, sizeof(line),
+             "kernel32: IsProcessInJob(NULL job, %s) -> TRUE, *out=%d",
+             is_self ? "self" : "child", in);
+    LOG(line);
     return 1;
   }
-  std::lock_guard<std::mutex> lk(g_jobs_mu);
   const u32 idx = job_index(job);
   if (idx == k_job_invalid) {
     trt_SetLastError(6);
     return 0;
   }
-  *out = g_jobs[idx]->assigned ? 1 : 0;
+  const job_rec& j = *g_jobs[idx];
+  *out = (is_self ? j.assigned_self
+                  : (j.assigned_child && trt_child_running))
+             ? 1
+             : 0;
   snprintf(line, sizeof(line),
            "kernel32: IsProcessInJob(job=0x%llx) -> TRUE, *out=%d",
            (unsigned long long)(uintptr_t)job, *out);
@@ -4599,6 +4910,170 @@ int TRT_STDCALL trt_IsProcessInJob(void* proc, void* job, int* out) {
   return 1;
 }
 
+// The one QueryInformationJobObject: reads the job_rec state Set wrote.
+// Classes 1/2/3/4/6/7/8/9 real from state; 5/11/12/13/15 and unknown
+// classes fail named (consistent with Set). Too-small buffer: FALSE +
+// ERROR_INSUFFICIENT_BUFFER (122) + *ret_len = needed (class 3 instead
+// fills what fits and reports assigned > in-list, per Windows).
+int TRT_STDCALL trt_QueryInformationJobObject(void* job, u32 cls, void* info,
+                                              u32 len, u32* ret_len) {
+  std::lock_guard<std::mutex> lk(g_jobs_mu);
+  const u32 idx = job_index(job);
+  if (idx == k_job_invalid) {
+    if (ret_len) *ret_len = 0;
+    trt_SetLastError(6);
+    return 0;
+  }
+  job_rec& j = *g_jobs[idx];
+  job_snapshot_peak(j);
+  u32 need = 0;
+  switch (cls) {
+    case 1: need = 48; break;   // BasicAccountingInformation
+    case 2: need = 64; break;   // BasicLimitInformation
+    case 3: need = 8 + 8 * job_active_count(j); break;  // BasicProcessIdList
+    case 4: need = 4; break;    // BasicUIRestrictions
+    case 6: need = 4; break;    // EndOfJobTimeInformation
+    case 7: need = 16; break;   // AssociateCompletionPortInformation
+    case 8: need = 96; break;   // BasicAndIoAccountingInformation
+    case 9: need = 144; break;  // ExtendedLimitInformation
+    default: {
+      char line[192];
+      snprintf(line, sizeof(line),
+               "kernel32: QueryInformationJobObject(class=%u) -> FALSE "
+               "(unsupported information class; named gap, matches Set)",
+               cls);
+      LOG(line);
+      if (ret_len) *ret_len = 0;
+      trt_SetLastError(87);
+      return 0;
+    }
+  }
+  if (!info && len > 0) {
+    if (ret_len) *ret_len = 0;
+    trt_SetLastError(87);
+    return 0;
+  }
+  if (cls != 3 && len < need) {
+    if (ret_len) *ret_len = need;
+    trt_SetLastError(122);  // ERROR_INSUFFICIENT_BUFFER
+    return 0;
+  }
+  if (cls == 3 && len < 8) {
+    if (ret_len) *ret_len = need;
+    trt_SetLastError(122);
+    return 0;
+  }
+  u8* p = (u8*)info;
+  auto put64 = [&](u32 off, u64 v) { memcpy(p + off, &v, 8); };
+  auto put32 = [&](u32 off, u32 v) { memcpy(p + off, &v, 4); };
+  auto write_basic_limits = [&](u32 base) {
+    put64(base + 0, j.per_process_user_time);
+    put64(base + 8, j.per_job_user_time);
+    put32(base + 16, j.limit_flags);
+    put32(base + 20, 0);
+    put64(base + 24, j.min_working_set);
+    put64(base + 32, j.max_working_set);
+    put32(base + 40, j.active_process_limit);
+    put32(base + 44, 0);
+    put64(base + 48, j.affinity);
+    put32(base + 56, j.priority_class);
+    put32(base + 60, j.scheduling_class);
+  };
+  auto write_accounting = [&](u32 base) {
+    // Guest is the whole process: its CPU time is the job's. ThisPeriod
+    // mirrors Total (no period reset is modeled). IO_COUNTERS (class 8
+    // tail) stay zero — per-job IO is not tracked, named here not faked.
+    u64 user_100ns = 0, kernel_100ns = 0;
+    u32 faults = 0;
+#ifndef _WIN32
+    struct rusage ru;
+    if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+      user_100ns = (u64)ru.ru_utime.tv_sec * 10000000ull +
+                   (u64)ru.ru_utime.tv_usec * 10ull;
+      kernel_100ns = (u64)ru.ru_stime.tv_sec * 10000000ull +
+                     (u64)ru.ru_stime.tv_usec * 10ull;
+      faults = (u32)(ru.ru_minflt + ru.ru_majflt);
+    }
+#else
+    FILETIME c, e, k, u;
+    if (::GetProcessTimes(::GetCurrentProcess(), &c, &e, &k, &u)) {
+      memcpy(&kernel_100ns, &k, 8);
+      memcpy(&user_100ns, &u, 8);
+    }
+#endif
+    put64(base + 0, user_100ns);
+    put64(base + 8, kernel_100ns);
+    put64(base + 16, user_100ns);
+    put64(base + 24, kernel_100ns);
+    put32(base + 32, faults);
+    put32(base + 36, j.total_processes);
+    put32(base + 40, job_active_count(j));
+    put32(base + 44, j.terminated_processes);
+  };
+  memset(p, 0, cls == 3 ? len : need);
+  switch (cls) {
+    case 1: write_accounting(0); break;
+    case 8: write_accounting(0); break;  // + zeroed IO_COUNTERS at +48
+    case 2: write_basic_limits(0); break;
+    case 9:
+      write_basic_limits(0);
+      // IO_COUNTERS at +64 zeroed (not tracked, see write_accounting note)
+      put64(112, j.process_memory_limit);
+      put64(120, j.job_memory_limit);
+      put64(128, j.peak_memory);
+      put64(136, j.peak_memory);
+      break;
+    case 3: {
+      const u32 assigned = job_active_count(j);
+      const u32 fits = (len - 8) / 8;
+      const u32 in_list = assigned < fits ? assigned : fits;
+      put32(0, assigned);
+      put32(4, in_list);
+      u32 n = 0;
+      if (j.assigned_self && n < in_list)
+        put64(8 + 8 * n++, trt_GetCurrentProcessId());
+      if (j.assigned_child && trt_child_running && n < in_list)
+        put64(8 + 8 * n++, (u64)(u32)trt_child_pid);
+      if (ret_len) *ret_len = 8 + 8 * in_list;
+      return 1;
+    }
+    case 4: put32(0, j.ui_restrictions); break;
+    case 6: put32(0, j.end_of_job_time); break;
+    case 7:
+      put64(0, j.has_completion ? j.completion_key : 0);
+      put64(8, j.has_completion ? (u64)(uintptr_t)j.completion_port : 0);
+      break;
+  }
+  if (ret_len) *ret_len = need;
+  return 1;
+}
+
+// CreateProcess gate: a child created by a guest in an ACTIVE_PROCESS-
+// limited job joins that job (unless breakaway applies) and must fit.
+int trt_job_active_process_would_exceed(u32 create_flags) {
+  std::lock_guard<std::mutex> lk(g_jobs_mu);
+  for (const auto& jp : g_jobs) {
+    if (!jp || !jp->assigned_self) continue;
+    if (!(jp->limit_flags & k_limit_active_process)) continue;
+    if (jp->limit_flags & k_limit_silent_breakaway_ok) continue;
+    if ((create_flags & 0x01000000u /*CREATE_BREAKAWAY_FROM_JOB*/) &&
+        (jp->limit_flags & k_limit_breakaway_ok))
+      continue;
+    if (job_active_count(*jp) >= jp->active_process_limit) return 1;
+  }
+  return 0;
+}
+
+// DIE_ON_UNHANDLED_EXCEPTION on any job the guest is in.
+int trt_job_die_on_unhandled(void) {
+  std::lock_guard<std::mutex> lk(g_jobs_mu);
+  for (const auto& jp : g_jobs) {
+    if (jp && jp->assigned_self &&
+        (jp->limit_flags & k_limit_die_on_unhandled))
+      return 1;
+  }
+  return 0;
+}
 // ---- Console attach --------------------------------------------------------
 // AllocConsole/FreeConsole manage a headless console RECORD: the game's CRT
 // boot and logging paths proceed. There is still no host pipe behind stdout
@@ -4691,13 +5166,35 @@ int trt_gap_handle_close(void* h) {
     }
   }
   {
-    std::lock_guard<std::mutex> lk(g_jobs_mu);
-    const u32 idx = job_index(h);
-    if (idx != k_job_invalid) {
-      g_jobs[idx].reset();
-      LOG("kernel32: CloseHandle -> job record released");
-      return 1;
+    bool kill_self = false;
+    {
+      std::lock_guard<std::mutex> lk(g_jobs_mu);
+      const u32 idx = job_index(h);
+      if (idx != k_job_invalid) {
+        job_rec& j = *g_jobs[idx];
+        if (--j.refcount > 0) {
+          LOG("kernel32: CloseHandle -> job handle released (job stays "
+              "alive on remaining handles)");
+          return 1;
+        }
+        // Last handle: KILL_ON_JOB_CLOSE really terminates the job's
+        // processes — the modeled child by kill, the guest itself by exit
+        // (the classic launcher pattern; a guest that assigned itself and
+        // closes its only job handle dies on Windows too).
+        if (j.limit_flags & k_limit_kill_on_job_close) {
+          job_terminate_child_locked(j, 1, "KILL_ON_JOB_CLOSE");
+          kill_self = j.assigned_self;
+          if (kill_self)
+            LOG("kernel32: KILL_ON_JOB_CLOSE -> guest itself is in this "
+                "job; terminating the guest (exit 1), as Windows would");
+        }
+        g_jobs[idx].reset();
+        job_recompute_cap_locked();
+        LOG("kernel32: CloseHandle -> job record released (last handle)");
+        if (!kill_self) return 1;
+      }
     }
+    if (kill_self) trt_ExitProcess(1);
   }
   return 0;
 }

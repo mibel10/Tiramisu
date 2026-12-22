@@ -373,25 +373,10 @@ int TRT_STDCALL k_WriteProcessMemory(void* proc, void* base, const void* buf,
 
 int TRT_STDCALL k_QueryInformationJobObject(void* job, u32 cls, void* info,
                                             u32 len, u32* ret_len) {
-  (void)job;
-  if (!info && len > 0) {
-    trt_SetLastError(k_err_invalid_param);
-    return 0;
-  }
-  // Zero basic/extended limit structures cleanly instead of reaching host job kernel.
-  if (cls == 2u && len >= 64u) {  // JobObjectBasicLimitInformation
-    memset(info, 0, len);
-    if (ret_len) *ret_len = 64u;
-    return 1;
-  }
-  if (cls == 9u && len >= 144u) {  // JobObjectExtendedLimitInformation
-    memset(info, 0, len);
-    if (ret_len) *ret_len = 144u;
-    return 1;
-  }
-  if (ret_len) *ret_len = 0;
-  trt_SetLastError(k_err_not_supported);
-  return 0;
+  // One implementation, in bridge_kernel32_gap.cpp next to the job records
+  // SetInformationJobObject writes — this used to zero the buffers and
+  // ignore the handle, so set limits never read back (split-brain).
+  return trt_QueryInformationJobObject(job, cls, info, len, ret_len);
 }
 
 // ---- Threadpool I/O & stack info (prevent real ntdll TpAllocIoCompletion) --
