@@ -17,6 +17,17 @@
 //   0x400 GetCaps reported blit capability
 //   0x800 GetDisplayMode round-trips the mode
 //   0x1000 clipper: CreateClipper + SetHWnd/GetHWnd/SetClipList/GetClipList
+//   0x2000 QI IID gate + CreateEx IID gate (unknown -> E_NOINTERFACE/null)
+//   0x4000 DDERR codes (NOPALETTEATTACHED/COLORKEYNOTSET/NODC/NOTFOUND)
+//   0x8000 BltFast dx/dy beyond dst: no crash, no write
+//   0x10000 flip chain: COMPLEX|FLIP+backbuffer, GetAttachedSurface,
+//           Flip x2 + override swap front/back stores, bad override named
+//   0x20000 invalid caps: FLIP w/o COMPLEX, backbuffer count 4
+//   0x40000 AddAttachedSurface/DeleteAttachedSurface real + named fails
+//   0x80000 BltFast partial-dst + src-rect clip
+// Phase 2 (entry arg a==1, host hooks removed): flip chain created,
+// Flip and primary Unlock return DDERR_NODIRECTDRAWSUPPORT and the
+// failed Flip does not rotate. Bits 0x1/0x2/0x4/0x8/0x10.
 typedef unsigned int u32;
 typedef int i32;
 typedef unsigned char u8;
@@ -41,13 +52,120 @@ static void* vmethod(void* obj, u32 slot) {
   return vtbl[slot];
 }
 
+// GUID byte layout (Data1/2/3 little-endian, Data4 as-is).
+static const u8 iid_dd7[16] = {0xC0,0x5E,0xE6,0x15,0x9C,0x3B,0xD2,0x11,
+                               0xB9,0x2F,0x00,0x60,0x97,0x97,0xEA,0x5B};
+static const u8 iid_surf7[16] = {0x80,0x5A,0x67,0x06,0x9B,0x3B,0xD2,0x11,
+                                 0xB9,0x2F,0x00,0x60,0x97,0x97,0xEA,0x5B};
+static const u8 iid_clipper[16] = {0x85,0xDB,0x14,0x6C,0x33,0xA7,0xCE,0x11,
+                                   0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
+static const u8 iid_gamma[16] = {0x3E,0x1C,0xC1,0x69,0x4B,0x46,0xD1,0x11,
+                                 0xAD,0x7A,0x00,0xC0,0x4F,0xC2,0x9B,0x4E};
+
+static u32 qi(void* obj, const u8* iid, void** out) {
+  return ((u32 GSTD (*)(void*, const void*, void**))vmethod(obj, 0))(obj, iid,
+                                                                     out);
+}
+static u32 rel(void* obj) {
+  return ((u32 GSTD (*)(void*))vmethod(obj, 2))(obj);
+}
+static void make_desc(u8* desc, u32 w, u32 h, u32 caps, u32 back_count) {
+  for (u32 i = 0; i < 120; ++i) desc[i] = 0;
+  *(u32*)(desc + 0) = 120;
+  *(u32*)(desc + 4) = 0x00001007u | (back_count ? 0x20u : 0u);
+  *(u32*)(desc + 8) = h;
+  *(u32*)(desc + 12) = w;
+  *(u32*)(desc + 20) = back_count;
+  *(u32*)(desc + 72) = 32;
+  *(u32*)(desc + 76) = 0x00000040;
+  *(u32*)(desc + 84) = 32;
+  *(u32*)(desc + 88) = 0x00FF0000;
+  *(u32*)(desc + 92) = 0x0000FF00;
+  *(u32*)(desc + 96) = 0x000000FF;
+  *(u32*)(desc + 104) = caps;
+}
+static u32 create_surf(void* dd, u8* desc, void** out) {
+  return ((u32 GSTD (*)(void*, void*, void**, void*))vmethod(dd, 6))(dd, desc,
+                                                                     out, 0);
+}
+// Lock, fill w*h with color, Unlock; returns the Unlock hr (primary
+// Unlock presents; backbuffer/offscreen Unlock does not).
+static u32 fill_surf(void* surf, u32 w, u32 h, u32 color) {
+  u8 sd[120];
+  for (u32 i = 0; i < 120; ++i) sd[i] = 0;
+  *(u32*)(sd + 0) = 120;
+  if (((u32 GSTD (*)(void*, void*, void*, u32, void*))vmethod(surf, 25))(
+          surf, 0, sd, 0, 0) != 0)
+    return 0xFFFFFFFFu;
+  u8* px = *(u8**)(sd + 32);
+  const u32 pitch = *(u32*)(sd + 16);
+  if (!px) return 0xFFFFFFFFu;
+  for (u32 y = 0; y < h; ++y) {
+    u32* row = (u32*)(px + (u64)y * pitch);
+    for (u32 x = 0; x < w; ++x) row[x] = color;
+  }
+  return ((u32 GSTD (*)(void*, void*))vmethod(surf, 32))(surf, 0);
+}
+// Lock, read one pixel, Unlock (primary Unlock presents the front).
+static u32 read_px(void* surf, u32 x, u32 y, u32* unlock_hr) {
+  u8 sd[120];
+  for (u32 i = 0; i < 120; ++i) sd[i] = 0;
+  *(u32*)(sd + 0) = 120;
+  if (((u32 GSTD (*)(void*, void*, void*, u32, void*))vmethod(surf, 25))(
+          surf, 0, sd, 0, 0) != 0)
+    return 0xDEADBEEFu;
+  u8* px = *(u8**)(sd + 32);
+  const u32 pitch = *(u32*)(sd + 16);
+  const u32 v = px ? *(u32*)(px + (u64)y * pitch + x * 4) : 0xDEADBEEFu;
+  const u32 hr = ((u32 GSTD (*)(void*, void*))vmethod(surf, 32))(surf, 0);
+  if (unlock_hr) *unlock_hr = hr;
+  return v;
+}
+static u32 flip_surf(void* surf, void* override_surf) {
+  return ((u32 GSTD (*)(void*, void*, u32))vmethod(surf, 11))(surf,
+                                                              override_surf, 0);
+}
+static u32 get_attached(void* surf, u32 caps, void** out) {
+  u32 capstruct[4] = {caps, 0, 0, 0};
+  return ((u32 GSTD (*)(void*, void*, void**))vmethod(surf, 12))(surf,
+                                                                  capstruct,
+                                                                  out);
+}
+
+// Phase 2: host hooks removed. Present must fail named, chain intact.
+static u32 guest_ddraw_nohost(void) {
+  u32 bits = 0;
+  void* dd = 0;
+  if (DirectDrawCreateEx(0, &dd, iid_dd7, 0) != 0 || !dd) return 0;
+  u8 desc[120];
+  make_desc(desc, 64, 64, 0x200u | 0x10u | 0x8u, 1);
+  void* prim = 0;
+  void* back = 0;
+  if (create_surf(dd, desc, &prim) == 0 && prim &&
+      get_attached(prim, 0x4u, &back) == 0 && back && back != prim)
+    bits |= 0x1u;
+  if (!prim || !back) return bits;
+  // primary Unlock with no host: named failure, not DD_OK
+  if (fill_surf(prim, 64, 64, 0xFFFF0000u) == 0x887600DEu) bits |= 0x4u;
+  fill_surf(back, 64, 64, 0xFF00FF00u);
+  if (flip_surf(prim, 0) == 0x887600DEu) bits |= 0x2u;
+  // failed Flip must not rotate: front is still red
+  u32 uhr = 0;
+  if (read_px(prim, 0, 0, &uhr) == 0xFFFF0000u && uhr == 0x887600DEu)
+    bits |= 0x8u;
+  void* out = (void*)0x1;
+  if (qi(prim, iid_gamma, &out) == 0x80004002u && !out) bits |= 0x10u;
+  return bits;
+}
+
 u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
-  (void)a; (void)b; (void)c;
+  (void)b; (void)c;
+  if (a == 1) return guest_ddraw_nohost();
   u32 bits = 0;
 
   // 1. device (DirectDrawCreateEx -> IDirectDraw7)
   void* dd = 0;
-  if (DirectDrawCreateEx(0, &dd, 0, 0) == 0 && dd) bits |= 0x001u;
+  if (DirectDrawCreateEx(0, &dd, iid_dd7, 0) == 0 && dd) bits |= 0x001u;
 
   // 2. SetCooperativeLevel (slot 20)
   if (dd) {
@@ -220,5 +338,156 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
     }
   }
 
+  // 14. QI IID gate + CreateEx IID gate.
+  if (dd && prim) {
+    u32 ok = 1;
+    void* out = (void*)0x1;
+    if (qi(dd, iid_gamma, &out) != 0x80004002u || out) ok = 0;
+    out = 0;
+    if (qi(dd, iid_dd7, &out) != 0 || out != dd) ok = 0; else rel(out);
+    out = (void*)0x1;
+    if (qi(prim, iid_gamma, &out) != 0x80004002u || out) ok = 0;
+    out = 0;
+    if (qi(prim, iid_surf7, &out) != 0 || out != prim) ok = 0; else rel(out);
+    void* clip2 = 0;
+    if (((u32 GSTD (*)(void*, u32, void**, void*))vmethod(dd, 4))(dd, 0,
+            &clip2, 0) == 0 && clip2) {
+      out = 0;
+      if (qi(clip2, iid_clipper, &out) != 0 || out != clip2) ok = 0;
+      else rel(out);
+      out = (void*)0x1;
+      if (qi(clip2, iid_surf7, &out) != 0x80004002u || out) ok = 0;
+      rel(clip2);
+    } else ok = 0;
+    void* dd_bad = (void*)0x1;
+    if (DirectDrawCreateEx(0, &dd_bad, iid_gamma, 0) != 0x80004002u || dd_bad)
+      ok = 0;
+    if (ok) bits |= 0x2000u;
+  }
+
+  // 15. DDERR codes on the plain (chainless) primary + DD object.
+  if (dd && prim) {
+    u32 ok = 1;
+    void* out = (void*)0x1;
+    if (get_attached(prim, 0x4u, &out) != 0x887600FFu || out) ok = 0;
+    out = (void*)0x1;
+    if (((u32 GSTD (*)(void*, void**))vmethod(prim, 20))(prim, &out) !=
+            0x8876023Cu || out) ok = 0;  // GetPalette
+    u32 ck[2] = {0, 0};
+    if (((u32 GSTD (*)(void*, u32, void*))vmethod(prim, 16))(prim, 0x8, ck) !=
+            0x88760190u) ok = 0;  // GetColorKey
+    void* hdc = (void*)0x1;
+    if (((u32 GSTD (*)(void*, void**))vmethod(prim, 17))(prim, &hdc) !=
+            0x8876024Au || hdc) ok = 0;  // GetDC
+    u32 pdsz = 0;
+    if (((u32 GSTD (*)(void*, const void*, void*, u32*))vmethod(prim, 41))(
+            prim, iid_dd7, 0, &pdsz) != 0x887600FFu) ok = 0;  // GetPrivateData
+    out = (void*)0x1;
+    if (((u32 GSTD (*)(void*, u64, void**))vmethod(dd, 24))(dd, 0, &out) !=
+            0x887600FFu || out) ok = 0;  // GetSurfaceFromDC
+    if (ok) bits |= 0x4000u;
+  }
+
+  // 16. BltFast far beyond the destination: no crash, no write.
+  if (prim && off) {
+    const u32 hr = ((u32 GSTD (*)(void*, u32, u32, void*, void*, u32))
+                    vmethod(prim, 7))(prim, 100000, 100000, off, 0, 0);
+    u32 uhr = 0;
+    const u32 px0 = read_px(prim, 0, 0, &uhr);
+    if (hr == 0 && uhr == 0 && px0 == 0xFF000040u) bits |= 0x8000u;
+  }
+
+  // 17. Invalid flip caps are named DDERR_INVALIDCAPS, out null.
+  if (dd) {
+    u32 ok = 1;
+    u8 d2[120];
+    void* out = (void*)0x1;
+    make_desc(d2, 64, 64, 0x200u | 0x10u, 1);  // FLIP without COMPLEX
+    if (create_surf(dd, d2, &out) != 0x88760064u || out) ok = 0;
+    out = (void*)0x1;
+    make_desc(d2, 64, 64, 0x200u | 0x10u | 0x8u, 4);  // count > 3
+    if (create_surf(dd, d2, &out) != 0x88760064u || out) ok = 0;
+    if (ok) bits |= 0x20000u;
+  }
+
+  // 18. Flip chain: front red, back green, Flip swaps stores.
+  void* chain = 0;
+  void* back = 0;
+  if (dd) {
+    u8 d2[120];
+    make_desc(d2, 64, 64, 0x200u | 0x10u | 0x8u, 1);
+    u32 ok = 1;
+    if (create_surf(dd, d2, &chain) != 0 || !chain) ok = 0;
+    if (ok && (get_attached(chain, 0x4u, &back) != 0 || !back || back == chain))
+      ok = 0;
+    void* out = (void*)0x1;
+    if (ok && (get_attached(chain, 0x200u, &out) != 0x887600FFu || out))
+      ok = 0;
+    if (ok && fill_surf(chain, 64, 64, 0xFFFF0000u) != 0) ok = 0;
+    if (ok && fill_surf(back, 64, 64, 0xFF00FF00u) != 0) ok = 0;
+    u32 uhr = 0;
+    if (ok && flip_surf(chain, 0) != 0) ok = 0;
+    if (ok && read_px(chain, 0, 0, &uhr) != 0xFF00FF00u) ok = 0;
+    if (ok && flip_surf(chain, 0) != 0) ok = 0;
+    if (ok && read_px(chain, 0, 0, &uhr) != 0xFFFF0000u) ok = 0;
+    if (ok && flip_surf(chain, off) != 0x80070057u) ok = 0;  // bad override
+    if (ok && flip_surf(chain, back) != 0) ok = 0;           // override
+    if (ok && read_px(chain, 0, 0, &uhr) != 0xFF00FF00u) ok = 0;
+    if (ok) bits |= 0x10000u;
+  }
+
+  // 19. Add/DeleteAttachedSurface real; second attach named.
+  if (dd && chain) {
+    u8 d2[120];
+    void* a_surf = 0;
+    void* b_surf = 0;
+    make_desc(d2, 64, 64, 0x800u, 0);
+    u32 ok = 1;
+    if (create_surf(dd, d2, &a_surf) != 0 || !a_surf) ok = 0;
+    if (create_surf(dd, d2, &b_surf) != 0 || !b_surf) ok = 0;
+    if (ok && ((u32 GSTD (*)(void*, void*))vmethod(a_surf, 3))(a_surf,
+            b_surf) != 0) ok = 0;
+    void* out = 0;
+    if (ok && (get_attached(a_surf, 0x800u, &out) != 0 || out != b_surf))
+      ok = 0;
+    if (ok) rel(out);
+    if (ok && ((u32 GSTD (*)(void*, void*))vmethod(a_surf, 3))(a_surf,
+            off) != 0x8876000Au) ok = 0;  // already has attached
+    if (ok && ((u32 GSTD (*)(void*, void*))vmethod(chain, 3))(chain,
+            off) != 0x8876000Au) ok = 0;  // chain already has backbuffer
+    if (ok && ((u32 GSTD (*)(void*, u32, void*))vmethod(a_surf, 8))(a_surf,
+            0, b_surf) != 0) ok = 0;
+    out = (void*)0x1;
+    if (ok && (get_attached(a_surf, 0x800u, &out) != 0x887600FFu || out))
+      ok = 0;
+    if (ok && ((u32 GSTD (*)(void*, u32, void*))vmethod(a_surf, 8))(a_surf,
+            0, b_surf) != 0x887601CCu) ok = 0;  // not attached anymore
+    if (ok) bits |= 0x40000u;
+  }
+
+  // 20. BltFast partial destination + src rect hanging off the source.
+  if (dd && chain) {
+    u8 d2[120];
+    void* src = 0;
+    make_desc(d2, 64, 64, 0x800u, 0);
+    u32 ok = 1;
+    if (create_surf(dd, d2, &src) != 0 || !src) ok = 0;
+    if (ok && fill_surf(src, 64, 64, 0xFF0000FFu) != 0) ok = 0;
+    i32 rect[4] = {0, 0, 64, 64};
+    if (ok && ((u32 GSTD (*)(void*, u32, u32, void*, void*, u32))
+               vmethod(chain, 7))(chain, 60, 60, src, rect, 0) != 0) ok = 0;
+    u32 uhr = 0;
+    if (ok && read_px(chain, 63, 63, &uhr) != 0xFF0000FFu) ok = 0;
+    // front pixel (0,0) still green: read via a second lock would
+    // present again; the host capture sequence pins it instead.
+    i32 rect2[4] = {60, 60, 100, 100};
+    if (ok && ((u32 GSTD (*)(void*, u32, u32, void*, void*, u32))
+               vmethod(chain, 7))(chain, 0, 0, src, rect2, 0) != 0) ok = 0;
+    if (ok && read_px(chain, 0, 0, &uhr) != 0xFF0000FFu) ok = 0;
+    if (ok && read_px(chain, 4, 0, &uhr) != 0xFF00FF00u) ok = 0;
+    if (ok) bits |= 0x80000u;
+  }
+
+  if (back) rel(back);
   return bits;
 }

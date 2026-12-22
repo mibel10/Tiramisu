@@ -15,11 +15,19 @@
 //                        for everything up to UpdateOverlayZOrder... note:
 //                        Lock is slot 25 there too)
 //
-// Object model: the DirectDraw object is a singleton; surfaces are heap
-// objects with a pixel store. The "primary surface" is the display:
-// Unlock on it maps to the host hook's present (via clear-less blit of
-// the whole store). Offscreen surfaces are plain byte stores; Blt
-// between them copies pixels (stretch not needed for v1: same size).
+// Object model: the DirectDraw object is a singleton (one object, the
+// 30-slot IDirectDraw7 vtable; older interfaces are its prefix);
+// surfaces are heap objects with a pixel store. The primary surface is
+// the display and may head a flip chain (COMPLEX|FLIP +
+// dwBackBufferCount 1..3): attached backbuffers link via `attached`,
+// Flip rotates the chain's pixel stores (the front object stays the
+// front, as in real DirectDraw) and presents the new front store.
+// Present truth (R16 slice 1): Flip and primary Unlock share one
+// present_store() path -- upload front store to a host texture, draw
+// the fullscreen quad, then hk->present tagged TRT_PRESENT_DDRAW. If
+// any step cannot run (no host hooks, texture/lock failure) the call
+// returns DDERR_NODIRECTDRAWSUPPORT, nothing is tagged or counted, and
+// a failed Flip does not rotate the chain. Never a fake present.
 #include "bridge_ddraw.h"
 #include "bridge_d3d9.h"
 #include "telemetry_present.h"
@@ -35,9 +43,30 @@ namespace {
 constexpr int DD_OK_ = 0;
 constexpr int E_NOTIMPL_DD = (int)0x80004001;
 constexpr int DDERR_INVALIDPARAM_ = (int)0x80070057;
-constexpr int DDERR_OUTOFMEMORY_ = (int)0x88760178;
-constexpr int DDERR_NOCLIPLIST_ = (int)0x88760233;
-constexpr int DDERR_NOCLIPPERATTACHED_ = (int)0x88760234;
+// DDERR values are MAKE_DDHRESULT(code) = 0x88760000|code (ddraw.h).
+constexpr int E_NOINTERFACE_DD = (int)0x80004002;
+constexpr int DDERR_OUTOFMEMORY_ = (int)0x8007000E;  // E_OUTOFMEMORY
+constexpr int DDERR_NOCLIPLIST_ = (int)0x887600CD;          // 205
+constexpr int DDERR_NOCLIPPERATTACHED_ = (int)0x88760238;   // 568
+constexpr int DDERR_ALREADYINITIALIZED_ = (int)0x88760005;  // 5
+constexpr int DDERR_WASSTILLDRAWING_ = (int)0x8876021C;     // 540
+constexpr int DDERR_NOTFOUND_ = (int)0x887600FF;            // 255
+constexpr int DDERR_NOPALETTEATTACHED_ = (int)0x8876023C;   // 572
+constexpr int DDERR_COLORKEYNOTSET_ = (int)0x88760190;      // 400
+constexpr int DDERR_NODC_ = (int)0x8876024A;                // 586
+constexpr int DDERR_NODIRECTDRAWSUPPORT_ = (int)0x887600DE; // 222
+constexpr int DDERR_INVALIDCAPS_ = (int)0x88760064;         // 100
+constexpr int DDERR_CANNOTATTACHSURFACE_ = (int)0x8876000A; // 10
+constexpr int DDERR_SURFACENOTATTACHED_ = (int)0x887601CC;  // 460
+constexpr int DDERR_NOTFLIPPABLE_ = (int)0x88760246;        // 582
+constexpr int DDERR_NOOVERLAYDEST_ = (int)0x88760242;       // 578
+constexpr int DDERR_INVALIDPIXELFORMAT_ = (int)0x88760091;  // 145
+// DDSCAPS bits used here.
+constexpr u32 DDSCAPS_BACKBUFFER_ = 0x00000004;
+constexpr u32 DDSCAPS_COMPLEX_ = 0x00000008;
+constexpr u32 DDSCAPS_FLIP_ = 0x00000010;
+constexpr u32 DDSCAPS_OFFSCREENPLAIN_ = 0x00000040;
+constexpr u32 DDSCAPS_PRIMARYSURFACE_ = 0x00000200;
 [[maybe_unused]] constexpr int DDERR_UNSUPPORTED_ = (int)0x80004025;
 
 // display mode the console host runs (the swapchain size)
@@ -61,6 +90,9 @@ struct dd_obj {
   u32 pitch;
   u32 is_primary;
   u32 locked;
+  u32 caps;           // DDSCAPS dwCaps this surface was created with
+  dd_obj* attached;   // next surface in the flip/attach chain (retained)
+  dd_obj* attached_to;  // chain predecessor, or nullptr at the head
   // clipper state (kind 3) + surface's attached clipper (kind 2)
   u64 hwnd;
   u8* cliplist;       // owned RGNDATA copy (SetClipList), or nullptr
@@ -75,12 +107,10 @@ dd_obj* g_surf[k_max_surf];  // raw pointers; freed on Release
 
 // the primary surface singleton (created lazily on first CreateSurface)
 dd_obj* g_primary = nullptr;
-static dd_obj* g_dd7 = nullptr;   // IDirectDraw7 flavor
-static dd_obj* g_dd1 = nullptr;   // IDirectDraw (1) flavor
+static dd_obj* g_dd = nullptr;  // the one DirectDraw object (DD7 vtbl)
 
 // ---- vtables (defined at the bottom, SDK order) ----
 extern const void* g_dd7_vtbl[30];
-extern const void* g_dd1_vtbl[23];
 extern const void* g_dds7_vtbl[49];
 extern const void* g_dds1_vtbl[23];
 
@@ -91,33 +121,103 @@ void surf_free(dd_obj* s) {
   free(s->pixels);
   free(s);
 }
+bool guid_eq(const void* g, u32 d1, u16 d2, u16 d3, const u8 d4[8]) {
+  if (!g) return false;
+  u32 g1; u16 g2, g3; u8 g4[8];
+  memcpy(&g1, g, 4);
+  memcpy(&g2, (const u8*)g + 4, 2);
+  memcpy(&g3, (const u8*)g + 6, 2);
+  memcpy(g4, (const u8*)g + 8, 8);
+  return g1 == d1 && g2 == d2 && g3 == d3 && memcmp(g4, d4, 8) == 0;
+}
+bool iid_is_iunknown(const void* iid) {
+  static const u8 k_d4[8] = {0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+  return guid_eq(iid, 0, 0, 0, k_d4);
+}
 }  // namespace
 
+// The one DirectDraw object; created on first use, never freed (the
+// process has exactly one display). Callers AddRef for the reference
+// they hand out.
+static dd_obj* dd_ensure_dd() {
+  if (!g_dd) {
+    g_dd = (dd_obj*)calloc(1, sizeof(dd_obj));
+    if (!g_dd) return nullptr;
+    g_dd->vtbl = g_dd7_vtbl;
+    g_dd->refcount = 0;
+    g_dd->kind = 1;
+  }
+  return g_dd;
+}
+
 // ---- IUnknown ----
-int TRT_GUEST_ABI dd_QI(void* self, const void*, void** ppv) {
+// QueryInterface is IID-gated (R16 slice 1): only the interfaces this
+// object really implements are returned. Anything else (IDirect3D7,
+// GammaControl, Palette, garbage) is E_NOINTERFACE with *ppv=null --
+// handing back the same vtable for a foreign IID made the guest call
+// ddraw functions through foreign slots.
+int TRT_GUEST_ABI dd_QI(void* self, const void* iid, void** ppv) {
   if (!ppv) return DDERR_INVALIDPARAM_;
-  ((dd_obj*)self)->refcount++;
+  *ppv = nullptr;
+  dd_obj* o = (dd_obj*)self;
+  if (!o || !iid) return DDERR_INVALIDPARAM_;
+  bool ok = iid_is_iunknown(iid);
+  if (!ok && o->kind == 1) {
+    static const u8 k_dd[8] = {0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
+    static const u8 k_dd2[8] = {0xA2,0xDE,0x00,0xAA,0x00,0xB9,0x33,0x56};
+    static const u8 k_dd4[8] = {0x8C,0x4A,0x00,0xC0,0x4F,0xD9,0x30,0xC5};
+    static const u8 k_dd7[8] = {0xB9,0x2F,0x00,0x60,0x97,0x97,0xEA,0x5B};
+    ok = guid_eq(iid, 0x6C14DB80, 0xA733, 0x11CE, k_dd) ||   // IDirectDraw
+         guid_eq(iid, 0xB3A6F3E0, 0x2B43, 0x11CF, k_dd2) ||  // IDirectDraw2
+         guid_eq(iid, 0x9C59509A, 0x39BD, 0x11D1, k_dd4) ||  // IDirectDraw4
+         guid_eq(iid, 0x15E65EC0, 0x3B9C, 0x11D2, k_dd7);    // IDirectDraw7
+  } else if (!ok && o->kind == 2) {
+    static const u8 k_s[8] = {0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
+    static const u8 k_s2[8] = {0x94,0x41,0xA8,0x23,0x03,0xC1,0x0E,0x27};
+    static const u8 k_s3[8] = {0xA1,0xD5,0x00,0xAA,0x00,0xB8,0xDF,0xBB};
+    static const u8 k_s47[8] = {0x8E,0xA6,0x00,0x60,0x97,0x97,0xEA,0x5B};
+    static const u8 k_s7[8] = {0xB9,0x2F,0x00,0x60,0x97,0x97,0xEA,0x5B};
+    ok = guid_eq(iid, 0x6C14DB81, 0xA733, 0x11CE, k_s) ||    // Surface
+         guid_eq(iid, 0x57805885, 0x6EEC, 0x11CF, k_s2) ||   // Surface2
+         guid_eq(iid, 0xDA044E00, 0x69B2, 0x11D0, k_s3) ||   // Surface3
+         guid_eq(iid, 0x0B2B8630, 0xAD35, 0x11D0, k_s47) ||  // Surface4
+         guid_eq(iid, 0x06675A80, 0x3B9B, 0x11D2, k_s7);     // Surface7
+  } else if (!ok && o->kind == 3) {
+    static const u8 k_c[8] = {0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
+    ok = guid_eq(iid, 0x6C14DB85, 0xA733, 0x11CE, k_c);  // IDirectDrawClipper
+  }
+  if (!ok) return E_NOINTERFACE_DD;
+  o->refcount++;
   *ppv = self;
   return DD_OK_;
 }
 u32 TRT_GUEST_ABI dd_AR(void* self) { return ++((dd_obj*)self)->refcount; }
 u32 TRT_GUEST_ABI dd_Rel(void* self) {
   dd_obj* o = (dd_obj*)self;
+  if (!o) return 0;
   if (o->refcount) --o->refcount;
-  if (o->refcount == 0 && o->kind == 3) {
+  if (o->refcount) return o->refcount;
+  if (o->kind == 3) {
     free(o->cliplist);
     free(o);
     return 0;
   }
-  if (o->refcount == 0 && o->kind == 2 && o != g_primary) {
+  if (o->kind == 2) {
+    // The live primary (and the DD singleton) live for the process:
+    // refcount 0 keeps the object, AddRef revives it. A replaced
+    // primary is no longer g_primary and frees normally below.
+    if (o == g_primary) return 0;
     if (o->clipper) dd_Rel(o->clipper);
-    // offscreen surface: free it now (the primary lives for the process)
+    dd_obj* att = o->attached;
+    o->attached = nullptr;
+    if (att) att->attached_to = nullptr;
     for (u32 i = 0; i < k_max_surf; ++i)
       if (g_surf[i] == o) { g_surf[i] = nullptr; break; }
     surf_free(o);
+    if (att) dd_Rel(att);  // drop the chain's reference
     return 0;
   }
-  return o->refcount;
+  return 0;
 }
 
 // ---- IDirectDrawClipper (9 slots, ddraw.h order: IUnknown 3, GetClipList,
@@ -208,20 +308,29 @@ int TRT_GUEST_ABI dd_CreatePalette(void*, u32, void*, void** out, void*) {
 int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
                                    void*) {
   if (!desc || !out_surf) return DDERR_INVALIDPARAM_;
-  // DDSURFACEDESC2 x64:
+  *out_surf = nullptr;
+  // DDSURFACEDESC2 (packed-120 guest layout, slice 4 owns desc ABI):
   //   +0 dwSize, +4 dwFlags, +8 dwHeight, +12 dwWidth, +16 lPitch,
-  //   +20 dwBackBufferCount, ... +24 dwAlphaBitDepth, +28 dwReserved,
-  //   +32 lpSurface, +40 ddckCKDestOverlay(8), +48 ddckCKDestBlt(8),
-  //   +56 ddckCKSrcOverlay(8), +64 ddckCKSrcBlt(8),
-  //   +72 ddpfPixelFormat (DDPIXELFORMAT, 32 bytes) or dwFVF,
-  //   +104 ddsCaps (DDSCAPS2, 12 bytes), +116 dwTextureStage
+  //   +20 dwBackBufferCount, ... +32 lpSurface,
+  //   +72 ddpfPixelFormat (32 bytes), +104 ddsCaps (DDSCAPS2)
   const u32* d = (const u32*)desc;
   const u32 flags = d[1];
   const u32 h = d[2];
   const u32 w = d[3];
-  const u32* caps = (const u32*)((const u8*)desc + 104);
-  const u32 caps0 = caps[0];
-  const int is_primary = (caps0 & 0x00000200u) ? 1 : 0;  // DDSCAPS_PRIMARYSURFACE
+  const u32 caps0 = *(const u32*)((const u8*)desc + 104);
+  const int is_primary = (caps0 & DDSCAPS_PRIMARYSURFACE_) ? 1 : 0;
+
+  // Flip chain validation: FLIP requires COMPLEX, and a complex
+  // flipping surface carries 1..3 backbuffers (dwBackBufferCount is
+  // only read when DDSD_BACKBUFFERCOUNT is set; absent means 1).
+  const bool flip = (caps0 & DDSCAPS_FLIP_) != 0;
+  const bool complex_ = (caps0 & DDSCAPS_COMPLEX_) != 0;
+  u32 back_count = 0;
+  if (flip && !complex_) return DDERR_INVALIDCAPS_;
+  if (flip && complex_) {
+    back_count = (flags & 0x00000020u) ? d[5] : 1;  // DDSD_BACKBUFFERCOUNT
+    if (back_count < 1 || back_count > 3) return DDERR_INVALIDCAPS_;
+  }
 
   // pixel format: DDPF_RGB flag + dwRGBBitCount at ddpf+8
   u32 bpp = 4;  // default XRGB8888 for the primary
@@ -229,34 +338,78 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
     const u32* pfd = (const u32*)((const u8*)desc + 72);
     if (pfd[1] & 0x00000040u) {  // DDPF_RGB
       const u32 bits = pfd[3];
-      if (bits == 8 || bits == 16 || bits == 24) bpp = 2;  // 8/16 -> 2 bytes
-      else bpp = 4;
       if (bits == 8) bpp = 1;
+      else if (bits == 16 || bits == 24) bpp = 2;
+      else bpp = 4;
     }
   }
 
-  dd_obj* s = (dd_obj*)calloc(1, sizeof(dd_obj));
-  s->vtbl = g_dds7_vtbl;
-  s->refcount = 1;
-  s->kind = 2;
-  s->w = w ? w : g_disp_w;
-  s->h = h ? h : g_disp_h;
-  s->bpp = bpp;
-  s->pitch = (s->w * bpp + 3) & ~3u;
-  s->is_primary = is_primary;
-  s->locked = 0;
-  s->pixels = (u8*)calloc(1, (size_t)s->pitch * s->h);
+  auto make_surface = [&](u32 caps, int primary) -> dd_obj* {
+    dd_obj* s = (dd_obj*)calloc(1, sizeof(dd_obj));
+    if (!s) return nullptr;
+    s->vtbl = g_dds7_vtbl;
+    s->refcount = 1;
+    s->kind = 2;
+    s->w = w ? w : g_disp_w;
+    s->h = h ? h : g_disp_h;
+    s->bpp = bpp;
+    s->pitch = (s->w * bpp + 3) & ~3u;
+    s->is_primary = primary;
+    s->caps = caps;
+    if (s->h && (size_t)s->pitch > (size_t)-1 / s->h) {
+      free(s);
+      return nullptr;
+    }
+    s->pixels = (u8*)calloc(1, (size_t)s->pitch * s->h);
+    if (!s->pixels) {
+      free(s);
+      return nullptr;
+    }
+    return s;
+  };
+
+  dd_obj* s = make_surface(caps0, is_primary);
+  if (!s) return DDERR_OUTOFMEMORY_;
+  // Attached backbuffers: same geometry/format, refcount 1 held by the
+  // predecessor's `attached` link (GetAttachedSurface AddRefs).
+  dd_obj* tail = s;
+  for (u32 i = 0; i < back_count; ++i) {
+    dd_obj* back = make_surface(
+        DDSCAPS_BACKBUFFER_ | DDSCAPS_FLIP_ | DDSCAPS_COMPLEX_, 0);
+    if (!back) {
+      // unwind the partial chain; nothing was handed out yet
+      dd_obj* cur = s;
+      while (cur) { dd_obj* nxt = cur->attached; surf_free(cur); cur = nxt; }
+      return DDERR_OUTOFMEMORY_;
+    }
+    tail->attached = back;
+    back->attached_to = tail;
+    tail = back;
+  }
 
   if (is_primary) {
-    // the primary surface is the display: free the previous one's store
     if (g_primary && g_primary != s) {
-      free(g_primary->pixels);
-      free(g_primary);
+      // Replaced primary: stop calling it the display. If the guest
+      // already released it, free it (and its chain) now; otherwise
+      // keep it registered so its eventual Release frees it -- never
+      // free memory under a live guest pointer.
+      dd_obj* old = g_primary;
+      old->is_primary = 0;
+      g_primary = s;
+      if (old->refcount == 0) {
+        old->refcount = 1;
+        dd_Rel(old);
+      } else {
+        for (u32 i = 0; i < k_max_surf; ++i)
+          if (!g_surf[i]) { g_surf[i] = old; break; }
+      }
+    } else {
+      g_primary = s;
     }
-    g_primary = s;
     char line[128];
-    snprintf(line, sizeof(line), "ddraw: primary surface %ux%u %u-bpp",
-             s->w, s->h, s->bpp * 8);
+    snprintf(line, sizeof(line), "ddraw: primary surface %ux%u %u-bpp%s",
+             s->w, s->h, s->bpp * 8,
+             back_count ? " (flip chain)" : "");
     log_line(line);
   } else {
     for (u32 i = 0; i < k_max_surf; ++i)
@@ -266,7 +419,6 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
              s->w, s->h, s->bpp * 8);
     log_line(line);
   }
-  // the guest expects LPDIRECTDRAWSURFACE7* — a pointer to the object
   *out_surf = (void**)s;
   return DD_OK_;
 }
@@ -329,7 +481,8 @@ int TRT_GUEST_ABI dd_GetFourCCCodes(void*, u32* count, void* codes) {
 }
 int TRT_GUEST_ABI dd_GetGDISurface(void*, void** out) {
   if (out) *out = g_primary;
-  return g_primary ? DD_OK_ : (int)0x887600e6;  // DDERR_NOTFOUND
+  if (g_primary) dd_AR(g_primary);
+  return g_primary ? DD_OK_ : DDERR_NOTFOUND_;
 }
 int TRT_GUEST_ABI dd_GetMonitorFrequency(void*, u32* out) {
   if (out) *out = 60000;  // 60 Hz in Hz units
@@ -344,7 +497,7 @@ int TRT_GUEST_ABI dd_GetVerticalBlankStatus(void*, u32* out) {
   return DD_OK_;
 }
 int TRT_GUEST_ABI dd_Initialize(void*, const void*, void*) {
-  return (int)0x887600ae;  // DDERR_ALREADYINITIALIZED
+  return DDERR_ALREADYINITIALIZED_;
 }
 int TRT_GUEST_ABI dd_RestoreDisplayMode(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dd_SetCooperativeLevel(void*, void*, u32) {
@@ -364,8 +517,9 @@ int TRT_GUEST_ABI dd_GetAvailableVidMem(void*, u32* total, u32* free_) {
   if (free_) *free_ = 256 * 1024 * 1024;
   return DD_OK_;
 }
-int TRT_GUEST_ABI dd_GetSurfaceFromDC(void*, u32, void**) {
-  return (int)0x88760233;  // DDERR_NOTFOUND
+int TRT_GUEST_ABI dd_GetSurfaceFromDC(void*, u32, void** out) {
+  if (out) *out = nullptr;
+  return DDERR_NOTFOUND_;
 }
 int TRT_GUEST_ABI dd_RestoreAllSurfaces(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dd_TestCooperativeLevel(void*) { return DD_OK_; }
@@ -385,7 +539,32 @@ int TRT_GUEST_ABI dd_StartModeTest(void*, void*, u32) { return E_NOTIMPL_DD; }
 int TRT_GUEST_ABI dd_EvaluateMode(void*, u32, u32*) { return E_NOTIMPL_DD; }
 
 // ---- IDirectDrawSurface7 (49 slots) ----
-int TRT_GUEST_ABI dds_AddAttachedSurface(void*, void*) { return DD_OK_; }
+int TRT_GUEST_ABI dds_AddAttachedSurface(void* self, void* other_obj) {
+  dd_obj* d = (dd_obj*)self;
+  dd_obj* o = (dd_obj*)other_obj;
+  // One attached surface per surface in this bridge; a second attach,
+  // attaching the primary, self-attach, an already-attached surface,
+  // or a cycle is named, never fake-OK.
+  if (!d || d->kind != 2 || !o || o->kind != 2 || o == d || o->is_primary ||
+      d->attached || o->attached_to)
+    return DDERR_CANNOTATTACHSURFACE_;
+  u32 chain_len = 0;
+  for (dd_obj* cur = d; cur->attached_to; cur = cur->attached_to) ++chain_len;
+  for (dd_obj* cur = o; cur; cur = cur->attached) {
+    if (cur == d) return DDERR_CANNOTATTACHSURFACE_;
+    ++chain_len;
+  }
+  if (chain_len > 7) return DDERR_CANNOTATTACHSURFACE_;  // Flip member cap
+  d->attached = o;
+  o->attached_to = d;
+  dd_AR(o);
+  if (d->is_primary) {
+    // manual windowed-style backbuffer: it joins the flip chain
+    o->caps |= DDSCAPS_BACKBUFFER_ | DDSCAPS_FLIP_;
+    d->caps |= DDSCAPS_COMPLEX_ | DDSCAPS_FLIP_;
+  }
+  return DD_OK_;
+}
 int TRT_GUEST_ABI dds_AddOverlayDirtyRect(void*, void*) { return DD_OK_; }
 int TRT_GUEST_ABI dds_Blt(void* self, void* dst_rect, void* src_obj,
                           void* src_rect, u32 flags, void* fx) {
@@ -433,22 +612,45 @@ int TRT_GUEST_ABI dds_BltFast(void* self, u32 dx, u32 dy, void* src_obj,
                               void* src_rect, u32) {
   dd_obj* d = (dd_obj*)self;
   dd_obj* s = (dd_obj*)src_obj;
-  (void)src_rect;
   if (!d || !d->pixels || !s || !s->pixels) return DDERR_INVALIDPARAM_;
-  // simple whole-surface copy at (dx, dy), clipped
-  for (u32 y = 0; y < s->h; ++y) {
-    const u32 ty = dy + y;
-    if (ty >= d->h) break;
-    const u32 row_bytes = s->w * s->bpp;
-    const u32 tx = dx * d->bpp;
-    u32 avail = d->pitch - tx;
-    if (avail > row_bytes) avail = row_bytes;
-    memcpy(d->pixels + (size_t)ty * d->pitch + tx,
-           s->pixels + (size_t)y * s->pitch, avail);
+  if (d->bpp != s->bpp) return DDERR_INVALIDPIXELFORMAT_;
+  // Source window (whole surface, or the guest RECT), clipped to the
+  // source; destination clipped to the destination. All math is
+  // signed 64-bit: dx/dy beyond the destination (or a rect hanging
+  // off any edge) copies only the visible part -- the old u32
+  // `pitch - dx*bpp` underflowed into a huge memcpy.
+  i64 sx = 0, sy = 0, sw = s->w, sh = s->h;
+  i64 tx = dx, ty = dy;
+  if (src_rect) {
+    const i32* r = (const i32*)src_rect;  // RECT left,top,right,bottom
+    if (r[2] <= r[0] || r[3] <= r[1]) return DDERR_INVALIDPARAM_;
+    sx = r[0]; sy = r[1]; sw = (i64)r[2] - r[0]; sh = (i64)r[3] - r[1];
+    if (sx < 0) { tx -= sx; sw += sx; sx = 0; }
+    if (sy < 0) { ty -= sy; sh += sy; sy = 0; }
+    if (sx + sw > s->w) sw = (i64)s->w - sx;
+    if (sy + sh > s->h) sh = (i64)s->h - sy;
+  }
+  if (sw <= 0 || sh <= 0 || sx >= s->w || sy >= s->h) return DD_OK_;
+  if (tx < 0) { sx -= tx; sw += tx; tx = 0; }
+  if (ty < 0) { sy -= ty; sh += ty; ty = 0; }
+  if (sw <= 0 || sh <= 0 || tx >= d->w || ty >= d->h) return DD_OK_;
+  const u32 copy_w = (u32)(sw < (i64)d->w - tx ? sw : (i64)d->w - tx);
+  const u32 copy_h = (u32)(sh < (i64)d->h - ty ? sh : (i64)d->h - ty);
+  for (u32 y = 0; y < copy_h; ++y) {
+    memcpy(d->pixels + (size_t)(ty + y) * d->pitch + (size_t)tx * d->bpp,
+           s->pixels + (size_t)(sy + y) * s->pitch + (size_t)sx * s->bpp,
+           (size_t)copy_w * d->bpp);
   }
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_DeleteAttachedSurface(void*, u32, void*) {
+int TRT_GUEST_ABI dds_DeleteAttachedSurface(void* self, u32,
+                                            void* other_obj) {
+  dd_obj* d = (dd_obj*)self;
+  dd_obj* o = (dd_obj*)other_obj;
+  if (!d || !o || d->attached != o) return DDERR_SURFACENOTATTACHED_;
+  d->attached = nullptr;
+  o->attached_to = nullptr;
+  dd_Rel(o);  // drop the chain's reference
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_EnumAttachedSurfaces(void*, void*, void*) {
@@ -457,93 +659,163 @@ int TRT_GUEST_ABI dds_EnumAttachedSurfaces(void*, void*, void*) {
 int TRT_GUEST_ABI dds_EnumOverlayZOrders(void*, u32, void*, u32, void*) {
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_Flip(void* self, void*, u32) {
-  // DirectDraw's flip = the display update. Upload primary surface pixels into
-  // a host BGRA8 texture when the host backend is attached, draw a full-screen
-  // textured quad, then present through the d3d9 hooks.
-  dd_obj* d = (dd_obj*)self;
-  dd_obj* src = (d && d->is_primary && d->pixels)
-                    ? d
-                    : (g_primary && g_primary->pixels ? g_primary : d);
+namespace {
+// Present truth: upload `src`'s pixel store to the host texture, draw
+// the fullscreen quad, then present tagged TRT_PRESENT_DDRAW. Returns
+// DD_OK only when upload+draw+present all ran; otherwise a named
+// DDERR_NODIRECTDRAWSUPPORT, no telemetry tag, no counted frame.
+int present_store(dd_obj* src) {
+  static bool s_logged_no_host = false;
   const d3d9_hooks* hk = trt_d3d9_hooks_get();
-  if (hk && hk->create_tex && hk->lock && hk->unlock && hk->draw_up && src &&
-      src->pixels && src->w && src->h) {
-    static u32 s_dd_tex = 0, s_dd_w = 0, s_dd_h = 0;
-    static const void* s_dd_user = nullptr;
-    if (!s_dd_tex || s_dd_w != src->w || s_dd_h != src->h ||
-        s_dd_user != hk->user) {
-      if (s_dd_tex && hk->release && s_dd_user == hk->user)
-        hk->release(s_dd_tex, hk->user);
-      s_dd_tex = hk->create_tex(src->w, src->h, 1, 0, 21 /*A8R8G8B8*/, hk->user);
-      s_dd_w = src->w;
-      s_dd_h = src->h;
-      s_dd_user = hk->user;
+  if (!src || !src->pixels || !src->w || !src->h || !hk ||
+      !hk->create_tex || !hk->lock || !hk->unlock || !hk->draw_up ||
+      !hk->present) {
+    if (!s_logged_no_host) {
+      s_logged_no_host = true;
+      log_line("ddraw: present with no host backend (named "
+               "DDERR_NODIRECTDRAWSUPPORT, frame not counted)");
     }
-    if (s_dd_tex) {
-      void* bits = hk->lock(s_dd_tex, 0, 0, 0, hk->user);
-      if (bits) {
-        for (u32 y = 0; y < src->h; ++y) {
-          u32* dst_row = (u32*)bits + (size_t)y * src->w;
-          const u8* srow = src->pixels + (size_t)y * src->pitch;
-          if (src->bpp == 4) {
-            const u32* sp = (const u32*)srow;
-            for (u32 x = 0; x < src->w; ++x) dst_row[x] = sp[x] | 0xFF000000u;
-          } else if (src->bpp == 2) {
-            const u16* sp = (const u16*)srow;
-            for (u32 x = 0; x < src->w; ++x) {
-              const u16 v = sp[x];
-              const u32 r = ((v >> 11) & 0x1F) * 255u / 31u;
-              const u32 g = ((v >> 5) & 0x3F) * 255u / 63u;
-              const u32 b = (v & 0x1F) * 255u / 31u;
-              dst_row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
-            }
-          } else {
-            for (u32 x = 0; x < src->w; ++x) {
-              const u32 v = srow[x];
-              dst_row[x] = 0xFF000000u | (v << 16) | (v << 8) | v;
-            }
-          }
-        }
-        hk->unlock(s_dd_tex, hk->user);
+    return DDERR_NODIRECTDRAWSUPPORT_;
+  }
+  static u32 s_dd_tex = 0, s_dd_w = 0, s_dd_h = 0;
+  static const void* s_dd_user = nullptr;
+  if (!s_dd_tex || s_dd_w != src->w || s_dd_h != src->h ||
+      s_dd_user != hk->user) {
+    if (s_dd_tex && hk->release && s_dd_user == hk->user)
+      hk->release(s_dd_tex, hk->user);
+    s_dd_tex = hk->create_tex(src->w, src->h, 1, 0, 21 /*A8R8G8B8*/, hk->user);
+    if (!s_dd_tex) {
+      s_dd_w = s_dd_h = 0;
+      if (!s_logged_no_host) {
+        s_logged_no_host = true;
+        log_line("ddraw: host texture creation failed (named "
+                 "DDERR_NODIRECTDRAWSUPPORT, frame not counted)");
       }
-      struct dd_vtx { float x, y, z, rhw; u32 col; float u, v; };
-      const float W = (float)(hk->width ? hk->width : src->w);
-      const float H = (float)(hk->height ? hk->height : src->h);
-      const dd_vtx q[6] = {
-          {0.f, 0.f, 0.f, 1.f, 0xFFFFFFFFu, 0.f, 0.f},
-          {W,   0.f, 0.f, 1.f, 0xFFFFFFFFu, 1.f, 0.f},
-          {0.f, H,   0.f, 1.f, 0xFFFFFFFFu, 0.f, 1.f},
-          {W,   0.f, 0.f, 1.f, 0xFFFFFFFFu, 1.f, 0.f},
-          {W,   H,   0.f, 1.f, 0xFFFFFFFFu, 1.f, 1.f},
-          {0.f, H,   0.f, 1.f, 0xFFFFFFFFu, 0.f, 1.f},
-      };
-      if (hk->set_rs) { hk->set_rs(7, 0, hk->user); hk->set_rs(27, 0, hk->user); }
-      if (hk->set_fvf) hk->set_fvf(0x144u, hk->user);
-      if (hk->set_texture) hk->set_texture(0, s_dd_tex, hk->user);
-      hk->draw_up(4 /*TRIANGLELIST*/, q, (u32)sizeof(dd_vtx), 6, nullptr, 0, 0,
-                  2, hk->user);
+      return DDERR_NODIRECTDRAWSUPPORT_;
+    }
+    s_dd_w = src->w;
+    s_dd_h = src->h;
+    s_dd_user = hk->user;
+  }
+  void* bits = hk->lock(s_dd_tex, 0, 0, 0, hk->user);
+  if (!bits) return DDERR_NODIRECTDRAWSUPPORT_;
+  for (u32 y = 0; y < src->h; ++y) {
+    u32* dst_row = (u32*)bits + (size_t)y * src->w;
+    const u8* srow = src->pixels + (size_t)y * src->pitch;
+    if (src->bpp == 4) {
+      const u32* sp = (const u32*)srow;
+      for (u32 x = 0; x < src->w; ++x) dst_row[x] = sp[x] | 0xFF000000u;
+    } else if (src->bpp == 2) {
+      const u16* sp = (const u16*)srow;  // assumed 5-6-5 (slice 3: masks)
+      for (u32 x = 0; x < src->w; ++x) {
+        const u16 v = sp[x];
+        const u32 r = ((v >> 11) & 0x1F) * 255u / 31u;
+        const u32 g = ((v >> 5) & 0x3F) * 255u / 63u;
+        const u32 b = (v & 0x1F) * 255u / 31u;
+        dst_row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+      }
+    } else {
+      for (u32 x = 0; x < src->w; ++x) {  // 8bpp grayscale (slice 2: palette)
+        const u32 v = srow[x];
+        dst_row[x] = 0xFF000000u | (v << 16) | (v << 8) | v;
+      }
     }
   }
-  if (hk && hk->present) {
-    // Shared d3d9 host present hook: tag as DDraw (telemetry_present.h).
-    trt_telemetry_present_source(TRT_PRESENT_DDRAW);
-    hk->present(hk->user);
-    trt_telemetry_present_source(-1);
+  hk->unlock(s_dd_tex, hk->user);
+  struct dd_vtx { float x, y, z, rhw; u32 col; float u, v; };
+  const float W = (float)(hk->width ? hk->width : src->w);
+  const float H = (float)(hk->height ? hk->height : src->h);
+  const dd_vtx q[6] = {
+      {0.f, 0.f, 0.f, 1.f, 0xFFFFFFFFu, 0.f, 0.f},
+      {W,   0.f, 0.f, 1.f, 0xFFFFFFFFu, 1.f, 0.f},
+      {0.f, H,   0.f, 1.f, 0xFFFFFFFFu, 0.f, 1.f},
+      {W,   0.f, 0.f, 1.f, 0xFFFFFFFFu, 1.f, 0.f},
+      {W,   H,   0.f, 1.f, 0xFFFFFFFFu, 1.f, 1.f},
+      {0.f, H,   0.f, 1.f, 0xFFFFFFFFu, 0.f, 1.f},
+  };
+  if (hk->set_rs) { hk->set_rs(7, 0, hk->user); hk->set_rs(27, 0, hk->user); }
+  if (hk->set_fvf) hk->set_fvf(0x144u, hk->user);
+  if (hk->set_texture) hk->set_texture(0, s_dd_tex, hk->user);
+  hk->draw_up(4 /*TRIANGLELIST*/, q, (u32)sizeof(dd_vtx), 6, nullptr, 0, 0,
+              2, hk->user);
+  // Upload and draw ran; only now tag + present (shared d3d9 host hook).
+  trt_telemetry_present_source(TRT_PRESENT_DDRAW);
+  hk->present(hk->user);
+  trt_telemetry_present_source(-1);
+  s_logged_no_host = false;
+  return DD_OK_;
+}
+}  // namespace
+
+int TRT_GUEST_ABI dds_Flip(void* self, void* override_obj, u32) {
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2) return DDERR_INVALIDPARAM_;
+  dd_obj* override_surf = (dd_obj*)override_obj;
+  if (override_surf && override_surf->kind != 2)
+    return DDERR_INVALIDPARAM_;
+  // Chain head: walk to the root (Flip on a backbuffer flips its chain).
+  dd_obj* head = d;
+  while (head->attached_to) head = head->attached_to;
+  dd_obj* members[8];
+  u32 count = 0;
+  for (dd_obj* cur = head; cur && count < 8; cur = cur->attached)
+    members[count++] = cur;
+  for (u32 i = 0; i < count; ++i)
+    if (members[i]->locked) return DDERR_WASSTILLDRAWING_;
+  // Which store becomes the new front: the override surface's, else
+  // the caller's own if it is a backbuffer, else the next in chain
+  // (or the front itself for a single-buffer primary).
+  u32 idx = 0;
+  if (override_surf) {
+    idx = count;  // not found sentinel
+    for (u32 i = 1; i < count; ++i)
+      if (members[i] == override_surf) { idx = i; break; }
+    if (idx == count) return DDERR_INVALIDPARAM_;
+  } else if (d != head) {
+    for (u32 i = 1; i < count; ++i)
+      if (members[i] == d) { idx = i; break; }
+  } else if (count > 1) {
+    idx = 1;
+  }
+  if (head == g_primary || head->is_primary) {
+    // Present the would-be front store first; rotate only on success
+    // so a failed Flip leaves the chain exactly as it was.
+    const int rc = present_store(members[idx]);
+    if (rc != DD_OK_) return rc;
+  } else if (count < 2) {
+    return DDERR_NOTFLIPPABLE_;
+  }
+  if (idx) {
+    u8* stores[8];
+    for (u32 i = 0; i < count; ++i) stores[i] = members[i]->pixels;
+    for (u32 i = 0; i < count; ++i)
+      members[i]->pixels = stores[(i + idx) % count];
   }
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_GetAttachedSurface(void*, void*, void** out) {
-  if (out) *out = nullptr;
-  return (int)0x88760233;  // DDERR_NOTFOUND
+int TRT_GUEST_ABI dds_GetAttachedSurface(void* self, void* caps_arg,
+                                         void** out) {
+  if (!out) return DDERR_INVALIDPARAM_;
+  *out = nullptr;
+  dd_obj* d = (dd_obj*)self;
+  if (!d || !caps_arg) return DDERR_INVALIDPARAM_;
+  const u32 want = *(const u32*)caps_arg;  // DDSCAPS2.dwCaps
+  dd_obj* att = d->attached;
+  if (!att || !want || (att->caps & want) != want)
+    return DDERR_NOTFOUND_;
+  dd_AR(att);
+  *out = att;
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetBltStatus(void*, u32) { return DD_OK_; }
 int TRT_GUEST_ABI dds_GetCaps(void* self, void* caps) {
   dd_obj* d = (dd_obj*)self;
-  u32* p = (u32*)caps;
-  if (p) {
-    p[1] = 0x00000401 |  // DDSCAPS_TEXTURE|SYSTEMMEMORY
-           (d && d->is_primary ? 0x00000200u : 0);  // PRIMARYSURFACE
-  }
+  u32* p = (u32*)caps;  // DDSCAPS2: dwCaps, dwCaps2, dwCaps3, dwCaps4
+  if (!p) return DDERR_INVALIDPARAM_;
+  p[0] = (d && d->caps) ? d->caps
+                        : (d && d->is_primary ? DDSCAPS_PRIMARYSURFACE_
+                                              : DDSCAPS_OFFSCREENPLAIN_);
+  p[1] = 0;
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetClipper(void* self, void** out) {
@@ -555,7 +827,7 @@ int TRT_GUEST_ABI dds_GetClipper(void* self, void** out) {
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetColorKey(void*, u32, void*) {
-  return (int)0x88760233;  // no color key set
+  return DDERR_COLORKEYNOTSET_;  // SetColorKey storage is slice 3
 }
 int TRT_GUEST_ABI dds_GetDC(void* self, void* hdc_out) {
   // engines that mix GDI drawing need an HDC; the console has no GDI.
@@ -565,17 +837,17 @@ int TRT_GUEST_ABI dds_GetDC(void* self, void* hdc_out) {
   snprintf(line, sizeof(line), "ddraw: GetDC (no GDI on console)");
   log_line(line);
   if (hdc_out) *(void**)hdc_out = nullptr;
-  return (int)0x88760233;
+  return DDERR_NODC_;
 }
 int TRT_GUEST_ABI dds_GetFlipStatus(void*, u32) { return DD_OK_; }
 int TRT_GUEST_ABI dds_GetOverlayPosition(void*, i32* x, i32* y) {
   if (x) *x = 0;
   if (y) *y = 0;
-  return (int)0x887601e2;  // DDERR_NOOVERLAYDEST... engines tolerate
+  return DDERR_NOOVERLAYDEST_;
 }
 int TRT_GUEST_ABI dds_GetPalette(void*, void** out) {
   if (out) *out = nullptr;
-  return (int)0x88760233;
+  return DDERR_NOPALETTEATTACHED_;  // palette object is slice 2
 }
 int TRT_GUEST_ABI dds_GetPixelFormat(void* self, void* out) {
   dd_obj* d = (dd_obj*)self;
@@ -603,6 +875,10 @@ int TRT_GUEST_ABI dds_GetSurfaceDesc(void* self, void* out) {
     dsc[4] = d->pitch;
   }
   if (size >= 120) {
+    u32 backs = 0;
+    if (d) for (dd_obj* cur = d->attached; cur; cur = cur->attached) ++backs;
+    dsc[5] = backs;  // dwBackBufferCount (+20)
+    *(u32*)((u8*)out + 104) = d ? d->caps : 0;  // ddsCaps.dwCaps
     u32* pfd = (u32*)((u8*)out + 72);
     pfd[0] = 32;
     pfd[1] = 0x00000040;
@@ -616,13 +892,13 @@ int TRT_GUEST_ABI dds_GetSurfaceDesc(void* self, void* out) {
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_Initialize(void*, const void*, void*, u32) {
-  return (int)0x887600ae;
+  return DDERR_ALREADYINITIALIZED_;
 }
 int TRT_GUEST_ABI dds_IsLost(void*) { return DD_OK_; }  // never lost
 int TRT_GUEST_ABI dds_Lock(void* self, void*, void* desc_out, u32, void*) {
   dd_obj* d = (dd_obj*)self;
   if (!d || !d->pixels || !desc_out) return DDERR_INVALIDPARAM_;
-  if (d->locked) return (int)0x88760046;  // DDERR_WASSTILLDRAWING
+  if (d->locked) return DDERR_WASSTILLDRAWING_;
   d->locked = 1;
   // DDSURFACEDESC2 out: height/width/pitch + lpSurface + pixelformat
   u32* dsc = (u32*)desc_out;
@@ -656,7 +932,7 @@ int TRT_GUEST_ABI dds_SetClipper(void* self, void* clip) {
 }
 int TRT_GUEST_ABI dds_SetColorKey(void*, u32, void*) { return DD_OK_; }
 int TRT_GUEST_ABI dds_SetOverlayPosition(void*, i32, i32) {
-  return (int)0x887601e2;
+  return DDERR_NOOVERLAYDEST_;
 }
 int TRT_GUEST_ABI dds_SetPalette(void*, void*) {
   return E_NOTIMPL_DD;
@@ -665,17 +941,10 @@ int TRT_GUEST_ABI dds_Unlock(void* self, void*) {
   dd_obj* d = (dd_obj*)self;
   if (!d) return DDERR_INVALIDPARAM_;
   d->locked = 0;
-  // Unlock on the primary = the frame is complete: present it. This is
-  // the direct mapping (cnc-ddraw does the same onto GL) — Unlock means
-  // "the pixels are final", which on console is the swapchain Present.
-  if (d->is_primary) {
-    const d3d9_hooks* hk = trt_d3d9_hooks_get();
-    if (hk && hk->present) {
-      trt_telemetry_present_source(TRT_PRESENT_DDRAW);
-      hk->present(hk->user);
-      trt_telemetry_present_source(-1);
-    }
-  }
+  // Unlock on the primary = the frame is complete: upload + draw +
+  // present through the same path as Flip. No host backend means a
+  // named failure, never a counted stale/black frame.
+  if (d->is_primary) return present_store(d);
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_UpdateOverlay(void*, void*, void*, u32, void*) {
@@ -688,7 +957,11 @@ int TRT_GUEST_ABI dds_UpdateOverlayZOrder(void*, u32, void*) {
   return E_NOTIMPL_DD;
 }
 int TRT_GUEST_ABI dds_GetDDInterface(void*, void** out) {
-  if (out) *out = g_dd7 ? g_dd7 : (void*)g_dd1;
+  if (!out) return DDERR_INVALIDPARAM_;
+  dd_obj* dd = dd_ensure_dd();
+  if (!dd) { *out = nullptr; return DDERR_OUTOFMEMORY_; }
+  dd_AR(dd);
+  *out = dd;
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_PageLock(void*, u32) { return DD_OK_; }
@@ -700,7 +973,7 @@ int TRT_GUEST_ABI dds_SetPrivateData(void*, const void*, void*, u32, u32) {
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetPrivateData(void*, const void*, void*, u32*) {
-  return (int)0x88760233;
+  return DDERR_NOTFOUND_;
 }
 int TRT_GUEST_ABI dds_FreePrivateData(void*, const void*) { return DD_OK_; }
 int TRT_GUEST_ABI dds_GetUniquenessValue(void*, u32* out) {
@@ -723,34 +996,27 @@ int TRT_GUEST_ABI dds_GetLOD(void*, u32* out) {
 int TRT_GUEST_ABI trt_DirectDrawCreate(void* guid, void** out_dd, void*) {
   (void)guid;
   if (!out_dd) return DDERR_INVALIDPARAM_;
-  if (!g_dd1) {
-    g_dd1 = (dd_obj*)calloc(1, sizeof(dd_obj));
-    g_dd1->vtbl = g_dd1_vtbl;
-    g_dd1->refcount = 1;
-    g_dd1->kind = 1;
-    g_dd1->pixels = nullptr;
-  }
-  *out_dd = g_dd1;
-  char line[64];
-  snprintf(line, sizeof(line), "ddraw: DirectDrawCreate");
-  log_line(line);
+  dd_obj* dd = dd_ensure_dd();
+  if (!dd) { *out_dd = nullptr; return DDERR_OUTOFMEMORY_; }
+  dd_AR(dd);  // repeat calls hand out a new reference
+  *out_dd = dd;
+  log_line("ddraw: DirectDrawCreate");
   return DD_OK_;
 }
 int TRT_GUEST_ABI trt_DirectDrawCreateEx(void* guid, void** out_dd,
                                          const void* iid, void*) {
-  (void)guid; (void)iid;
+  (void)guid;
   if (!out_dd) return DDERR_INVALIDPARAM_;
-  if (!g_dd7) {
-    g_dd7 = (dd_obj*)calloc(1, sizeof(dd_obj));
-    g_dd7->vtbl = g_dd7_vtbl;
-    g_dd7->refcount = 1;
-    g_dd7->kind = 1;
-    g_dd7->pixels = nullptr;
-  }
-  *out_dd = g_dd7;
-  char line[64];
-  snprintf(line, sizeof(line), "ddraw: DirectDrawCreateEx (IDirectDraw7)");
-  log_line(line);
+  *out_dd = nullptr;
+  // CreateEx only creates IDirectDraw7; any other IID is named.
+  static const u8 k_dd7[8] = {0xB9,0x2F,0x00,0x60,0x97,0x97,0xEA,0x5B};
+  if (!guid_eq(iid, 0x15E65EC0, 0x3B9C, 0x11D2, k_dd7))
+    return E_NOINTERFACE_DD;
+  dd_obj* dd = dd_ensure_dd();
+  if (!dd) return DDERR_OUTOFMEMORY_;
+  dd_AR(dd);
+  *out_dd = dd;
+  log_line("ddraw: DirectDrawCreateEx (IDirectDraw7)");
   return DD_OK_;
 }
 u32 TRT_GUEST_ABI trt_DirectDrawEnumerateW(void* cb, void* ctx) {
@@ -804,32 +1070,6 @@ const void* g_dd7_vtbl[30] = {
     (const void*)&dd_GetDeviceIdentifier, // 27
     (const void*)&dd_StartModeTest,    // 28
     (const void*)&dd_EvaluateMode,     // 29
-};
-// IDirectDraw (1): 23 slots
-const void* g_dd1_vtbl[23] = {
-    (const void*)&dd_QI,
-    (const void*)&dd_AR,
-    (const void*)&dd_Rel,
-    (const void*)&dd_Compact,
-    (const void*)&dd_CreateClipper,
-    (const void*)&dd_CreatePalette,
-    (const void*)&dd_CreateSurface,
-    (const void*)&dd_DuplicateSurface,
-    (const void*)&dd_EnumDisplayModes,
-    (const void*)&dd_EnumSurfaces,
-    (const void*)&dd_FlipToGDISurface,
-    (const void*)&dd_GetCaps,
-    (const void*)&dd_GetDisplayMode,
-    (const void*)&dd_GetFourCCCodes,
-    (const void*)&dd_GetGDISurface,
-    (const void*)&dd_GetMonitorFrequency,
-    (const void*)&dd_GetScanLine,
-    (const void*)&dd_GetVerticalBlankStatus,
-    (const void*)&dd_Initialize,
-    (const void*)&dd_RestoreDisplayMode,
-    (const void*)&dd_SetCooperativeLevel,
-    (const void*)&dd_SetDisplayMode,
-    (const void*)&dd_WaitForVerticalBlank,
 };
 // IDirectDrawSurface7: 49 slots
 const void* g_dds7_vtbl[49] = {

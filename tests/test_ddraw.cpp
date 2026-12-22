@@ -15,6 +15,11 @@ extern "C" {
 int trt_bridge_register_kernel32(void);
 int trt_bridge_register_user32(void);
 int trt_bridge_register_ddraw(void);
+// telemetry_present.h (backend ids: 4 = ddraw)
+void trt_telemetry_note_present_backend(int backend, int hr, u32 w, u32 h);
+int trt_telemetry_take_present_source(void);
+void trt_telemetry_present_breakdown(u64* by_backend, u64* generated,
+                                     u32* res_w, u32* res_h);
 }
 
 namespace {
@@ -101,7 +106,21 @@ u64 win64_call(void* fn, u64 a, u64 b, u64 c) {
 }
 
 // ---- backend observation (the console GPU path) ----
+// Full fake host: texture upload + draw + present, with sequence
+// numbers so the test can prove upload -> draw -> present order for
+// every counted frame, and the presented pixel captured per present.
 int g_present_count = 0;
+int g_upload_count = 0;
+int g_draw_count = 0;
+int g_seq = 0;
+int g_last_upload_seq = 0;
+int g_last_draw_seq = 0;
+int g_last_present_seq = 0;
+bool g_order_ok = true;
+u32* g_tex = nullptr;
+u32 g_tex_w = 0, g_tex_h = 0;
+u32 g_presented_px0[32];
+int g_presented_n = 0;
 
 int failures = 0;
 #define CHECK(cond, msg)                                             \
@@ -130,7 +149,46 @@ int main(int argc, char** argv) {
 
   // observe the presentation path the host backend binds on console
   d3d9_hooks hk{};
-  hk.present = [](void*) { ++g_present_count; };
+  hk.width = 1280;
+  hk.height = 720;
+  hk.create_tex = [](u32 w, u32 h, u32, u32, u32, void*) -> d3d9_handle {
+    free(g_tex);
+    g_tex = (u32*)calloc((size_t)w * h, 4);
+    g_tex_w = w;
+    g_tex_h = h;
+    return g_tex ? 1 : 0;
+  };
+  hk.lock = [](d3d9_handle, u32, u32, u32, void*) -> void* { return g_tex; };
+  hk.unlock = [](d3d9_handle, void*) {
+    ++g_upload_count;
+    g_last_upload_seq = ++g_seq;
+  };
+  hk.release = [](d3d9_handle, void*) {
+    free(g_tex);
+    g_tex = nullptr;
+    g_tex_w = g_tex_h = 0;
+  };
+  hk.draw_up = [](u32, const void*, u32, u32, const void*, u32, u32, u32,
+                  void*) {
+    ++g_draw_count;
+    g_last_draw_seq = ++g_seq;
+  };
+  hk.present = [](void*) {
+    ++g_present_count;
+    const int seq = ++g_seq;
+    // a counted present must follow an upload and a draw that both
+    // happened after the previous present
+    if (!(g_last_present_seq < g_last_upload_seq &&
+          g_last_upload_seq < g_last_draw_seq && g_last_draw_seq < seq))
+      g_order_ok = false;
+    g_last_present_seq = seq;
+    if (g_presented_n < 32)
+      g_presented_px0[g_presented_n++] = g_tex ? g_tex[0] : 0;
+    // act as the real host backend: consume the source tag and report
+    // the completed present to telemetry
+    const int backend = trt_telemetry_take_present_source();
+    trt_telemetry_note_present_backend(backend, 0, g_tex_w, g_tex_h);
+  };
   hk.user = nullptr;
   trt_d3d9_set_hooks(&hk);
 
@@ -149,7 +207,7 @@ int main(int argc, char** argv) {
   CHECK(trt_seal_image(&be, img) == TRT_OK, "image sealed (W^X)");
 
   const u64 ret = win64_call(img->base + img->entry_rva, 0, 0, 0);
-  printf("  guest returned 0x%llx (want 0x1fff)\n", (unsigned long long)ret);
+  printf("  guest returned 0x%llx (want 0xfffff)\n", (unsigned long long)ret);
 
   CHECK(ret & 0x001u, "DirectDrawCreateEx -> IDirectDraw7");
   CHECK(ret & 0x002u, "SetCooperativeLevel accepted");
@@ -164,10 +222,74 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x400u, "GetCaps reports blit capability");
   CHECK(ret & 0x800u, "GetDisplayMode round-trips");
   CHECK(ret & 0x1000u, "clipper SetHWnd/GetHWnd/SetClipList/GetClipList");
+  CHECK(ret & 0x2000u, "QI IID gate + CreateEx IID gate");
+  CHECK(ret & 0x4000u, "DDERR codes (palette/colorkey/DC/notfound)");
+  CHECK(ret & 0x8000u, "BltFast beyond dst: no crash, no write");
+  CHECK(ret & 0x10000u, "flip chain create/attach/Flip x2/override");
+  CHECK(ret & 0x20000u, "invalid flip caps named DDERR_INVALIDCAPS");
+  CHECK(ret & 0x40000u, "Add/DeleteAttachedSurface real + named");
+  CHECK(ret & 0x80000u, "BltFast partial dst + src-rect clip");
+  CHECK(ret == 0xFFFFFu, "guest bitmask exact");
 
-  // host-side: the frame presentation actually happened
-  CHECK(g_present_count >= 2,
-        "backend: present fired (Unlock + Flip on primary)");
+  // host-side present truth: every present was preceded by an upload
+  // and a draw, and the presented front-buffer pixel sequence is the
+  // gradient, then the flip chain's red/green swaps in order.
+  static const u32 k_want_px0[] = {
+      0xFF000040u,  // Unlock gradient
+      0xFF000040u,  // Flip single-buffer primary
+      0xFF000040u,  // read-back Unlock after BltFast overflow
+      0xFFFF0000u,  // chain front red (Unlock)
+      0xFF00FF00u,  // Flip -> back green presented
+      0xFF00FF00u,  // read-back Unlock
+      0xFFFF0000u,  // Flip -> red again
+      0xFFFF0000u,  // read-back Unlock
+      0xFF00FF00u,  // Flip(back) override -> green
+      0xFF00FF00u,  // read-back Unlock
+      0xFF00FF00u,  // BltFast corner, front pixel0 still green
+      0xFF0000FFu,  // BltFast src-rect clip wrote blue at (0,0)
+      0xFF0000FFu,  // final read-back Unlock
+  };
+  const int k_want_n = (int)(sizeof(k_want_px0) / sizeof(k_want_px0[0]));
+  CHECK(g_present_count == k_want_n, "backend: exact present count");
+  CHECK(g_upload_count == k_want_n && g_draw_count == k_want_n,
+        "backend: one upload + one draw per present");
+  CHECK(g_order_ok, "backend: upload -> draw -> present order");
+  bool px_ok = g_presented_n == k_want_n;
+  for (int i = 0; px_ok && i < k_want_n; ++i)
+    if (g_presented_px0[i] != k_want_px0[i]) px_ok = false;
+  if (!px_ok) {
+    printf("  presented px0:");
+    for (int i = 0; i < g_presented_n; ++i) printf(" %08x", g_presented_px0[i]);
+    printf("\n");
+  }
+  CHECK(px_ok, "backend: presented front pixels in flip order");
+  {
+    u64 by[7] = {};
+    trt_telemetry_present_breakdown(by, nullptr, nullptr, nullptr);
+    CHECK(by[4] == (u64)k_want_n,
+          "telemetry: ddraw bucket == real presents");
+  }
+
+  // Phase 2: remove the host backend. Flip/Unlock must fail named
+  // (DDERR_NODIRECTDRAWSUPPORT), present nothing, count nothing, and
+  // leave the chain unrotated.
+  {
+    u64 by_before[7] = {};
+    trt_telemetry_present_breakdown(by_before, nullptr, nullptr, nullptr);
+    const int presents_before = g_present_count;
+    d3d9_hooks none{};
+    trt_d3d9_set_hooks(&none);
+    const u64 ret2 = win64_call(img->base + img->entry_rva, 1, 0, 0);
+    printf("  guest phase2 returned 0x%llx (want 0x1f)\n",
+           (unsigned long long)ret2);
+    CHECK(ret2 == 0x1Fu, "no-host: chain + named Flip/Unlock + no rotate");
+    CHECK(g_present_count == presents_before,
+          "no-host: zero presents fired");
+    u64 by_after[7] = {};
+    trt_telemetry_present_breakdown(by_after, nullptr, nullptr, nullptr);
+    CHECK(by_after[4] == by_before[4],
+          "no-host: zero telemetry presents counted");
+  }
 
   free(file);
   if (failures == 0) {
