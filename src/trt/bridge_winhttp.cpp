@@ -12,10 +12,15 @@
 // WinHttpGetProxyForUrl (direct when no proxy is configured),
 // WinHttpCheckPlatform (TRUE), WinHttpTimeFrom/ToSystemTime (RFC 1123).
 // HTTPS uses the OS TLS stack (net_http); secure+proxy CONNECT is
-// ERROR_WINHTTP_SECURE_CHANNEL_ERROR (12157), named.
-// — no TLS wired yet; auto-proxy detection returns an honest error;
-// async status callbacks are stored and returned but never fired (the bridge
-// has no guest-callback invocation path).
+// ERROR_WINHTTP_SECURE_CHANNEL_ERROR (12157), named. WebSocket upgrade is
+// the canonical flow: WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET on the request,
+// handshake headers generated here, Sec-WebSocket-Accept validated in
+// WinHttpWebSocketCompleteUpgrade; wss:// upgrade and upgrade via a named
+// proxy are named fails (the buffered OS TLS path cannot hand over a raw
+// stream). Auto-proxy detection returns an honest error; async status
+// callbacks are stored and returned but never fired (the bridge has no
+// guest-callback invocation path), so the async WebSocket notifications
+// are parked with them.
 //
 // Handle records use tag 0x48 ('H'): handle = 0x48000000 | index.
 #include "bridge_winhttp.h"
@@ -26,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 namespace {
 constexpr u32 k_err_cannot_connect = 12029;  // ERROR_WINHTTP_CANNOT_CONNECT
@@ -37,6 +43,7 @@ constexpr u32 k_err_header_not_found = 12150;
 constexpr u32 k_err_incorrect_handle_state = 12019;
 constexpr u32 k_err_tls = 12157;  // ERROR_WINHTTP_SECURE_CHANNEL_ERROR
 constexpr u32 k_err_not_supported = 50;
+constexpr u32 k_err_invalid_server_response = 12152;
 
 // WinHTTP option codes.
 constexpr u32 k_opt_connect_timeout = 3;
@@ -44,6 +51,7 @@ constexpr u32 k_opt_send_timeout = 5;
 constexpr u32 k_opt_receive_timeout = 6;
 constexpr u32 k_opt_user_agent = 41;
 constexpr u32 k_opt_proxy = 38;
+constexpr u32 k_opt_upgrade_ws = 114;  // WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET
 constexpr u32 k_opt_username = 0x1000;
 constexpr u32 k_opt_password = 0x1001;
 
@@ -102,10 +110,22 @@ struct http_rec {
   char auth_user[128];
   char auth_pass[128];
   int auth_basic;  // 1 when Basic credentials are set
+  // websocket upgrade (request kind 2, pre-upgrade)
+  int ws_upgrade;     // WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET set
+  char ws_key[32];    // Sec-WebSocket-Key sent in the upgrade request
   // websocket (kind 3)
-  u16 close_code;
-  char close_reason[128];
-  int ws_closed;
+  u16 close_code;  // peer close code (1005 = none in frame, 1006 = abnormal)
+  char close_reason[128];  // peer close reason bytes, NUL-terminated
+  int ws_closed;           // close frame sent or received: no data sends
+  int close_sent;
+  int close_received;      // peer close frame (or abnormal EOF) recorded
+  u8 recv_frag_opcode;     // fragmented message being received: 1/2, 0=none
+  u8 send_frag_opcode;     // fragmented message being sent: 1/2, 0=none
+  char* pending;           // undelivered remainder of the last frame read
+  u32 pending_len;
+  u32 pending_pos;
+  u8 pending_opcode;  // 1/2 data (continuation resolved), 8/9/10 control
+  int pending_fin;    // frame FIN: last pending slice completes the message
 };
 http_rec g_http[32];
 u32 g_http_lasterr = 0;
@@ -152,6 +172,7 @@ void http_free(void* h) {
   if (!r) return;
   if (r->conn) trt_http_close(r->conn);
   free(r->body);
+  free(r->pending);
   r->tag = 0;
 }
 
@@ -198,7 +219,8 @@ u32 b64_encode(const char* in, u32 in_len, char* out, u32 cap) {
 // key only needs to be unpredictable to intermediaries).
 u32 ws_rand(void) {
   static u32 s = 0;
-  if (!s) s = 0x9E3779B9u ^ (u32)(uintptr_t)&s;
+  if (!s)
+    s = 0x9E3779B9u ^ (u32)(uintptr_t)&s ^ (u32)time(nullptr) * 2654435761u;
   s ^= s << 13;
   s ^= s >> 17;
   s ^= s << 5;
@@ -263,7 +285,24 @@ int do_send(http_rec* req) {
   if (req->referrer[0])
     w += (u32)snprintf(reqbuf + w, sizeof(reqbuf) - w, "Referer: %s\r\n",
                        req->referrer);
-  w += (u32)snprintf(reqbuf + w, sizeof(reqbuf) - w, "Connection: close\r\n");
+  if (req->ws_upgrade) {
+    // RFC 6455 opening handshake. Guest headers (e.g.
+    // Sec-WebSocket-Protocol) are appended below via req->headers.
+    unsigned char nonce[16];
+    for (int i = 0; i < 16; i += 4) {
+      u32 v = ws_rand();
+      memcpy(nonce + i, &v, 4);
+    }
+    b64_encode((const char*)nonce, 16, req->ws_key, sizeof(req->ws_key));
+    w += (u32)snprintf(reqbuf + w, sizeof(reqbuf) - w,
+                       "Connection: Upgrade\r\n"
+                       "Upgrade: websocket\r\n"
+                       "Sec-WebSocket-Key: %s\r\n"
+                       "Sec-WebSocket-Version: 13\r\n",
+                       req->ws_key);
+  } else {
+    w += (u32)snprintf(reqbuf + w, sizeof(reqbuf) - w, "Connection: close\r\n");
+  }
   if (req->headers[0])
     w += (u32)snprintf(reqbuf + w, sizeof(reqbuf) - w, "%s\r\n", req->headers);
   if (req->auth_basic && req->auth_user[0]) {
@@ -287,6 +326,18 @@ int do_send(http_rec* req) {
   }
   u32 timeout = session ? session->recv_timeout_ms : 30000;
   int terr = 0;
+  if (req->ws_upgrade && req->secure) {
+    http_seterr(k_err_not_supported);
+    log_line("winhttp: wss:// upgrade -> FALSE (50: buffered OS TLS path "
+             "cannot hand over a raw stream)");
+    return 0;
+  }
+  if (req->ws_upgrade && use_proxy) {
+    http_seterr(k_err_not_supported);
+    log_line("winhttp: WebSocket upgrade via named proxy -> FALSE (50: "
+             "proxy upgrade not supported)");
+    return 0;
+  }
   if (req->secure && use_proxy) {
     http_seterr(k_err_tls);
     log_line("winhttp: HTTPS via named proxy -> FALSE (12157: proxy CONNECT "
@@ -323,6 +374,109 @@ int weekday_from_date(int y, int m, int d) {
   return (h + 6) % 7;
 }
 
+// SHA-1 (FIPS 180-1), compact implementation for Sec-WebSocket-Accept
+// validation: base64(SHA1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")).
+struct sha1_ctx {
+  u32 h[5];
+  u64 len;
+  unsigned char buf[64];
+  u32 buf_len;
+};
+u32 rol32(u32 v, int n) { return (v << n) | (v >> (32 - n)); }
+void sha1_block(sha1_ctx* c, const unsigned char* p) {
+  u32 w[80];
+  for (int i = 0; i < 16; ++i)
+    w[i] = ((u32)p[i * 4] << 24) | ((u32)p[i * 4 + 1] << 16) |
+           ((u32)p[i * 4 + 2] << 8) | (u32)p[i * 4 + 3];
+  for (int i = 16; i < 80; ++i)
+    w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+  u32 a = c->h[0], b = c->h[1], cc = c->h[2], d = c->h[3], e = c->h[4];
+  for (int i = 0; i < 80; ++i) {
+    u32 f, k;
+    if (i < 20) {
+      f = (b & cc) | (~b & d);
+      k = 0x5A827999u;
+    } else if (i < 40) {
+      f = b ^ cc ^ d;
+      k = 0x6ED9EBA1u;
+    } else if (i < 60) {
+      f = (b & cc) | (b & d) | (cc & d);
+      k = 0x8F1BBCDCu;
+    } else {
+      f = b ^ cc ^ d;
+      k = 0xCA62C1D6u;
+    }
+    u32 tmp = rol32(a, 5) + f + e + k + w[i];
+    e = d;
+    d = cc;
+    cc = rol32(b, 30);
+    b = a;
+    a = tmp;
+  }
+  c->h[0] += a;
+  c->h[1] += b;
+  c->h[2] += cc;
+  c->h[3] += d;
+  c->h[4] += e;
+}
+void sha1_init(sha1_ctx* c) {
+  c->h[0] = 0x67452301u;
+  c->h[1] = 0xEFCDAB89u;
+  c->h[2] = 0x98BADCFEu;
+  c->h[3] = 0x10325476u;
+  c->h[4] = 0xC3D2E1F0u;
+  c->len = 0;
+  c->buf_len = 0;
+}
+void sha1_update(sha1_ctx* c, const unsigned char* p, u32 n) {
+  c->len += n;
+  while (n > 0) {
+    u32 take = 64 - c->buf_len;
+    if (take > n) take = n;
+    memcpy(c->buf + c->buf_len, p, take);
+    c->buf_len += take;
+    p += take;
+    n -= take;
+    if (c->buf_len == 64) {
+      sha1_block(c, c->buf);
+      c->buf_len = 0;
+    }
+  }
+}
+void sha1_final(sha1_ctx* c, unsigned char digest[20]) {
+  u64 bits = c->len * 8;
+  unsigned char pad = 0x80;
+  sha1_update(c, &pad, 1);
+  pad = 0;
+  while (c->buf_len != 56) sha1_update(c, &pad, 1);
+  unsigned char lenbuf[8];
+  for (int i = 0; i < 8; ++i) lenbuf[i] = (unsigned char)(bits >> (56 - i * 8));
+  // Feed the length without counting it in c->len (already captured).
+  for (int i = 0; i < 8; ++i) {
+    c->buf[c->buf_len++] = lenbuf[i];
+    if (c->buf_len == 64) {
+      sha1_block(c, c->buf);
+      c->buf_len = 0;
+    }
+  }
+  for (int i = 0; i < 5; ++i) {
+    digest[i * 4] = (unsigned char)(c->h[i] >> 24);
+    digest[i * 4 + 1] = (unsigned char)(c->h[i] >> 16);
+    digest[i * 4 + 2] = (unsigned char)(c->h[i] >> 8);
+    digest[i * 4 + 3] = (unsigned char)c->h[i];
+  }
+}
+void ws_accept_key(const char* key, char* out, u32 cap) {
+  static const char k_guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  sha1_ctx c;
+  sha1_init(&c);
+  sha1_update(&c, (const unsigned char*)key, (u32)strlen(key));
+  sha1_update(&c, (const unsigned char*)k_guid, (u32)(sizeof(k_guid) - 1));
+  unsigned char digest[20];
+  sha1_final(&c, digest);
+  b64_encode((const char*)digest, 20, out, cap);
+}
+
 // Read exactly len bytes from a WebSocket connection (raw reads may be short).
 int ws_read_exact(http_rec* ws, char* buf, u32 len) {
   u32 got = 0;
@@ -337,7 +491,7 @@ int ws_read_exact(http_rec* ws, char* buf, u32 len) {
 // Send one WebSocket frame (client frames are always masked).
 int ws_send_frame(http_rec* ws, u8 opcode, int fin, const char* payload,
                   u32 payload_len) {
-  if (!ws || !ws->conn || ws->ws_closed) return 0;
+  if (!ws || !ws->conn) return 0;  // callers gate on close state
   char hdr[14];
   u32 hlen = 0;
   hdr[hlen++] = (char)((fin ? 0x80 : 0) | (opcode & 0x0F));
@@ -717,7 +871,22 @@ int TRT_GUEST_ABI winhttp_WinHttpQueryHeaders(void* req, u32 level,
 int TRT_GUEST_ABI winhttp_WinHttpSetOption(void* h, u32 option, void* buf,
                                            u32 len) {
   http_rec* r = http_rec_of(h);
-  if (!r || !buf) {
+  if (!r) {
+    http_seterr(k_err_invalid_handle);
+    return 0;
+  }
+  if (option == k_opt_upgrade_ws) {
+    // lpBuffer/dwBufferLength are ignored; the option must be set on the
+    // request handle before WinHttpSendRequest.
+    if (r->kind != 2 || r->sent) {
+      http_seterr(k_err_incorrect_handle_state);
+      return 0;
+    }
+    r->ws_upgrade = 1;
+    http_seterr(0);
+    return 1;
+  }
+  if (!buf) {
     http_seterr(k_err_invalid_handle);
     return 0;
   }
@@ -1201,17 +1370,239 @@ int TRT_GUEST_ABI winhttp_WinHttpDetectAutoProxyConfigUrl(u32 flags,
 }
 
 // ---- WebSocket (RFC 6455 client framing over the upgraded connection) ----
+// Synchronous only: the async WINHTTP_CALLBACK_STATUS_* WebSocket
+// notifications are parked (no guest-callback invocation path in the
+// bridge). One frame is read per Receive; a frame larger than the caller's
+// buffer is delivered across calls (FRAGMENT type until the last slice,
+// then MESSAGE when the frame FIN completes the message).
+
+// Fail the connection for a peer protocol violation: best-effort close
+// frame if we have not already sent one, then mark dead.
+static void ws_protocol_fail(http_rec* ws, u16 code) {
+  if (!ws->close_sent) {
+    char payload[2] = {(char)(code >> 8), (char)(code & 0xFF)};
+    ws_send_frame(ws, 8, 1, payload, 2);
+    ws->close_sent = 1;
+  }
+  ws->ws_closed = 1;
+}
+
+// Record the peer's close status (first close frame wins).
+static void ws_record_close(http_rec* ws, u16 code, const char* reason,
+                            u32 rlen) {
+  if (ws->close_received) return;
+  ws->close_received = 1;
+  ws->close_code = code;
+  if (rlen >= sizeof(ws->close_reason)) rlen = sizeof(ws->close_reason) - 1;
+  if (reason && rlen) memcpy(ws->close_reason, reason, rlen);
+  ws->close_reason[rlen] = 0;
+}
+
+static int ws_close_code_valid(u16 code) {
+  // RFC 6455 7.4: 1000-1014 except reserved 1004/1005/1006 (1015 is
+  // reserved too), plus application/library ranges 3000-4999.
+  return (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 &&
+          code != 1006) ||
+         (code >= 3000 && code <= 4999);
+}
+
+// Read and validate one frame. On success *payload is malloc'd (caller
+// frees; nullptr when *payload_len is 0). Returns 1 on success, 0 on
+// transport error/EOF, -1 on peer protocol violation (connection failed
+// with a close frame). *err is set on 0/-1.
+static int ws_read_frame(http_rec* ws, u8* opcode, int* fin, char** payload,
+                         u32* payload_len, u32* err) {
+  *payload = nullptr;
+  *payload_len = 0;
+  char hdr[2];
+  if (!ws_read_exact(ws, hdr, 2)) {
+    *err = k_err_cannot_connect;
+    return 0;
+  }
+  const u8 b0 = (u8)hdr[0];
+  const u8 b1 = (u8)hdr[1];
+  *fin = (b0 & 0x80) != 0;
+  *opcode = b0 & 0x0F;
+  const int masked = (b1 & 0x80) != 0;
+  u64 plen = b1 & 0x7F;
+  if (plen == 126) {
+    char ext[2];
+    if (!ws_read_exact(ws, ext, 2)) {
+      *err = k_err_cannot_connect;
+      return 0;
+    }
+    plen = ((u64)(unsigned char)ext[0] << 8) | (unsigned char)ext[1];
+  } else if (plen == 127) {
+    char ext[8];
+    if (!ws_read_exact(ws, ext, 8)) {
+      *err = k_err_cannot_connect;
+      return 0;
+    }
+    if (ext[0] & 0x80) {  // 64-bit length MSB must be 0 (RFC 6455 5.2)
+      ws_protocol_fail(ws, 1002);
+      *err = k_err_invalid_server_response;
+      return -1;
+    }
+    plen = 0;
+    for (int k = 0; k < 8; ++k)
+      plen = (plen << 8) | (unsigned char)ext[k];
+  }
+  const int is_control = (*opcode & 0x8) != 0;
+  const int reserved_opcode =
+      (*opcode >= 3 && *opcode <= 7) || *opcode >= 11;
+  // Server frames must not be masked, RSV must be 0 (no extensions were
+  // negotiated), control frames must not be fragmented or exceed 125
+  // bytes, and one frame is capped at 64 MiB (message-too-big beyond).
+  if ((b0 & 0x70) != 0 || masked || reserved_opcode ||
+      (is_control && (!*fin || plen > 125))) {
+    // Consume the offending frame first (when its size is sane): closing
+    // a socket with unread receive data makes the kernel RST, which can
+    // discard the close frame we are about to send.
+    if (plen <= (1u << 20)) {
+      char sink[512];
+      u64 left = plen + (masked ? 4 : 0);
+      while (left > 0) {
+        u32 take = left > sizeof(sink) ? (u32)sizeof(sink) : (u32)left;
+        u32 gn = 0;
+        if (!trt_http_read_raw(ws->conn, sink, take, &gn) || gn == 0) break;
+        left -= gn;
+      }
+    }
+    ws_protocol_fail(ws, 1002);
+    *err = k_err_invalid_server_response;
+    return -1;
+  }
+  if (plen > (64u << 20)) {
+    ws_protocol_fail(ws, 1009);
+    *err = k_err_invalid_server_response;
+    return -1;
+  }
+  if (plen > 0) {
+    char* buf = (char*)malloc((size_t)plen);
+    if (!buf) {
+      *err = 8;  // ERROR_NOT_ENOUGH_MEMORY
+      return 0;
+    }
+    if (!ws_read_exact(ws, buf, (u32)plen)) {
+      free(buf);
+      *err = k_err_cannot_connect;
+      return 0;
+    }
+    *payload = buf;
+    *payload_len = (u32)plen;
+  }
+  return 1;
+}
+
+static u32 ws_buffer_type(u8 opcode, int message_complete) {
+  switch (opcode) {
+    case 1:
+      return message_complete ? k_ws_utf8_message : k_ws_utf8_fragment;
+    case 2:
+      return message_complete ? k_ws_binary_message : k_ws_binary_fragment;
+    case 8:
+      return k_ws_close;
+    case 9:
+      return k_ws_ping;
+    case 10:
+      return k_ws_pong;
+    default:
+      return k_ws_binary_message;
+  }
+}
+
+// Deliver one frame payload slice to the caller, stashing any remainder
+// in ws->pending for the next Receive. Frees payload.
+static void ws_deliver(http_rec* ws, char* payload, u32 plen, u8 opcode,
+                       int fin, void* buf, u32 len, u32* read, u32* type) {
+  u32 take = plen > len ? len : plen;
+  if (take) memcpy(buf, payload, take);
+  if (read) *read = take;
+  int complete = fin;
+  if (plen > take) {
+    ws->pending = (char*)malloc(plen - take);
+    if (ws->pending) {
+      memcpy(ws->pending, payload + take, plen - take);
+      ws->pending_len = plen - take;
+      ws->pending_pos = 0;
+      ws->pending_opcode = opcode;
+      ws->pending_fin = fin;
+    }
+    complete = 0;
+  }
+  if (type) *type = ws_buffer_type(opcode, complete);
+  free(payload);
+}
+
+// Case-insensitive token search in a response header value
+// ("Connection: keep-alive, Upgrade" contains token "upgrade").
+static int header_has_token(struct trt_http_conn* conn, const char* name,
+                            const char* token) {
+  char value[256];
+  if (!trt_http_header(conn, name, value, sizeof(value))) return 0;
+  const size_t tlen = strlen(token);
+  for (char* p = value; *p; ++p) {
+    size_t k = 0;
+    while (k < tlen && p[k] &&
+           (p[k] == token[k] ||
+            (p[k] >= 'A' && p[k] <= 'Z' && p[k] - 'A' + 'a' == token[k]) ||
+            (p[k] >= 'a' && p[k] <= 'z' && p[k] - 'a' + 'A' == token[k])))
+      ++k;
+    if (k != tlen) continue;
+    const int left_ok = p == value || p[-1] == ' ' || p[-1] == '\t' ||
+                        p[-1] == ',';
+    const char after = p[tlen];
+    const int right_ok = after == 0 || after == ' ' || after == '\t' ||
+                         after == ',' || after == ';';
+    if (left_ok && right_ok) return 1;
+  }
+  return 0;
+}
+
 void* TRT_GUEST_ABI winhttp_WinHttpWebSocketCompleteUpgrade(void* req,
                                                             uintptr_t ctx) {
-  (void)ctx;
+  (void)ctx;  // async context parked with the status callbacks
   http_rec* r = http_rec_of(req);
   if (!r || r->kind != 2) {
     http_seterr(k_err_invalid_handle);
     return nullptr;
   }
-  if (!r->sent && !do_send(r)) return nullptr;
-  if (!r->conn || r->status != 101) {
+  if (!r->ws_upgrade) {
+    // Real WinHTTP requires WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET to have
+    // been set on the request before it was sent.
     http_seterr(k_err_incorrect_handle_state);
+    log_line("winhttp: WinHttpWebSocketCompleteUpgrade without "
+             "WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET -> NULL (12019)");
+    return nullptr;
+  }
+  if (!r->sent && !do_send(r)) return nullptr;
+  if (!r->conn) {
+    http_seterr(k_err_incorrect_handle_state);
+    return nullptr;
+  }
+  char accept[64] = {0};
+  char expected[64] = {0};
+  ws_accept_key(r->ws_key, expected, sizeof(expected));
+  int accept_ok = 0;
+  if (trt_http_header(r->conn, "Sec-WebSocket-Accept", accept,
+                      sizeof(accept))) {
+    u32 alen = (u32)strlen(accept);
+    while (alen > 0 && (accept[alen - 1] == ' ' || accept[alen - 1] == '\t'))
+      accept[--alen] = 0;
+    accept_ok = strcmp(accept, expected) == 0;
+  }
+  if (r->status != 101 ||
+      !header_has_token(r->conn, "Upgrade", "websocket") ||
+      !header_has_token(r->conn, "Connection", "upgrade") || !accept_ok) {
+    char line[192];
+    snprintf(line, sizeof(line),
+             "winhttp: WebSocket upgrade refused (status %d, accept %s) "
+             "-> NULL (12152)",
+             r->status, accept_ok ? "ok" : "mismatch");
+    log_line(line);
+    trt_http_close(r->conn);
+    r->conn = nullptr;
+    http_seterr(k_err_invalid_server_response);
     return nullptr;
   }
   void* w = http_alloc(3);
@@ -1230,8 +1621,16 @@ void* TRT_GUEST_ABI winhttp_WinHttpWebSocketCompleteUpgrade(void* req,
 int TRT_GUEST_ABI winhttp_WinHttpWebSocketSend(void* ws_h, u32 type,
                                                void* buf, u32 len) {
   http_rec* ws = http_rec_of(ws_h);
-  if (!ws || ws->kind != 3 || !ws->conn) {
+  if (!ws || ws->kind != 3) {
     http_seterr(k_err_invalid_handle);
+    return 0;
+  }
+  if (!ws->conn || ws->close_sent || ws->close_received) {
+    http_seterr(k_err_incorrect_handle_state);
+    return 0;
+  }
+  if (len > 0 && !buf) {
+    http_seterr(k_err_invalid_parameter);
     return 0;
   }
   u8 opcode = 2;  // binary
@@ -1254,44 +1653,65 @@ int TRT_GUEST_ABI winhttp_WinHttpWebSocketSend(void* ws_h, u32 type,
       fin = 0;
       break;
     case k_ws_close: {
-      // Close payload: 2-byte status code (big-endian) + reason.
-      char payload[128];
+      // Payload is the 2-byte status code + reason, like the wire frame.
+      if (len == 1 || len > 125) {
+        http_seterr(k_err_invalid_parameter);
+        return 0;
+      }
+      char payload[125];
       u16 code = 1000;
-      if (len >= 2) code = (u16)(((unsigned char*)buf)[0] << 8 |
-                                 ((unsigned char*)buf)[1]);
-      payload[0] = (char)((code >> 8) & 0xFF);
-      payload[1] = (char)(code & 0xFF);
       u32 plen = 2;
-      if (len > 2) {
-        u32 rlen = len - 2;
-        if (rlen > sizeof(payload) - 2) rlen = sizeof(payload) - 2;
-        memcpy(payload + 2, (char*)buf + 2, rlen);
-        plen += rlen;
+      if (len >= 2) {
+        code = (u16)(((unsigned char*)buf)[0] << 8 |
+                     ((unsigned char*)buf)[1]);
+        memcpy(payload, buf, len);
+        plen = len;
+      } else {
+        payload[0] = (char)(code >> 8);
+        payload[1] = (char)(code & 0xFF);
+      }
+      if (!ws_close_code_valid(code)) {
+        http_seterr(k_err_invalid_parameter);
+        return 0;
       }
       if (!ws_send_frame(ws, 8, 1, payload, plen)) {
         http_seterr(k_err_cannot_connect);
         return 0;
       }
+      ws->close_sent = 1;
       ws->ws_closed = 1;
       http_seterr(0);
       return 1;
     }
     case k_ws_ping:
-      opcode = 9;
-      fin = 1;
-      break;
     case k_ws_pong:
-      opcode = 10;
+      if (len > 125) {  // control frames are capped at 125 bytes
+        http_seterr(k_err_invalid_parameter);
+        return 0;
+      }
+      opcode = type == k_ws_ping ? 9 : 10;
       fin = 1;
       break;
     default:
       http_seterr(k_err_invalid_parameter);
       return 0;
   }
-  if (!ws_send_frame(ws, opcode, fin, (const char*)buf, len)) {
+  // Fragmented-message state machine: fragments and the final message
+  // piece must share one opcode; control frames may interleave freely.
+  const int is_data = opcode == 1 || opcode == 2;
+  if (is_data && ws->send_frag_opcode && ws->send_frag_opcode != opcode) {
+    http_seterr(k_err_invalid_parameter);
+    return 0;
+  }
+  // On the wire, every piece after the first is a continuation frame
+  // (opcode 0); the guest API repeats the message type instead.
+  const u8 wire_opcode =
+      (is_data && ws->send_frag_opcode) ? 0 : opcode;
+  if (!ws_send_frame(ws, wire_opcode, fin, (const char*)buf, len)) {
     http_seterr(k_err_cannot_connect);
     return 0;
   }
+  if (is_data) ws->send_frag_opcode = fin ? 0 : opcode;
   http_seterr(0);
   return 1;
 }
@@ -1300,111 +1720,132 @@ int TRT_GUEST_ABI winhttp_WinHttpWebSocketReceive(void* ws_h, void* buf,
                                                   u32 len, u32* read,
                                                   u32* type) {
   http_rec* ws = http_rec_of(ws_h);
-  if (!ws || ws->kind != 3 || !ws->conn || !buf) {
+  if (!ws || ws->kind != 3) {
     http_seterr(k_err_invalid_handle);
     return 0;
   }
-  // Frame header: 2 bytes, then optional extended length.
-  char hdr[2];
-  if (!ws_read_exact(ws, hdr, 2)) {
+  if (!buf || len == 0) {
+    http_seterr(k_err_invalid_parameter);
+    return 0;
+  }
+  // Undelivered remainder of the previous frame first: the stream stays
+  // frame-aligned and no bytes are dropped for a small caller buffer.
+  if (ws->pending) {
+    const u32 avail = ws->pending_len - ws->pending_pos;
+    const u32 take = avail > len ? len : avail;
+    memcpy(buf, ws->pending + ws->pending_pos, take);
+    ws->pending_pos += take;
+    if (read) *read = take;
+    if (ws->pending_pos >= ws->pending_len) {
+      if (type) *type = ws_buffer_type(ws->pending_opcode, ws->pending_fin);
+      free(ws->pending);
+      ws->pending = nullptr;
+      ws->pending_len = ws->pending_pos = 0;
+    } else if (type) {
+      *type = ws_buffer_type(ws->pending_opcode, 0);
+    }
+    http_seterr(0);
+    return 1;
+  }
+  if (!ws->conn || ws->close_received) {
+    http_seterr(k_err_incorrect_handle_state);
+    return 0;
+  }
+  u8 opcode = 0;
+  int fin = 0;
+  char* payload = nullptr;
+  u32 plen = 0;
+  u32 err = 0;
+  const int rc = ws_read_frame(ws, &opcode, &fin, &payload, &plen, &err);
+  if (rc == 0) {
+    // Transport EOF/error without a close frame: abnormal closure.
+    ws_record_close(ws, 1006, nullptr, 0);
+    ws->ws_closed = 1;
+    http_seterr(err);
+    return 0;
+  }
+  if (rc < 0) {
+    http_seterr(err);
+    return 0;
+  }
+  if (opcode == 8) {
+    if (plen == 1) {  // close payload is empty or code+reason, never 1
+      free(payload);
+      ws_protocol_fail(ws, 1002);
+      http_seterr(k_err_invalid_server_response);
+      return 0;
+    }
+    const u16 code =
+        plen >= 2
+            ? (u16)(((unsigned char*)payload)[0] << 8 |
+                    ((unsigned char*)payload)[1])
+            : 1005;  // no status code in the frame
+    ws_record_close(ws, code, plen > 2 ? payload + 2 : nullptr,
+                    plen > 2 ? plen - 2 : 0);
+    ws->ws_closed = 1;
+    ws_deliver(ws, payload, plen, 8, 1, buf, len, read, type);
+    http_seterr(0);
+    return 1;
+  }
+  if (opcode == 9 || opcode == 10) {
+    // Ping is surfaced to the caller, which answers with a pong Send
+    // (real WinHTTP does not auto-pong on the synchronous path).
+    ws_deliver(ws, payload, plen, opcode, 1, buf, len, read, type);
+    http_seterr(0);
+    return 1;
+  }
+  // Data frames: reassemble the fragmented-message type across
+  // continuation frames; a new data frame mid-message (or a stray
+  // continuation) is a peer protocol violation.
+  u8 msg_opcode;
+  if (opcode == 0) {
+    if (!ws->recv_frag_opcode) {
+      free(payload);
+      ws_protocol_fail(ws, 1002);
+      http_seterr(k_err_invalid_server_response);
+      return 0;
+    }
+    msg_opcode = ws->recv_frag_opcode;
+    if (fin) ws->recv_frag_opcode = 0;
+  } else {
+    if (ws->recv_frag_opcode) {
+      free(payload);
+      ws_protocol_fail(ws, 1002);
+      http_seterr(k_err_invalid_server_response);
+      return 0;
+    }
+    msg_opcode = opcode;
+    ws->recv_frag_opcode = fin ? 0 : opcode;
+  }
+  ws_deliver(ws, payload, plen, msg_opcode, fin, buf, len, read, type);
+  http_seterr(0);
+  return 1;
+}
+
+// Shared close-frame send for Close/Shutdown. Returns 1 when the frame
+// went out (or had already been sent).
+static int ws_send_close(http_rec* ws, u16 code, const void* reason,
+                         u32 reason_len) {
+  if (ws->close_sent) return 1;
+  if (!ws_close_code_valid(code) || reason_len > 123 ||
+      (reason_len > 0 && !reason)) {
+    http_seterr(k_err_invalid_parameter);
+    return 0;
+  }
+  char payload[125];
+  payload[0] = (char)(code >> 8);
+  payload[1] = (char)(code & 0xFF);
+  u32 plen = 2;
+  if (reason_len > 0) {
+    memcpy(payload + 2, reason, reason_len);
+    plen += reason_len;
+  }
+  if (!ws_send_frame(ws, 8, 1, payload, plen)) {
     http_seterr(k_err_cannot_connect);
     return 0;
   }
-  u8 b0 = (u8)hdr[0];
-  u8 b1 = (u8)hdr[1];
-  int fin = (b0 & 0x80) != 0;
-  u8 opcode = b0 & 0x0F;
-  u64 payload_len = b1 & 0x7F;
-  if (payload_len == 126) {
-    char ext[2];
-    if (!ws_read_exact(ws, ext, 2)) {
-      http_seterr(k_err_cannot_connect);
-      return 0;
-    }
-    payload_len = ((u64)(unsigned char)ext[0] << 8) | (unsigned char)ext[1];
-  } else if (payload_len == 127) {
-    char ext[8];
-    if (!ws_read_exact(ws, ext, 8)) {
-      http_seterr(k_err_cannot_connect);
-      return 0;
-    }
-    payload_len = 0;
-    for (int i = 0; i < 8; ++i)
-      payload_len = (payload_len << 8) | (unsigned char)ext[i];
-  }
-  // Server frames are not masked (mask bit must be 0); read the payload.
-  // If the caller's buffer is smaller than the frame, read what fits and
-  // drain the rest so the next Receive starts at a frame boundary.
-  u32 want = payload_len > len ? len : (u32)payload_len;
-  u32 got = 0;
-  if (payload_len > 0) {
-    u32 need = (u32)payload_len;
-    u32 off = 0;
-    while (off < need) {
-      if (off < len) {
-        u32 chunk = need - off;
-        u32 room = len - off;
-        if (chunk > room) chunk = room;
-        u32 gn = 0;
-        if (!trt_http_read_raw(ws->conn, (char*)buf + off, chunk, &gn)) {
-          http_seterr(k_err_cannot_connect);
-          return 0;
-        }
-        off += gn;
-      } else {
-        char drain[512];
-        u32 d = need - off;
-        if (d > sizeof(drain)) d = sizeof(drain);
-        u32 gn = 0;
-        if (!trt_http_read_raw(ws->conn, drain, d, &gn)) {
-          http_seterr(k_err_cannot_connect);
-          return 0;
-        }
-        off += gn;
-      }
-    }
-    got = want;
-  }
-  if (read) *read = got;
-  if (type) {
-    switch (opcode) {
-      case 1:
-        *type = fin ? k_ws_utf8_message : k_ws_utf8_fragment;
-        break;
-      case 2:
-        *type = fin ? k_ws_binary_message : k_ws_binary_fragment;
-        break;
-      case 8: {
-        *type = k_ws_close;
-        // Record the close code/reason for QueryCloseStatus.
-        if (got >= 2) {
-          ws->close_code =
-              (u16)(((unsigned char*)buf)[0] << 8 | ((unsigned char*)buf)[1]);
-          if (got > 2) {
-            u32 rlen = got - 2;
-            if (rlen >= sizeof(ws->close_reason))
-              rlen = sizeof(ws->close_reason) - 1;
-            memcpy(ws->close_reason, (char*)buf + 2, rlen);
-            ws->close_reason[rlen] = 0;
-          }
-        } else {
-          ws->close_code = 1005;  // no status received
-        }
-        ws->ws_closed = 1;
-        break;
-      }
-      case 9:
-        *type = k_ws_ping;
-        break;
-      case 10:
-        *type = k_ws_pong;
-        break;
-      default:
-        *type = k_ws_binary_message;
-        break;
-    }
-  }
-  http_seterr(0);
+  ws->close_sent = 1;
+  ws->ws_closed = 1;
   return 1;
 }
 
@@ -1412,56 +1853,77 @@ int TRT_GUEST_ABI winhttp_WinHttpWebSocketClose(void* ws_h, u16 code,
                                                 const void* reason,
                                                 u32 reason_len) {
   http_rec* ws = http_rec_of(ws_h);
-  if (!ws || ws->kind != 3 || !ws->conn) {
+  if (!ws || ws->kind != 3) {
     http_seterr(k_err_invalid_handle);
     return 0;
   }
-  char payload[128];
-  payload[0] = (char)((code >> 8) & 0xFF);
-  payload[1] = (char)(code & 0xFF);
-  u32 plen = 2;
-  if (reason && reason_len > 0) {
-    u32 rlen = reason_len;
-    if (rlen > sizeof(payload) - 2) rlen = sizeof(payload) - 2;
-    memcpy(payload + 2, reason, rlen);
-    plen += rlen;
-  }
-  if (!ws_send_frame(ws, 8, 1, payload, plen)) {
-    http_seterr(k_err_cannot_connect);
+  if (!ws->conn) {  // already closed
+    http_seterr(k_err_incorrect_handle_state);
     return 0;
   }
-  ws->ws_closed = 1;
+  const int sent_ok = ws_send_close(ws, code, reason, reason_len);
+  if (!sent_ok && !ws->close_sent) {
+    // Invalid arguments: nothing sent, handle still usable. A transport
+    // failure falls through and finishes closing the handle honestly.
+    if (g_http_lasterr == k_err_invalid_parameter) return 0;
+    ws_record_close(ws, 1006, nullptr, 0);
+  }
+  // Complete the handshake: drain frames until the peer's close frame
+  // (answering pings), bounded so a silent peer cannot hang the caller
+  // past the transport receive timeouts.
+  for (int frames = 0; !ws->close_received && frames < 64; ++frames) {
+    u8 opcode = 0;
+    int fin = 0;
+    char* payload = nullptr;
+    u32 plen = 0;
+    u32 err = 0;
+    const int rc = ws_read_frame(ws, &opcode, &fin, &payload, &plen, &err);
+    if (rc <= 0) {
+      ws_record_close(ws, 1006, nullptr, 0);  // no peer close frame
+      break;
+    }
+    if (opcode == 8) {
+      if (plen == 1) {
+        ws_record_close(ws, 1006, nullptr, 0);
+      } else {
+        const u16 peer_code =
+            plen >= 2
+                ? (u16)(((unsigned char*)payload)[0] << 8 |
+                        ((unsigned char*)payload)[1])
+                : 1005;
+        ws_record_close(ws, peer_code, plen > 2 ? payload + 2 : nullptr,
+                        plen > 2 ? plen - 2 : 0);
+      }
+    } else if (opcode == 9) {
+      ws_send_frame(ws, 10, 1, payload, plen);  // pong during handshake
+    }
+    free(payload);
+  }
+  if (!ws->close_received) ws_record_close(ws, 1006, nullptr, 0);
+  free(ws->pending);
+  ws->pending = nullptr;
+  ws->pending_len = ws->pending_pos = 0;
   trt_http_close(ws->conn);
   ws->conn = nullptr;
-  http_seterr(0);
-  return 1;
+  http_seterr(sent_ok ? 0 : k_err_cannot_connect);
+  return sent_ok ? 1 : 0;
 }
 
 int TRT_GUEST_ABI winhttp_WinHttpWebSocketShutdown(void* ws_h, u16 code,
                                                    const void* reason,
                                                    u32 reason_len) {
   http_rec* ws = http_rec_of(ws_h);
-  if (!ws || ws->kind != 3 || !ws->conn) {
+  if (!ws || ws->kind != 3) {
     http_seterr(k_err_invalid_handle);
     return 0;
   }
-  char payload[128];
-  payload[0] = (char)((code >> 8) & 0xFF);
-  payload[1] = (char)(code & 0xFF);
-  u32 plen = 2;
-  if (reason && reason_len > 0) {
-    u32 rlen = reason_len;
-    if (rlen > sizeof(payload) - 2) rlen = sizeof(payload) - 2;
-    memcpy(payload + 2, reason, rlen);
-    plen += rlen;
-  }
-  if (!ws_send_frame(ws, 8, 1, payload, plen)) {
-    http_seterr(k_err_cannot_connect);
+  if (!ws->conn || ws->close_sent) {
+    http_seterr(k_err_incorrect_handle_state);
     return 0;
   }
-  // Shutdown only starts the close handshake; the handle stays readable so
-  // the caller can receive the peer close frame and query its status.
-  ws->ws_closed = 1;
+  // Shutdown only starts the close handshake; the handle stays readable
+  // so the caller can receive the peer close frame and query its status.
+  if (!ws_send_close(ws, code, reason, reason_len)) return 0;
   http_seterr(0);
   return 1;
 }
@@ -1476,12 +1938,22 @@ int TRT_GUEST_ABI winhttp_WinHttpWebSocketQueryCloseStatus(void* ws_h,
     http_seterr(k_err_invalid_handle);
     return 0;
   }
-  if (code) *code = ws->close_code;
-  u32 need = (u32)strlen(ws->close_reason) + 1;
-  if (reason && reason_len >= need * 2) {
-    a2w(ws->close_reason, (u16*)reason, need);
+  if (!ws->close_received) {
+    // No peer close frame yet: there is no status to report, and
+    // inventing one (the old code returned code 0) would be a fake.
+    http_seterr(k_err_incorrect_handle_state);
+    return 0;
   }
-  if (code_len) *code_len = (need - 1) * 2;
+  // The reason is raw UTF-8 bytes; dwReasonLength and the consumed
+  // length are byte counts, not wide characters.
+  const u32 need = (u32)strlen(ws->close_reason);
+  if (code) *code = ws->close_code;
+  if (code_len) *code_len = need;
+  if (reason && reason_len < need) {
+    http_seterr(k_err_insufficient_buffer);
+    return 0;
+  }
+  if (reason && need) memcpy(reason, ws->close_reason, need);
   http_seterr(0);
   return 1;
 }

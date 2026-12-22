@@ -96,7 +96,14 @@ int net_send_all(sock_t s, const char* buf, u32 len, u32 timeout_ms) {
   while (sent < len) {
     int w = net_wait(s, 0, timeout_ms);
     if (w <= 0) return 0;
+#ifdef _WIN32
     int n = (int)send(s, buf + sent, (int)(len - sent), 0);
+#else
+    // MSG_NOSIGNAL: a peer that vanished mid-send must surface as an
+    // error return, never kill the host process with SIGPIPE (Windows
+    // has no such signal; bridge_ws2 does the same).
+    int n = (int)send(s, buf + sent, (int)(len - sent), MSG_NOSIGNAL);
+#endif
     if (n <= 0) return 0;
     sent += (u32)n;
   }

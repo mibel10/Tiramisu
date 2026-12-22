@@ -1818,3 +1818,11 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_dialog_host.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_dialog_host"
 "$out/test_dialog_host"
+
+# --- 77. WinHTTP WebSocket client: canonical upgrade flow with
+#         Sec-WebSocket-Accept validation, masked framing, fragmentation,
+#         small-buffer delivery, ping/pong, close handshake status from
+#         the peer frame, honest handshake/protocol failures. Loopback
+#         RFC 6455 server fixture in the test; no external network. ---
+clang++ -std=c++20 -O2 -Wall -no-pie   tests/test_winhttp_websocket.cpp "/libtrt.a" -lpthread   -o "/test_winhttp_websocket"
+"/test_winhttp_websocket"
