@@ -632,6 +632,14 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 "$out/test_steam_nvapi_w2"
 "$out/test_steamworks_full"
 
+# --- 11e. Steam stats/achievements/cloud local depth + identity honesty ----
+# Local persistence across simulated restart, real quota/timestamp/result
+# codes, signed-out identity never invents a real Steam account.
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_steam_stats_cloud.cpp "$out/libtrt.a" \
+  -o "$out/test_steam_stats_cloud"
+"$out/test_steam_stats_cloud"
+
 # --- 12. winmm timing: the clock games schedule their frames on -------------
 rm -f "$out/winmm.lib"
 "$LLD_LINK" /lib /def:src/guest/winmm.def /out:"$out/winmm.lib" /machine:x64 /noentry

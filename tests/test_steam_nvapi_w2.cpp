@@ -250,7 +250,7 @@ int main() {
           "SetPersonaName result reports success");
     CHECK(setname(&g_steam_friends017_obj, "") == 0, "SetPersonaName rejects an empty name");
     auto state = (ms_fn<int, void*>)slot_of(g_steam_friends_obj, 1);
-    CHECK(state(&g_steam_friends_obj) == 1, "GetPersonaState -> online while initialised");
+    CHECK(state(&g_steam_friends_obj) == 0, "GetPersonaState -> offline signed out (local only)");
 
     TestCb ov;
     cb_init(&ov);

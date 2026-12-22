@@ -30,7 +30,7 @@
 //     banks parsed — the stubs load nothing);
 //   * the Steam door chain SteamClient_ -> GetISteamUser ->
 //     ISteamUser_GetSteamID must return the bridged ID
-//     0x0110000100000001 through the real bridge.
+//     the local placeholder id through the real bridge.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -364,11 +364,11 @@ int main(int argc, char** argv) {
         void* user = client ? get_user(1, 1, "SteamUser023") : nullptr;
         (void)user;  // the door takes the user object from the bridge
         unsigned long long id = get_id();
-        if (id != 0x0110000100000001ULL) {
+        if (id != 0x0000000100000001ULL) {
           char line[256];
           std::snprintf(line, sizeof(line),
                         "FAIL mono/celeste: Steam GetSteamID returned "
-                        "%llu, expected 76561197960265729",
+                        "%llu, expected the local placeholder id",
                         id);
           verdict(line);
           _exit(1);

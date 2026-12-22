@@ -401,9 +401,10 @@ int main(int argc, char** argv) {
     CHECK(u != nullptr, "GetISteamUser non-NULL");
   }
   if (s_get_id)
-    CHECK(s_get_id() == 0x0110000100000001ULL,
-          "GetSteamID==76561197960265729 (got %llu)", s_get_id());
-  if (s_logged_on) CHECK(s_logged_on() == 1, "BLoggedOn==true");
+    CHECK(s_get_id() == 0x0000000100000001ULL,
+          "GetSteamID==local placeholder (got %llu)", s_get_id());
+  if (s_logged_on)
+    CHECK(s_logged_on() == 0, "BLoggedOn==false signed out (local only)");
   if (s_user_data_folder) {
     char buf[512];
     memset(buf, 0, sizeof(buf));
