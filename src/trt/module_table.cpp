@@ -1325,6 +1325,9 @@ const mod_default k_defaults[] = {
     {"opengl32.dll", TRT_ROUTE_BUILTIN}, // OpenGL 1.x-4.x -> GLSL->HLSL -> D3D11
     {"glu32.dll", TRT_ROUTE_STUB},
     {"ktmw32.dll", TRT_ROUTE_STUB},
+    {"msxml3.dll", TRT_ROUTE_BUILTIN},   // R4: DOMDocument + XML parser
+    {"msxml6.dll", TRT_ROUTE_BUILTIN},
+    {"msxml.dll", TRT_ROUTE_BUILTIN},
     {"dinput8.dll", TRT_ROUTE_STUB},     // console input = XInput
     {"dinput.dll", TRT_ROUTE_STUB},
     {"gameinput.dll", TRT_ROUTE_STUB},   // GDK input

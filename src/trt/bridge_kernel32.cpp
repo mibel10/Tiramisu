@@ -65,6 +65,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_version.h"
 #include "bridge_mmedia.h"
 #include "bridge_avifil32.h"
+#include "bridge_msxml.h"
 #include "bridge_d3dx.h"
 #include "bridge_dinput.h"
 #include "bridge_audio.h"
@@ -2186,6 +2187,8 @@ void trt_bridge_boot(const trt_backend* be) {
   // ole32/oleaut32: COM boot + BSTR/variant/safearray (games call
   // CoInitialize at boot; console UWP ole32 lacks the full PC surface)
   trt_bridge_register_ole();
+  // msxml3/msxml6: DOMDocument COM + real XML parser (R4)
+  trt_bridge_register_msxml();
   // shell32: SHGetFolderPath/KnownFolderPath for save-game dirs
   trt_bridge_register_shell();
   // shlwapi: Path* string/file helpers
