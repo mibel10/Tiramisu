@@ -429,6 +429,10 @@ PINNED: dict[str, tuple[str, int, int, str]] = {
 
 # Module-scoped ordinal pins (ordinals are per-DLL, never global).
 PINNED_MOD: dict[tuple[str, str], tuple[str, int, int, str]] = {
+    ("kernel32", "ClearCommBreak"): (
+        "stdcall", 1, 0, "winbase.h ClearCommBreak(HANDLE)"),
+    ("kernel32", "SetCommBreak"): (
+        "stdcall", 1, 0, "winbase.h SetCommBreak(HANDLE)"),
     ("comctl32", "#380"): (
         "stdcall", 1, 0,
         "src/trt/bridge_comctl.cpp:170 (#380 -> trt_InitCommonControlsEx(const void*))"),

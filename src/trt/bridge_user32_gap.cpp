@@ -1405,6 +1405,14 @@ int TRT_STDCALL trt_ToAscii(u32 uVirtKey, u32 uScanCode, const u8* lpKeyState,
   *lpChar = (u16)(ch & 0xFFu);
   return 1;
 }
+// ToAsciiEx(vk, scan, keyState, lpChar, flags, hkl): 6 args. (b12-t3's
+// 4-arg code-page version was not this API and was not ported.)
+int TRT_STDCALL trt_ToAsciiEx(u32 uVirtKey, u32 uScanCode,
+                              const u8* lpKeyState, u16* lpChar, u32 uFlags,
+                              void* dwhkl) {
+  (void)dwhkl;
+  return trt_ToAscii(uVirtKey, uScanCode, lpKeyState, lpChar, uFlags);
+}
 i16 TRT_STDCALL trt_VkKeyScanW(u16 ch) {
   return trt_char_to_vk_scan(ch);
 }
@@ -3309,13 +3317,59 @@ u32 TRT_STDCALL trt_GetDlgItemTextA(void* hDlg, int nIDDlgItem, char* lpString, 
   if (lpString && cchMax > 0) lpString[0] = 0;
   return 0;
 }
+// Button check state per (dialog, control id): no visual controls, but the
+// state contract is real -- CheckDlgButton/CheckRadioButton write it and
+// IsDlgButtonChecked reads it back (BST_UNCHECKED 0 / CHECKED 1 /
+// INDETERMINATE 2).
+namespace {
+std::mutex g_check_mu;
+std::unordered_map<u64, u32> g_checks;
+u64 check_key(void* hDlg, int id) {
+  return ((u64)(uintptr_t)hDlg << 20) ^ (u64)(u32)id;
+}
+}  // namespace
 int TRT_STDCALL trt_CheckDlgButton(void* hDlg, int nIDButton, u32 uCheck) {
-  (void)hDlg; (void)nIDButton; (void)uCheck;
+  if (!hDlg) { trt_SetLastError(87); return 0; }
+  std::lock_guard<std::mutex> lk(g_check_mu);
+  g_checks[check_key(hDlg, nIDButton)] = uCheck > 2 ? 1 : uCheck;
   return 1;
 }
 u32 TRT_STDCALL trt_IsDlgButtonChecked(void* hDlg, int nIDButton) {
-  (void)hDlg; (void)nIDButton;
-  return 0;
+  std::lock_guard<std::mutex> lk(g_check_mu);
+  auto it = g_checks.find(check_key(hDlg, nIDButton));
+  return it == g_checks.end() ? 0 : it->second;
+}
+int TRT_STDCALL trt_CheckRadioButton(void* hDlg, int idFirst, int idLast,
+                                     int idCheck) {
+  if (!hDlg || idFirst > idCheck || idCheck > idLast) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  std::lock_guard<std::mutex> lk(g_check_mu);
+  for (int id = idFirst; id <= idLast; ++id)
+    g_checks[check_key(hDlg, id)] = (id == idCheck) ? 1 : 0;
+  return 1;  // BOOL success (not the previous state)
+}
+// MapDialogRect: dialog units -> pixels, x*baseX/4, y*baseY/8.
+int TRT_STDCALL trt_MapDialogRect(void* hDlg, i32* lpRect) {
+  (void)hDlg;
+  if (!lpRect) { trt_SetLastError(87); return 0; }
+  const u32 bu = trt_GetDialogBaseUnits();
+  const i32 cx = (i32)(bu & 0xFFFF), cy = (i32)(bu >> 16);
+  lpRect[0] = lpRect[0] * cx / 4;
+  lpRect[1] = lpRect[1] * cy / 8;
+  lpRect[2] = lpRect[2] * cx / 4;
+  lpRect[3] = lpRect[3] * cy / 8;
+  return 1;
+}
+extern "C" int TRT_STDCALL trt_DestroyWindow(void* hwnd);
+i64 TRT_STDCALL trt_DefDlgProcW(void* hDlg, u32 msg, u64 wp, i64 lp) {
+  if (msg == 0x0110 /*WM_INITDIALOG*/) return 1;
+  if (msg == 0x0010 /*WM_CLOSE*/) { trt_DestroyWindow(hDlg); return 0; }
+  return trt_DefWindowProcW(hDlg, msg, wp, lp);
+}
+i64 TRT_STDCALL trt_DefDlgProcA(void* hDlg, u32 msg, u64 wp, i64 lp) {
+  return trt_DefDlgProcW(hDlg, msg, wp, lp);
 }
 i64 TRT_STDCALL trt_SendDlgItemMessageW(void* hDlg, int nIDDlgItem, u32 Msg,
                                         u64 wParam, i64 lParam) {
@@ -4745,6 +4799,7 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"ToUnicode", (void*)&trt_ToUnicode},
   {"ToUnicodeEx", (void*)&trt_ToUnicodeEx},
   {"ToAscii", (void*)&trt_ToAscii},
+  {"ToAsciiEx", (void*)&trt_ToAsciiEx},
   {"VkKeyScanW", (void*)&trt_VkKeyScanW},
   {"VkKeyScanA", (void*)&trt_VkKeyScanA},
   {"GetKeyNameTextW", (void*)&trt_GetKeyNameTextW},
@@ -4964,6 +5019,10 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"GetDlgItemTextW", (void*)&trt_GetDlgItemTextW},
   {"GetDlgItemTextA", (void*)&trt_GetDlgItemTextA},
   {"CheckDlgButton", (void*)&trt_CheckDlgButton},
+  {"CheckRadioButton", (void*)&trt_CheckRadioButton},
+  {"MapDialogRect", (void*)&trt_MapDialogRect},
+  {"DefDlgProcA", (void*)&trt_DefDlgProcA},
+  {"DefDlgProcW", (void*)&trt_DefDlgProcW},
   {"IsDlgButtonChecked", (void*)&trt_IsDlgButtonChecked},
   {"SendDlgItemMessageW", (void*)&trt_SendDlgItemMessageW},
   {"IsDialogMessageW", (void*)&trt_IsDialogMessageW},

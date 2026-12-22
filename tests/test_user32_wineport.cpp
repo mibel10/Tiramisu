@@ -51,6 +51,12 @@ int TRT_STDCALL trt_wsprintfA(char*, const char*, ...);
 int TRT_STDCALL trt_wsprintfW(u16*, const u16*, ...);
 int TRT_STDCALL trt_wvsprintfA(char*, const char*, void*);
 int TRT_STDCALL trt_wvsprintfW(u16*, const u16*, void*);
+int TRT_STDCALL trt_CheckDlgButton(void*, int, u32);
+u32 TRT_STDCALL trt_IsDlgButtonChecked(void*, int);
+int TRT_STDCALL trt_CheckRadioButton(void*, int, int, int);
+int TRT_STDCALL trt_MapDialogRect(void*, i32*);
+int TRT_STDCALL trt_ToAsciiEx(u32, u32, const u8*, u16*, u32, void*);
+i64 TRT_STDCALL trt_DefDlgProcA(void*, u32, u64, i64);
 }
 
 namespace {
@@ -431,6 +437,32 @@ int main() {
     CHECK(st != nullptr && trt_GetClientRect(st, &rc) != 0 &&
               rc.right == 320 && rc.bottom == 240,
           "H3 predefined STATIC class creates without registration");
+  }
+
+  // b12-t3: radio/check state, MapDialogRect, ToAsciiEx, DefDlgProc.
+  {
+    CHECK(trt_CheckRadioButton(hwnd, 100, 102, 101) == 1,
+          "CheckRadioButton succeeds");
+    CHECK(trt_IsDlgButtonChecked(hwnd, 101) == 1 &&
+              trt_IsDlgButtonChecked(hwnd, 100) == 0 &&
+              trt_IsDlgButtonChecked(hwnd, 102) == 0,
+          "radio group: only idCheck is checked");
+    CHECK(trt_CheckDlgButton(hwnd, 100, 1) == 1 &&
+              trt_IsDlgButtonChecked(hwnd, 100) == 1,
+          "CheckDlgButton state reads back");
+    CHECK(trt_CheckRadioButton(hwnd, 100, 102, 999) == 0,
+          "CheckRadioButton rejects out-of-range idCheck");
+    i32 drc[4] = {4, 8, 8, 16};  // dialog units; base units are 8x16
+    CHECK(trt_MapDialogRect(hwnd, drc) == 1 && drc[0] == 8 && drc[1] == 16 &&
+              drc[2] == 16 && drc[3] == 32,
+          "MapDialogRect scales x*baseX/4, y*baseY/8");
+    u8 ks[256] = {};
+    u16 ch = 0;
+    CHECK(trt_ToAsciiEx(0x41, 0x1E, ks, &ch, 0, nullptr) == 1 &&
+              (ch == 'a' || ch == 'A'),
+          "ToAsciiEx translates VK_A");
+    CHECK(trt_DefDlgProcA(hwnd, 0x0110 /*WM_INITDIALOG*/, 0, 0) == 1,
+          "DefDlgProcA WM_INITDIALOG returns TRUE");
   }
 
   drain_queue(hwnd);
