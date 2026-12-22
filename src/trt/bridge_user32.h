@@ -17,6 +17,27 @@ int trt_bridge_register_user32(void);
 i64 trt_user32_window_proc(u64 hwnd, const i64* replacement);
 int trt_user32_window_title(u64 hwnd, u16* text, int capacity);
 
+// R17: read-only snapshot of the real window records for the gap TU
+// (hierarchy/enumeration/hit-testing). Style/exstyle live in the gap
+// TU's GWL slot table, not here. Desktop handle 0x10000 is NOT a
+// record; callers handle it explicitly.
+typedef struct trt_window_info {
+  u64 handle;
+  u64 parent;      // parent for WS_CHILD, owner for top-level popups
+  u32 thread_id;   // creating guest thread
+  i32 x, y, cx, cy;
+  u16 class_name[64];
+  u16 title[64];
+} trt_window_info;
+int trt_user32_window_exists(u64 hwnd);
+int trt_user32_window_info(u64 hwnd, trt_window_info* out);
+// Fills up to cap records in creation (z) order; returns total count.
+int trt_user32_window_snapshot(trt_window_info* out, int cap);
+int trt_user32_window_set_parent(u64 hwnd, u64 parent);
+int trt_user32_window_raise(u64 hwnd);  // move to top of z order
+// Pump records the last delivered message time for GetMessageTime.
+void trt_user32_note_message_time(i32 t);
+
 // Per-window geometry observed by the bridge. Captures only the first change
 // from a nonempty client area to an empty one during this window's lifetime.
 typedef struct trt_window_size_trace {

@@ -63,6 +63,8 @@ struct guest_window {
   trt_window_size_trace sizes;
   i32 upd_l, upd_t, upd_r, upd_b;  // owed repaint (empty when l >= r)
   u64 parent;
+  u32 thread_id;
+  bool destroying;
   u16 class_name[64];
   u16 title[64];
 };
@@ -135,6 +137,7 @@ guest_window* find_win_locked(u64 hwnd) {
   return nullptr;
 }
 
+extern "C" u32 TRT_STDCALL trt_GetCurrentThreadId(void);
 extern "C" i64 TRT_STDCALL trt_SetWindowLongPtrW(u64 hwnd, int idx, i64 value);
 extern "C" i64 TRT_STDCALL trt_GetWindowLongPtrW(u64 hwnd, int idx);
 
@@ -315,6 +318,7 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
     rec.class_atom = found_atom;
     rec.proc = found_proc;
     rec.parent = (u64)(uintptr_t)parent;
+    rec.thread_id = trt_GetCurrentThreadId();
     rec.x = x == (-2147483647 - 1) ? 0 : x;  // CW_USEDEFAULT
     rec.y = y == (-2147483647 - 1) ? 0 : y;
     rec.cx = w > 0 ? w : 1920;
@@ -449,36 +453,100 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
 void drop_window_dc(u64 hwnd);
 
 extern "C" void trt_forget_window_controls(void* hwnd);
+// R17: DestroyWindow is synchronous on Windows: children are destroyed
+// first, WM_DESTROY/WM_NCDESTROY are SENT (not posted), and the handle
+// is invalid when the call returns. The old version posted WM_DESTROY,
+// kept the record, and returned TRUE for any handle, so IsWindow and
+// every hierarchy query kept answering for a dead window.
 int TRT_STDCALL trt_DestroyWindow(void* hwnd) {
-  trt_forget_window_controls(hwnd);
+  extern void TRT_STDCALL trt_SetLastError(u32);
   const u64 hv = (u64)(uintptr_t)hwnd;
+  {
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    guest_window* w = find_win_locked(hv);
+    if (!w || w->destroying) {
+      trt_SetLastError(1400);  // ERROR_INVALID_WINDOW_HANDLE
+      return 0;
+    }
+    w->destroying = true;
+  }
+  // Destroy child windows first (snapshot: recursion mutates g_wins).
+  for (;;) {
+    u64 child = 0;
+    {
+      std::lock_guard<std::mutex> lk(g_win_mu);
+      for (const guest_window& w : g_wins) {
+        if (w.handle && w.handle != hv && w.parent == hv && !w.destroying) {
+          child = w.handle;
+          break;
+        }
+      }
+    }
+    if (!child) break;
+    trt_DestroyWindow((void*)(uintptr_t)child);
+  }
+  trt_forget_window_controls(hwnd);
   {
     std::lock_guard<std::mutex> lk(g_win_mu);
     if (g_capture_window == hwnd) g_capture_window = nullptr;
     if (g_focus_window == hwnd) {
       g_focus_window = nullptr;
       for (size_t i = g_wins.size(); i > 0; --i) {
-        if (g_wins[i - 1].handle && g_wins[i - 1].handle != hv) {
+        if (g_wins[i - 1].handle && g_wins[i - 1].handle != hv &&
+            !g_wins[i - 1].destroying) {
           g_focus_window = (void*)(uintptr_t)g_wins[i - 1].handle;
           break;
         }
       }
     }
   }
-  trt_msg_post_to(hv, 0x0002, 0, 0);  // WM_DESTROY
+  dispatch(hv, 0x0002u /*WM_DESTROY*/, 0, 0);
+  dispatch(hv, 0x0082u /*WM_NCDESTROY*/, 0, 0);
   drop_window_dc(hv);  // frees (and dumps) the window's raster surface
+  {
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    if (guest_window* w = find_win_locked(hv)) {
+      // Clear proc/atom too: handle==0 entries are class records, and a
+      // destroyed window must not resurrect as its own class.
+      w->handle = 0;
+      w->class_atom = 0;
+      w->proc = 0;
+      w->parent = 0;
+      w->destroying = false;
+    }
+  }
   return 1;
 }
 
 int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd) {
   gap_trace_record("ShowWindow");
-  if (!hwnd) return 0;
   const u64 hv = (u64)(uintptr_t)hwnd;
+  {
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    if (!find_win_locked(hv)) {
+      extern void TRT_STDCALL trt_SetLastError(u32);
+      trt_SetLastError(1400);  // ERROR_INVALID_WINDOW_HANDLE
+      return 0;
+    }
+  }
   const i64 old_style = trt_GetWindowLongPtrW(hv, -16 /*GWL_STYLE*/);
   const int was_visible = ((u32)old_style & 0x10000000u /*WS_VISIBLE*/) ? 1 : 0;
-  const u32 new_style = (cmd == 0 /*SW_HIDE*/)
-                            ? ((u32)old_style & ~0x10000000u)
-                            : ((u32)old_style | 0x10000000u);
+  // R17: minimize/maximize/restore are style state (WS_MINIMIZE /
+  // WS_MAXIMIZE) so IsIconic/IsZoomed/GetWindowPlacement answer from
+  // the same record instead of constants.
+  u32 new_style = (cmd == 0 /*SW_HIDE*/)
+                      ? ((u32)old_style & ~0x10000000u)
+                      : ((u32)old_style | 0x10000000u);
+  constexpr u32 k_min = 0x20000000u, k_max = 0x01000000u;
+  if (cmd == 6 /*SW_MINIMIZE*/ || cmd == 7 /*SW_SHOWMINNOACTIVE*/ ||
+      cmd == 2 /*SW_SHOWMINIMIZED*/)
+    new_style = (new_style | k_min) & ~k_max;
+  else if (cmd == 3 /*SW_MAXIMIZE*/ || cmd == 11 /*SW_FORCEMINIMIZE*/)
+    new_style = (cmd == 3) ? ((new_style | k_max) & ~k_min)
+                           : ((new_style | k_min) & ~k_max);
+  else if (cmd == 9 /*SW_RESTORE*/ || cmd == 1 /*SW_SHOWNORMAL*/ ||
+           cmd == 5 /*SW_SHOW*/ || cmd == 10 /*SW_SHOWDEFAULT*/)
+    new_style &= ~(k_min | k_max);
   trt_SetWindowLongPtrW(hv, -16 /*GWL_STYLE*/, (i64)(i32)new_style);
   const int now_visible = (new_style & 0x10000000u) ? 1 : 0;
   if (now_visible != was_visible)
@@ -593,6 +661,7 @@ static bool fill_msg(guest_msg* m, void* filter_hwnd, u32 min, u32 max,
       m->wParam = t.wparam;
       m->lParam = t.lparam;
       m->time = now_ticks();
+      trt_user32_note_message_time((i32)m->time);
       if (remove) trt_input_accept_pointer(&t, m->hwnd, m->time);
       m->pt[0] = px;
       m->pt[1] = py;
@@ -735,7 +804,9 @@ i64 TRT_STDCALL trt_DispatchMessageW(const guest_msg* m) {
   const i64 rc = dispatch(target, m->message, m->wParam, m->lParam);
   if (m->message == 0x0002u) {
     std::lock_guard<std::mutex> lk(g_win_mu);
-    if (guest_window* w = find_win_locked(target)) w->handle = 0;
+    if (guest_window* w = find_win_locked(target)) {
+      w->handle = 0; w->class_atom = 0; w->proc = 0; w->parent = 0;
+    }
   }
   return rc;
 }
@@ -1400,8 +1471,79 @@ extern "C" int trt_user32_window_rect(void* hwnd, i32* rect) {
   return 1;
 }
 
-// IsWindow / IsWindowVisible: the guest asks whether its window is alive
-int TRT_STDCALL trt_IsWindow(void* hwnd) { return hwnd ? 1 : 0; }
+// R17: IsWindow answers from the real record table (the desktop
+// handle 0x10000 GetDesktopWindow hands out is a window; every other
+// non-record handle is not, however plausible it looks).
+int TRT_STDCALL trt_IsWindow(void* hwnd) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (hv == 0x00010000ULL) return 1;  // desktop window
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  return find_win_locked(hv) ? 1 : 0;
+}
+
+int trt_user32_window_exists(u64 hwnd) {
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  return find_win_locked(hwnd) ? 1 : 0;
+}
+
+static void fill_window_info(const guest_window& w, trt_window_info* out) {
+  memset(out, 0, sizeof(*out));
+  out->handle = w.handle;
+  out->parent = w.parent;
+  out->thread_id = w.thread_id;
+  out->x = w.x; out->y = w.y; out->cx = w.cx; out->cy = w.cy;
+  memcpy(out->class_name, w.class_name, sizeof(out->class_name));
+  memcpy(out->title, w.title, sizeof(out->title));
+}
+
+int trt_user32_window_info(u64 hwnd, trt_window_info* out) {
+  if (!out) return 0;
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  const guest_window* w = find_win_locked(hwnd);
+  if (!w) return 0;
+  fill_window_info(*w, out);
+  return 1;
+}
+
+int trt_user32_window_snapshot(trt_window_info* out, int cap) {
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  int total = 0;
+  for (const guest_window& w : g_wins) {
+    if (!w.handle) continue;  // class records are not windows
+    if (out && total < cap) fill_window_info(w, &out[total]);
+    ++total;
+  }
+  return total;
+}
+
+int trt_user32_window_set_parent(u64 hwnd, u64 parent) {
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  guest_window* w = find_win_locked(hwnd);
+  if (!w) return 0;
+  if (parent && parent != 0x00010000ULL && !find_win_locked(parent)) return 0;
+  // Refuse cycles: parent must not be hwnd or a descendant of hwnd.
+  for (u64 p = parent; p && p != 0x00010000ULL;) {
+    if (p == hwnd) return 0;
+    const guest_window* pw = find_win_locked(p);
+    if (!pw) break;
+    p = pw->parent;
+  }
+  w->parent = parent;
+  return 1;
+}
+
+int trt_user32_window_raise(u64 hwnd) {
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  for (size_t i = 0; i < g_wins.size(); ++i) {
+    if (g_wins[i].handle == hwnd && hwnd != 0) {
+      guest_window w = g_wins[i];
+      g_wins.erase(g_wins.begin() + (long)i);
+      g_wins.push_back(w);
+      return 1;
+    }
+  }
+  return 0;
+}
 int TRT_STDCALL trt_WINNLSEnableIME(void* hwnd, int enable) {
   (void)hwnd;
   (void)enable;

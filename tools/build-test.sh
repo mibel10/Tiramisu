@@ -1803,3 +1803,12 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_mfc.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_mfc"
 "$out/test_mfc"
+# --- 75. R17 core slice: user32 window/message/input truthfulness --
+#         hierarchy/enumeration/hit-testing from real window records,
+#         synchronous DestroyWindow, SendInput/mouse_event/keybd_event
+#         real injection, 72 missing Wine-spec exports implemented or
+#         named-fail, arity gaps = 0. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_user32_r17.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_user32_r17"
+"$out/test_user32_r17"
