@@ -65,9 +65,6 @@ constexpr u32 kRtRcData = 10;
 constexpr u32 D3DFMT_UNKNOWN = 0;
 constexpr u32 D3DFMT_A8R8G8B8 = 21;
 constexpr u32 D3DFMT_X8R8G8B8 = 22;
-constexpr u32 D3DFMT_DXT1 = 0x31545844u;  // 'DXT1'
-constexpr u32 D3DFMT_DXT3 = 0x33545844u;  // 'DXT3'
-constexpr u32 D3DFMT_DXT5 = 0x35545844u;  // 'DXT5'
 
 // D3DXIMAGE_FILEFORMAT
 constexpr u32 D3DXIFF_BMP = 0;
@@ -142,9 +139,32 @@ int img_info_from_mem(const u8* d, u32 bytes, dx_image_info* info) {
     info->height = h;
     info->mip_levels = mips ? mips : 1;
     info->file_format = D3DXIFF_DDS;
-    if (fourcc == D3DFMT_DXT1 || fourcc == D3DFMT_DXT3 || fourcc == D3DFMT_DXT5)
-      info->format = fourcc;
-    else if (rgb_bits == 32)
+    u32 caps2 = 0, depth = 0;
+    memcpy(&caps2, d + 112, 4);
+    memcpy(&depth, d + 24, 4);
+    if (caps2 & 0x200u) info->resource_type = 5;       // CUBETEXTURE
+    else if (caps2 & 0x200000u) {                      // VOLUMETEXTURE
+      info->resource_type = 4;
+      info->depth = depth ? depth : 1;
+    }
+    if (trt_texfmt_d3d9_block_bytes(fourcc)) {
+      info->format = fourcc;  // DXT1-5 / ATI1 / ATI2
+    } else if (fourcc == TRT_FOURCC_DX10) {
+      if (bytes < 148) return D3DXERR_INVALIDDATA;
+      u32 dxgi = 0, dimension = 0, misc = 0;
+      memcpy(&dxgi, d + 128, 4);
+      memcpy(&dimension, d + 132, 4);
+      memcpy(&misc, d + 136, 4);
+      if (misc & 0x4u) info->resource_type = 5;
+      else if (dimension == 4) {
+        info->resource_type = 4;
+        info->depth = depth ? depth : 1;
+      }
+      const u32 fmt = trt_texfmt_dxgi_to_d3d9(dxgi);
+      // BC4/BC5 SNORM and BC6H/BC7 have no D3DFORMAT to report.
+      if (!fmt) return E_NOTIMPL_DX;
+      info->format = fmt;
+    } else if (rgb_bits == 32)
       info->format = D3DFMT_A8R8G8B8;
     else
       info->format = D3DFMT_X8R8G8B8;

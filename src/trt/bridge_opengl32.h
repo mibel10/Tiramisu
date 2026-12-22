@@ -7,6 +7,7 @@
 #define TIRAMISU_BRIDGE_OPENGL32_H
 
 #include "trt.h"
+#include "texture_formats.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,7 +34,69 @@ enum trt_gl_tex_fmt : u32 {
   TRT_GL_TEX_BC2 = 8,
   TRT_GL_TEX_BC3 = 9,
   TRT_GL_TEX_R8 = 10,
+  // RGTC/BPTC + sRGB S3TC. Values double as tex_fmt_caps bit
+  // positions in trt_gl_hooks (bit = 1u << fmt), so append only.
+  TRT_GL_TEX_BC1_SRGB = 11,
+  TRT_GL_TEX_BC2_SRGB = 12,
+  TRT_GL_TEX_BC3_SRGB = 13,
+  TRT_GL_TEX_BC4 = 14,
+  TRT_GL_TEX_BC4_SNORM = 15,
+  TRT_GL_TEX_BC5 = 16,
+  TRT_GL_TEX_BC5_SNORM = 17,
+  TRT_GL_TEX_BC6H_UF16 = 18,
+  TRT_GL_TEX_BC6H_SF16 = 19,
+  TRT_GL_TEX_BC7 = 20,
+  TRT_GL_TEX_BC7_SRGB = 21,
 };
+
+#define TRT_GL_TEX_INVALID 0xFFFFFFFFu
+
+// TRT tex fmt -> DXGI_FORMAT value for BC formats; 0 otherwise.
+static inline u32 trt_gl_tex_fmt_dxgi(u32 fmt) {
+  switch (fmt) {
+    case TRT_GL_TEX_BC1: return TRT_DXGI_BC1_UNORM;
+    case TRT_GL_TEX_BC2: return TRT_DXGI_BC2_UNORM;
+    case TRT_GL_TEX_BC3: return TRT_DXGI_BC3_UNORM;
+    case TRT_GL_TEX_BC1_SRGB: return TRT_DXGI_BC1_UNORM_SRGB;
+    case TRT_GL_TEX_BC2_SRGB: return TRT_DXGI_BC2_UNORM_SRGB;
+    case TRT_GL_TEX_BC3_SRGB: return TRT_DXGI_BC3_UNORM_SRGB;
+    case TRT_GL_TEX_BC4: return TRT_DXGI_BC4_UNORM;
+    case TRT_GL_TEX_BC4_SNORM: return TRT_DXGI_BC4_SNORM;
+    case TRT_GL_TEX_BC5: return TRT_DXGI_BC5_UNORM;
+    case TRT_GL_TEX_BC5_SNORM: return TRT_DXGI_BC5_SNORM;
+    case TRT_GL_TEX_BC6H_UF16: return TRT_DXGI_BC6H_UF16;
+    case TRT_GL_TEX_BC6H_SF16: return TRT_DXGI_BC6H_SF16;
+    case TRT_GL_TEX_BC7: return TRT_DXGI_BC7_UNORM;
+    case TRT_GL_TEX_BC7_SRGB: return TRT_DXGI_BC7_UNORM_SRGB;
+    default: return 0u;
+  }
+}
+
+// DXGI BC format -> TRT tex fmt; TRT_GL_TEX_INVALID when unmapped.
+static inline u32 trt_gl_dxgi_to_tex_fmt(u32 dxgi) {
+  switch (dxgi) {
+    case TRT_DXGI_BC1_UNORM: return TRT_GL_TEX_BC1;
+    case TRT_DXGI_BC2_UNORM: return TRT_GL_TEX_BC2;
+    case TRT_DXGI_BC3_UNORM: return TRT_DXGI_BC3;
+    case TRT_DXGI_BC1_UNORM_SRGB: return TRT_GL_TEX_BC1_SRGB;
+    case TRT_DXGI_BC2_UNORM_SRGB: return TRT_GL_TEX_BC2_SRGB;
+    case TRT_DXGI_BC3_UNORM_SRGB: return TRT_GL_TEX_BC3_SRGB;
+    case TRT_DXGI_BC4_UNORM: return TRT_GL_TEX_BC4;
+    case TRT_DXGI_BC4_SNORM: return TRT_GL_TEX_BC4_SNORM;
+    case TRT_DXGI_BC5_UNORM: return TRT_GL_TEX_BC5;
+    case TRT_DXGI_BC5_SNORM: return TRT_GL_TEX_BC5_SNORM;
+    case TRT_DXGI_BC6H_UF16: return TRT_GL_TEX_BC6H_UF16;
+    case TRT_DXGI_BC6H_SF16: return TRT_GL_TEX_BC6H_SF16;
+    case TRT_DXGI_BC7_UNORM: return TRT_GL_TEX_BC7;
+    case TRT_DXGI_BC7_UNORM_SRGB: return TRT_GL_TEX_BC7_SRGB;
+    default: return TRT_GL_TEX_INVALID;
+  }
+}
+
+// Bytes per 4x4 block; 0 when the format is not block-compressed.
+static inline u32 trt_gl_tex_fmt_block_bytes(u32 fmt) {
+  return trt_texfmt_dxgi_block_bytes(trt_gl_tex_fmt_dxgi(fmt));
+}
 
 enum trt_gl_tex_target : u32 {
   TRT_GL_TARGET_2D = 0,
@@ -62,6 +125,13 @@ struct trt_gl_tex_desc {
   u32 wrap_t;
   u32 wrap_r;
   u32 compare_mode;
+  // Sub-rectangle upload (glCompressedTexSubImage2D and friends):
+  // when upload_w/upload_h are non-zero the data covers only this
+  // rect of the mip level, at (upload_x, upload_y). Zero = whole level.
+  u32 upload_x;
+  u32 upload_y;
+  u32 upload_w;
+  u32 upload_h;
 };
 
 struct trt_gl_attrib_binding {
@@ -200,6 +270,14 @@ struct trt_gl_hooks {
                            const trt_gl_sampler_slot* texs, u32 tex_count,
                            const trt_gl_ubo_slot* ubos, u32 ubo_count,
                            const u32* image_uavs, u32 image_count, void* user);
+  // Host texture-format support, bit (1u << fmt) per trt_gl_tex_fmt.
+  // The bridge gates RGTC/BPTC/sRGB-S3TC advertisement and upload on
+  // these bits: a format the host device cannot sample is reported
+  // unsupported (no extension, GL_INVALID_ENUM) instead of uploading
+  // into a texture creation that will fail. BC1/BC2/BC3 UNORM are
+  // the baseline every D3D11 device here supports and are not gated.
+  // Zero (offline tests, old hosts) = no BC4-BC7 support claimed.
+  u32 tex_fmt_caps;
 };
 
 int trt_bridge_register_opengl32(void);

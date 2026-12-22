@@ -15,6 +15,7 @@
 #define TIRAMISU_BRIDGE_D3D9_H
 
 #include "trt.h"
+#include "texture_formats.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -127,6 +128,10 @@ size_t trt_d3d9_generate_ffp_vs_lit(u32 fvf, char* out, size_t cap);
 
 static inline i32 trt_d3d9_row_pitch(u32 w, u32 fmt) {
   if (!w) return 4096;
+  // Block-compressed fourccs (DXT1-5, ATI1/BC4, ATI2/BC5): pitch is
+  // whole 4x4 blocks, from the shared table in texture_formats.h.
+  const u32 bb = trt_texfmt_d3d9_block_bytes(fmt);
+  if (bb) return (i32)trt_texfmt_bc_row_pitch(bb, w);
   switch (fmt) {
     case 28:  // A8
     case 50:  // L8
@@ -139,11 +144,6 @@ static inline i32 trt_d3d9_row_pitch(u32 w, u32 fmt) {
       return (i32)(w * 2);
     case 20:  // R8G8B8
       return (i32)(w * 3);
-    case 0x31545844u:  // DXT1
-      return (i32)(((w + 3) / 4) * 8);
-    case 0x33545844u:  // DXT3
-    case 0x35545844u:  // DXT5
-      return (i32)(((w + 3) / 4) * 16);
     default:
       return (i32)(w * 4);
   }

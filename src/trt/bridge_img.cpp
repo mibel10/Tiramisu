@@ -8,8 +8,10 @@
 //
 // DDS: 'DDS ' magic, header height/width/mipcount at fixed offsets,
 // pixel format fourCC at +84: 0 = uncompressed RGB (bitmasks at +92..),
-// 'DXT1'/'DXT3'/'DXT5' = BC1/2/3 blocks. Mip 0 is decoded; BC blocks
-// are expanded to RGBA8 (the standard table-based decoder).
+// 'DXT1'..'DXT5'/'ATI1'/'ATI2' = BC1/2/3/4/5 blocks, 'DX10' = DXGI
+// format in the extended header. Mip 0 is decoded to RGBA8 here;
+// BC4/BC5 SNORM and BC6H/BC7 are not CPU-decoded (named failure) —
+// trt_dds_parse_bc exposes them for native host upload instead.
 #include "bridge_img.h"
 #include "trt.h"
 #include "thunk.h"
@@ -220,6 +222,27 @@ void bc_color_block(const u8* in, bc_col* px, bool allow_transparency) {
   }
 }
 
+// One 8-byte BC channel block: two endpoints + 3-bit indices.
+// This is BC4 whole, each half of BC5, and BC3's alpha half.
+void bc_channel_block(const u8* in, u8 out[16]) {
+  const u8 a0 = in[0], a1 = in[1];
+  u8 lut[8];
+  lut[0] = a0;
+  lut[1] = a1;
+  if (a0 > a1) {
+    for (u32 i = 0; i < 6; ++i)
+      lut[2 + i] = (u8)(((6 - i) * a0 + (1 + i) * a1) / 7);
+  } else {
+    for (u32 i = 0; i < 4; ++i)
+      lut[2 + i] = (u8)(((4 - i) * a0 + (1 + i) * a1) / 5);
+    lut[6] = 0;
+    lut[7] = 255;
+  }
+  u64 idx = 0;
+  for (u32 i = 0; i < 6; ++i) idx |= (u64)in[2 + i] << (8 * i);
+  for (u32 i = 0; i < 16; ++i) out[i] = lut[(idx >> (3 * i)) & 7];
+}
+
 void bc23_block(const u8* in, bc_col* px, int is_bc2) {
   if (is_bc2) {
     // BC2: 16 alpha nibbles first, then a BC1 color block
@@ -227,41 +250,176 @@ void bc23_block(const u8* in, bc_col* px, int is_bc2) {
     for (u32 i = 0; i < 16; ++i)
       px[i].a = (u8)((in[i / 2] >> ((i % 2) * 4)) & 15) * 17;
   } else {
-    // BC3: alpha0/alpha1 + 3-bit indices, then BC1 color
-    const u8 a0 = in[0], a1 = in[1];
-    u8 alut[8];
-    alut[0] = a0;
-    alut[1] = a1;
-    if (a0 > a1) {
-      for (u32 i = 0; i < 6; ++i)
-        alut[2 + i] = (u8)(((6 - i) * a0 + (1 + i) * a1) / 7);
-    } else {
-      for (u32 i = 0; i < 4; ++i)
-        alut[2 + i] = (u8)(((4 - i) * a0 + (1 + i) * a1) / 5);
-      alut[6] = 0;
-      alut[7] = 255;
-    }
+    u8 alpha[16];
+    bc_channel_block(in, alpha);
     bc_color_block(in + 8, px, false);
-    // 48-bit alpha index stream
-    u64 aidx = 0;
-    for (u32 i = 0; i < 6; ++i)
-      aidx |= (u64)in[2 + i] << (8 * i);
-    for (u32 i = 0; i < 16; ++i)
-      px[i].a = alut[(aidx >> (3 * i)) & 7];
+    for (u32 i = 0; i < 16; ++i) px[i].a = alpha[i];
   }
+}
+
+// BC4/BC5 to RGBA8 with hardware channel layout: BC4 -> (R,0,0,1),
+// BC5 -> (R,G,0,1), matching what a BC4/BC5 sampler returns so
+// normal-map shaders see the same texel on either path.
+void bc45_block(const u8* in, bc_col* px, int is_bc5) {
+  u8 r[16], g[16] = {0};
+  bc_channel_block(in, r);
+  if (is_bc5) bc_channel_block(in + 8, g);
+  for (u32 i = 0; i < 16; ++i) {
+    px[i].r = r[i];
+    px[i].g = g[i];
+    px[i].b = 0;
+    px[i].a = 0xFF;
+  }
+}
+
+
+u32 dds_rd32(const u8* p) {
+  u32 v;
+  memcpy(&v, p, 4);
+  return v;
+}
+
+// BC DDS header parse; see trt_dds_parse_bc in bridge_img.h.
+int dds_bc_header(const u8* d, u32 bytes, trt_dds_bc_info* out) {
+  if (!d || !out) return (int)0x80070057;
+  memset(out, 0, sizeof(*out));
+  if (bytes < 128 || memcmp(d, "DDS ", 4) != 0) return (int)0x80004001;
+  const u32 h = dds_rd32(d + 12);
+  const u32 w = dds_rd32(d + 16);
+  const u32 depth_hdr = dds_rd32(d + 24);
+  u32 mips = dds_rd32(d + 28);
+  const u32 fourcc_ = dds_rd32(d + 84);
+  const u32 caps2 = dds_rd32(d + 112);
+  u32 dxgi = 0;
+  u32 offset = 128;
+  u32 array_size = 1;
+  u32 cube = 0;
+  u32 volume = 0;
+  if (fourcc_ == TRT_FOURCC_DX10) {
+    if (bytes < 148) return (int)0x8007000D;
+    dxgi = trt_texfmt_dxgi_bc_sampleable(dds_rd32(d + 128));
+    if (!dxgi) return (int)0x80004001;  // DX10, but not a BC format
+    const u32 dimension = dds_rd32(d + 132);
+    const u32 misc = dds_rd32(d + 136);
+    array_size = dds_rd32(d + 140);
+    if (!array_size) array_size = 1;
+    offset = 148;
+    cube = (misc & 0x4u) != 0;       // DDS_RESOURCE_MISC_TEXTURECUBE
+    volume = dimension == 4;         // D3D10_RESOURCE_DIMENSION_TEXTURE3D
+    if (cube) array_size *= 6u;
+  } else {
+    dxgi = trt_texfmt_d3d9_to_dxgi(fourcc_);
+    if (!dxgi) return (int)0x80004001;  // not a BC fourcc
+    cube = (caps2 & 0x200u) != 0;       // DDSCAPS2_CUBEMAP
+    volume = (caps2 & 0x200000u) != 0;  // DDSCAPS2_VOLUME
+    if (cube) {
+      // Partial cubemaps have no D3D11 equivalent; leave them to the
+      // CPU path (face 0) instead of misreading the face layout.
+      const u32 faces = caps2 & 0xFC00u;
+      if (faces && faces != 0xFC00u) return (int)0x80004001;
+      array_size = 6;
+    }
+  }
+  if (!w || !h || w > 16384 || h > 16384 || array_size > 2048)
+    return (int)0x8007000D;
+  u32 full_mips = 1;
+  for (u32 m = w > h ? w : h; m > 1; m >>= 1) ++full_mips;
+  if (!mips) mips = 1;
+  if (mips > full_mips) mips = full_mips;
+  const u32 depth = volume ? (depth_hdr ? depth_hdr : 1u) : 1u;
+  if (depth > 16384) return (int)0x8007000D;
+  const u32 block_bytes = trt_texfmt_dxgi_block_bytes(dxgi);
+  // Mip 0 of the first face/slice must be fully present.
+  const u64 mip0 = trt_texfmt_bc_mip_bytes(block_bytes, w, h, 0) * depth;
+  if ((u64)offset + mip0 > bytes) return (int)0x8007000D;
+  out->w = w;
+  out->h = h;
+  out->depth = depth;
+  out->mips = mips;
+  out->array_size = array_size;
+  out->dxgi_format = dxgi;
+  out->block_bytes = block_bytes;
+  out->data_offset = offset;
+  out->fourcc = fourcc_;
+  out->cube = cube;
+  out->volume = volume;
+  return 0;
 }
 
 int parse_dds(const u8* d, u32 bytes, trt_img* out) {
   if (bytes < 128 || memcmp(d, "DDS ", 4) != 0) return (int)0x8007000D;
-  const u32 h = *(const u32*)(d + 12);
-  const u32 w = *(const u32*)(d + 16);
+  const u32 h = dds_rd32(d + 12);
+  const u32 w = dds_rd32(d + 16);
   if (!w || !h || w > 16384 || h > 16384) return (int)0x8007000D;
-  const u32 fourcc_ = *(const u32*)(d + 84);
-  const u32* pfd = (const u32*)(d + 76);  // DDPIXELFORMAT starts at +76
-  (void)pfd;
+  const u32 fourcc_ = dds_rd32(d + 84);
   u8* rgba = (u8*)calloc(1, (size_t)w * h * 4);
+  if (!rgba) return (int)0x8007000E;
 
-  if (fourcc_ == 0 || fourcc_ == 0x31385441 /* 'ATI1' no; uncompressed */) {
+  trt_dds_bc_info info;
+  const int bc_rc = dds_bc_header(d, bytes, &info);
+  if (bc_rc == 0) {
+    // Block-compressed mip 0, CPU-decoded. BC4/BC5 SNORM and
+    // BC6H/BC7 have no faithful RGBA8 form; they fail named here
+    // and are handled by native pass-through where a device exists.
+    const u32 dxgi = info.dxgi_format;
+    const int is_bc1 = dxgi == TRT_DXGI_BC1_UNORM ||
+                       dxgi == TRT_DXGI_BC1_UNORM_SRGB;
+    const int is_bc2 = dxgi == TRT_DXGI_BC2_UNORM ||
+                       dxgi == TRT_DXGI_BC2_UNORM_SRGB;
+    const int is_bc3 = dxgi == TRT_DXGI_BC3_UNORM ||
+                       dxgi == TRT_DXGI_BC3_UNORM_SRGB;
+    const int is_bc4 = dxgi == TRT_DXGI_BC4_UNORM;
+    const int is_bc5 = dxgi == TRT_DXGI_BC5_UNORM;
+    if (!is_bc1 && !is_bc2 && !is_bc3 && !is_bc4 && !is_bc5) {
+      char line[112];
+      snprintf(line, sizeof(line),
+               "img: DDS DXGI %u not CPU-decodable (native upload only)",
+               dxgi);
+      log_line(line);
+      free(rgba);
+      return (int)0x80004001;
+    }
+    const u32 bw = (w + 3) / 4;
+    const u32 bh = (h + 3) / 4;
+    const u8* px = d + info.data_offset;
+    bc_col blk[16];
+    for (u32 by = 0; by < bh; ++by) {
+      for (u32 bx = 0; bx < bw; ++bx) {
+        const u8* src = px + ((size_t)by * bw + bx) * info.block_bytes;
+        if (is_bc1) bc_color_block(src, blk, true);
+        else if (is_bc2 || is_bc3) bc23_block(src, blk, is_bc2);
+        else bc45_block(src, blk, is_bc5);
+        if (fourcc_ == TRT_FOURCC_DXT2 || fourcc_ == TRT_FOURCC_DXT4) {
+          // Premultiplied alpha: hand straight-alpha RGBA to callers.
+          for (u32 i = 0; i < 16; ++i) {
+            if (!blk[i].a) continue;
+            const u32 a = blk[i].a;
+            const u32 r = (u32)blk[i].r * 255u / a;
+            const u32 g = (u32)blk[i].g * 255u / a;
+            const u32 b = (u32)blk[i].b * 255u / a;
+            blk[i].r = (u8)(r > 255u ? 255u : r);
+            blk[i].g = (u8)(g > 255u ? 255u : g);
+            blk[i].b = (u8)(b > 255u ? 255u : b);
+          }
+        }
+        for (u32 i = 0; i < 16; ++i) {
+          const u32 x = bx * 4 + (i & 3);
+          const u32 y = by * 4 + (i >> 2);
+          if (x >= w || y >= h) continue;
+          u8* dst = rgba + ((size_t)y * w + x) * 4;
+          dst[0] = blk[i].r;
+          dst[1] = blk[i].g;
+          dst[2] = blk[i].b;
+          dst[3] = blk[i].a;
+        }
+      }
+    }
+  } else if (fourcc_ == TRT_FOURCC_DX10 ||
+             trt_texfmt_d3d9_to_dxgi(fourcc_)) {
+    // Claims BC but malformed/truncated: the header parser's verdict.
+    free(rgba);
+    return bc_rc;
+  } else if (fourcc_ == 0 || fourcc_ == 0x31385441 /* legacy mask DDS */) {
     // uncompressed: bitmasks at d+92 (R), +96 (G), +100 (B), +104 (A)
     const u32 bpp = *(const u32*)(d + 88);
     const u32 rm = *(const u32*)(d + 92);
@@ -299,35 +457,6 @@ int parse_dds(const u8* d, u32 bytes, trt_img* out) {
                         : 0xFF;
       }
     }
-  } else if (fourcc_ == fourcc((const u8*)"DXT1") ||
-             fourcc_ == fourcc((const u8*)"DXT3") ||
-             fourcc_ == fourcc((const u8*)"DXT5")) {
-    const u32 bw = (w + 3) / 4;
-    const u32 bh = (h + 3) / 4;
-    const u32 block_bytes = fourcc_ == fourcc((const u8*)"DXT1") ? 8 : 16;
-    const u8* px = d + 128;
-    if ((u64)bw * bh * block_bytes > bytes - 128) {
-      free(rgba);
-      return (int)0x8007000D;
-    }
-    bc_col blk[16];
-    for (u32 by = 0; by < bh; ++by) {
-      for (u32 bx = 0; bx < bw; ++bx) {
-        const u8* src = px + ((size_t)by * bw + bx) * block_bytes;
-        if (fourcc_ == fourcc((const u8*)"DXT1")) bc_color_block(src, blk, true);
-        else bc23_block(src, blk, fourcc_ == fourcc((const u8*)"DXT3"));
-        for (u32 i = 0; i < 16; ++i) {
-          const u32 x = bx * 4 + (i & 3);
-          const u32 y = by * 4 + (i >> 2);
-          if (x >= w || y >= h) continue;
-          u8* dst = rgba + ((size_t)y * w + x) * 4;
-          dst[0] = blk[i].r;
-          dst[1] = blk[i].g;
-          dst[2] = blk[i].b;
-          dst[3] = blk[i].a;
-        }
-      }
-    }
   } else {
     char line[96];
     snprintf(line, sizeof(line), "img: DDS fourCC %08x unsupported",
@@ -340,9 +469,14 @@ int parse_dds(const u8* d, u32 bytes, trt_img* out) {
   out->h = h;
   out->rgba = rgba;
   return 0;
+
 }
 
 }  // namespace
+
+int trt_dds_parse_bc(const void* data, u32 bytes, trt_dds_bc_info* out) {
+  return dds_bc_header((const u8*)data, bytes, out);
+}
 
 void trt_img_decode_bc3_block(const u8 block[16], u8 rgba[64]) {
   bc_col pixels[16];

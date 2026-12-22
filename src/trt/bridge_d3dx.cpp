@@ -18,11 +18,14 @@
 // ID3D11DeviceContext (for the SRV-vs-sRGB story we don't need: the view
 // desc is ours) — only used if the game passes a context; not needed.
 //
-// The texture upload: the guest's PNG/DDS bytes parse to RGBA8 through
-// bridge_img, we fill a D3D11_TEXTURE2D_DESC + D3D11_SUBRESOURCE_DATA
-// (both plain structs we define byte-exact) and call the device's
-// CreateTexture2D slot directly — the call marshals as Win64 because the
-// guest ABI is Win64 on both sides of this bridge.
+// The texture upload: a block-compressed DDS (DXT/ATI fourcc or DX10
+// BC1-BC7) is passed through natively — host texture in the file's
+// DXGI format, blocks verbatim, full mip chain and cube/array faces.
+// Everything else parses to RGBA8 through bridge_img. Either way we
+// fill a D3D11_TEXTURE2D_DESC + D3D11_SUBRESOURCE_DATA (both plain
+// structs we define byte-exact) and call the device's CreateTexture2D
+// slot directly — the call marshals as Win64 because the guest ABI is
+// Win64 on both sides of this bridge.
 //
 // D3DCompile: the console's real d3dcompiler_47 is a SYSTEM-route DLL —
 // forward by name (module table maps d3dcompiler_43/46/47 -> 47). What we
@@ -210,49 +213,187 @@ int parse_any(const void* data, u32 bytes, img_px* out) {
   return k_e_fail;
 }
 
-// image-info pre-scan struct: D3DX11_IMAGE_INFO (x64): Width, Height,
-// Depth, MipLevels, MiscFlags(4x u32), ArraySize, Format, ResourceType,
-// CPUAccessFlags, Usage, BindFlags, MiscFlags2 = 13 u32 = 52 -> pad to 56.
-// We emit the first 8 fields games read: width/height/depth/mip/format/
-// resource type. Games read image_info->Width/Height/Format mostly.
+// D3DX11_IMAGE_INFO / D3DX10_IMAGE_INFO (d3dx11tex.h): nine u32s.
+// ResourceDimension is D3D11_RESOURCE_DIMENSION (TEXTURE2D = 3,
+// TEXTURE3D = 4); ImageFileFormat is D3DX11_IMAGE_FILE_FORMAT
+// (BMP 0, JPG 1, PNG 2, DDS 3, TIFF 4, GIF 5).
 struct img_info {
   u32 width;
   u32 height;
   u32 depth;
-  u32 mip_levels;
-  u32 misc_flags;
   u32 array_size;
+  u32 mip_levels;
+  u32 misc_flags;     // D3D11_RESOURCE_MISC_TEXTURECUBE = 4 for cubemaps
   u32 format;         // DXGI_FORMAT
-  u32 resource_type;  // D3D11_RESOURCE_DIMENSION_TEXTURE2D = 4
-  u32 cpu_access_flags;
-  u32 usage;
-  u32 bind_flags;
-  u32 misc_flags2;
+  u32 resource_type;  // D3D11_RESOURCE_DIMENSION
+  u32 image_file_format;
 };
 
 // DXGI_FORMAT constants we emit
 [[maybe_unused]] constexpr u32 k_dxgi_b8g8r8a8 = 87;
 constexpr u32 k_dxgi_r8g8b8a8 = 28;
 
-void fill_info(const img_px& p, img_info* info) {
+void fill_info(const img_px& p, img_info* info, u32 file_format) {
   memset(info, 0, sizeof(*info));
   info->width = p.w;
   info->height = p.h;
   info->depth = 1;
-  info->mip_levels = 1;
   info->array_size = 1;
+  info->mip_levels = 1;
   info->format = k_dxgi_r8g8b8a8;
-  info->resource_type = 4;  // TEXTURE2D
-  info->bind_flags = 8;     // SHADER_RESOURCE
+  info->resource_type = 3;  // D3D11_RESOURCE_DIMENSION_TEXTURE2D
+  info->image_file_format = file_format;
 }
 
-// shared: create RGBA8 texture (+ optional SRV) through the guest's device
+u32 sniff_file_format(const u8* d, u32 bytes) {
+  if (bytes >= 4 && memcmp(d, "DDS ", 4) == 0) return 3;
+  if (bytes >= 4 && memcmp(d, "\x89PNG", 4) == 0) return 2;
+  if (bytes >= 2 && d[0] == 'B' && d[1] == 'M') return 0;
+  if (bytes >= 2 && d[0] == 0xFF && d[1] == 0xD8) return 1;
+  if (bytes >= 4 && memcmp(d, "GIF8", 4) == 0) return 5;
+  return 0;
+}
+
+// Native BC pass-through. Returns 0 on success, 1 when the caller
+// should fall back to the RGBA8 decode path (not a BC DDS, volume
+// texture, a load-info request this path cannot honour, truncated
+// face data, or the host device rejecting the format — e.g. BC7 on
+// a feature-level-10 device, where BC4/BC5 still decode on CPU).
+int create_native_bc(void* device, const void* data, u32 bytes,
+                     const void* load_info, void** out_tex,
+                     void** out_srv, int log_what) {
+  trt_dds_bc_info info;
+  if (trt_dds_parse_bc(data, bytes, &info) != 0) return 1;
+  if (info.volume) return 1;  // Texture3D creation is a later batch
+  u32 want_mips = info.mips;
+  if (load_info) {
+    // D3DX11_IMAGE_LOAD_INFO: Width, Height, Depth, FirstMipLevel,
+    // MipLevels, Usage, BindFlags, CpuAccessFlags, MiscFlags,
+    // Format, Filter, MipFilter, pSrcInfo. Only the fields that
+    // change what texture we would create are consulted.
+    u32 li[10];
+    memcpy(li, load_info, sizeof(li));
+    if ((li[0] && li[0] != 0xFFFFFFFFu && li[0] != info.w) ||
+        (li[1] && li[1] != 0xFFFFFFFFu && li[1] != info.h) ||
+        li[3] != 0)
+      return 1;  // resize / first-mip requests go through CPU decode
+    if (li[9] && li[9] != 0xFFFFFFFFu && li[9] != info.dxgi_format)
+      return 1;  // explicit format conversion requested
+    if (li[4] && li[4] != 0xFFFFFFFFu && li[4] < want_mips)
+      want_mips = li[4];
+  }
+  const u8* base = (const u8*)data + info.data_offset;
+  const u32 avail = bytes - info.data_offset;
+  // Face stride in the file is the full chain, even when we upload
+  // fewer mips; find the largest mip count whose data is present.
+  u64 file_chain = 0;
+  for (u32 l = 0; l < info.mips; ++l)
+    file_chain += trt_texfmt_bc_mip_bytes(info.block_bytes, info.w,
+                                          info.h, l);
+  u32 usable = 0;
+  for (u32 m = want_mips; m >= 1; --m) {
+    u64 chain = 0;
+    for (u32 l = 0; l < m; ++l)
+      chain += trt_texfmt_bc_mip_bytes(info.block_bytes, info.w,
+                                       info.h, l);
+    const u64 need =
+        (u64)(info.array_size - 1) * file_chain + chain;
+    if (need <= avail) {
+      usable = m;
+      break;
+    }
+    if (m == 1) break;
+  }
+  if (!usable) return 1;
+
+  const u32 sub_count = info.array_size * usable;
+  subres_data* subs = (subres_data*)calloc(sub_count, sizeof(subres_data));
+  if (!subs) return 1;
+  for (u32 face = 0; face < info.array_size; ++face) {
+    u64 off = (u64)face * file_chain;
+    for (u32 l = 0; l < usable; ++l) {
+      subres_data& sd = subs[face * usable + l];
+      sd.p_sys_mem = base + off;
+      sd.sys_mem_pitch = trt_texfmt_bc_row_pitch(
+          info.block_bytes, trt_texfmt_mip_dim(info.w, l));
+      sd.sys_mem_slice_pitch =
+          (u32)trt_texfmt_bc_mip_bytes(info.block_bytes, info.w, info.h, l);
+      off += sd.sys_mem_slice_pitch;
+    }
+  }
+  tex2d_desc desc{};
+  desc.width = info.w;
+  desc.height = info.h;
+  desc.mip_levels = usable;
+  desc.array_size = info.array_size;
+  desc.format = info.dxgi_format;
+  desc.sample_count = 1;
+  desc.usage = 1;  // IMMUTABLE
+  desc.bind_flags = 8;  // SHADER_RESOURCE
+  desc.misc = info.cube ? 4u : 0u;  // D3D11_RESOURCE_MISC_TEXTURECUBE
+  void* tex = nullptr;
+  const int hr = dev_create_texture2d(device, &desc, subs, &tex);
+  free(subs);
+  char line[160];
+  snprintf(line, sizeof(line),
+           "d3dx: %s native BC DDS %ux%u dxgi=%u mips=%u array=%u "
+           "hr=0x%x tex=%p",
+           log_what ? "mem" : "file", info.w, info.h, info.dxgi_format,
+           usable, info.array_size, hr, tex);
+  log_line(line);
+  if (hr != 0 || !tex) return 1;  // host cannot sample it: CPU fallback
+  if (out_tex) *out_tex = tex;
+  if (out_srv) {
+    // D3D11_SHADER_RESOURCE_VIEW_DESC: Format, ViewDimension, union.
+    u8 srv_desc[24];
+    memset(srv_desc, 0, sizeof(srv_desc));
+    u32* sd = (u32*)srv_desc;
+    sd[0] = info.dxgi_format;
+    if (info.cube && info.array_size > 6) {
+      sd[1] = 10;  // TEXTURECUBEARRAY
+      sd[2] = 0;   // MostDetailedMip
+      sd[3] = usable;
+      sd[4] = 0;   // First2DArrayFace
+      sd[5] = info.array_size / 6;  // NumCubes
+    } else if (info.cube) {
+      sd[1] = 9;  // TEXTURECUBE
+      sd[2] = 0;
+      sd[3] = usable;
+    } else if (info.array_size > 1) {
+      sd[1] = 5;  // TEXTURE2DARRAY
+      sd[2] = 0;
+      sd[3] = usable;
+      sd[4] = 0;  // FirstArraySlice
+      sd[5] = info.array_size;
+    } else {
+      sd[1] = 4;  // TEXTURE2D
+      sd[2] = 0;
+      sd[3] = usable;
+    }
+    const int hr2 = dev_create_srv(device, tex, srv_desc, out_srv);
+    if (hr2 != 0) {
+      char l2[96];
+      snprintf(l2, sizeof(l2), "d3dx: native BC CreateSRV hr=0x%x "
+                               "(texture kept)", hr2);
+      log_line(l2);
+    }
+  }
+  return 0;
+}
+
+// shared: create texture (+ optional SRV) through the guest's device;
+// BC DDS natively, everything else as RGBA8.
 int create_from_memory(void* device, const void* data, u32 bytes,
-                       void** out_tex, void** out_srv, int log_what) {
+                       const void* load_info, void** out_tex,
+                       void** out_srv, int log_what) {
   if (!device || !data || !bytes || (!out_tex && !out_srv))
     return k_e_invalidarg;
   if (out_tex) *out_tex = nullptr;
   if (out_srv) *out_srv = nullptr;
+  if (out_tex &&
+      create_native_bc(device, data, bytes, load_info, out_tex, out_srv,
+                       log_what) == 0)
+    return 0;
   img_px p{};
   const int rc = parse_any(data, bytes, &p);
   if (rc != 0) return rc;  // named failure from the parser
@@ -370,11 +511,26 @@ int trt_d3dx_write_file(const char* a, const u16* w, const u8* data, u32 bytes) 
 int TRT_GUEST_ABI dx11_GetImageInfoFromMemory(const void* data, u32 bytes,
                                               void* info) {
   if (!data || !bytes || !info) return k_e_invalidarg;
+  trt_dds_bc_info bc;
+  if (trt_dds_parse_bc(data, bytes, &bc) == 0) {
+    img_info* ii = (img_info*)info;
+    memset(ii, 0, sizeof(*ii));
+    ii->width = bc.w;
+    ii->height = bc.h;
+    ii->depth = bc.depth;
+    ii->array_size = bc.array_size;
+    ii->mip_levels = bc.mips;
+    ii->misc_flags = bc.cube ? 4u : 0u;
+    ii->format = bc.dxgi_format;
+    ii->resource_type = bc.volume ? 4u : 3u;  // TEXTURE3D / TEXTURE2D
+    ii->image_file_format = 3;                // DDS
+    return 0;
+  }
   img_px p{};
   const int rc = parse_any(data, bytes, &p);
   if (rc != 0) return rc;
   free(p.rgba);
-  fill_info(p, (img_info*)info);
+  fill_info(p, (img_info*)info, sniff_file_format((const u8*)data, bytes));
   return 0;
 }
 
@@ -400,22 +556,22 @@ int TRT_GUEST_ABI dx11_GetImageInfoFromFileA(const char* path, void* info) {
 int TRT_GUEST_ABI dx11_CreateTextureFromMemory(void* device, const void* data,
                                                u32 bytes, void* load_info,
                                                void** out_tex, void* hr_out) {
-  (void)load_info;
   if (hr_out) *(int*)hr_out = 0;
-  return create_from_memory(device, data, bytes, out_tex, nullptr, 1);
+  return create_from_memory(device, data, bytes, load_info, out_tex,
+                            nullptr, 1);
 }
 
 // D3DX11CreateTextureFromFileW(device, path, load_info, tex, hr)
 int TRT_GUEST_ABI dx11_CreateTextureFromFileW(void* device, const u16* path,
                                               void* load_info, void** out_tex,
                                               void* hr_out) {
-  (void)load_info;
   if (hr_out) *(int*)hr_out = 0;
   if (!path) return k_e_invalidarg;
   u32 bytes = 0;
   u8* data = read_guest_file_utf16(path, &bytes);
   if (!data) return 0x80070002;  // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
-  const int rc = create_from_memory(device, data, bytes, out_tex, nullptr, 0);
+  const int rc = create_from_memory(device, data, bytes, load_info, out_tex,
+                                nullptr, 0);
   free(data);
   return rc;
 }
@@ -423,13 +579,13 @@ int TRT_GUEST_ABI dx11_CreateTextureFromFileW(void* device, const u16* path,
 int TRT_GUEST_ABI dx11_CreateTextureFromFileA(void* device, const char* path,
                                               void* load_info, void** out_tex,
                                               void* hr_out) {
-  (void)load_info;
   if (hr_out) *(int*)hr_out = 0;
   if (!path) return k_e_invalidarg;
   u32 bytes = 0;
   u8* data = read_guest_file_utf8(path, &bytes);
   if (!data) return 0x80070002;
-  const int rc = create_from_memory(device, data, bytes, out_tex, nullptr, 0);
+  const int rc = create_from_memory(device, data, bytes, load_info, out_tex,
+                                nullptr, 0);
   free(data);
   return rc;
 }
@@ -440,21 +596,21 @@ int TRT_GUEST_ABI dx11_CreateSRVFromMemory(void* device, const void* data,
                                            u32 bytes, void* load_info,
                                            void** out_tex, void** out_srv,
                                            void* hr_out) {
-  (void)load_info;
   if (hr_out) *(int*)hr_out = 0;
-  return create_from_memory(device, data, bytes, out_tex, out_srv, 1);
+  return create_from_memory(device, data, bytes, load_info, out_tex,
+                            out_srv, 1);
 }
 
 int TRT_GUEST_ABI dx11_CreateSRVFromFileW(void* device, const u16* path,
                                           void* load_info, void** out_tex,
                                           void** out_srv, void* hr_out) {
-  (void)load_info;
   if (hr_out) *(int*)hr_out = 0;
   if (!path) return k_e_invalidarg;
   u32 bytes = 0;
   u8* data = read_guest_file_utf16(path, &bytes);
   if (!data) return 0x80070002;
-  const int rc = create_from_memory(device, data, bytes, out_tex, out_srv, 0);
+  const int rc = create_from_memory(device, data, bytes, load_info, out_tex,
+                                out_srv, 0);
   free(data);
   return rc;
 }
@@ -462,13 +618,13 @@ int TRT_GUEST_ABI dx11_CreateSRVFromFileW(void* device, const u16* path,
 int TRT_GUEST_ABI dx11_CreateSRVFromFileA(void* device, const char* path,
                                           void* load_info, void** out_tex,
                                           void** out_srv, void* hr_out) {
-  (void)load_info;
   if (hr_out) *(int*)hr_out = 0;
   if (!path) return k_e_invalidarg;
   u32 bytes = 0;
   u8* data = read_guest_file_utf8(path, &bytes);
   if (!data) return 0x80070002;
-  const int rc = create_from_memory(device, data, bytes, out_tex, out_srv, 0);
+  const int rc = create_from_memory(device, data, bytes, load_info, out_tex,
+                                out_srv, 0);
   free(data);
   return rc;
 }

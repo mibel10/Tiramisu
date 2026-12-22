@@ -228,6 +228,188 @@ int main() {
     }
   }
 
+  // ==================== BC format tables ====================
+  CHECK(trt_texfmt_d3d9_to_dxgi(TRT_FOURCC_DXT1) == TRT_DXGI_BC1_UNORM &&
+        trt_texfmt_d3d9_to_dxgi(TRT_FOURCC_DXT2) == TRT_DXGI_BC2_UNORM &&
+        trt_texfmt_d3d9_to_dxgi(TRT_FOURCC_DXT3) == TRT_DXGI_BC2_UNORM &&
+        trt_texfmt_d3d9_to_dxgi(TRT_FOURCC_DXT4) == TRT_DXGI_BC3_UNORM &&
+        trt_texfmt_d3d9_to_dxgi(TRT_FOURCC_DXT5) == TRT_DXGI_BC3_UNORM &&
+        trt_texfmt_d3d9_to_dxgi(TRT_FOURCC_ATI1) == TRT_DXGI_BC4_UNORM &&
+        trt_texfmt_d3d9_to_dxgi(TRT_FOURCC_ATI2) == TRT_DXGI_BC5_UNORM &&
+        trt_texfmt_d3d9_to_dxgi(21) == 0,
+        "D3D9 fourcc -> DXGI BC mapping (DXT2/4, ATI1/2)");
+  CHECK(trt_texfmt_d3d9_block_bytes(TRT_FOURCC_ATI1) == 8 &&
+        trt_texfmt_d3d9_block_bytes(TRT_FOURCC_ATI2) == 16 &&
+        trt_texfmt_d3d9_block_bytes(TRT_FOURCC_DXT2) == 16 &&
+        trt_texfmt_dxgi_block_bytes(TRT_DXGI_BC6H_UF16) == 16 &&
+        trt_texfmt_dxgi_block_bytes(TRT_DXGI_BC7_UNORM_SRGB) == 16 &&
+        trt_texfmt_dxgi_block_bytes(28) == 0,
+        "BC block bytes");
+  CHECK(trt_texfmt_dxgi_to_d3d9(TRT_DXGI_BC4_UNORM) == TRT_FOURCC_ATI1 &&
+        trt_texfmt_dxgi_to_d3d9(TRT_DXGI_BC5_UNORM) == TRT_FOURCC_ATI2 &&
+        trt_texfmt_dxgi_to_d3d9(TRT_DXGI_BC3_UNORM_SRGB) == TRT_FOURCC_DXT5 &&
+        trt_texfmt_dxgi_to_d3d9(TRT_DXGI_BC4_SNORM) == 0 &&
+        trt_texfmt_dxgi_to_d3d9(TRT_DXGI_BC5_SNORM) == 0 &&
+        trt_texfmt_dxgi_to_d3d9(TRT_DXGI_BC6H_UF16) == 0 &&
+        trt_texfmt_dxgi_to_d3d9(TRT_DXGI_BC7_UNORM) == 0,
+        "DXGI -> D3D9 fourcc (SNORM/BC6H/BC7 honestly unmapped)");
+  CHECK(trt_texfmt_dxgi_bc_sampleable(TRT_DXGI_BC7_TYPELESS) ==
+            TRT_DXGI_BC7_UNORM &&
+        trt_texfmt_dxgi_bc_sampleable(TRT_DXGI_BC5_SNORM) ==
+            TRT_DXGI_BC5_SNORM &&
+        trt_texfmt_dxgi_bc_sampleable(28) == 0,
+        "typeless BC resolves to sampleable variant");
+  CHECK(trt_texfmt_gl_to_dxgi(TRT_GL_COMPRESSED_RED_RGTC1) ==
+            TRT_DXGI_BC4_UNORM &&
+        trt_texfmt_gl_to_dxgi(TRT_GL_COMPRESSED_SIGNED_RG_RGTC2) ==
+            TRT_DXGI_BC5_SNORM &&
+        trt_texfmt_gl_to_dxgi(TRT_GL_COMPRESSED_RGBA_BPTC_UNORM) ==
+            TRT_DXGI_BC7_UNORM &&
+        trt_texfmt_gl_to_dxgi(TRT_GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM) ==
+            TRT_DXGI_BC7_UNORM_SRGB &&
+        trt_texfmt_gl_to_dxgi(TRT_GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT) ==
+            TRT_DXGI_BC6H_SF16 &&
+        trt_texfmt_gl_to_dxgi(TRT_GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT) ==
+            TRT_DXGI_BC6H_UF16 &&
+        trt_texfmt_gl_to_dxgi(0x1908) == 0,
+        "GL RGTC/BPTC -> DXGI mapping");
+  CHECK(trt_texfmt_gl_is_unsupported_compressed(0x93B0) &&   // ASTC 4x4
+        trt_texfmt_gl_is_unsupported_compressed(0x9278) &&   // ETC2 RGBA
+        trt_texfmt_gl_is_unsupported_compressed(0x9272) &&   // EAC RG11
+        !trt_texfmt_gl_is_unsupported_compressed(
+            TRT_GL_COMPRESSED_RG_RGTC2),
+        "ASTC/ETC/EAC recognised as unsupported-compressed");
+  CHECK(trt_texfmt_bc_mip_bytes(16, 8, 4, 0) == 32 &&
+        trt_texfmt_bc_mip_bytes(16, 8, 4, 1) == 16 &&
+        trt_texfmt_bc_mip_bytes(8, 5, 5, 0) == 32 &&
+        trt_texfmt_bc_row_pitch(8, 64) == 128,
+        "BC mip geometry");
+
+  // ==================== DDS ATI1/ATI2 CPU decode ====================
+  {
+    u8 ati[128 + 16];
+    memset(ati, 0, sizeof(ati));
+    memcpy(ati, "DDS ", 4);
+    le32store(ati + 12, 4); le32store(ati + 16, 4);
+    le32store(ati + 80, 4);  // DDPF_FOURCC
+    memcpy(ati + 84, "ATI2", 4);
+    // R block: endpoints 255,0, indices 0 -> R=255.
+    ati[128 + 0] = 255; ati[128 + 1] = 0;
+    // G block: endpoints 0,255, indices 1 -> G=255.
+    ati[128 + 8] = 0; ati[128 + 9] = 255;
+    ati[128 + 10] = 0x49; ati[128 + 11] = 0x92; ati[128 + 12] = 0x24;
+    ati[128 + 13] = 0x49; ati[128 + 14] = 0x92; ati[128 + 15] = 0x24;
+    rc = trt_img_parse(ati, sizeof(ati), &img);
+    CHECK(rc == 0 && img.rgba[0] == 255 && img.rgba[1] == 255 &&
+              img.rgba[2] == 0 && img.rgba[3] == 255,
+          "DDS ATI2 (BC5) decodes to (R,G,0,1)");
+    if (rc == 0) free(img.rgba);
+    memcpy(ati + 84, "ATI1", 4);
+    ati[128 + 0] = 128; ati[128 + 1] = 128;
+    memset(ati + 128 + 2, 0, 6);
+    rc = trt_img_parse(ati, 128 + 8, &img);
+    CHECK(rc == 0 && img.rgba[0] == 128 && img.rgba[1] == 0 &&
+              img.rgba[2] == 0 && img.rgba[3] == 255,
+          "DDS ATI1 (BC4) decodes to (R,0,0,1)");
+    if (rc == 0) free(img.rgba);
+  }
+
+  // DXT2 premultiplied alpha is un-premultiplied for RGBA callers.
+  {
+    u8 dxt2[128 + 16];
+    memset(dxt2, 0, sizeof(dxt2));
+    memcpy(dxt2, "DDS ", 4);
+    le32store(dxt2 + 12, 4); le32store(dxt2 + 16, 4);
+    le32store(dxt2 + 80, 4);
+    memcpy(dxt2 + 84, "DXT2", 4);
+    memset(dxt2 + 128, 0x88, 8);  // alpha nibbles 8 -> a=136
+    const u16 half_red = (16 << 11);  // R = 16*255/31 = 131 premultiplied
+    dxt2[128 + 8] = (u8)(half_red & 0xFF);
+    dxt2[128 + 9] = (u8)(half_red >> 8);
+    rc = trt_img_parse(dxt2, sizeof(dxt2), &img);
+    CHECK(rc == 0 && img.rgba[3] == 136 && img.rgba[0] > 200,
+          "DDS DXT2 un-premultiplies alpha");
+    if (rc == 0) free(img.rgba);
+  }
+
+  // ==================== DDS DX10 header parse ====================
+  {
+    u8 dx10[148 + 6 * 32];
+    trt_dds_bc_info info;
+    auto make_dx10 = [&](u32 dxgi, u32 w, u32 h, u32 mips, u32 misc,
+                         u32 array_size) {
+      memset(dx10, 0, sizeof(dx10));
+      memcpy(dx10, "DDS ", 4);
+      le32store(dx10 + 12, h); le32store(dx10 + 16, w);
+      le32store(dx10 + 28, mips);
+      le32store(dx10 + 80, 4);
+      memcpy(dx10 + 84, "DX10", 4);
+      le32store(dx10 + 128, dxgi);
+      le32store(dx10 + 132, 3);  // TEXTURE2D
+      le32store(dx10 + 136, misc);
+      le32store(dx10 + 140, array_size);
+    };
+    make_dx10(TRT_DXGI_BC5_UNORM, 8, 4, 2, 0, 1);
+    rc = trt_dds_parse_bc(dx10, 148 + 32, &info);
+    CHECK(rc == 0 && info.dxgi_format == TRT_DXGI_BC5_UNORM &&
+              info.block_bytes == 16 && info.data_offset == 148 &&
+              info.mips == 2 && info.array_size == 1 && !info.cube,
+          "DX10 BC5 header parses for native pass-through");
+    rc = trt_img_parse(dx10, 148 + 32, &img);
+    CHECK(rc == 0 && img.w == 8 && img.h == 4,
+          "DX10 BC5 also CPU-decodes");
+    if (rc == 0) free(img.rgba);
+
+    make_dx10(TRT_DXGI_BC7_UNORM_SRGB, 4, 4, 1, 4 /*cube*/, 1);
+    rc = trt_dds_parse_bc(dx10, sizeof(dx10), &info);
+    CHECK(rc == 0 && info.dxgi_format == TRT_DXGI_BC7_UNORM_SRGB &&
+              info.cube && info.array_size == 6,
+          "DX10 BC7 sRGB cubemap header parses (6 faces)");
+    rc = trt_img_parse(dx10, sizeof(dx10), &img);
+    CHECK(rc == (int)0x80004001,
+          "BC7 CPU decode fails named (native upload only)");
+
+    make_dx10(TRT_DXGI_BC6H_UF16, 4, 4, 1, 0, 1);
+    rc = trt_dds_parse_bc(dx10, 148 + 16, &info);
+    CHECK(rc == 0 && info.dxgi_format == TRT_DXGI_BC6H_UF16,
+          "DX10 BC6H header parses");
+    make_dx10(TRT_DXGI_BC4_SNORM, 4, 4, 1, 0, 1);
+    rc = trt_dds_parse_bc(dx10, 148 + 8, &info);
+    CHECK(rc == 0 && info.dxgi_format == TRT_DXGI_BC4_SNORM &&
+              info.block_bytes == 8,
+          "DX10 BC4 SNORM header parses (sign preserved)");
+    rc = trt_img_parse(dx10, 148 + 8, &img);
+    CHECK(rc == (int)0x80004001, "BC4 SNORM CPU decode fails named");
+
+    make_dx10(TRT_DXGI_BC7_UNORM, 64, 64, 1, 0, 1);
+    rc = trt_dds_parse_bc(dx10, 148, &info);  // no block data at all
+    CHECK(rc != 0 && rc != (int)0x80004001,
+          "truncated BC7 DDS is corrupt, not merely unsupported");
+    make_dx10(28 /*R8G8B8A8_UNORM*/, 4, 4, 1, 0, 1);
+    rc = trt_dds_parse_bc(dx10, sizeof(dx10), &info);
+    CHECK(rc == (int)0x80004001, "DX10 non-BC DDS is not BC pass-through");
+  }
+
+  // Legacy partial cubemap: no native layout, CPU face-0 path only.
+  {
+    u8 cube[128 + 16];
+    memset(cube, 0, sizeof(cube));
+    memcpy(cube, "DDS ", 4);
+    le32store(cube + 12, 4); le32store(cube + 16, 4);
+    le32store(cube + 80, 4);
+    memcpy(cube + 84, "DXT5", 4);
+    le32store(cube + 112, 0x200u | 0x400u);  // cubemap, +X face only
+    trt_dds_bc_info info;
+    rc = trt_dds_parse_bc(cube, sizeof(cube), &info);
+    CHECK(rc == (int)0x80004001,
+          "partial legacy cubemap declined for native pass-through");
+    le32store(cube + 112, 0x200u | 0xFC00u);  // all six faces
+    rc = trt_dds_parse_bc(cube, sizeof(cube), &info);
+    CHECK(rc == 0 && info.cube && info.array_size == 6 &&
+              info.dxgi_format == TRT_DXGI_BC3_UNORM,
+          "full legacy DXT5 cubemap parses");
+  }
+
   // ==================== unknown container fails named ====================
   rc = trt_img_parse("GIF89a", 6, &img);
   CHECK(rc != 0, "GIF fails named (not PNG/DDS)");

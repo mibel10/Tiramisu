@@ -99,9 +99,8 @@ u32 mip_dim(u32 d, u32 level) {
   const u32 v = d >> (level < 32 ? level : 31);
   return v ? v : 1u;
 }
-bool fmt_is_dxt(u32 fmt) {
-  return fmt == 0x31545844u || fmt == 0x32545844u || fmt == 0x33545844u ||
-         fmt == 0x34545844u || fmt == 0x35545844u;
+bool fmt_is_dxt(u32 fmt) {  // any block-compressed fourcc (DXT/ATI)
+  return trt_texfmt_d3d9_block_bytes(fmt) != 0u;
 }
 u32 fmt_bpp(u32 fmt) {
   switch (fmt) {
@@ -388,8 +387,9 @@ bool d8_known_format(u32 fmt) {
     case 40: case 41: case 50: case 51: case 52: case 60:
     case 70: case 71: case 73: case 75: case 77: case 79: case 80:
     case 100: case 101: case 102:
-    case 0x31545844u: case 0x32545844u: case 0x33545844u: case 0x34545844u:
-    case 0x35545844u:
+    case TRT_FOURCC_DXT1: case TRT_FOURCC_DXT2: case TRT_FOURCC_DXT3:
+    case TRT_FOURCC_DXT4: case TRT_FOURCC_DXT5:
+    case TRT_FOURCC_ATI1: case TRT_FOURCC_ATI2:
       return true;
     default:
       return false;
@@ -1404,7 +1404,7 @@ void copy_surface_rect(d8_obj* src, const d8_rect* sr, d8_obj* dst, i32 dx,
   if (w <= 0 || h <= 0) return;
   if (fmt_is_dxt(fmt)) {
     // block copy at 4x4 granularity
-    const u32 bb = (fmt == 0x31545844u) ? 8u : 16u;
+    const u32 bb = trt_texfmt_d3d9_block_bytes(fmt);
     for (i32 y = 0; y < (h + 3) / 4; ++y) {
       u8* srow = sb + (size_t)(t / 4 + y) * sp + (size_t)(l / 4) * bb;
       u8* drow = db + (size_t)(dy / 4 + y) * dp + (size_t)(dx / 4) * bb;
@@ -1554,7 +1554,8 @@ int lock_rect_common(d8_obj* o, u32 face, u32 level, void* lr,
     const u32 fmt = base->fmt;
     i32 x = rc->l < 0 ? 0 : rc->l, y = rc->t < 0 ? 0 : rc->t;
     if (fmt_is_dxt(fmt))
-      bits += (size_t)(y / 4) * pitch + (size_t)(x / 4) * (fmt == 0x31545844u ? 8u : 16u);
+      bits += (size_t)(y / 4) * pitch +
+              (size_t)(x / 4) * trt_texfmt_d3d9_block_bytes(fmt);
     else
       bits += (size_t)y * pitch + (size_t)x * fmt_bpp(fmt);
   }

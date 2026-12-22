@@ -687,8 +687,9 @@ bool d9_is_known_format(u32 f) {
     case 40: case 41:  // D32F_LOCKABLE / D32_LOCKABLE
     case 50: case 51: case 52:  // L8 / A8L8 / A4L4
     case 60:  // V8U8
-    case 0x31545844u: case 0x32545844u: case 0x33545844u: case 0x34545844u:
-    case 0x35545844u:  // DXT1..DXT5
+    case TRT_FOURCC_DXT1: case TRT_FOURCC_DXT2: case TRT_FOURCC_DXT3:
+    case TRT_FOURCC_DXT4: case TRT_FOURCC_DXT5:  // DXT1..DXT5 (BC1/2/3)
+    case TRT_FOURCC_ATI1: case TRT_FOURCC_ATI2:  // BC4/BC5 (normal maps)
       return true;
     default:
       return false;
@@ -742,9 +743,18 @@ int TRT_GUEST_ABI d9_CheckDeviceFormat(void*, u32 adapter, u32 devtype,
   constexpr u32 k_rt = 0x1u, k_ds = 0x2u;
   if ((usage & k_ds) && !d9_is_depth_format(fmt)) return D3DERR_NOTAVAILABLE_;
   if ((usage & k_rt) && d9_is_depth_format(fmt)) return D3DERR_NOTAVAILABLE_;
+  // Block-compressed formats are never render targets (the host
+  // backend creates them shader-resource only); say so instead of
+  // letting a title build an RT the sampler can never read back.
+  if ((usage & k_rt) && trt_texfmt_d3d9_block_bytes(fmt))
+    return D3DERR_NOTAVAILABLE_;
   if (usage & 0x00020000u /*QUERY_SRGBREAD*/) {
-    const bool srgb = fmt == 21u || fmt == 22u || fmt == 0x31545844u ||
-                      fmt == 0x33545844u || fmt == 0x35545844u;
+    // BC1/2/3 have sRGB views on the host; BC4/BC5 (ATI1/ATI2) do
+    // not, so they stay honestly unavailable for sRGB read.
+    const bool srgb = fmt == 21u || fmt == 22u ||
+                      fmt == TRT_FOURCC_DXT1 || fmt == TRT_FOURCC_DXT2 ||
+                      fmt == TRT_FOURCC_DXT3 || fmt == TRT_FOURCC_DXT4 ||
+                      fmt == TRT_FOURCC_DXT5;
     if (!srgb) return D3DERR_NOTAVAILABLE_;
   }
   return D3D_OK_;
@@ -1891,8 +1901,7 @@ u32 d9_fmt_bpp(u32 fmt) {
   }
 }
 bool d9_fmt_compressed(u32 fmt) {
-  return fmt == 0x31545844u || fmt == 0x32545844u || fmt == 0x33545844u ||
-         fmt == 0x34545844u || fmt == 0x35545844u;
+  return trt_texfmt_d3d9_block_bytes(fmt) != 0u;
 }
 bool d9_get_px_view(d9_obj* o, d9_px_view* v) {
   if (!o) return false;
