@@ -12035,12 +12035,17 @@ static void test_run108_geometrydash() {
       "gdi32.dll", "AddFontResourceA");
   auto remove_font_a = resolve_fn<int(TRT_GUEST_ABI*)(const char*)>(
       "gdi32.dll", "RemoveFontResourceA");
-  check(add_font_w && add_font_w(font_w) == 1, "run108 AddFontResourceW");
-  check(remove_font_w && remove_font_w(font_w) == 1,
-        "run108 RemoveFontResourceW");
-  check(add_font_a && add_font_a("font.ttf") == 1, "run108 AddFontResourceA");
-  check(remove_font_a && remove_font_a("font.ttf") == 1,
-        "run108 RemoveFontResourceA");
+  // fonts-ime-locale: a font file that does not exist now fails
+  // honestly (was: success for any name). In the real game dir the
+  // file exists via VFS and registers; see test_gdi.
+  check(add_font_w && add_font_w(font_w) == 0,
+        "run108 AddFontResourceW missing file -> 0");
+  check(remove_font_w && remove_font_w(font_w) == 0,
+        "run108 RemoveFontResourceW never-added -> FALSE");
+  check(add_font_a && add_font_a("font.ttf") == 0,
+        "run108 AddFontResourceA missing file -> 0");
+  check(remove_font_a && remove_font_a("font.ttf") == 0,
+        "run108 RemoveFontResourceA never-added -> FALSE");
   check(add_font_w && add_font_w(nullptr) == 0,
         "run108 AddFontResourceW null fails");
 

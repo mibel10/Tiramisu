@@ -350,13 +350,17 @@ int main(int argc, char** argv) {
     const fn_otm otm_fn = (fn_otm)resolve_gdi("GetOutlineTextMetricsW");
     CHECK(otm_fn != nullptr, "gdi32!GetOutlineTextMetricsW resolves");
     if (otm_fn) {
-      CHECK(otm_fn(hdc, 0, nullptr) == 216,
-            "GetOutlineTextMetricsW(0, NULL) queries required size (216)");
-      u8 otm_buf[256] = {};
-      CHECK(otm_fn(hdc, 216, otm_buf) == 216,
+      const u32 otm_need = otm_fn(hdc, 0, nullptr);
+      CHECK(otm_need > 232,
+            "GetOutlineTextMetricsW(0, NULL) queries struct+strings (>232)");
+      u8 otm_buf[512] = {};
+      CHECK(otm_fn(hdc, sizeof(otm_buf), otm_buf) == otm_need,
             "GetOutlineTextMetricsW fills buffer");
-      CHECK(*(u32*)otm_buf == 216,
+      CHECK(*(u32*)otm_buf == otm_need,
             "GetOutlineTextMetricsW sets otmSize");
+      CHECK(*(u64*)(otm_buf + 200) == 232 &&
+                ((const u16*)(otm_buf + 232))[0] != 0,
+            "OTM otmpFamilyName is an offset to the family string");
       CHECK(otm_fn(hdc, 2, otm_buf) == 0,
             "GetOutlineTextMetricsW refuses buffer smaller than 4 bytes");
     }
@@ -1643,15 +1647,38 @@ int main(int argc, char** argv) {
       fn_DeleteObject(r1); fn_DeleteObject(r2); fn_DeleteObject(r3);
 
       // Fonts: AddFontMemResourceEx, GetFontUnicodeRanges, GetTextFaceA, GetCharABCWidthsW
-      u8 fake_ttf[16] = {0,1,0,0};
-      u32 nfonts = 0;
+      // Minimal real sfnt: header + 'name' table (family "TestFace").
+      u8 fake_ttf[128] = {};
+      auto be16 = [&](int off, u16 v) {
+        fake_ttf[off] = (u8)(v >> 8); fake_ttf[off + 1] = (u8)v;
+      };
+      auto be32 = [&](int off, u32 v) {
+        fake_ttf[off] = (u8)(v >> 24); fake_ttf[off + 1] = (u8)(v >> 16);
+        fake_ttf[off + 2] = (u8)(v >> 8); fake_ttf[off + 3] = (u8)v;
+      };
+      be32(0, 0x00010000); be16(4, 1);           // sfnt, 1 table
+      memcpy(fake_ttf + 12, "name", 4);
+      be32(20, 28); be32(24, 6 + 12 + 16);       // name at 28, len 34
+      be16(28, 0); be16(30, 1); be16(32, 18);    // fmt, count, storage
+      be16(34, 3); be16(36, 1); be16(38, 0x409); // platform/enc/lang
+      be16(40, 1); be16(42, 16); be16(44, 0);    // nameID1, len, off
+      const char* fam = "TestFace";
+      for (int i = 0; i < 8; ++i) be16(46 + i * 2, (u16)fam[i]);
+      u32 nfonts = 99;
       void* fh = fn_AddFontMem(fake_ttf, sizeof(fake_ttf), nullptr, &nfonts);
       CHECK(fh != nullptr && nfonts == 1u && fn_RemFontMem(fh) == 1 && fn_RemFontMem(fh) == 0,
             "AddFontMemResourceEx / RemoveFontMemResourceEx lifecycle");
+      u8 garbage[16] = {1, 2, 3, 4};
+      nfonts = 99;
+      CHECK(fn_AddFontMem(garbage, sizeof(garbage), nullptr, &nfonts) == nullptr &&
+                nfonts == 0,
+            "AddFontMemResourceEx rejects non-sfnt garbage");
       u8 gs[24] = {};
-      CHECK(fn_GetUnicodeRanges(dc, nullptr) == 20u && fn_GetUnicodeRanges(dc, gs) == 20u &&
-            *(u32*)(gs + 8) == 95u && *(u32*)(gs + 12) == 1u,
-            "GetFontUnicodeRanges reports Basic Latin GLYPHSET");
+      *(u32*)gs = 24;
+      CHECK(fn_GetUnicodeRanges(dc, nullptr) == 24u && fn_GetUnicodeRanges(dc, gs) == 24u &&
+            *(u32*)(gs + 8) == 191u && *(u32*)(gs + 12) == 2u &&
+            *(u16*)(gs + 20) == 0xA0u,
+            "GetFontUnicodeRanges reports Latin-1 coverage (191, 2 ranges)");
       char face[32] = {};
       CHECK(fn_GetTextFaceA(dc, sizeof(face), face) > 1 && face[0] != 0,
             "GetTextFaceA returns selected font face name");
@@ -2381,6 +2408,145 @@ int main(int argc, char** argv) {
       }
 
       deldc(dc);
+    }
+  }
+
+
+  // ---- fonts-ime-locale tests: enumeration truthfulness, metrics
+  // consistency, fallback naming, AddFontResource from a real file ----
+  {
+    using fn_getdc2 = void*(TRT_GUEST_ABI*)(void*);
+    using fn_enum_ex = int(TRT_GUEST_ABI*)(void*, void*, void*, i64, u32);
+    using fn_enum_fam = int(TRT_GUEST_ABI*)(void*, const u16*, void*, i64);
+    using fn_createfontw = void*(TRT_GUEST_ABI*)(int,int,int,int,int,u32,u32,
+                                                 u32,u32,u32,u32,u32,u32,
+                                                 const u16*);
+    using fn_getobj2 = int(TRT_GUEST_ABI*)(void*, int, void*);
+    using fn_textface = int(TRT_GUEST_ABI*)(void*, int, u16*);
+    using fn_tm2 = int(TRT_GUEST_ABI*)(void*, void*);
+    using fn_ext2 = int(TRT_GUEST_ABI*)(void*, const u16*, int, i32*);
+    using fn_cw2 = int(TRT_GUEST_ABI*)(void*, u32, u32, i32*);
+    using fn_addres = int(TRT_GUEST_ABI*)(const u16*);
+    auto p_getdc = (fn_getdc2)resolve_gdi("GetDC");
+    auto p_enumex = (fn_enum_ex)resolve_gdi("EnumFontFamiliesExW");
+    auto p_enumfam = (fn_enum_fam)resolve_gdi("EnumFontFamiliesW");
+    auto p_create = (fn_createfontw)resolve_gdi("CreateFontW");
+    auto p_getobj = (fn_getobj2)resolve_gdi("GetObjectW");
+    auto p_face = (fn_textface)resolve_gdi("GetTextFaceW");
+    auto p_tm = (fn_tm2)resolve_gdi("GetTextMetricsW");
+    auto p_ext = (fn_ext2)resolve_gdi("GetTextExtentPoint32W");
+    auto p_cw = (fn_cw2)resolve_gdi("GetCharWidth32W");
+    auto p_add = (fn_addres)resolve_gdi("AddFontResourceW");
+    auto p_remove = (fn_addres)resolve_gdi("RemoveFontResourceW");
+    using fn_sel2 = void*(TRT_GUEST_ABI*)(void*, void*);
+    auto p_sel = (fn_sel2)resolve_gdi("SelectObject");
+    CHECK(p_enumex && p_enumfam && p_create && p_face && p_add,
+          "font enum/create/face/add exports resolve");
+    if (p_getdc && p_enumex && p_create && p_sel) {
+      void* dc = p_getdc(nullptr);
+      // Enumeration actually calls back and lists the embedded face.
+      struct enum_state { int count; bool saw_embedded; bool saw_testface; };
+      enum_state st{0, false, false};
+      auto cb = [](const void* elf, const void* ntm, u32 type,
+                   i64 lp) __attribute__((ms_abi)) -> int {
+        auto* st = (enum_state*)(uintptr_t)lp;
+        ++st->count;
+        const u16* face = (const u16*)((const u8*)elf + 28);
+        char narrow[64] = {};
+        for (int i = 0; i < 31 && face[i]; ++i) narrow[i] = (char)face[i];
+        if (strcmp(narrow, "DejaVu Sans Mono") == 0) st->saw_embedded = true;
+        if (strcmp(narrow, "TestFace") == 0) st->saw_testface = true;
+        (void)ntm; (void)type;
+        return 1;
+      };
+      using cb_t = int(TRT_GUEST_ABI*)(const void*, const void*, u32, i64);
+      u8 lf[92] = {};
+      lf[23] = 1;  // DEFAULT_CHARSET = any
+      const int eret = p_enumex(dc, lf, (void*)(cb_t)cb, (i64)(uintptr_t)&st, 0);
+      CHECK(eret == 1 && st.count >= 1 && st.saw_embedded,
+            "EnumFontFamiliesExW calls back with the embedded face");
+      // A family that does not exist enumerates nothing.
+      enum_state st2{0, false, false};
+      const u16 nosuch[] = {'N','o','S','u','c','h','F','a','c','e',0};
+      p_enumfam(dc, nosuch, (void*)(cb_t)cb, (i64)(uintptr_t)&st2);
+      CHECK(st2.count == 0, "EnumFontFamiliesW(missing) -> zero callbacks");
+      // Callback returning 0 stops enumeration and is the return value.
+      auto cb_stop = [](const void*, const void*, u32, i64) __attribute__((ms_abi)) -> int { return 0; };
+      CHECK(p_enumex(dc, lf, (void*)(cb_t)cb_stop, 0, 0) == 0,
+            "EnumFontFamiliesExW stops when callback returns 0");
+
+      // CreateFontW stores face/flags; GetTextFace reports the PHYSICAL
+      // fallback face, and the substitution is named in the log.
+      const u16 arial[] = {'A','r','i','a','l',0};
+      void* font = p_create(-20, 0, 0, 0, 700, 1, 0, 0, 0, 0, 0, 0, 0, arial);
+      CHECK(font != nullptr, "CreateFontW(Arial bold italic) creates");
+      u8 lf_out[92] = {};
+      CHECK(p_getobj(font, 92, lf_out) == 92 && lf_out[20] == 1 &&
+                ((const u16*)(lf_out + 28))[0] == 'A',
+            "GetObjectW returns stored LOGFONT (face + italic kept)");
+      p_sel(dc, font);
+      u16 face_out[64] = {};
+      const int flen = p_face(dc, 64, face_out);
+      char face_narrow[64] = {};
+      for (int i = 0; i + 1 < flen && i < 63; ++i)
+        face_narrow[i] = (char)face_out[i];
+      CHECK(strcmp(face_narrow, "DejaVu Sans Mono") == 0,
+            "GetTextFaceW reports physical fallback, not requested Arial");
+      CHECK(log_contains("font fallback: 'Arial'"),
+            "font fallback is named in the log");
+      // Metrics consistency: tmAve == tmMax == CharWidth == extent/char,
+      // tmCharSet at the real offset, weight/italic from the LOGFONT.
+      u8 tm[60] = {};
+      CHECK(p_tm(dc, tm) == 1 && *(i32*)(tm + 0) == 20 &&
+                *(i32*)(tm + 20) == 10 && *(i32*)(tm + 24) == 10 &&
+                *(i32*)(tm + 28) == 700 && tm[52] == 1 && tm[56] == 0 &&
+                *(u16*)(tm + 44) == 0x20 && *(u16*)(tm + 46) == 0xFF,
+            "TEXTMETRICW consistent (ave==max, weight, italic, charset)");
+      i32 widths[4] = {};
+      i32 sz[2] = {};
+      const u16 abcd[] = {'A','B','C','D'};
+      CHECK(p_cw(dc, 'A', 'D', widths) == 1 && widths[0] == 10 &&
+                p_ext(dc, abcd, 4, sz) == 1 && sz[0] == 40 && sz[1] == 20,
+            "GetCharWidth sum == GetTextExtentPoint32W == 4*ave");
+      CHECK(p_ext(dc, nullptr, 3, sz) == 0 && p_ext(dc, abcd, -1, sz) == 0,
+            "GetTextExtentPoint32W rejects NULL/-1");
+
+      // AddFontResource: missing file fails named; a real TTF registers.
+      const u16 missing[] = {'n','o','_','s','u','c','h','_','f','o','n','t',
+                             '.','t','t','f',0};
+      CHECK(p_add(missing) == 0, "AddFontResourceW(missing file) -> 0");
+      {
+        // Write the same minimal sfnt to a guest-relative file.
+        u8 ttf[128] = {};
+        auto be16 = [&](int off, u16 v) {
+          ttf[off] = (u8)(v >> 8); ttf[off + 1] = (u8)v;
+        };
+        auto be32 = [&](int off, u32 v) {
+          ttf[off] = (u8)(v >> 24); ttf[off + 1] = (u8)(v >> 16);
+          ttf[off + 2] = (u8)(v >> 8); ttf[off + 3] = (u8)v;
+        };
+        be32(0, 0x00010000); be16(4, 1);
+        memcpy(ttf + 12, "name", 4);
+        be32(20, 28); be32(24, 34);
+        be16(28, 0); be16(30, 1); be16(32, 18);
+        be16(34, 3); be16(36, 1); be16(38, 0x409);
+        be16(40, 1); be16(42, 16); be16(44, 0);
+        const char* fam = "TestFace";
+        for (int i = 0; i < 8; ++i) be16(46 + i * 2, (u16)fam[i]);
+        FILE* f = fopen("tiramisu_test_font.ttf", "wb");
+        CHECK(f != nullptr, "write test font file");
+        if (f) { fwrite(ttf, 1, sizeof(ttf), f); fclose(f); }
+        const u16 path[] = {'t','i','r','a','m','i','s','u','_','t','e','s',
+                            't','_','f','o','n','t','.','t','t','f',0};
+        CHECK(p_add(path) == 1, "AddFontResourceW(real TTF) -> 1");
+        enum_state st3{0, false, false};
+        p_enumex(dc, lf, (void*)(cb_t)cb, (i64)(uintptr_t)&st3, 0);
+        CHECK(st3.saw_testface,
+              "added family appears in EnumFontFamiliesExW");
+        CHECK(p_remove(path) == 1 && p_remove(path) == 0,
+              "RemoveFontResourceW unregisters once");
+        remove("tiramisu_test_font.ttf");
+      }
     }
   }
 

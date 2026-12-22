@@ -21,6 +21,14 @@ int TRT_STDCALL trt_IsDBCSLeadByte(u8);
 int TRT_STDCALL trt_IsDBCSLeadByteEx(u32, u8);
 u32 TRT_STDCALL trt_GetLastError(void);
 void TRT_STDCALL trt_SetLastError(u32);
+int TRT_STDCALL trt_GetLocaleInfoW(u32, u32, u16*, int);
+int TRT_STDCALL trt_GetLocaleInfoA(u32, u32, char*, int);
+int TRT_STDCALL trt_GetLocaleInfoEx(const u16*, u32, u16*, int);
+int TRT_STDCALL trt_LCMapStringW(u32, u32, const u16*, int, u16*, int);
+int TRT_STDCALL trt_LCMapStringA(u32, u32, const char*, int, char*, int);
+int TRT_STDCALL trt_CompareStringW(u32, u32, const u16*, int, const u16*, int);
+int TRT_STDCALL trt_SetThreadLocale(u32);
+u32 TRT_STDCALL trt_GetThreadLocale(void);
 }
 
 static int g_fail = 0;
@@ -314,6 +322,171 @@ int main() {
     }
     printf("codepages: %ld mapped sequences round-tripped\n", checked);
     CHECK(checked > 60000, "DBCS tables are dense, not stubs");
+  }
+
+
+  // ---- fonts-ime-locale tests: codepage vectors ----
+  {
+    u16 buf[64];
+    char cbuf[64];
+    // UTF-8 invalid sequences: overlong, surrogate, >U+10FFFF, truncated.
+    CHECK(trt_MultiByteToWideChar(65001, 8, "\xc0\xaf", 2, buf, 64) == 0 &&
+              trt_GetLastError() == 1113,
+          "UTF-8 overlong rejected under MB_ERR_INVALID_CHARS");
+    CHECK(trt_MultiByteToWideChar(65001, 8, "\xed\xa0\x80", 3, buf, 64) == 0,
+          "UTF-8 surrogate encoding rejected");
+    CHECK(trt_MultiByteToWideChar(65001, 8, "\xf4\x90\x80\x80", 4, buf, 64) == 0,
+          "UTF-8 >U+10FFFF rejected");
+    CHECK(trt_MultiByteToWideChar(65001, 8, "\xe2\x82", 2, buf, 64) == 0,
+          "UTF-8 truncated sequence rejected");
+    int n = trt_MultiByteToWideChar(65001, 0, "\xc0\xaf", 2, buf, 64);
+    CHECK(n >= 1 && buf[0] == 0xFFFD, "UTF-8 invalid -> U+FFFD without flag");
+    // DBCS invalid trail: lead consumed alone, trail re-read.
+    n = trt_MultiByteToWideChar(932, 0, "\x82\x20", 2, buf, 64);
+    CHECK(n == 2 && buf[0] == 0xFFFD && buf[1] == 0x20,
+          "932 invalid trail byte re-read as ASCII");
+    CHECK(trt_MultiByteToWideChar(936, 8, "\x81\x3f", 2, buf, 64) == 0,
+          "936 invalid trail rejected under flag");
+    // CP1252 undefined byte.
+    CHECK(trt_MultiByteToWideChar(1252, 8, "\x8d", 1, buf, 64) == 0,
+          "1252 undefined 0x8D rejected under flag");
+    // UTF-16/32 codepages.
+    const char u16le[] = {'A',0,0x42,0x30};  // A + U+3042 LE
+    const u16 want16[] = {0x0041, 0x3042};
+    CHECK(mb_eq(1200, u16le, 4, want16, 2), "1200 UTF-16LE decode");
+    CHECK(wc_eq(1200, want16, 2, u16le, 4), "1200 UTF-16LE encode");
+    const char u16be[] = {0,'A',0x30,0x42};
+    CHECK(mb_eq(1201, u16be, 4, want16, 2), "1201 UTF-16BE decode");
+    const char u32le[] = {'A',0,0,0, 0x00,(char)0xF6,0x01,0};  // A + U+1F600
+    const u16 want32[] = {0x0041, 0xD83D, 0xDE00};
+    CHECK(mb_eq(12000, u32le, 8, want32, 3), "12000 UTF-32LE decode pair");
+    trt_cp_info_out info;
+    CHECK(trt_cp_get_info(1200, &info) == 1 && info.max_char_size == 2,
+          "GetCPInfo 1200");
+    // MB_COMPOSITE / MB_PRECOMPOSED (1252 e-acute byte 0xE9).
+    n = trt_MultiByteToWideChar(1252, 2 /*MB_COMPOSITE*/, "\xe9", 1, buf, 64);
+    CHECK(n == 2 && buf[0] == 'e' && buf[1] == 0x0301,
+          "MB_COMPOSITE decomposes e-acute");
+    // WC_DISCARDNS / WC_COMPOSITECHECK.
+    const u16 e_acute[] = {'e', 0x0301};
+    n = trt_WideCharToMultiByte(1252, 0x10 /*WC_DISCARDNS*/, e_acute, 2,
+                                cbuf, 64, nullptr, nullptr);
+    CHECK(n == 1 && cbuf[0] == 'e', "WC_DISCARDNS drops combining mark");
+    n = trt_WideCharToMultiByte(1252, 0x200 /*WC_COMPOSITECHECK*/, e_acute,
+                                2, cbuf, 64, nullptr, nullptr);
+    CHECK(n == 1 && (u8)cbuf[0] == 0xE9,
+          "WC_COMPOSITECHECK composes before encode");
+  }
+
+  // ---- locale strings: real per-locale data ----
+  {
+    auto loc_w = [](u32 lcid, u32 type, u16* out, int cap) {
+      return trt_GetLocaleInfoW(lcid, type, out, cap);
+    };
+    auto eq_ascii = [](const u16* w, const char* a) {
+      int i = 0;
+      while (a[i]) { if (w[i] != (u16)a[i]) return false; ++i; }
+      return w[i] == 0;
+    };
+    u16 out[128];
+    CHECK(loc_w(0x0409, 0x000E, out, 128) == 2 && eq_ascii(out, "."),
+          "en-US decimal point");
+    CHECK(loc_w(0x0407, 0x000E, out, 128) == 2 && eq_ascii(out, ","),
+          "de-DE decimal comma");
+    CHECK(loc_w(0x0407, 0x000F, out, 128) == 2 && eq_ascii(out, "."),
+          "de-DE thousands dot");
+    CHECK(loc_w(0x0407, 0x001F, out, 128) > 0 && eq_ascii(out, "dd.MM.yyyy"),
+          "de-DE short date");
+    CHECK(loc_w(0x0411, 0x001F, out, 128) > 0 && eq_ascii(out, "yyyy/MM/dd"),
+          "ja-JP short date");
+    CHECK(loc_w(0x0411, 0x0019, out, 128) == 2 && eq_ascii(out, "0"),
+          "ja-JP currency digits 0 (0x19)");
+    CHECK(loc_w(0x0409, 0x0018, out, 128) == 4 && eq_ascii(out, "3;0"),
+          "SMONGROUPING is 0x18, not currency digits");
+    // Native language name decodes UTF-8 -> UTF-16 (was mojibake).
+    const int nn = loc_w(0x0411, 0x0004, out, 128);
+    CHECK(nn == 4 && out[0] == 0x65E5 && out[1] == 0x672C && out[2] == 0x8A9E,
+          "ja-JP native name is real UTF-16");
+    // German month name.
+    CHECK(loc_w(0x0407, 0x0038, out, 128) > 0 && eq_ascii(out, "Januar"),
+          "de-DE January");
+    CHECK(loc_w(0x0407, 0x002A, out, 128) > 0 && eq_ascii(out, "Montag"),
+          "de-DE Monday");
+    // Numeric RETURN_NUMBER.
+    u32 num = 99;
+    CHECK(trt_GetLocaleInfoW(0x0411, 0x0019 | 0x20000000u, (u16*)&num, 2) == 2 &&
+              num == 0,
+          "ja-JP ICURRDIGITS numeric 0");
+    // GetLocaleInfoA through the locale codepage.
+    char aout[64];
+    CHECK(trt_GetLocaleInfoA(0x0407, 0x000E, aout, 64) == 2 &&
+              aout[0] == ',' && aout[1] == 0,
+          "GetLocaleInfoA de-DE decimal");
+    CHECK(trt_GetLocaleInfoA(0x0407, 0x000E, aout, 1) == 0 &&
+              trt_GetLastError() == 122,
+          "GetLocaleInfoA too-small buffer -> 122");
+    // Thread locale state.
+    CHECK(trt_SetThreadLocale(0x0407) == 1 && trt_GetThreadLocale() == 0x0407,
+          "SetThreadLocale stores");
+    CHECK(trt_SetThreadLocale(0x0409) == 1 && trt_GetThreadLocale() == 0x0409,
+          "SetThreadLocale restores en-US");
+    CHECK(trt_SetThreadLocale(0x9999) == 0, "SetThreadLocale invalid fails");
+  }
+
+  // ---- LCMapString / CompareString ----
+  {
+    u16 out[64];
+    const u16 mixed[] = {'H','e','l','l','o',0x00C9,0};  // HelloÉ
+    int n = trt_LCMapStringW(0x0409, 0x200 /*LOWERCASE*/, mixed, -1, out, 64);
+    CHECK(n == 7 && out[0] == 'h' && out[5] == 0x00E9 && out[6] == 0,
+          "LCMapStringW lowercase Latin-1");
+    n = trt_LCMapStringW(0x0409, 0x100 /*UPPERCASE*/, mixed, 6, out, 64);
+    CHECK(n == 6 && out[1] == 'E' && out[5] == 0x00C9,
+          "LCMapStringW uppercase");
+    CHECK(trt_LCMapStringW(0x0409, 0x200, mixed, -1, out, 3) == 0 &&
+              trt_GetLastError() == 122,
+          "LCMapStringW too-small dst -> 0/122, not truncated");
+    CHECK(trt_LCMapStringW(0x0409, 0x400 /*SORTKEY*/, mixed, -1, out, 64) == 0 &&
+              trt_GetLastError() == 1004,
+          "LCMapStringW SORTKEY fails named, not silent copy");
+    const u16 kana[] = {0x30A2, 0x30A4, 0};  // katakana a i
+    n = trt_LCMapStringW(0x0411, 0x100000 /*HIRAGANA*/, kana, -1, out, 64);
+    CHECK(n == 3 && out[0] == 0x3042 && out[1] == 0x3044,
+          "LCMapStringW katakana -> hiragana");
+    const u16 ascii[] = {'A','1',0};
+    n = trt_LCMapStringW(0x0409, 0x800000 /*FULLWIDTH*/, ascii, -1, out, 64);
+    CHECK(n == 3 && out[0] == 0xFF21 && out[1] == 0xFF11,
+          "LCMapStringW fullwidth");
+    char aout[64];
+    n = trt_LCMapStringA(0x0409, 0x100, "aBc", -1, aout, 64);
+    CHECK(n == 4 && memcmp(aout, "ABC", 4) == 0, "LCMapStringA uppercase");
+
+    const u16 resume[] = {'r','e','s','u','m','e',0};
+    const u16 resume_acc[] = {'r',0x00E9,'s','u','m',0x00E9,0};
+    CHECK(trt_CompareStringW(0x0409, 0, resume, -1, resume, -1) == 2,
+          "CompareStringW equal");
+    CHECK(trt_CompareStringW(0x0409, 0, resume, -1, resume_acc, -1) == 1,
+          "CompareStringW unaccented before accented");
+    CHECK(trt_CompareStringW(0x0409, 0x2 /*IGNORENONSPACE*/, resume, -1,
+                             resume_acc, -1) == 2,
+          "CompareStringW IGNORENONSPACE equal");
+    const u16 upper[] = {'A','B','C',0};
+    const u16 lower[] = {'a','b','c',0};
+    CHECK(trt_CompareStringW(0x0409, 0x1 /*IGNORECASE*/, upper, -1,
+                             lower, -1) == 2,
+          "CompareStringW IGNORECASE equal");
+    const u16 punct[] = {'a','-','b',0};
+    const u16 nopunct[] = {'a','b',0};
+    CHECK(trt_CompareStringW(0x0409, 0x4 /*IGNORESYMBOLS*/, punct, -1,
+                             nopunct, -1) == 2,
+          "CompareStringW IGNORESYMBOLS equal");
+    const u16 full[] = {0xFF21,0};
+    const u16 half[] = {'A',0};
+    CHECK(trt_CompareStringW(0x0409, 0x20000 /*IGNOREWIDTH*/ | 0x1, full, -1,
+                             half, -1) == 2,
+          "CompareStringW IGNOREWIDTH equal");
+    CHECK(trt_CompareStringW(0x0409, 0x80000000u, upper, -1, lower, -1) == 0,
+          "CompareStringW unknown flag -> 0");
   }
 
   trt_cp_reset();

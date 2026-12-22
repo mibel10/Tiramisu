@@ -26,6 +26,10 @@ u32 TRT_GUEST_ABI imm_ImmGetIMCCSize(void* himcc);
 u32 TRT_GUEST_ABI imm_ImmGetIMCCLockCount(void* himcc);
 void* TRT_GUEST_ABI imm_ImmReSizeIMCC(void* himcc, u32 size);
 i32 TRT_GUEST_ABI imm_ImmGetCompositionStringW(void* himc, u32 index, void* buf, u32 len);
+i32 TRT_GUEST_ABI imm_ImmGetCompositionStringA(void* himc, u32 index, void* buf, u32 len);
+int TRT_GUEST_ABI imm_ImmSetCompositionStringW(void* himc, u32 index, void* comp, u32 clen, void* read, u32 rlen);
+int TRT_GUEST_ABI imm_ImmSetCompositionStringA(void* himc, u32 index, void* comp, u32 clen, void* read, u32 rlen);
+int TRT_GUEST_ABI imm_ImmNotifyIME(void* himc, u32 action, u32 index, u32 value);
 int TRT_GUEST_ABI imm_ImmGetConversionStatus(void* himc, u32* conv, u32* sentence);
 int TRT_GUEST_ABI imm_ImmSetConversionStatus(void* himc, u32 conversion, u32 sentence);
 int TRT_GUEST_ABI imm_ImmSetOpenStatus(void* himc, int open);
@@ -159,6 +163,68 @@ int main() {
   CHECK(imm_ImmAssociateContext(hwnd1, def1) == himc, "ImmAssociateContext restores the default");
   CHECK(imm_ImmGetContext(hwnd1) == def1, "context restored to default");
   CHECK(imm_ImmDestroyContext(himc) == 1, "ImmDestroyContext succeeds");
+
+
+  // ---- fonts-ime-locale tests: composition round-trip ----
+  {
+    void* himc2 = imm_ImmCreateContext();
+    const u16 comp[] = {0x3042, 0x3044, 0x3046};       // a i u
+    const u16 reading[] = {0x3042, 0x3044, 0x3046};
+    CHECK(imm_ImmSetCompositionStringW(himc2, 0x0008 /*SCS_SETSTR*/,
+                                       (void*)comp, 6, (void*)reading, 6) == 1,
+          "ImmSetCompositionStringW(SCS_SETSTR) stores composition");
+    u16 buf[8] = {};
+    CHECK(imm_ImmGetCompositionStringW(himc2, 0x0008 /*GCS_COMPSTR*/,
+                                       buf, sizeof(buf)) == 6 &&
+              memcmp(buf, comp, 6) == 0,
+          "ImmGetCompositionStringW(GCS_COMPSTR) round-trips");
+    CHECK(imm_ImmGetCompositionStringW(himc2, 0x0008, nullptr, 0) == 6,
+          "ImmGetCompositionStringW size query returns bytes");
+    u8 small[2] = {};
+    CHECK(imm_ImmGetCompositionStringW(himc2, 0x0008, small, 2) == 6 &&
+              memcmp(small, comp, 2) == 0,
+          "ImmGetCompositionStringW small buffer returns required size");
+    CHECK(imm_ImmGetCompositionStringW(himc2, 0x0080 /*GCS_CURSORPOS*/,
+                                       nullptr, 0) == 3,
+          "GCS_CURSORPOS at end of composition");
+    u32 clause[4] = {};
+    CHECK(imm_ImmGetCompositionStringW(himc2, 0x0020 /*GCS_COMPCLAUSE*/,
+                                       clause, sizeof(clause)) == 8 &&
+              clause[0] == 0 && clause[1] == 3,
+          "GCS_COMPCLAUSE covers the composition");
+    CHECK(imm_ImmGetCompositionStringW(himc2, 0x9999, buf, 16) == -1,
+          "unknown GCS index -> -1");
+    CHECK(imm_ImmSetCompositionStringW(himc2, 0x00010000, (void*)comp, 6,
+                                       nullptr, 0) == 0,
+          "SCS_SETRECONVERTSTRING fails named (no conversion engine)");
+    // A form: ACP bytes in, ACP bytes out.
+    CHECK(imm_ImmSetCompositionStringA(himc2, 0x0008, (void*)"abc", 3,
+                                       (void*)"abc", 3) == 1,
+          "ImmSetCompositionStringA stores via ACP");
+    char abuf[8] = {};
+    CHECK(imm_ImmGetCompositionStringA(himc2, 0x0008, abuf, 8) == 3 &&
+              memcmp(abuf, "abc", 3) == 0,
+          "ImmGetCompositionStringA round-trips");
+    // CPS_COMPLETE moves comp -> result; CPS_CANCEL clears.
+    CHECK(imm_ImmNotifyIME(himc2, 0x0015, 1 /*CPS_COMPLETE*/, 0) == 1,
+          "ImmNotifyIME CPS_COMPLETE succeeds");
+    CHECK(imm_ImmGetCompositionStringW(himc2, 0x0008, buf, 16) == 0,
+          "composition cleared after complete");
+    char rbuf[8] = {};
+    CHECK(imm_ImmGetCompositionStringA(himc2, 0x0800 /*GCS_RESULTSTR*/,
+                                       rbuf, 8) == 3 &&
+              memcmp(rbuf, "abc", 3) == 0,
+          "GCS_RESULTSTR holds completed composition");
+    imm_ImmSetCompositionStringA(himc2, 0x0008, (void*)"xy", 2, nullptr, 0);
+    CHECK(imm_ImmNotifyIME(himc2, 0x0015, 4 /*CPS_CANCEL*/, 0) == 1 &&
+              imm_ImmGetCompositionStringW(himc2, 0x0008, buf, 16) == 0,
+          "CPS_CANCEL clears composition");
+    CHECK(imm_ImmNotifyIME(himc2, 0x0015, 2 /*CPS_CONVERT*/, 0) == 0,
+          "CPS_CONVERT fails named (no conversion engine)");
+    CHECK(imm_ImmAssociateContext(nullptr, himc2) == nullptr,
+          "ImmAssociateContext(NULL hwnd) -> NULL");
+    imm_ImmDestroyContext(himc2);
+  }
 
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");
   return failures ? 1 : 0;

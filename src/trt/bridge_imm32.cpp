@@ -14,10 +14,16 @@
 //     stored per context.
 //   * Real IMCC heap blocks: ImmCreateIMCC/LockIMCC/UnlockIMCC/GetIMCCSize/
 //     ReSizeIMCC/DestroyIMCC with lock counts, as in Wine.
-//   * Everything that needs an actual IME (composition strings, candidate
-//     lists, conversion lists, key processing, IME installation) returns
-//     Wine's no-IME answer: FALSE / 0 / empty. A game that guards on those
-//     values behaves exactly as it does on a Windows box with no IME.
+//   * Composition STRING state is real per-context storage:
+//     ImmSetCompositionString (SCS_SETSTR/CHANGEATTR/CHANGECLAUSE)
+//     stores comp/reading/attr/clause, ImmGetCompositionString reads
+//     every GCS_* index back, ImmNotifyIME CPS_COMPLETE moves comp to
+//     result and CPS_CANCEL clears it. What still needs an actual IME
+//     conversion ENGINE (candidate lists, conversion lists, reconvert,
+//     key processing, IME installation) returns Wine's no-IME answer:
+//     FALSE / 0 / empty, named in the log -- a game that guards on
+//     those values behaves as on a Windows box with no IME, and no
+//     fake candidates are invented. (fonts-ime-locale ime)
 //   * The CtfImm*/ImmWINNLS*/ImmIMP* entries are `stub` in Wine itself —
 //     unknown-arity ones are not registered, so PE32 dispatch never guesses.
 //
@@ -26,6 +32,7 @@
 //   * ImmGetCompositionString returns 0 (no composition data) instead of -1;
 //     Wine's ImmGetCompositionStringT returns FALSE when no hCompStr exists.
 #include "bridge_imm32.h"
+#include "codepage.h"
 #include "thunk.h"
 #include "trt.h"
 
@@ -33,10 +40,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 namespace immlog {
-}
+static void line(const char* s) { trt_core_log(s); }
+}  // namespace immlog
 #define log_line(s_) immlog::line(s_)
 }  // namespace
 
@@ -95,6 +104,17 @@ struct imm_ctx {
   bool is_default = false;
   u32 lock_count = 0;
   imm_input_context data{};
+  // Composition string state (UTF-16 internally; A APIs convert via ACP).
+  // attr is one byte per comp char, clause is DWORD offsets into comp.
+  std::vector<u16> comp;
+  std::vector<u16> comp_reading;
+  std::vector<u8> comp_attr;
+  std::vector<u32> comp_clause;
+  std::vector<u16> result;
+  std::vector<u16> result_reading;
+  std::vector<u32> result_clause;
+  i32 cursor_pos = 0;   // GCS_CURSORPOS, in comp characters
+  i32 delta_start = 0;  // GCS_DELTASTART
 };
 imm_ctx g_imcs[k_max_imc];
 bool g_default_made = false;
@@ -208,6 +228,9 @@ void* TRT_GUEST_ABI imm_ImmCreateContext() {
 int TRT_GUEST_ABI imm_ImmDestroyContext(void* himc) {
   imm_ctx* c = imm_from_handle(himc);
   if (!c || c->is_default) return 0;
+  c->comp.clear(); c->comp_reading.clear(); c->comp_attr.clear();
+  c->comp_clause.clear(); c->result.clear(); c->result_reading.clear();
+  c->result_clause.clear(); c->cursor_pos = 0; c->delta_start = 0;
   // Drop any window associations pointing at this context.
   for (int i = 0; i < k_max_wnd_assoc; ++i)
     if (g_wnd_assoc[i].himc == himc) g_wnd_assoc[i].himc = nullptr;
@@ -216,6 +239,7 @@ int TRT_GUEST_ABI imm_ImmDestroyContext(void* himc) {
 }
 
 void* TRT_GUEST_ABI imm_ImmAssociateContext(void* hwnd, void* himc) {
+  if (!hwnd) return nullptr;
   imm_default();  // the "old" handle below must validate
   void* old = imm_assoc_get(hwnd);
   if (!old) old = imm_handle_for(0);
@@ -345,37 +369,228 @@ void* TRT_GUEST_ABI imm_ImmReSizeIMCC(void* himcc, u32 size) {
   return himcc;
 }
 
-// ---- composition / conversion state (stored per context; no IME fills it) ----
+// ---- composition string state (real per-context storage) ----------------
+// GCS_* indices for ImmGetCompositionString; SCS_* for
+// ImmSetCompositionString. Byte counts: W returns UTF-16 bytes, A
+// returns ACP bytes. A NULL/too-small buffer returns the required
+// size (copying what fits); GCS_CURSORPOS/GCS_DELTASTART return the
+// position value itself. Unknown index or bad context -> -1.
+}  // extern "C" (composition helpers are C++)
+namespace {
+constexpr u32 kGcsCompReadStr = 0x0001, kGcsCompReadAttr = 0x0002,
+              kGcsCompReadClause = 0x0004, kGcsCompStr = 0x0008,
+              kGcsCompAttr = 0x0010, kGcsCompClause = 0x0020,
+              kGcsCursorPos = 0x0080, kGcsDeltaStart = 0x0100,
+              kGcsResultReadStr = 0x0200, kGcsResultReadClause = 0x0400,
+              kGcsResultStr = 0x0800, kGcsResultClause = 0x1000;
+constexpr u32 kScsSetStr = 0x0008, kScsChangeAttr = 0x0010,
+              kScsChangeClause = 0x0020, kScsSetReconvert = 0x00010000,
+              kScsQueryReconvert = 0x00020000;
+
+std::vector<u8> imm_wide_bytes(const std::vector<u16>& w) {
+  std::vector<u8> b(w.size() * 2);
+  if (!w.empty()) memcpy(b.data(), w.data(), b.size());
+  return b;
+}
+std::vector<u8> imm_clause_bytes(const std::vector<u32>& v) {
+  std::vector<u8> b(v.size() * 4);
+  if (!v.empty()) memcpy(b.data(), v.data(), b.size());
+  return b;
+}
+// Reading-string clause/attr are derived: one clause over the whole
+// reading string, attr 0 (ATTR_INPUT) per character.
+std::vector<u8> imm_reading_clause(const std::vector<u16>& reading) {
+  if (reading.empty()) return {};
+  return imm_clause_bytes({0, (u32)reading.size()});
+}
+i32 imm_copy_out(const std::vector<u8>& data, void* buf, u32 len) {
+  if (buf && len) {
+    const size_t put = len < data.size() ? len : data.size();
+    if (put) memcpy(buf, data.data(), put);
+  }
+  return (i32)data.size();
+}
+bool imm_comp_bytes(imm_ctx* c, u32 index, std::vector<u8>* out) {
+  switch (index) {
+    case kGcsCompStr: *out = imm_wide_bytes(c->comp); return true;
+    case kGcsCompReadStr: *out = imm_wide_bytes(c->comp_reading); return true;
+    case kGcsResultStr: *out = imm_wide_bytes(c->result); return true;
+    case kGcsResultReadStr: *out = imm_wide_bytes(c->result_reading);
+      return true;
+    case kGcsCompAttr:
+      *out = c->comp_attr;
+      if (out->size() < c->comp.size()) out->resize(c->comp.size(), 0);
+      return true;
+    case kGcsCompReadAttr:
+      out->assign(c->comp_reading.size(), 0);
+      return true;
+    case kGcsCompClause:
+      *out = c->comp_clause.empty() && !c->comp.empty()
+                 ? imm_clause_bytes({0, (u32)c->comp.size()})
+                 : imm_clause_bytes(c->comp_clause);
+      return true;
+    case kGcsCompReadClause: *out = imm_reading_clause(c->comp_reading);
+      return true;
+    case kGcsResultClause:
+      *out = c->result_clause.empty() && !c->result.empty()
+                 ? imm_clause_bytes({0, (u32)c->result.size()})
+                 : imm_clause_bytes(c->result_clause);
+      return true;
+    case kGcsResultReadClause: *out = imm_reading_clause(c->result_reading);
+      return true;
+    default: return false;
+  }
+}
+void imm_comp_clear(imm_ctx* c) {
+  c->comp.clear(); c->comp_reading.clear(); c->comp_attr.clear();
+  c->comp_clause.clear(); c->cursor_pos = 0; c->delta_start = 0;
+}
+}  // namespace
+extern "C" {
+
 i32 TRT_GUEST_ABI imm_ImmGetCompositionStringW(void* himc, u32 index,
                                                void* buf, u32 len) {
-  // Wine's ImmGetCompositionStringT returns FALSE when the context has no
-  // composition string (hCompStr == NULL) — which is always, with no IME.
-  (void)himc; (void)index; (void)buf; (void)len;
-  return 0;
+  imm_ctx* c = imm_from_handle(himc);
+  if (!c) return -1;
+  if (index == kGcsCursorPos) return c->cursor_pos;
+  if (index == kGcsDeltaStart) return c->delta_start;
+  std::vector<u8> data;
+  if (!imm_comp_bytes(c, index, &data)) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "imm32: ImmGetCompositionStringW(index 0x%x) -> -1 "
+             "(unknown GCS index)", index);
+    log_line(line);
+    return -1;
+  }
+  return imm_copy_out(data, buf, len);
 }
 
 i32 TRT_GUEST_ABI imm_ImmGetCompositionStringA(void* himc, u32 index,
                                                void* buf, u32 len) {
-  return imm_ImmGetCompositionStringW(himc, index, buf, len);
+  imm_ctx* c = imm_from_handle(himc);
+  if (!c) return -1;
+  if (index == kGcsCursorPos || index == kGcsDeltaStart)
+    return imm_ImmGetCompositionStringW(himc, index, buf, len);
+  // String indices convert UTF-16 -> ACP bytes; attr/clause are raw.
+  const bool is_str = index == kGcsCompStr || index == kGcsCompReadStr ||
+                      index == kGcsResultStr || index == kGcsResultReadStr;
+  if (!is_str) return imm_ImmGetCompositionStringW(himc, index, buf, len);
+  std::vector<u8> wide;
+  if (!imm_comp_bytes(c, index, &wide)) return -1;
+  const int wchars = (int)(wide.size() / 2);
+  if (wchars == 0) return 0;
+  const int need = trt_cp_wide_to_mb(0 /*CP_ACP*/, 0, (const u16*)wide.data(),
+                                     wchars, nullptr, 0, nullptr, nullptr);
+  if (need <= 0) return -1;
+  if (buf && len) {
+    std::vector<char> tmp((size_t)need);
+    trt_cp_wide_to_mb(0, 0, (const u16*)wide.data(), wchars, tmp.data(),
+                      need, nullptr, nullptr);
+    memcpy(buf, tmp.data(), len < (u32)need ? len : (u32)need);
+  }
+  return need;
 }
 
 int TRT_GUEST_ABI imm_ImmSetCompositionStringW(void* himc, u32 index,
                                                void* comp, u32 clen,
                                                void* read, u32 rlen) {
-  (void)himc; (void)index; (void)comp; (void)clen; (void)read; (void)rlen;
-  return 0;  // no IME to accept a composition string
+  imm_ctx* c = imm_from_handle(himc);
+  if (!c) return 0;
+  if (index == kScsSetReconvert || index == kScsQueryReconvert) {
+    log_line("imm32: ImmSetCompositionString(SCS_*RECONVERTSTRING) -> "
+             "FALSE (no IME conversion engine to reconvert with)");
+    return 0;
+  }
+  if (index == kScsSetStr) {
+    if ((clen && !comp) || (rlen && !read)) return 0;
+    c->comp.assign((const u16*)comp, (const u16*)comp + clen / 2);
+    c->comp_reading.assign((const u16*)read, (const u16*)read + rlen / 2);
+    c->comp_attr.assign(c->comp.size(), 0);
+    c->comp_clause = c->comp.empty()
+                         ? std::vector<u32>{}
+                         : std::vector<u32>{0, (u32)c->comp.size()};
+    c->cursor_pos = (i32)c->comp.size();
+    c->delta_start = 0;
+    return 1;
+  }
+  if (index == kScsChangeAttr) {
+    if (!comp || clen == 0) return 0;
+    const u8* attr = (const u8*)comp;
+    c->comp_attr.assign(attr, attr + clen);
+    return 1;
+  }
+  if (index == kScsChangeClause) {
+    if (!comp || clen < 8 || (clen % 4) != 0) return 0;
+    const u32* cl = (const u32*)comp;
+    c->comp_clause.assign(cl, cl + clen / 4);
+    return 1;
+  }
+  char line[128];
+  snprintf(line, sizeof(line),
+           "imm32: ImmSetCompositionStringW(index 0x%x) -> FALSE "
+           "(unknown SCS index)", index);
+  log_line(line);
+  return 0;
 }
 
 int TRT_GUEST_ABI imm_ImmSetCompositionStringA(void* himc, u32 index,
                                                void* comp, u32 clen,
                                                void* read, u32 rlen) {
-  return imm_ImmSetCompositionStringW(himc, index, comp, clen, read, rlen);
+  if (index != kScsSetStr)
+    return imm_ImmSetCompositionStringW(himc, index, comp, clen, read, rlen);
+  // ACP bytes -> UTF-16 storage.
+  auto widen = [](const void* p, u32 bytes, std::vector<u16>* out) {
+    out->clear();
+    if (!bytes) return true;
+    if (!p) return false;
+    const int need = trt_cp_mb_to_wide(0 /*CP_ACP*/, 0, (const char*)p,
+                                       (int)bytes, nullptr, 0);
+    if (need <= 0) return false;
+    out->resize((size_t)need);
+    return trt_cp_mb_to_wide(0, 0, (const char*)p, (int)bytes, out->data(),
+                             need) == need;
+  };
+  std::vector<u16> wcomp, wread;
+  if (!widen(comp, clen, &wcomp) || !widen(read, rlen, &wread)) return 0;
+  return imm_ImmSetCompositionStringW(
+      himc, index, wcomp.empty() ? nullptr : wcomp.data(),
+      (u32)wcomp.size() * 2, wread.empty() ? nullptr : wread.data(),
+      (u32)wread.size() * 2);
 }
 
 int TRT_GUEST_ABI imm_ImmNotifyIME(void* himc, u32 action, u32 index,
                                    u32 value) {
-  (void)himc; (void)action; (void)index; (void)value;
-  return 0;  // no IME to notify
+  imm_ctx* c = imm_from_handle(himc);
+  if (!c) return 0;
+  // NI_COMPOSITIONSTR (0x0015): CPS_COMPLETE=1, CPS_CONVERT=2,
+  // CPS_REVERT=3, CPS_CANCEL=4.
+  if (action == 0x0015u) {
+    if (index == 1) {  // CPS_COMPLETE: comp becomes the result string
+      c->result = c->comp;
+      c->result_reading = c->comp_reading;
+      c->result_clause = c->comp_clause;
+      imm_comp_clear(c);
+      return 1;
+    }
+    if (index == 4) {  // CPS_CANCEL
+      imm_comp_clear(c);
+      return 1;
+    }
+    log_line("imm32: ImmNotifyIME(NI_COMPOSITIONSTR convert/revert) -> "
+             "FALSE (no IME conversion engine)");
+    return 0;
+  }
+  // NI_CLOSECANDIDATE 0x0011 / NI_SELECTCANDIDATESTR 0x0012 /
+  // NI_CHANGECANDIDATELIST 0x0013 / NI_FINALIZECONVERSIONRESULT 0x0014:
+  // there are no candidates to act on.
+  (void)value;
+  char line[128];
+  snprintf(line, sizeof(line),
+           "imm32: ImmNotifyIME(action 0x%x) -> FALSE (no IME / no "
+           "candidate list)", action);
+  log_line(line);
+  return 0;
 }
 
 int TRT_GUEST_ABI imm_ImmGetConversionStatus(void* himc, u32* conv,
@@ -506,6 +721,12 @@ u32 TRT_GUEST_ABI imm_ImmGetCandidateListCountA(void* himc, u32* count_out) {
 u32 TRT_GUEST_ABI imm_ImmGetConversionListA(void* hkl, u32 src, const char* src_str,
                                             void* dst, u32 dst_len, u32 action) {
   (void)hkl; (void)src; (void)src_str; (void)dst; (void)dst_len; (void)action;
+  static bool named = false;
+  if (!named) {
+    named = true;
+    log_line("imm32: ImmGetConversionList -> 0 (no IME conversion "
+             "engine installed; no candidates invented)");
+  }
   return 0;
 }
 

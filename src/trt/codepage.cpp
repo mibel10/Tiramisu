@@ -1,4 +1,4 @@
-// tiramisu/src/trt/codepage.cpp
+// tiramisu/src/trt/codepage.cpp (fonts-ime-locale cp)
 // See codepage.h. Tables: codepage_tables.inc (tools/gen_codepage_tables.py).
 #include "codepage.h"
 #include "thunk.h"
@@ -178,6 +178,108 @@ int fail(u32 err) {
   return 0;
 }
 
+// Latin-1 / Latin Extended-A precomposed letters <-> base + combining
+// mark, for MB_PRECOMPOSED / MB_COMPOSITE / WC_COMPOSITECHECK /
+// WC_SEPCHARS. Table: precomposed, base, mark.
+struct compose_pair { u16 pre, base, mark; };
+constexpr compose_pair k_compose[] = {
+    {0x00C0,'A',0x0300},{0x00C1,'A',0x0301},{0x00C2,'A',0x0302},
+    {0x00C3,'A',0x0303},{0x00C4,'A',0x0308},{0x00C5,'A',0x030A},
+    {0x00C7,'C',0x0327},{0x00C8,'E',0x0300},{0x00C9,'E',0x0301},
+    {0x00CA,'E',0x0302},{0x00CB,'E',0x0308},{0x00CC,'I',0x0300},
+    {0x00CD,'I',0x0301},{0x00CE,'I',0x0302},{0x00CF,'I',0x0308},
+    {0x00D1,'N',0x0303},{0x00D2,'O',0x0300},{0x00D3,'O',0x0301},
+    {0x00D4,'O',0x0302},{0x00D5,'O',0x0303},{0x00D6,'O',0x0308},
+    {0x00D9,'U',0x0300},{0x00DA,'U',0x0301},{0x00DB,'U',0x0302},
+    {0x00DC,'U',0x0308},{0x00DD,'Y',0x0301},
+    {0x00E0,'a',0x0300},{0x00E1,'a',0x0301},{0x00E2,'a',0x0302},
+    {0x00E3,'a',0x0303},{0x00E4,'a',0x0308},{0x00E5,'a',0x030A},
+    {0x00E7,'c',0x0327},{0x00E8,'e',0x0300},{0x00E9,'e',0x0301},
+    {0x00EA,'e',0x0302},{0x00EB,'e',0x0308},{0x00EC,'i',0x0300},
+    {0x00ED,'i',0x0301},{0x00EE,'i',0x0302},{0x00EF,'i',0x0308},
+    {0x00F1,'n',0x0303},{0x00F2,'o',0x0300},{0x00F3,'o',0x0301},
+    {0x00F4,'o',0x0302},{0x00F5,'o',0x0303},{0x00F6,'o',0x0308},
+    {0x00F9,'u',0x0300},{0x00FA,'u',0x0301},{0x00FB,'u',0x0302},
+    {0x00FC,'u',0x0308},{0x00FD,'y',0x0301},{0x00FF,'y',0x0308},
+    {0x0100,'A',0x0304},{0x0101,'a',0x0304},{0x0102,'A',0x0306},
+    {0x0103,'a',0x0306},{0x0104,'A',0x0328},{0x0105,'a',0x0328},
+    {0x0106,'C',0x0301},{0x0107,'c',0x0301},{0x0108,'C',0x0302},
+    {0x0109,'c',0x0302},{0x010A,'C',0x0307},{0x010B,'c',0x0307},
+    {0x010C,'C',0x030C},{0x010D,'c',0x030C},{0x010E,'D',0x030C},
+    {0x010F,'d',0x030C},{0x0112,'E',0x0304},{0x0113,'e',0x0304},
+    {0x0114,'E',0x0306},{0x0115,'e',0x0306},{0x0116,'E',0x0307},
+    {0x0117,'e',0x0307},{0x0118,'E',0x0328},{0x0119,'e',0x0328},
+    {0x011A,'E',0x030C},{0x011B,'e',0x030C},{0x011C,'G',0x0302},
+    {0x011D,'g',0x0302},{0x011E,'G',0x0306},{0x011F,'g',0x0306},
+    {0x0120,'G',0x0307},{0x0121,'g',0x0307},{0x0122,'G',0x0327},
+    {0x0123,'g',0x0327},{0x0124,'H',0x0302},{0x0125,'h',0x0302},
+    {0x0128,'I',0x0303},{0x0129,'i',0x0303},{0x012A,'I',0x0304},
+    {0x012B,'i',0x0304},{0x012C,'I',0x0306},{0x012D,'i',0x0306},
+    {0x012E,'I',0x0328},{0x012F,'i',0x0328},{0x0130,'I',0x0307},
+    {0x0134,'J',0x0302},{0x0135,'j',0x0302},{0x0136,'K',0x0327},
+    {0x0137,'k',0x0327},{0x0139,'L',0x0301},{0x013A,'l',0x0301},
+    {0x013B,'L',0x0327},{0x013C,'l',0x0327},{0x013D,'L',0x030C},
+    {0x013E,'l',0x030C},{0x0143,'N',0x0301},{0x0144,'n',0x0301},
+    {0x0145,'N',0x0327},{0x0146,'n',0x0327},{0x0147,'N',0x030C},
+    {0x0148,'n',0x030C},{0x014C,'O',0x0304},{0x014D,'o',0x0304},
+    {0x014E,'O',0x0306},{0x014F,'o',0x0306},{0x0150,'O',0x030B},
+    {0x0151,'o',0x030B},{0x0154,'R',0x0301},{0x0155,'r',0x0301},
+    {0x0156,'R',0x0327},{0x0157,'r',0x0327},{0x0158,'R',0x030C},
+    {0x0159,'r',0x030C},{0x015A,'S',0x0301},{0x015B,'s',0x0301},
+    {0x015C,'S',0x0302},{0x015D,'s',0x0302},{0x015E,'S',0x0327},
+    {0x015F,'s',0x0327},{0x0160,'S',0x030C},{0x0161,'s',0x030C},
+    {0x0162,'T',0x0327},{0x0163,'t',0x0327},{0x0164,'T',0x030C},
+    {0x0165,'t',0x030C},{0x0168,'U',0x0303},{0x0169,'u',0x0303},
+    {0x016A,'U',0x0304},{0x016B,'u',0x0304},{0x016C,'U',0x0306},
+    {0x016D,'u',0x0306},{0x016E,'U',0x030A},{0x016F,'u',0x030A},
+    {0x0170,'U',0x030B},{0x0171,'u',0x030B},{0x0172,'U',0x0328},
+    {0x0173,'u',0x0328},{0x0174,'Y',0x0302},{0x0175,'y',0x0302},
+    {0x0176,'Y',0x0308},{0x0177,'y',0x0308},{0x0178,'Y',0x0308},
+    {0x0179,'Z',0x0301},{0x017A,'z',0x0301},{0x017B,'Z',0x0307},
+    {0x017C,'z',0x0307},{0x017D,'Z',0x030C},{0x017E,'z',0x030C},
+};
+bool is_combining_mark(u16 c) { return c >= 0x0300 && c <= 0x036F; }
+std::vector<u16> compose_wide(const std::vector<u16>& in) {
+  std::vector<u16> out;
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (i + 1 < in.size() && is_combining_mark(in[i + 1])) {
+      bool done = false;
+      for (const auto& e : k_compose)
+        if (e.base == in[i] && e.mark == in[i + 1]) {
+          out.push_back(e.pre);
+          ++i;
+          done = true;
+          break;
+        }
+      if (done) continue;
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+std::vector<u16> decompose_wide(const std::vector<u16>& in) {
+  std::vector<u16> out;
+  for (u16 c : in) {
+    bool done = false;
+    for (const auto& e : k_compose)
+      if (e.pre == c) {
+        out.push_back(e.base);
+        out.push_back(e.mark);
+        done = true;
+        break;
+      }
+    if (!done) out.push_back(c);
+  }
+  return out;
+}
+
+// UTF-16/32 codepages (1200/1201/12000/12001): byte-order-explicit
+// transcoding, no table. 65000 (UTF-7) and 54936 (GB18030) stay
+// named-fail in log_unsupported.
+bool is_utf_codepage(u32 cp) {
+  return cp == 1200 || cp == 1201 || cp == 12000 || cp == 12001;
+}
+
 }  // namespace
 
 extern "C" {
@@ -200,7 +302,7 @@ int trt_cp_resolve(u32 cp, u32* resolved) {
   if (cp == 0 || cp == 3) r = g_active_acp.load();  // CP_ACP / CP_THREAD_ACP
   else if (cp == 1) r = 437;                        // CP_OEMCP
   else if (cp == 2) r = 10000;                      // CP_MACCP
-  if (r != kCpUtf8 && !find_table(r)) return 0;
+  if (r != kCpUtf8 && !is_utf_codepage(r) && !find_table(r)) return 0;
   if (resolved) *resolved = r;
   return 1;
 }
@@ -248,6 +350,14 @@ int trt_cp_get_info(u32 cp, trt_cp_info_out* out) {
   if (r == kCpUtf8) {
     out->max_char_size = 4;
     out->name = "65001 (UTF-8)";
+    return 1;
+  }
+  if (is_utf_codepage(r)) {
+    out->max_char_size = (r == 1200 || r == 1201) ? 2 : 4;
+    out->name = r == 1200 ? "1200 (UTF-16LE)"
+                : r == 1201 ? "1201 (UTF-16BE)"
+                : r == 12000 ? "12000 (UTF-32LE)"
+                             : "12001 (UTF-32BE)";
     return 1;
   }
   const trt_cp_table* t = find_table(r);
@@ -300,12 +410,57 @@ int trt_cp_mb_to_wide(u32 cp, u32 flags, const char* src, int srclen,
     return fail(kErrInvalidParam);
   }
   const bool err_invalid = (flags & kMbErrInvalid) != 0;
-  if (r == kCpUtf8) {
+  if (r == kCpUtf8 || is_utf_codepage(r)) {
     if (flags & ~kMbErrInvalid) return fail(kErrInvalidFlags);
   } else if (flags & ~0xFu) {  // PRECOMPOSED|COMPOSITE|USEGLYPH|ERR
     return fail(kErrInvalidFlags);
   }
+  if ((flags & 0x1u) && (flags & 0x2u))  // PRECOMPOSED|COMPOSITE together
+    return fail(kErrInvalidFlags);
   const int len = srclen < 0 ? (int)strlen(src) : srclen;
+  if (is_utf_codepage(r)) {
+    // srclen is BYTES here; -1 means NUL-terminated in the wide sense,
+    // which strlen cannot measure -- treat the byte count as given.
+    std::vector<u16> out;
+    const bool be = (r == 1201 || r == 12001);
+    const int unit = (r == 1200 || r == 1201) ? 2 : 4;
+    if (len % unit) {
+      if (err_invalid) return fail(kErrNoTranslation);
+    }
+    for (int i = 0; i + unit <= len; i += unit) {
+      u32 c = 0;
+      for (int k = 0; k < unit; ++k)
+        c |= (u32)(u8)src[i + (be ? unit - 1 - k : k)] << (8 * k);
+      if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) {
+        if (unit == 2 && c >= 0xD800 && c <= 0xDBFF && i + 2 * unit <= len) {
+          // surrogate pair in UTF-16: keep both units verbatim
+          out.push_back((u16)c);
+          continue;
+        }
+        if (unit == 2 && c >= 0xDC00 && c <= 0xDFFF && !out.empty() &&
+            out.back() >= 0xD800 && out.back() <= 0xDBFF) {
+          out.push_back((u16)c);
+          continue;
+        }
+        if (err_invalid) return fail(kErrNoTranslation);
+        out.push_back(0xFFFD);
+        continue;
+      }
+      if (c > 0xFFFF) {
+        const u32 v = c - 0x10000;
+        out.push_back((u16)(0xD800 + (v >> 10)));
+        out.push_back((u16)(0xDC00 + (v & 0x3FF)));
+      } else {
+        out.push_back((u16)c);
+      }
+    }
+    if (srclen < 0 && (out.empty() || out.back() != 0)) out.push_back(0);
+    const int need = (int)out.size();
+    if (dstlen == 0) return need;
+    if (dstlen < need) return fail(kErrInsufficient);
+    memcpy(dst, out.data(), (size_t)need * sizeof(u16));
+    return need;
+  }
   std::vector<u16> out;
   out.reserve((size_t)len + 1);
   const trt_cp_table* t = (r == kCpUtf8) ? nullptr : find_table(r);
@@ -342,9 +497,18 @@ int trt_cp_mb_to_wide(u32 cp, u32 flags, const char* src, int srclen,
       if (u == 0xFFFF) {
         if (err_invalid) return fail(kErrNoTranslation);
         out.push_back(0xFFFD);
-        // Consume the pair when the trail byte is in trail range (the
-        // sequence was well-formed but unmapped), else just the lead.
-        i += (trail >= 0x40 && trail != 0x7F && trail != 0xFF) ? 2 : 1;
+        // Consume the pair when the trail byte is in this codepage's
+        // trail range (well-formed but unmapped), else just the lead
+        // so the trail byte is re-read as its own character.
+        bool trail_ok;
+        if (r == 950)  // Big5: 0x40-0x7E, 0xA1-0xFE
+          trail_ok = (trail >= 0x40 && trail <= 0x7E) ||
+                     (trail >= 0xA1 && trail <= 0xFE);
+        else if (r == 949)  // UHC: 0x41-0xFE except 0x7F
+          trail_ok = trail >= 0x41 && trail <= 0xFE && trail != 0x7F;
+        else  // 932/936: 0x40-0xFC/0xFE except 0x7F
+          trail_ok = trail >= 0x40 && trail <= 0xFE && trail != 0x7F;
+        i += trail_ok ? 2 : 1;
         continue;
       }
       out.push_back(u);
@@ -374,6 +538,11 @@ int trt_cp_mb_to_wide(u32 cp, u32 flags, const char* src, int srclen,
     }
     ++i;
   }
+  // MB_COMPOSITE (2) decomposes; MB_PRECOMPOSED (1, the default when
+  // neither is set) composes base+mark pairs. UTF-8 handled above by
+  // flag rejection, matching Win32 (flags invalid for 65001).
+  if (flags & 0x2u) out = decompose_wide(out);
+  else if (r != kCpUtf8) out = compose_wide(out);
   if (srclen < 0) out.push_back(0);
   const int need = (int)out.size();
   if (dstlen == 0) return need;
@@ -394,12 +563,43 @@ int trt_cp_wide_to_mb(u32 cp, u32 flags, const u16* src, int srclen,
     return fail(kErrInvalidParam);
   }
   const bool err_invalid = (flags & kWcErrInvalid) != 0;
-  if (r == kCpUtf8) {
+  if (r == kCpUtf8 || is_utf_codepage(r)) {
     if (flags & ~kWcErrInvalid) return fail(kErrInvalidFlags);
-    if (def || used) return fail(kErrInvalidParam);  // per Win32 docs
+    // Win32 requires def/used NULL only for CP_UTF7/CP_UTF8; the
+    // UTF-16/32 codepages accept them (used stays 0: no defaulting).
+    if (r == kCpUtf8 && (def || used)) return fail(kErrInvalidParam);
   } else if (flags & ~(0x10u | 0x20u | 0x40u | kWcErrInvalid | 0x200u |
                        kWcNoBestFit)) {
     return fail(kErrInvalidFlags);
+  }
+  if (is_utf_codepage(r)) {
+    int len = srclen;
+    if (len < 0) { len = 0; while (src[len]) ++len; }
+    std::vector<char> out;
+    const bool be = (r == 1201 || r == 12001);
+    const int unit = (r == 1200 || r == 1201) ? 2 : 4;
+    for (int i = 0; i < len; ++i) {
+      u32 c = src[i];
+      if (unit == 4 && c >= 0xD800 && c <= 0xDBFF && i + 1 < len &&
+          src[i + 1] >= 0xDC00 && src[i + 1] <= 0xDFFF) {
+        c = 0x10000u + (((c - 0xD800) << 10) | (u32)(src[i + 1] - 0xDC00));
+        ++i;
+      } else if (c >= 0xD800 && c <= 0xDFFF && unit == 4) {
+        if (err_invalid) return fail(kErrNoTranslation);
+        c = 0xFFFD;
+      }
+      for (int k = 0; k < unit; ++k) {
+        const int shift = be ? 8 * (unit - 1 - k) : 8 * k;
+        out.push_back((char)((c >> shift) & 0xFF));
+      }
+    }
+    if (srclen < 0)
+      for (int k = 0; k < unit; ++k) out.push_back(0);
+    const int need = (int)out.size();
+    if (dstlen == 0) return need;
+    if (dstlen < need) return fail(kErrInsufficient);
+    memcpy(dst, out.data(), (size_t)need);
+    return need;
   }
   int len = srclen;
   if (srclen < 0) {
@@ -407,6 +607,36 @@ int trt_cp_wide_to_mb(u32 cp, u32 flags, const u16* src, int srclen,
     while (src[len]) ++len;
   }
   const trt_cp_table* t = (r == kCpUtf8) ? nullptr : find_table(r);
+  // WC_COMPOSITECHECK (0x200): compose base+mark before encoding.
+  // WC_SEPCHARS (0x20): decompose precomposed, marks encode separately
+  // (or default). WC_DISCARDNS (0x10): drop non-spacing marks instead
+  // of defaulting them. Applied to a copy; srclen<0 NUL handled by len.
+  std::vector<u16> src_copy;
+  if (r != kCpUtf8 && (flags & (0x10u | 0x20u | 0x200u))) {
+    int n = srclen;
+    if (n < 0) { n = 0; while (src[n]) ++n; }
+    src_copy.assign(src, src + n);
+    if (flags & 0x200u) src_copy = compose_wide(src_copy);
+    if (flags & 0x20u) src_copy = decompose_wide(src_copy);
+    if (flags & 0x10u) {
+      std::vector<u16> kept;
+      for (u16 c : src_copy)
+        if (!is_combining_mark(c)) kept.push_back(c);
+      src_copy = kept;
+    }
+    src = src_copy.data();
+    // len was computed from the original srclen above; recompute it and
+    // keep the -1 NUL-termination contract via a trailing NUL unit.
+    if (srclen < 0) src_copy.push_back(0);
+    srclen = (int)src_copy.size();
+    len = srclen;
+    if (len == 0 || (len == 1 && src_copy[0] == 0)) {
+      // Everything was discarded: zero bytes out (plus NUL if asked).
+      if (dstlen == 0) return 1;
+      if (dst && dstlen >= 1) dst[0] = 0;
+      return 1;
+    }
+  }
   // Default character bytes (DBCS defaults may be two bytes).
   u8 def_bytes[2] = {(u8)'?', 0};
   int def_len = 1;
