@@ -1,10 +1,21 @@
 // tiramisu/src/trt/bridge_mf.cpp
 // Honest Media Foundation COM bridge (mfplat, mfreadwrite, mf, mfuuid, evr, dxva2).
 // Provides genuine IMFAttributes / IMFMediaType / IMFMediaBuffer / IMFSample /
-// IMFAsyncResult / IMFDXGIDeviceManager / IMFSourceReader COM vtables so games
-// using Unity VideoPlayer, Unreal WmfMedia, or PC cutscene players initialize
-// cleanly, inspect real media type attributes, and observe clean EOS without
-// hanging or dereferencing null vtables.
+// IMFAsyncResult / IMFDXGIDeviceManager / IMFSourceReader COM vtables.
+//
+// Honesty contract (media audit 2026-12-22 fix 1b): audio the bridge can
+// really decode (WAV/Ogg Vorbis/MP3/IMA-ADPCM via audio_codecs) is delivered
+// as real PCM samples with real type/duration. There is NO video decoder:
+// a recognised video container (MP4/WMV/WebM/AVI/...) opens as an EOS reader
+// -- ReadSample immediately signals MF_SOURCE_READERF_ENDOFSTREAM so a
+// cutscene skips instead of softlocking -- but it reports an UNKNOWN video
+// type (major type only: no invented subtype, frame size, frame rate or
+// duration), SetCurrentMediaType rejects every format it cannot produce,
+// and creating a reader for a missing/unreadable/unrecognised source fails
+// with a named HRESULT instead of fake success. Fix 1a probe: the first
+// MFStartup / CreateSourceReader logs whether the console host itself has
+// mfplat/mfreadwrite + MFStartup (probe only, bridge behaviour unchanged),
+// so a console run answers whether host-MF forwarding is possible.
 #include "bridge_mf.h"
 #include "audio_codecs.h"
 #include "bridge_ole.h"
@@ -23,6 +34,15 @@
 #  include <unistd.h>  // ftruncate
 #endif
 #include <vector>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#  define NOMINMAX
+#  endif
+#  include <windows.h>  // host-MF probe only (LoadLibraryW/GetProcAddress)
+#endif
 
 namespace {
 
@@ -35,6 +55,8 @@ constexpr i32 MF_E_ATTRIBUTENOTFOUND_ = (i32)0xC00D36E6u;
 constexpr i32 MF_E_INVALIDINDEX_ = (i32)0xC00D36E7u;
 constexpr i32 MF_E_NO_MORE_TYPES_ = (i32)0xC00D36B9u;
 constexpr i32 MF_E_INVALIDMEDIATYPE_ = (i32)0xC00D36B4u;
+constexpr i32 MF_E_UNSUPPORTED_BYTESTREAM_TYPE_ = (i32)0xC00D36C4u;
+constexpr i32 E_FILE_NOT_FOUND_ = (i32)0x80070002u;  // HRESULT_FROM_WIN32(2)
 
 // Well-known MF GUIDs
 // MF_MT_MAJOR_TYPE: {48eba18e-f8c9-4687-bf11-0a74c9f96a8f}
@@ -49,18 +71,9 @@ const u8 k_MFMediaType_Video[16] = {
 // MFMediaType_Audio: {73647561-0000-0010-8000-00AA00389B71}
 const u8 k_MFMediaType_Audio[16] = {
     0x61,0x75,0x64,0x73, 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xaa,0x00,0x38,0x9b,0x71};
-// MFVideoFormat_RGB32: {00000016-0000-0010-8000-00AA00389B71}
-const u8 k_MFVideoFormat_RGB32[16] = {
-    0x16,0x00,0x00,0x00, 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xaa,0x00,0x38,0x9b,0x71};
 // MFAudioFormat_PCM: {00000001-0000-0010-8000-00AA00389B71}
 const u8 k_MFAudioFormat_PCM[16] = {
     0x01,0x00,0x00,0x00, 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xaa,0x00,0x38,0x9b,0x71};
-// MF_MT_FRAME_SIZE: {1652c33d-d6b2-4012-b834-72030849a37d}
-const u8 k_MF_MT_FRAME_SIZE[16] = {
-    0x3d,0xc3,0x52,0x16, 0xb2,0xd6, 0x12,0x40, 0xb8,0x34, 0x72,0x03,0x08,0x49,0xa3,0x7d};
-// MF_MT_FRAME_RATE: {c459a2e8-3d2c-4e44-b132-fee5156c7bb0}
-const u8 k_MF_MT_FRAME_RATE[16] = {
-    0xe8,0xa2,0x59,0xc4, 0x2c,0x3d, 0x44,0x4e, 0xb1,0x32, 0xfe,0xe5,0x15,0x6c,0x7b,0xb0};
 // MF_PD_DURATION: {6c990d33-bb8e-477a-8598-0d5d96fcd88a}
 const u8 k_MF_PD_DURATION[16] = {
     0x33,0x0d,0x99,0x6c, 0x8e,0xbb, 0x7a,0x47, 0x85,0x98, 0x0d,0x5d,0x96,0xfc,0xd8,0x8a};
@@ -849,6 +862,11 @@ struct mf_source_reader {
   bool video_sel = true;
   bool audio_sel = true;
   bool has_audio = false;
+  // Recognised video container with no decoder behind it: EOS reader with
+  // an unknown (major-type-only) native type. Never both with has_audio.
+  bool unsupported_video = false;
+  // Media type accepted by SetCurrentMediaType (AddRef'd), audio only.
+  void* current_mt = nullptr;
   u32 rate = 44100;
   u32 channels = 2;
   size_t frame_pos = 0;
@@ -875,7 +893,9 @@ static bool mfsr_try_decode_bytes(mf_source_reader* sr, const u8* data, size_t l
   return true;
 }
 
-static bool mf_read_url_bytes(const u16* url, std::vector<u8>* out) {
+static bool mf_read_url_bytes(const u16* url, std::vector<u8>* out,
+                              bool* truncated) {
+  if (truncated) *truncated = false;
   if (!url || !out) return false;
   char host_path[1024] = {};
   if (trt_vfs_resolve_utf16_rw(url, 0, host_path, sizeof(host_path)) != 0)
@@ -891,11 +911,14 @@ static bool mf_read_url_bytes(const u16* url, std::vector<u8>* out) {
   fseek(fp, 0, SEEK_END);
   const long sz = ftell(fp);
   fseek(fp, 0, SEEK_SET);
-  if (sz <= 0 || sz > (64L << 20)) {
+  if (sz <= 0) {
     fclose(fp);
     return false;
   }
-  out->resize((size_t)sz);
+  const size_t cap = 64u << 20;
+  const size_t want = (size_t)sz > cap ? cap : (size_t)sz;
+  if (truncated) *truncated = (size_t)sz > cap;
+  out->resize(want);
   const size_t got = fread(out->data(), 1, out->size(), fp);
   fclose(fp);
   out->resize(got);
@@ -917,16 +940,124 @@ static void* make_audio_media_type(u32 rate, u32 channels) {
   return mt;
 }
 
-static void* make_default_media_type(bool video) {
-  if (!video) return make_audio_media_type(44100u, 2u);
+// Native type for a video stream we cannot decode: major type ONLY. No
+// subtype, frame size or frame rate is invented -- a guest that asks gets
+// MF_E_ATTRIBUTENOTFOUND and can fall back, instead of laying out a
+// 1280x720 surface for a file that may be anything.
+static void* make_unknown_video_media_type() {
   auto* mt = new mf_attr_obj();
   mt->vtbl = g_mfmediatype_vtbl;
   mt->is_media_type = true;
   mfa_SetGUID(mt, k_MF_MT_MAJOR_TYPE, k_MFMediaType_Video);
-  mfa_SetGUID(mt, k_MF_MT_SUBTYPE, k_MFVideoFormat_RGB32);
-  mfa_SetUINT64(mt, k_MF_MT_FRAME_SIZE, ((u64)1280u << 32) | 720u);
-  mfa_SetUINT64(mt, k_MF_MT_FRAME_RATE, ((u64)30u << 32) | 1u);
   return mt;
+}
+
+static bool mf_bytes_look_like_video_container(const u8* d, size_t n,
+                                               const char** kind) {
+  if (kind) *kind = nullptr;
+  if (!d || n < 4) return false;
+  // ISO-BMFF (MP4/MOV/M4V/3GP): box type at offset 4.
+  if (n >= 8 && (memcmp(d + 4, "ftyp", 4) == 0 ||
+                 memcmp(d + 4, "styp", 4) == 0 ||
+                 memcmp(d + 4, "moov", 4) == 0 ||
+                 memcmp(d + 4, "mdat", 4) == 0)) {
+    if (kind) *kind = "ISO-BMFF (MP4/MOV)";
+    return true;
+  }
+  // ASF (WMV): header object GUID.
+  static const u8 k_asf_guid[16] = {0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66,
+                                    0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA,
+                                    0x00, 0x62, 0xCE, 0x6C};
+  if (n >= 16 && memcmp(d, k_asf_guid, 16) == 0) {
+    if (kind) *kind = "ASF (WMV)";
+    return true;
+  }
+  if (d[0] == 0x1A && d[1] == 0x45 && d[2] == 0xDF && d[3] == 0xA3) {
+    if (kind) *kind = "EBML (WebM/MKV)";
+    return true;
+  }
+  if (n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "AVI ", 4) == 0) {
+    if (kind) *kind = "AVI";
+    return true;
+  }
+  if (memcmp(d, "FLV\x01", 4) == 0) {
+    if (kind) *kind = "FLV";
+    return true;
+  }
+  if (d[0] == 0x00 && d[1] == 0x00 && d[2] == 0x01 && d[3] == 0xBA) {
+    if (kind) *kind = "MPEG program stream";
+    return true;
+  }
+  if (n > 376 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47) {
+    if (kind) *kind = "MPEG transport stream";
+    return true;
+  }
+  return false;
+}
+
+static bool mf_url_has_video_extension(const u16* url) {
+  if (!url) return false;
+  const u16* dot = nullptr;
+  for (const u16* p = url; *p; ++p) {
+    if (*p == (u16)'.') dot = p;
+    if (*p == (u16)'/' || *p == (u16)'\\') dot = nullptr;
+  }
+  if (!dot || !dot[1]) return false;
+  char ext[8] = {};
+  size_t len = 0;
+  for (const u16* p = dot + 1; *p && len < sizeof(ext) - 1; ++p) {
+    u16 c = *p;
+    if (c >= (u16)'A' && c <= (u16)'Z') c = (u16)(c - 'A' + 'a');
+    if (c > 0x7F) return false;
+    ext[len++] = (char)c;
+  }
+  if (dot[1 + len] != 0) return false;  // extension longer than the table
+  static const char* const k_exts[] = {"mp4", "m4v", "mov", "wmv", "webm",
+                                       "mkv", "avi", "mpg", "mpeg", "flv",
+                                       "3gp", "ts",  "m2ts", "asf"};
+  for (const char* e : k_exts) {
+    if (strcmp(ext, e) == 0) return true;
+  }
+  return false;
+}
+
+// Finish a CreateSourceReader*: real audio decode wins; a recognised video
+// container becomes an EOS reader (anti-softlock skip, unknown type and
+// duration, SetCurrentMediaType rejects); anything else fails honestly.
+static i32 mf_finish_source_reader(mf_source_reader* sr, const u8* data,
+                                   size_t len, bool truncated,
+                                   const u16* url, const char* origin,
+                                   void** out) {
+  if (!truncated && mfsr_try_decode_bytes(sr, data, len)) {
+    *out = sr;
+    return S_OK_;
+  }
+  const char* kind = nullptr;
+  const bool by_magic = mf_bytes_look_like_video_container(data, len, &kind);
+  if (by_magic || mf_url_has_video_extension(url)) {
+    sr->unsupported_video = true;
+    sr->video_sel = true;
+    sr->audio_sel = false;
+    char msg[192];
+    snprintf(msg, sizeof(msg),
+             "mfreadwrite: %s: %s, no video decoder -> EOS reader "
+             "(unknown type/duration, SetCurrentMediaType rejects)",
+             origin, by_magic ? kind : "video file by extension");
+    trt_core_log(msg);
+    *out = sr;
+    return S_OK_;
+  }
+  char msg[192];
+  snprintf(msg, sizeof(msg),
+           "mfreadwrite: %s: %s -> MF_E_UNSUPPORTED_BYTESTREAM_TYPE",
+           origin,
+           truncated ? "media over the 64MB decode cap, not a recognised "
+                       "video container"
+                     : "undecodable/unrecognised media");
+  trt_core_log(msg);
+  delete sr;
+  *out = nullptr;
+  return MF_E_UNSUPPORTED_BYTESTREAM_TYPE_;
 }
 
 i32 TRT_GUEST_ABI mfsr_QI(void* s, const u8*, void** out) {
@@ -941,7 +1072,14 @@ u32 TRT_GUEST_ABI mfsr_AddRef(void* s) {
 u32 TRT_GUEST_ABI mfsr_Release(void* s) {
   auto* r = (mf_source_reader*)s;
   const u32 c = r->ref.fetch_sub(1, std::memory_order_acq_rel) - 1u;
-  if (c == 0) delete r;
+  if (c == 0) {
+    if (r->current_mt) {
+      using rel_fn = u32(TRT_GUEST_ABI*)(void*);
+      const void** vt = *(const void***)r->current_mt;
+      if (vt && vt[2]) ((rel_fn)vt[2])(r->current_mt);
+    }
+    delete r;
+  }
   return c;
 }
 i32 TRT_GUEST_ABI mfsr_GetStreamSelection(void* s, u32 idx, int* sel) {
@@ -951,10 +1089,9 @@ i32 TRT_GUEST_ABI mfsr_GetStreamSelection(void* s, u32 idx, int* sel) {
     if (idx == 0 || idx == 0xFFFFFFFDu) { *sel = r->audio_sel ? 1 : 0; return S_OK_; }
     return MF_E_INVALIDINDEX_;
   }
-  if (idx == 0 || idx == 0xFFFFFFFCu) *sel = r->video_sel ? 1 : 0;
-  else if (idx == 1 || idx == 0xFFFFFFFDu) *sel = r->audio_sel ? 1 : 0;
-  else return MF_E_INVALIDINDEX_;
-  return S_OK_;
+  // Unsupported-video reader: one video stream, no invented audio stream.
+  if (idx == 0 || idx == 0xFFFFFFFCu) { *sel = r->video_sel ? 1 : 0; return S_OK_; }
+  return MF_E_INVALIDINDEX_;
 }
 i32 TRT_GUEST_ABI mfsr_SetStreamSelection(void* s, u32 idx, int sel) {
   auto* r = (mf_source_reader*)s;
@@ -965,11 +1102,11 @@ i32 TRT_GUEST_ABI mfsr_SetStreamSelection(void* s, u32 idx, int sel) {
     }
     return MF_E_INVALIDINDEX_;
   }
-  if (idx == 0 || idx == 0xFFFFFFFCu) r->video_sel = (sel != 0);
-  else if (idx == 1 || idx == 0xFFFFFFFDu) r->audio_sel = (sel != 0);
-  else if (idx == 0xFFFFFFFEu) r->video_sel = r->audio_sel = (sel != 0);
-  else return MF_E_INVALIDINDEX_;
-  return S_OK_;
+  if (idx == 0 || idx == 0xFFFFFFFCu || idx == 0xFFFFFFFEu) {
+    r->video_sel = (sel != 0);
+    return S_OK_;
+  }
+  return MF_E_INVALIDINDEX_;
 }
 i32 TRT_GUEST_ABI mfsr_GetNativeMediaType(void* s, u32 stream_idx, u32 type_idx,
                                           void** out) {
@@ -984,20 +1121,98 @@ i32 TRT_GUEST_ABI mfsr_GetNativeMediaType(void* s, u32 stream_idx, u32 type_idx,
     }
     return MF_E_INVALIDINDEX_;
   }
-  if (stream_idx == 0 || stream_idx == 0xFFFFFFFCu) {
-    *out = make_default_media_type(true);
-    return S_OK_;
-  }
-  if (stream_idx == 1 || stream_idx == 0xFFFFFFFDu) {
-    *out = make_default_media_type(false);
+  if (r->unsupported_video &&
+      (stream_idx == 0 || stream_idx == 0xFFFFFFFCu)) {
+    *out = make_unknown_video_media_type();
     return S_OK_;
   }
   return MF_E_INVALIDINDEX_;
 }
 i32 TRT_GUEST_ABI mfsr_GetCurrentMediaType(void* s, u32 stream_idx, void** out) {
+  auto* r = (mf_source_reader*)s;
+  if (r->has_audio && r->current_mt &&
+      (stream_idx == 0 || stream_idx == 0xFFFFFFFDu)) {
+    if (!out) return E_POINTER_;
+    using addref_fn = u32(TRT_GUEST_ABI*)(void*);
+    const void** vt = *(const void***)r->current_mt;
+    if (vt && vt[1]) ((addref_fn)vt[1])(r->current_mt);
+    *out = r->current_mt;
+    return S_OK_;
+  }
   return mfsr_GetNativeMediaType(s, stream_idx, 0, out);
 }
-i32 TRT_GUEST_ABI mfsr_SetCurrentMediaType(void*, u32, u32*, void*) { return S_OK_; }
+// Validate the requested output type against what ReadSample can really
+// deliver. Audio: PCM at the decoded rate/channels/16-bit only (fields the
+// guest leaves unset are accepted as "native"); a compressed subtype, a
+// video type, or a rate/channel conversion we do not perform is rejected
+// MF_E_INVALIDMEDIATYPE instead of fake-accepted. Unsupported video: every
+// format is rejected -- we produce no frames at all. Attributes are read
+// through the guest object's own vtable (IMFAttributes slots 7/10), never
+// by casting a possibly-foreign COM object to our attribute store.
+i32 TRT_GUEST_ABI mfsr_SetCurrentMediaType(void* s, u32 stream_idx, u32*,
+                                           void* type) {
+  if (!type) return E_POINTER_;
+  auto* r = (mf_source_reader*)s;
+  const bool audio_stream = stream_idx == 0 || stream_idx == 0xFFFFFFFDu;
+  const bool video_stream = stream_idx == 0 || stream_idx == 0xFFFFFFFCu;
+  if (r->has_audio ? !audio_stream : !video_stream)
+    return MF_E_INVALIDINDEX_;
+  if (r->unsupported_video) {
+    trt_core_log("mfreadwrite: SetCurrentMediaType on undecodable video "
+                 "-> MF_E_INVALIDMEDIATYPE (no decoder)");
+    return MF_E_INVALIDMEDIATYPE_;
+  }
+  const void** vt = *(const void***)type;
+  if (!vt || !vt[7] || !vt[10]) return MF_E_INVALIDMEDIATYPE_;
+  using get_guid_fn = i32(TRT_GUEST_ABI*)(void*, const u8*, u8*);
+  using get_u32_fn = i32(TRT_GUEST_ABI*)(void*, const u8*, u32*);
+  const auto get_guid = (get_guid_fn)vt[10];
+  const auto get_u32 = (get_u32_fn)vt[7];
+  u8 major[16] = {};
+  if (get_guid(type, k_MF_MT_MAJOR_TYPE, major) != S_OK_ ||
+      memcmp(major, k_MFMediaType_Audio, 16) != 0) {
+    trt_core_log("mfreadwrite: SetCurrentMediaType non-audio type on audio "
+                 "stream -> MF_E_INVALIDMEDIATYPE");
+    return MF_E_INVALIDMEDIATYPE_;
+  }
+  u8 subtype[16] = {};
+  if (get_guid(type, k_MF_MT_SUBTYPE, subtype) == S_OK_ &&
+      memcmp(subtype, k_MFAudioFormat_PCM, 16) != 0) {
+    trt_core_log("mfreadwrite: SetCurrentMediaType non-PCM subtype "
+                 "-> MF_E_INVALIDMEDIATYPE");
+    return MF_E_INVALIDMEDIATYPE_;
+  }
+  struct field_check { const u8* key; u32 want; const char* name; };
+  const u32 block_align = r->channels * 2u;
+  const field_check checks[] = {
+      {k_MF_MT_AUDIO_NUM_CHANNELS, r->channels, "channels"},
+      {k_MF_MT_AUDIO_SAMPLES_PER_SECOND, r->rate, "sample rate"},
+      {k_MF_MT_AUDIO_BITS_PER_SAMPLE, 16u, "bits per sample"},
+      {k_MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align, "block alignment"},
+      {k_MF_MT_AUDIO_AVG_BYTES_PER_SECOND, r->rate * block_align,
+       "avg bytes/sec"},
+  };
+  for (const auto& c : checks) {
+    u32 v = 0;
+    if (get_u32(type, c.key, &v) == S_OK_ && v != c.want) {
+      char msg[160];
+      snprintf(msg, sizeof(msg),
+               "mfreadwrite: SetCurrentMediaType %s=%u, decoded PCM is %u "
+               "-> MF_E_INVALIDMEDIATYPE (no conversion)",
+               c.name, v, c.want);
+      trt_core_log(msg);
+      return MF_E_INVALIDMEDIATYPE_;
+    }
+  }
+  using ref_fn = u32(TRT_GUEST_ABI*)(void*);
+  if (vt[1]) ((ref_fn)vt[1])(type);
+  if (r->current_mt) {
+    const void** ovt = *(const void***)r->current_mt;
+    if (ovt && ovt[2]) ((ref_fn)ovt[2])(r->current_mt);
+  }
+  r->current_mt = type;
+  return S_OK_;
+}
 i32 TRT_GUEST_ABI mfsr_SetCurrentPosition(void* s, const u8*, const void* pv) {
   auto* r = (mf_source_reader*)s;
   if (!r->has_audio || !pv) return S_OK_;
@@ -1020,11 +1235,15 @@ i32 TRT_GUEST_ABI mfsr_ReadSample(void* s, u32 stream_idx, u32 flags,
   (void)flags;
   auto* r = (mf_source_reader*)s;
   if (r->has_audio) {
-    const u32 out_stream = 0u;
-    if (actual_stream) *actual_stream = out_stream;
     const bool want_audio = (stream_idx == 0u || stream_idx == 0xFFFFFFFDu ||
                              stream_idx == 0xFFFFFFFEu);
-    if (!want_audio || !r->audio_sel || r->frame_pos >= r->total_frames) {
+    if (!want_audio) {
+      if (stream_flags) *stream_flags = 0u;
+      if (sample) *sample = nullptr;
+      return MF_E_INVALIDINDEX_;
+    }
+    if (actual_stream) *actual_stream = 0u;
+    if (!r->audio_sel || r->frame_pos >= r->total_frames) {
       if (stream_flags) *stream_flags = 0x2u;  // MF_SOURCE_READERF_ENDOFSTREAM
       if (ts) *ts = 0;
       if (sample) *sample = nullptr;
@@ -1057,7 +1276,15 @@ i32 TRT_GUEST_ABI mfsr_ReadSample(void* s, u32 stream_idx, u32 flags,
     else mfa_Release(smp);
     return S_OK_;
   }
-  if (actual_stream) *actual_stream = (stream_idx == 0xFFFFFFFDu || stream_idx == 1) ? 1u : 0u;
+  // Unsupported video: EOS on the one real (video) stream so the cutscene
+  // skips; a stream that does not exist is an honest error, not EOS.
+  if (stream_idx != 0u && stream_idx != 0xFFFFFFFCu &&
+      stream_idx != 0xFFFFFFFEu) {
+    if (stream_flags) *stream_flags = 0u;
+    if (sample) *sample = nullptr;
+    return MF_E_INVALIDINDEX_;
+  }
+  if (actual_stream) *actual_stream = 0u;
   if (stream_flags) *stream_flags = 0x2u;  // MF_SOURCE_READERF_ENDOFSTREAM
   if (ts) *ts = 0;
   if (sample) *sample = nullptr;
@@ -1076,13 +1303,11 @@ i32 TRT_GUEST_ABI mfsr_GetPresentationAttribute(void* s, u32, const u8* guid, vo
   if (!guid || !pv) return E_POINTER_;
   auto* r = (mf_source_reader*)s;
   if (memcmp(guid, k_MF_PD_DURATION, 16) == 0) {
+    if (!r->has_audio || r->rate == 0) return MF_E_ATTRIBUTENOTFOUND_;
     memset(pv, 0, 24);
     *(u16*)pv = 21;  // VT_UI8
-    u64 dur = 10000000ULL;
-    if (r->has_audio && r->rate > 0) {
-      dur = ((u64)r->total_frames * 10000000ULL) / (u64)r->rate;
-    }
-    *(u64*)((u8*)pv + 8) = dur;
+    *(u64*)((u8*)pv + 8) =
+        ((u64)r->total_frames * 10000000ULL) / (u64)r->rate;
     return S_OK_;
   }
   return MF_E_ATTRIBUTENOTFOUND_;
@@ -1102,8 +1327,67 @@ const void* g_mfsr_vtbl[13] = {
 // ============================================================================
 std::atomic<u32> g_mf_wq_next{1};
 
+// Fix 1a probe: does the console host itself ship Media Foundation?
+// Runs once, on the first MFStartup / CreateSourceReader, and only logs:
+// LoadLibrary mfplat.dll + mfreadwrite.dll, resolve MFStartup and
+// MFCreateSourceReaderFromURL, and if MFStartup exists call it once
+// (balanced by MFShutdown, libraries we loaded are freed again). The
+// bridge keeps serving every guest call exactly as before -- this exists
+// so one console run answers whether forwarding to host MF (the dwrite
+// pattern) is possible. TRT_MF_HOST_PROBE=0 disables it.
+static void mf_probe_host_mf_once() {
+  static std::atomic<bool> s_done{false};
+  if (s_done.exchange(true, std::memory_order_relaxed)) return;
+  const char* gate = getenv("TRT_MF_HOST_PROBE");
+  if (gate && gate[0] == '0' && gate[1] == '\0') {
+    trt_core_log("mfplat: host-MF probe disabled (TRT_MF_HOST_PROBE=0)");
+    return;
+  }
+#if defined(_WIN32)
+  HMODULE plat = GetModuleHandleW(L"mfplat.dll");
+  const bool plat_was_loaded = plat != nullptr;
+  if (!plat) plat = LoadLibraryW(L"mfplat.dll");
+  const unsigned long plat_err =
+      plat ? 0ul : (unsigned long)GetLastError();
+  HMODULE rw = GetModuleHandleW(L"mfreadwrite.dll");
+  const bool rw_was_loaded = rw != nullptr;
+  if (!rw) rw = LoadLibraryW(L"mfreadwrite.dll");
+  const unsigned long rw_err = rw ? 0ul : (unsigned long)GetLastError();
+  using mf_startup_fn = i32(__stdcall*)(u32, u32);
+  using mf_shutdown_fn = i32(__stdcall*)(void);
+  const auto host_startup =
+      plat ? (mf_startup_fn)GetProcAddress(plat, "MFStartup") : nullptr;
+  const auto host_shutdown =
+      plat ? (mf_shutdown_fn)GetProcAddress(plat, "MFShutdown") : nullptr;
+  const void* host_create_sr =
+      rw ? (const void*)GetProcAddress(rw, "MFCreateSourceReaderFromURL")
+         : nullptr;
+  i32 startup_hr = E_NOTIMPL_;
+  if (host_startup) {
+    startup_hr = host_startup(0x00020070u /*MF_VERSION*/, 0u /*FULL*/);
+    if (startup_hr >= 0 && host_shutdown) host_shutdown();
+  }
+  char msg[256];
+  snprintf(msg, sizeof(msg),
+           "mfplat: host-MF probe mfplat=%s(err=%lu) mfreadwrite=%s(err=%lu) "
+           "MFStartup=%s hr=0x%08x MFCreateSourceReaderFromURL=%s "
+           "(probe only, bridge unchanged)",
+           plat ? "loaded" : "missing", plat_err,
+           rw ? "loaded" : "missing", rw_err,
+           host_startup ? "present" : "absent", (unsigned)startup_hr,
+           host_create_sr ? "present" : "absent");
+  trt_core_log(msg);
+  if (plat && !plat_was_loaded) FreeLibrary(plat);
+  if (rw && !rw_was_loaded) FreeLibrary(rw);
+#else
+  trt_core_log("mfplat: host-MF probe skipped (non-Windows host build); "
+               "bridge MF only");
+#endif
+}
+
 i32 TRT_GUEST_ABI mf_MFStartup(u32 version, u32 flags) {
   (void)version; (void)flags;
+  mf_probe_host_mf_once();
   trt_core_log("mfplat: MFStartup -> S_OK");
   return S_OK_;
 }
@@ -1212,48 +1496,70 @@ i32 TRT_GUEST_ABI mf_MFCreateDXGIDeviceManager(u32* reset_token, void** out) {
   *out = m;
   return S_OK_;
 }
-static bool mf_read_all_from_bytestream(void* bs, std::vector<u8>* out);
+static bool mf_read_all_from_bytestream(void* bs, std::vector<u8>* out,
+                                        bool* truncated = nullptr);
 static const std::vector<u8>* mf_mediasource_bytes(void* ms);
 
 i32 TRT_GUEST_ABI mf_MFCreateSourceReaderFromURL(const u16* url, void* attrs,
                                                  void** out) {
   (void)attrs;
+  mf_probe_host_mf_once();
   if (!out) return E_POINTER_;
+  *out = nullptr;
+  if (!url || !url[0]) return E_INVALIDARG_;
+  std::vector<u8> raw;
+  bool truncated = false;
+  if (!mf_read_url_bytes(url, &raw, &truncated)) {
+    trt_core_log("mfreadwrite: MFCreateSourceReaderFromURL: source missing/"
+                 "unreadable/empty -> ERROR_FILE_NOT_FOUND");
+    return E_FILE_NOT_FOUND_;
+  }
   auto* sr = new mf_source_reader();
   sr->vtbl = g_mfsr_vtbl;
-  if (url) {
-    std::vector<u8> raw;
-    if (mf_read_url_bytes(url, &raw)) {
-      mfsr_try_decode_bytes(sr, raw.data(), raw.size());
-    }
-  }
-  *out = sr;
-  return S_OK_;
+  return mf_finish_source_reader(sr, raw.data(), raw.size(), truncated, url,
+                                 "MFCreateSourceReaderFromURL", out);
 }
 i32 TRT_GUEST_ABI mf_MFCreateSourceReaderFromByteStream(void* bs, void* attrs,
                                                         void** out) {
   (void)attrs;
+  mf_probe_host_mf_once();
   if (!out) return E_POINTER_;
+  *out = nullptr;
+  if (!bs) return E_INVALIDARG_;
+  std::vector<u8> raw;
+  bool truncated = false;
+  if (!mf_read_all_from_bytestream(bs, &raw, &truncated) || raw.empty()) {
+    trt_core_log("mfreadwrite: MFCreateSourceReaderFromByteStream: empty/"
+                 "unreadable stream -> MF_E_UNSUPPORTED_BYTESTREAM_TYPE");
+    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE_;
+  }
   auto* sr = new mf_source_reader();
   sr->vtbl = g_mfsr_vtbl;
-  std::vector<u8> raw;
-  if (bs && mf_read_all_from_bytestream(bs, &raw)) {
-    mfsr_try_decode_bytes(sr, raw.data(), raw.size());
-  }
-  *out = sr;
-  return S_OK_;
+  return mf_finish_source_reader(sr, raw.data(), raw.size(), truncated,
+                                 nullptr, "MFCreateSourceReaderFromByteStream",
+                                 out);
 }
 i32 TRT_GUEST_ABI mf_MFCreateSourceReaderFromMediaSource(void* ms, void* attrs,
                                                          void** out) {
   (void)attrs;
+  mf_probe_host_mf_once();
   if (!out) return E_POINTER_;
+  *out = nullptr;
+  if (!ms) return E_INVALIDARG_;
+  const std::vector<u8>* raw = mf_mediasource_bytes(ms);
+  if (!raw || raw->empty()) {
+    trt_core_log("mfreadwrite: MFCreateSourceReaderFromMediaSource: source "
+                 "carries no media bytes -> "
+                 "MF_E_UNSUPPORTED_BYTESTREAM_TYPE");
+    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE_;
+  }
   auto* sr = new mf_source_reader();
   sr->vtbl = g_mfsr_vtbl;
-  if (const auto* raw = mf_mediasource_bytes(ms); raw && !raw->empty()) {
-    mfsr_try_decode_bytes(sr, raw->data(), raw->size());
-  }
-  *out = sr;
-  return S_OK_;
+  // Resolver-fed bytes are capped at 64MB; a full cap means possibly cut.
+  const bool truncated = raw->size() >= (64u << 20);
+  return mf_finish_source_reader(sr, raw->data(), raw->size(), truncated,
+                                 nullptr, "MFCreateSourceReaderFromMediaSource",
+                                 out);
 }
 // MAKEFOURCC: an uncompressed video format is named as a FOURCC, and the
 // D3D9 numeric formats are the small integers. Same encoding mfapi.h uses.
@@ -1509,13 +1815,18 @@ struct mf_mediasource_obj {
   std::vector<u8> raw_bytes;
 };
 
-static bool mf_read_all_from_bytestream(void* bs_ptr, std::vector<u8>* out) {
+static bool mf_read_all_from_bytestream(void* bs_ptr, std::vector<u8>* out,
+                                        bool* truncated) {
+  if (truncated) *truncated = false;
   if (!bs_ptr || !out) return false;
   auto* b = (mf_bytestream_obj*)bs_ptr;
-  if (!b->fp || b->length == 0 || b->length > (64ULL << 20)) return false;
+  if (!b->fp || b->length == 0) return false;
+  const size_t cap = 64u << 20;
+  const size_t want = b->length > cap ? cap : (size_t)b->length;
+  if (truncated) *truncated = b->length > cap;
   const long saved = ftell(b->fp);
   fseek(b->fp, 0, SEEK_SET);
-  out->resize((size_t)b->length);
+  out->resize(want);
   const size_t got = fread(out->data(), 1, out->size(), b->fp);
   if (saved >= 0) fseek(b->fp, saved, SEEK_SET);
   out->resize(got);
