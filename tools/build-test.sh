@@ -1533,6 +1533,10 @@ clang++ -std=c++17 -O2 -Wall -no-pie -Isrc/trt tests/test_version.cpp \
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_middleware_bridges.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_middleware_bridges"
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_bink_audit.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_bink_audit"
+"$out/test_bink_audit"
 "$out/test_middleware_bridges"
 
 # --- 60. mscoree shim: managed exits are clean, _CorDllMain answers a
