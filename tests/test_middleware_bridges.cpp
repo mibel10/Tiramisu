@@ -14,6 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <chrono>
+#include <cstdint>
 #include <thread>
 
 #define CHECK(cond, msg) \
@@ -147,6 +148,54 @@ int trt_bridge_register_d3d9(void);
 void TRT_GUEST_ABI trt_D3DPERF_SetOptions(unsigned int opt);
 int TRT_GUEST_ABI trt_D3DPERF_QueryRepeatFrame(void);
 unsigned int TRT_GUEST_ABI trt_D3DPERF_GetStatus(void* dev);
+}
+
+// Wwise C++ mangled-surface callback capture (AK_EndOfEvent + bank cb).
+static int g_wwise_cb_calls = 0;
+static unsigned g_wwise_cb_type = 0;
+static void* g_wwise_cb_cookie = nullptr;
+static unsigned g_wwise_cb_playing = 0;
+static unsigned g_wwise_cb_event = 0;
+static unsigned long long g_wwise_cb_obj = 0;
+struct WwiseCbInfo {
+  void* pCookie;
+  unsigned long long gameObjectID;
+  unsigned playingID;
+  unsigned eventID;
+};
+static void TRT_GUEST_ABI wwise_test_event_cb(unsigned type, void* info) {
+  ++g_wwise_cb_calls;
+  g_wwise_cb_type = type;
+  const WwiseCbInfo* i = (const WwiseCbInfo*)info;
+  if (i) {
+    g_wwise_cb_cookie = i->pCookie;
+    g_wwise_cb_obj = i->gameObjectID;
+    g_wwise_cb_playing = i->playingID;
+    g_wwise_cb_event = i->eventID;
+  }
+}
+static int g_wwise_bank_cb_calls = 0;
+static unsigned g_wwise_bank_id = 0;
+static int g_wwise_bank_result = -1;
+static void* g_wwise_bank_cookie = nullptr;
+static void TRT_GUEST_ABI wwise_test_bank_cb_new(unsigned bank,
+                                                 const void* mem, int result,
+                                                 void* cookie) {
+  (void)mem;
+  ++g_wwise_bank_cb_calls;
+  g_wwise_bank_id = bank;
+  g_wwise_bank_result = result;
+  g_wwise_bank_cookie = cookie;
+}
+static void TRT_GUEST_ABI wwise_test_bank_cb_old(unsigned bank,
+                                                 const void* mem, int result,
+                                                 int pool, void* cookie) {
+  (void)mem;
+  (void)pool;
+  ++g_wwise_bank_cb_calls;
+  g_wwise_bank_id = bank;
+  g_wwise_bank_result = result;
+  g_wwise_bank_cookie = cookie;
 }
 
 int main() {
@@ -288,6 +337,187 @@ int main() {
           "Wwise resolves Event->Action->RanSeqCntr->Sound->Media and applies MasterVolume RTPC (50% -> 0.5)");
     wwise_AK_SoundEngine_SetRTPCValue("MasterVolume", 100.0f, 0, 0, 0);
     trt_audio_set_voice_hook(nullptr, nullptr);
+  }
+
+
+  // C++ mangled surface: AK::SoundEngine::* / MemoryMgr / StreamMgr /
+  // MusicEngine names a native title imports from AkSoundEngine.dll.
+  {
+    printf("-- Wwise C++ mangled table\n");
+    static const char* k_mangled[] = {
+        "?IsInitialized@SoundEngine@AK@@YA_NXZ",
+        "?Init@SoundEngine@AK@@YA?AW4AKRESULT@@PEAUAkInitSettings@@PEAUAkPlatformInitSettings@@@Z",
+        "?Term@SoundEngine@AK@@YAXXZ",
+        "?RenderAudio@SoundEngine@AK@@YA?AW4AKRESULT@@_N@Z",
+        "?GetIDFromString@SoundEngine@AK@@YAIPEBD@Z",
+        "?RegisterGameObj@SoundEngine@AK@@YA?AW4AKRESULT@@_KPEBD@Z",
+        "?UnregisterGameObj@SoundEngine@AK@@YA?AW4AKRESULT@@_K@Z",
+        "?SetPosition@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEBUAkSoundPosition@@@Z",
+        "?SetListenerPosition@SoundEngine@AK@@YA?AW4AKRESULT@@AEBUAkListenerPosition@@I@Z",
+        "?SetRTPCValue@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDM_KHW4AkCurveInterpolation@@_N@Z",
+        "?SetRTPCValue@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDM_KHW4AkCurveInterpolation@@@Z",
+        "?SetState@SoundEngine@AK@@YA?AW4AKRESULT@@PEBD0@Z",
+        "?SetSwitch@SoundEngine@AK@@YA?AW4AKRESULT@@PEBD0_K@Z",
+        "?PostEvent@SoundEngine@AK@@YAII_KIP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXIPEAUAkExternalSourceInfo@@I@Z",
+        "?PostEvent@SoundEngine@AK@@YAIPEBD_KIP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXIPEAUAkExternalSourceInfo@@I@Z",
+        "?StopAll@SoundEngine@AK@@YAX_K@Z",
+        "?LoadBank@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDAEAI@Z",
+        "?LoadBank@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDP6AXIPEBXW43@PEAX@Z3AEAI@Z",
+        "?LoadBank@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDP6AXIPEBXW43@HPEAX@Z3AEAI@Z",
+        "?UnloadBank@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDPEBX@Z",
+        "?GetState@Query@SoundEngine@AK@@YA?AW4AKRESULT@@IAEAI@Z",
+        "?Malloc@MemoryMgr@AK@@YAPEAXH_K@Z",
+        "?Free@MemoryMgr@AK@@YAXHPEAX@Z",
+        "?Create@StreamMgr@AK@@YAPEAVIAkStreamMgr@2@AEBUAkStreamMgrSettings@@@Z",
+        "?Get@IAkStreamMgr@AK@@SAPEAV12@XZ",
+        "?Init@MusicEngine@AK@@YA?AW4AKRESULT@@PEBUAkMusicSettings@@@Z",
+    };
+    bool all_resolve = true;
+    for (const char* sym : k_mangled) {
+      if (!trt_resolve_export("AkSoundEngine.dll", sym, 0)) {
+        printf("  missing mangled export: %s\n", sym);
+        all_resolve = false;
+      }
+    }
+    CHECK(all_resolve, "Wwise C++ mangled names resolve on AkSoundEngine.dll");
+    CHECK(trt_resolve_export("AkMemoryMgr.dll",
+                             "?Malloc@MemoryMgr@AK@@YAPEAXH_K@Z", 0) != nullptr,
+          "AK::MemoryMgr::Malloc resolves on AkMemoryMgr.dll");
+    CHECK(trt_resolve_export("AkStreamMgr.dll",
+                             "?Create@StreamMgr@AK@@YAPEAVIAkStreamMgr@2@AEBUAkStreamMgrSettings@@@Z",
+                             0) != nullptr,
+          "AK::StreamMgr::Create resolves on AkStreamMgr.dll");
+    // Wrong-arity spellings stay absent (no such SDK overload).
+    CHECK(trt_resolve_export("AkSoundEngine.dll",
+                             "?PostEvent@SoundEngine@AK@@YAIPEBD_K@Z", 0) == nullptr,
+          "2-arg PostEvent mangling absent");
+    CHECK(trt_resolve_export("AkSoundEngine.dll",
+                             "?SetRTPCValue@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDM_K@Z",
+                             0) == nullptr,
+          "3-arg SetRTPCValue mangling absent");
+
+    typedef unsigned (TRT_GUEST_ABI *PostEventFn)(unsigned, unsigned long long,
+                                                  unsigned, void*, void*,
+                                                  unsigned, void*, unsigned);
+    typedef int (TRT_GUEST_ABI *RenderAudioFn)(bool);
+    auto cpp_post = (PostEventFn)trt_resolve_export(
+        "AkSoundEngine.dll",
+        "?PostEvent@SoundEngine@AK@@YAII_KIP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXIPEAUAkExternalSourceInfo@@I@Z",
+        0);
+    auto cpp_render = (RenderAudioFn)trt_resolve_export(
+        "AkSoundEngine.dll", "?RenderAudio@SoundEngine@AK@@YA?AW4AKRESULT@@_N@Z",
+        0);
+    CHECK(cpp_post != nullptr && cpp_render != nullptr,
+          "mangled PostEvent/RenderAudio pointers resolved");
+
+    // AK_EndOfEvent callback: queued at PostEvent, delivered by RenderAudio
+    // with cookie/playing/event/game-object intact.
+    static int cookie_sentinel = 0;
+    const unsigned ev = wwise_AK_SoundEngine_GetIDFromString("Play_WwiseTest");
+    g_wwise_cb_calls = 0;
+    const unsigned pid = cpp_post(ev, 0x1122334455ull, 0x0001 /*AK_EndOfEvent*/,
+                                  (void*)&wwise_test_event_cb,
+                                  (void*)&cookie_sentinel, 0, nullptr, 0);
+    CHECK(pid != 0, "mangled PostEvent returns playing ID");
+    CHECK(g_wwise_cb_calls == 0, "EndOfEvent not fired before RenderAudio");
+    CHECK(cpp_render(true) == 0, "mangled RenderAudio succeeds");
+    CHECK(g_wwise_cb_calls == 1 && g_wwise_cb_type == 0x0001 &&
+              g_wwise_cb_cookie == (void*)&cookie_sentinel &&
+              g_wwise_cb_playing == pid && g_wwise_cb_event == ev &&
+              g_wwise_cb_obj == 0x1122334455ull,
+          "EndOfEvent callback delivered with cookie/playing/event/object");
+
+    // CancelEventCallback suppresses delivery.
+    typedef void (TRT_GUEST_ABI *CancelCbFn)(unsigned);
+    auto cpp_cancel = (CancelCbFn)trt_resolve_export(
+        "AkSoundEngine.dll", "?CancelEventCallback@SoundEngine@AK@@YAXI@Z", 0);
+    const unsigned pid2 = cpp_post(ev, 7, 0x0001, (void*)&wwise_test_event_cb,
+                                   nullptr, 0, nullptr, 0);
+    cpp_cancel(pid2);
+    cpp_render(true);
+    CHECK(g_wwise_cb_calls == 1, "CancelEventCallback suppresses EndOfEvent");
+
+    // Async LoadBank bank callbacks, both callback signatures.
+    typedef int (TRT_GUEST_ABI *LoadBankCbFn)(const char*, void*, void*,
+                                              unsigned*);
+    auto cpp_load_new = (LoadBankCbFn)trt_resolve_export(
+        "AkSoundEngine.dll",
+        "?LoadBank@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDP6AXIPEBXW43@PEAX@Z3AEAI@Z",
+        0);
+    auto cpp_load_old = (LoadBankCbFn)trt_resolve_export(
+        "AkSoundEngine.dll",
+        "?LoadBank@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDP6AXIPEBXW43@HPEAX@Z3AEAI@Z",
+        0);
+    g_wwise_bank_cb_calls = 0;
+    unsigned async_bid = 0;
+    CHECK(cpp_load_new("AsyncTest.bnk", (void*)&wwise_test_bank_cb_new,
+                       (void*)&cookie_sentinel, &async_bid) == 0 &&
+              async_bid != 0,
+          "mangled async LoadBank (new cb) loads");
+    CHECK(g_wwise_bank_cb_calls == 1 && g_wwise_bank_result == 0 &&
+              g_wwise_bank_id == async_bid &&
+              g_wwise_bank_cookie == (void*)&cookie_sentinel,
+          "bank callback (new signature) completed with id/result/cookie");
+    unsigned async_bid2 = 0;
+    CHECK(cpp_load_old("AsyncTest2.bnk", (void*)&wwise_test_bank_cb_old,
+                       (void*)&cookie_sentinel, &async_bid2) == 0,
+          "mangled async LoadBank (old cb) loads");
+    CHECK(g_wwise_bank_cb_calls == 2 && g_wwise_bank_id == async_bid2 &&
+              g_wwise_bank_cookie == (void*)&cookie_sentinel,
+          "bank callback (old 5-arg signature) completed");
+
+    // Position / state / RTPC round-trips through mangled names.
+    typedef int (TRT_GUEST_ABI *SetPosFn)(unsigned long long, const void*);
+    typedef int (TRT_GUEST_ABI *GetPosFn)(unsigned long long, void*);
+    auto cpp_setpos = (SetPosFn)trt_resolve_export(
+        "AkSoundEngine.dll",
+        "?SetPosition@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEBUAkSoundPosition@@@Z",
+        0);
+    auto cpp_getpos = (GetPosFn)trt_resolve_export(
+        "AkSoundEngine.dll",
+        "?GetPosition@Query@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEAUAkSoundPosition@@@Z",
+        0);
+    float pos_in[9] = {1, 2, 3, 0, 0, 1, 0, 1, 0};
+    float pos_out[9] = {};
+    CHECK(cpp_setpos(42, pos_in) == 0 && cpp_getpos(42, pos_out) == 0 &&
+              pos_out[0] == 1 && pos_out[1] == 2 && pos_out[2] == 3,
+          "mangled SetPosition/Query::GetPosition round-trip");
+
+    typedef int (TRT_GUEST_ABI *SetStateFn)(const char*, const char*);
+    typedef int (TRT_GUEST_ABI *GetStateFn)(unsigned, unsigned*);
+    auto cpp_setstate = (SetStateFn)trt_resolve_export(
+        "AkSoundEngine.dll", "?SetState@SoundEngine@AK@@YA?AW4AKRESULT@@PEBD0@Z",
+        0);
+    auto cpp_getstate = (GetStateFn)trt_resolve_export(
+        "AkSoundEngine.dll", "?GetState@Query@SoundEngine@AK@@YA?AW4AKRESULT@@IAEAI@Z",
+        0);
+    unsigned state_out = 0;
+    CHECK(cpp_setstate("GameState", "Combat") == 0 &&
+              cpp_getstate(wwise_AK_SoundEngine_GetIDFromString("GameState"),
+                           &state_out) == 0 &&
+              state_out == wwise_AK_SoundEngine_GetIDFromString("Combat"),
+          "mangled SetState/Query::GetState round-trip");
+
+    // MemoryMgr mangled alloc/free + alignment.
+    typedef void* (TRT_GUEST_ABI *MmMallocFn)(int, unsigned long long);
+    typedef void (TRT_GUEST_ABI *MmFreeFn)(int, void*);
+    typedef void* (TRT_GUEST_ABI *MmMalignFn)(int, unsigned long long, unsigned);
+    auto cpp_malloc = (MmMallocFn)trt_resolve_export(
+        "AkMemoryMgr.dll", "?Malloc@MemoryMgr@AK@@YAPEAXH_K@Z", 0);
+    auto cpp_free = (MmFreeFn)trt_resolve_export(
+        "AkMemoryMgr.dll", "?Free@MemoryMgr@AK@@YAXHPEAX@Z", 0);
+    auto cpp_malign = (MmMalignFn)trt_resolve_export(
+        "AkMemoryMgr.dll", "?Malign@MemoryMgr@AK@@YAPEAXH_KI@Z", 0);
+    void* mm = cpp_malloc(0, 128);
+    void* ma = cpp_malign(0, 64, 64);
+    CHECK(mm != nullptr && ma != nullptr &&
+              ((uintptr_t)ma % 64) == 0,
+          "mangled MemoryMgr Malloc/Malign (64B aligned)");
+    memset(mm, 0x5A, 128);
+    memset(ma, 0xA5, 64);
+    cpp_free(0, mm);
+    cpp_free(0, ma);
+    CHECK(true, "mangled MemoryMgr Free succeeds without fault");
   }
 
   CHECK(wwise_AK_SoundEngine_Term() == 0, "wwise Term succeeds");
