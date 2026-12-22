@@ -2232,6 +2232,81 @@ int TRT_GUEST_ABI ole_LoadTypeLib(const u16* path, void** out) {
   return (int)0x80029C4A;  // TYPE_E_CANTLOADLIBRARY
 }
 
+// ---- Disp* helpers + typelib load/register honesty -----------------------
+// DispGetIDsOfNames/DispInvoke are the oleaut32 helpers an IDispatch
+// implementer calls with its ITypeInfo: they forward to the typeinfo
+// (Wine dlls/oleaut32/typelib.c). There is no typelib parser here, so no
+// typeinfo of ours exists -- but a guest-supplied ITypeInfo (scripting /
+// ActiveX guests carry their own) forwards for real through its vtable:
+// ITypeInfo::GetIDsOfNames is slot 10, ITypeInfo::Invoke is slot 11.
+// Vtable entries are called with the guest ABI (ms_abi in the harness),
+// the same convention the fake-vtable tests and bridge_d3dx9 use; this
+// assumes native-width vtables (x64 guest / host object), like the rest
+// of this bridge's COM surface.
+int TRT_GUEST_ABI ole_DispGetIDsOfNames(void* ptinfo, void* rgsz_names,
+                                        u32 c_names, i32* rg_dispid) {
+  if (!ptinfo || !rgsz_names || !rg_dispid) return E_INVALIDARG_;
+  void** vtbl = *(void***)ptinfo;
+  if (!vtbl || !vtbl[10]) return E_INVALIDARG_;
+  using get_ids_fn = int (TRT_GUEST_ABI*)(void*, void*, u32, i32*);
+  return ((get_ids_fn)vtbl[10])(ptinfo, rgsz_names, c_names, rg_dispid);
+}
+
+int TRT_GUEST_ABI ole_DispInvoke(void* this_ptr, void* ptinfo, i32 dispid,
+                                 const void* riid, u32 lcid, u16 flags,
+                                 void* disp_params, void* var_result,
+                                 void* excep_info, u32* arg_err) {
+  (void)lcid;
+  if (!this_ptr || !ptinfo || !disp_params) return E_INVALIDARG_;
+  // Wine: a non-NULL riid is DISP_E_UNKNOWNINTERFACE (only IID_NULL is
+  // valid for Invoke); check before touching the typeinfo.
+  if (riid) {
+    static const u8 k_iid_null[16] = {};
+    if (memcmp(riid, k_iid_null, 16) != 0)
+      return (int)0x80020001;  // DISP_E_UNKNOWNINTERFACE
+  }
+  void** vtbl = *(void***)ptinfo;
+  if (!vtbl || !vtbl[11]) return E_INVALIDARG_;
+  using invoke_fn = int (TRT_GUEST_ABI*)(void*, void*, i32, u16, void*,
+                                          void*, void*, u32*);
+  return ((invoke_fn)vtbl[11])(ptinfo, this_ptr, dispid, flags, disp_params,
+                               var_result, excep_info, arg_err);
+}
+
+// LoadTypeLibEx: same honest failure as LoadTypeLib (no MSFT/SLTG parser,
+// parked in the audit), with argument validation first so a bad call is
+// distinguishable from a missing parser. REGKIND is 0..2.
+int TRT_GUEST_ABI ole_LoadTypeLibEx(const u16* path, u32 regkind,
+                                    void** out) {
+  if (out) *out = nullptr;
+  if (!path || !out || regkind > 2) return E_INVALIDARG_;
+  log_line("oleaut32: LoadTypeLibEx -> TYPE_E_CANTLOADLIBRARY "
+           "(no typelib parser)");
+  return (int)0x80029C4A;  // TYPE_E_CANTLOADLIBRARY
+}
+
+// LoadRegTypeLib: no typelib is registered in the virtual registry, so
+// every GUID is honestly "not registered" rather than a load failure.
+int TRT_GUEST_ABI ole_LoadRegTypeLib(const void* rguid, u16 ver_major,
+                                     u16 ver_minor, u32 lcid, void** out) {
+  (void)ver_major; (void)ver_minor; (void)lcid;
+  if (out) *out = nullptr;
+  if (!rguid || !out) return E_INVALIDARG_;
+  log_line("oleaut32: LoadRegTypeLib -> TYPE_E_LIBNOTREGISTERED "
+           "(no registered typelibs)");
+  return (int)0x8002801D;  // TYPE_E_LIBNOTREGISTERED
+}
+
+// RegisterTypeLib: nothing to register into (no parser, no typelib
+// registry); fail named instead of pretending the registration stuck.
+int TRT_GUEST_ABI ole_RegisterTypeLib(void* ptlib, const u16* full_path,
+                                      const u16* help_dir) {
+  (void)help_dir;
+  if (!ptlib || !full_path) return E_INVALIDARG_;
+  log_line("oleaut32: RegisterTypeLib -> E_NOTIMPL (no typelib registry)");
+  return (int)0x80004001;  // E_NOTIMPL
+}
+
 // IFont (OleCreateFontIndirect): real property object over FONTDESC.
 namespace {
 struct ole_font {
@@ -3418,6 +3493,11 @@ int trt_bridge_register_ole(void) {
       {"#114", (void*)&ole_VarBstrFromDate},
       {"LoadTypeLib", (void*)&ole_LoadTypeLib},
       {"#161", (void*)&ole_LoadTypeLib},
+      {"LoadTypeLibEx", (void*)&ole_LoadTypeLibEx},
+      {"LoadRegTypeLib", (void*)&ole_LoadRegTypeLib},
+      {"RegisterTypeLib", (void*)&ole_RegisterTypeLib},
+      {"DispGetIDsOfNames", (void*)&ole_DispGetIDsOfNames},
+      {"DispInvoke", (void*)&ole_DispInvoke},
       {"SystemTimeToVariantTime", (void*)&ole_SystemTimeToVariantTime},
       {"#184", (void*)&ole_SystemTimeToVariantTime},
       {"VariantTimeToSystemTime", (void*)&ole_VariantTimeToSystemTime},

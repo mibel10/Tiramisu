@@ -93,6 +93,15 @@ TRT_GUEST_ABI int trt_InitiateSystemShutdownExW(const u16* machine,
 TRT_GUEST_ABI u32 trt_RegDisablePredefinedCache(void);
 TRT_GUEST_ABI void* trt_OpenProcessToken(void* process, u32 desired,
                                          void* token_out);
+TRT_GUEST_ABI int trt_GetTokenInformation(void* token, u32 cls, void* info,
+                                          u32 len, u32* len_out);
+TRT_GUEST_ABI int trt_AdjustTokenPrivileges(void* tok, int disable_all,
+                                            const void* new_state,
+                                            u32 buf_len, void* prev_state,
+                                            u32* ret_len);
+TRT_GUEST_ABI int trt_CheckTokenMembership(void* tok, const void* sid,
+                                           int* is_member);
+u32 TRT_STDCALL trt_GetLastError(void);
 TRT_GUEST_ABI int trt_DuplicateTokenEx(void* existing_token, u32 desired,
                                        void* sa, u32 imp_level, u32 token_type,
                                        void** dup_out);
@@ -898,6 +907,163 @@ int main(int argc, char** argv) {
           fn_GtTx(tx, &outc, &isol, &isofl, &tout, sizeof(dgot), dgot) == 1 &&
           outc == 2 && isol == 3 && tout == 9000 && dgot[0] == 'U',
           "ktmw32 OpenTransaction/Get&SetTransactionInformation/CommitTransactionAsync round-trip");
+  }
+
+  // ---- core-smalls token classes (audit fix 5) ----
+  // The launcher classes must report a standard NON-elevated user:
+  // Elevation=0, ElevationType=Default, Users group present,
+  // Administrators absent, no SeDebugPrivilege held.
+  {
+    void* tok = nullptr;
+    bool ok = trt_OpenProcessToken((void*)0xFFFFFFFFFFFFFFFFull,
+                                   0x0008 | 0x0020, &tok) != nullptr && tok;
+    CHECK(ok, "token classes: OpenProcessToken QUERY|ADJUST");
+    auto dword_class = [&](u32 cls, u32* value) {
+      u32 need = 0;
+      if (!ok || trt_GetTokenInformation(tok, cls, nullptr, 0, &need) != 0 ||
+          need != 4)
+        return false;
+      u32 got = 0;
+      *value = 0xdeadbeef;
+      return trt_GetTokenInformation(tok, cls, value, 4, &got) == 1 &&
+             got == 4;
+    };
+    u32 v = 0;
+    CHECK(dword_class(20 /*TokenElevation*/, &v) && v == 0,
+          "TokenElevation -> 0 (not elevated, truthfully)");
+    CHECK(dword_class(18 /*TokenElevationType*/, &v) && v == 1,
+          "TokenElevationType -> Default (no split admin token)");
+    CHECK(dword_class(12 /*TokenSessionId*/, &v) && v == 1,
+          "TokenSessionId -> 1 (interactive session)");
+    CHECK(dword_class(8 /*TokenType*/, &v) && v == 1,
+          "TokenType -> TokenPrimary");
+    CHECK(dword_class(29 /*TokenIsAppContainer*/, &v) && v == 0 &&
+              dword_class(21 /*TokenHasRestrictions*/, &v) && v == 0 &&
+              dword_class(40 /*TokenIsRestricted*/, &v) && v == 0,
+          "TokenIsAppContainer/HasRestrictions/IsRestricted -> 0");
+
+    // TokenGroups: Users in, Administrators out, pointers into buffer.
+    u8 gbuf[256];
+    u32 glen = 0;
+    ok = trt_GetTokenInformation(tok, 2 /*TokenGroups*/, nullptr, 0,
+                                 &glen) == 0 &&
+         glen > 8 && glen <= sizeof(gbuf);
+    u32 ggot = 0;
+    ok = ok && trt_GetTokenInformation(tok, 2, gbuf, glen, &ggot) == 1 &&
+         ggot == glen;
+    const u32 group_count = ok ? *(u32*)gbuf : 0;
+    bool has_users = false, has_admins = false, ptrs_in_buf = ok;
+    for (u32 i = 0; i < group_count; ++i) {
+      const u8* entry = gbuf + 8 + i * 16;
+      const u8* sid = *(const u8* const*)entry;
+      if (sid < gbuf || sid >= gbuf + glen) ptrs_in_buf = false;
+      u32 rid0 = 0, rid1 = 0;
+      if (sid[1] >= 1) memcpy(&rid0, sid + 8, 4);
+      if (sid[1] >= 2) memcpy(&rid1, sid + 12, 4);
+      if (rid0 == 32 && rid1 == 545) has_users = true;
+      if (rid0 == 32 && rid1 == 544) has_admins = true;
+    }
+    CHECK(ok && group_count == 6 && has_users && !has_admins && ptrs_in_buf,
+          "TokenGroups -> 6 groups, Users yes, Administrators no");
+    u32 short_len = 0;
+    CHECK(trt_GetTokenInformation(tok, 2, gbuf, 8, &short_len) == 0 &&
+              short_len == glen,
+          "TokenGroups short buffer -> INSUFFICIENT_BUFFER + need");
+
+    // TokenPrivileges reflects the held set and Adjust mutations.
+    u8 pbuf[128];
+    u32 plen = 0;
+    auto priv_attrs = [&](u32 luid, u32* attrs) {
+      u32 got = 0;
+      if (trt_GetTokenInformation(tok, 3 /*TokenPrivileges*/, pbuf,
+                                  sizeof(pbuf), &got) != 1)
+        return false;
+      const u32 n = *(u32*)pbuf;
+      for (u32 i = 0; i < n; ++i) {
+        const u8* e = pbuf + 4 + i * 12;
+        if (*(const u32*)e == luid) {
+          *attrs = *(const u32*)(e + 8);
+          return true;
+        }
+      }
+      return false;
+    };
+    u32 attrs = 0;
+    CHECK(trt_GetTokenInformation(tok, 3, nullptr, 0, &plen) == 0 &&
+              plen == 4 + 5 * 12 &&
+              priv_attrs(23 /*SeChangeNotifyPrivilege*/, &attrs) &&
+              attrs == 3 &&
+              !priv_attrs(20 /*SeDebugPrivilege*/, &attrs),
+          "TokenPrivileges -> 5 held, SeDebugPrivilege not held");
+    // Enable SeShutdownPrivilege (19), then see it in the record.
+    u8 adj[16] = {};
+    *(u32*)adj = 1;
+    *(u32*)(adj + 4) = 19;
+    *(u32*)(adj + 12) = 2;  // SE_PRIVILEGE_ENABLED
+    CHECK(trt_AdjustTokenPrivileges(tok, 0, adj, 0, nullptr, nullptr) == 1 &&
+              priv_attrs(19, &attrs) && attrs == 2,
+          "TokenPrivileges reflects AdjustTokenPrivileges enable");
+    // Adjusting a privilege the token does not hold: TRUE + 1300.
+    *(u32*)(adj + 4) = 20;  // SeDebugPrivilege
+    CHECK(trt_AdjustTokenPrivileges(tok, 0, adj, 0, nullptr, nullptr) == 1 &&
+              trt_GetLastError() == 1300,
+          "Adjust SeDebugPrivilege -> TRUE + ERROR_NOT_ALL_ASSIGNED");
+
+    // Owner / PrimaryGroup / DefaultDacl / empty group classes / LogonSid.
+    u8 obuf[64];
+    u32 olen = 0;
+    ok = trt_GetTokenInformation(tok, 4 /*TokenOwner*/, obuf, sizeof(obuf),
+                                 &olen) == 1;
+    const u8* owner_sid = ok ? *(const u8* const*)obuf : nullptr;
+    u32 owner_rid = 0;
+    if (owner_sid) memcpy(&owner_rid, owner_sid + 16, 4);
+    CHECK(ok && owner_sid && owner_rid == 1001,
+          "TokenOwner -> the user SID (non-elevated owner)");
+    ok = trt_GetTokenInformation(tok, 5 /*TokenPrimaryGroup*/, obuf,
+                                 sizeof(obuf), &olen) == 1;
+    const u8* pg_sid = ok ? *(const u8* const*)obuf : nullptr;
+    u32 pg_rid = 0;
+    if (pg_sid) memcpy(&pg_rid, pg_sid + 16, 4);
+    CHECK(ok && pg_sid && pg_rid == 513,
+          "TokenPrimaryGroup -> local None group (RID 513)");
+    void* dacl = (void*)(uintptr_t)0xdead;
+    CHECK(trt_GetTokenInformation(tok, 6 /*TokenDefaultDacl*/, &dacl, 8,
+                                  &olen) == 1 &&
+              dacl == nullptr,
+          "TokenDefaultDacl -> NULL DACL");
+    *(u32*)obuf = 0xdead;
+    CHECK(trt_GetTokenInformation(tok, 11 /*TokenRestrictedSids*/, obuf, 8,
+                                  &olen) == 1 &&
+              *(u32*)obuf == 0 &&
+              trt_GetTokenInformation(tok, 30 /*TokenCapabilities*/, obuf, 8,
+                                      &olen) == 1 &&
+              *(u32*)obuf == 0,
+          "TokenRestrictedSids/TokenCapabilities -> zero groups");
+    ok = trt_GetTokenInformation(tok, 28 /*TokenLogonSid*/, gbuf,
+                                 sizeof(gbuf), &ggot) == 1 &&
+         *(u32*)gbuf == 1;
+    const u8* logon_sid = ok ? *(const u8* const*)(gbuf + 8) : nullptr;
+    u32 logon_auth = 0;
+    if (logon_sid) memcpy(&logon_auth, logon_sid + 16, 4);
+    CHECK(ok && logon_sid && logon_auth == 42,
+          "TokenLogonSid -> S-1-5-5-0-42 (matches Statistics AuthId)");
+
+    // Membership agrees with the groups record.
+    static const u8 sid_users[16] = {1, 2, 0, 0, 0, 0, 0, 5,
+                                     32, 0, 0, 0, 33, 2, 0, 0};
+    static const u8 sid_admins[16] = {1, 2, 0, 0, 0, 0, 0, 5,
+                                      32, 0, 0, 0, 32, 2, 0, 0};
+    static const u8 sid_everyone[12] = {1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+    int member = -1;
+    CHECK(trt_CheckTokenMembership(tok, sid_users, &member) == 1 &&
+              member == 1 &&
+              trt_CheckTokenMembership(tok, sid_admins, &member) == 1 &&
+              member == 0 &&
+              trt_CheckTokenMembership(tok, sid_everyone, &member) == 1 &&
+              member == 1,
+          "CheckTokenMembership agrees with TokenGroups");
+    CHECK(trt_GetTokenInformation(tok, 999, gbuf, sizeof(gbuf), &ggot) == 0,
+          "unknown token class still fails named");
   }
 
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");

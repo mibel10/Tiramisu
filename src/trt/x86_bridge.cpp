@@ -2728,6 +2728,9 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"oleaut32","SystemTimeToVariantTime",2},{"oleaut32","#184",2},
         {"oleaut32","VariantTimeToSystemTime",3},{"oleaut32","#185",3},
         {"oleaut32","OleCreateFontIndirect",3},{"oleaut32","#420",3},
+        {"oleaut32","DispGetIDsOfNames",4},{"oleaut32","DispInvoke",10},
+        {"oleaut32","LoadTypeLibEx",3},{"oleaut32","LoadRegTypeLib",5},
+        {"oleaut32","RegisterTypeLib",3},
         // advapi32 security/token/ACL gaps
         {"advapi32","OpenThreadToken",4},
         {"advapi32","DuplicateToken",3},

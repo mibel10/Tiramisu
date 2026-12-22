@@ -145,6 +145,53 @@ struct fake_recinfo {
   u32 ref;
 };
 
+// --- fake ITypeInfo for the Disp* helpers (audit fix 15) -------------------
+// ITypeInfo vtable: IUnknown 0-2, then GetTypeAttr..GetImplTypeFlags 3-9,
+// GetIDsOfNames 10, Invoke 11. Only the two Disp slots are real here.
+static int g_ti_getids_calls = 0;
+static int g_ti_invoke_calls = 0;
+static void* g_ti_invoke_instance = nullptr;
+static i32 g_ti_invoke_dispid = 0;
+static u16 g_ti_invoke_flags = 0;
+static void* g_ti_invoke_params = nullptr;
+static i32 TRT_GUEST_ABI ti_get_ids(void* self, void* names, u32 c_names,
+                                    i32* dispids) {
+  (void)self;
+  ++g_ti_getids_calls;
+  if (!names || !dispids) return kEInvalidArg;
+  for (u32 i = 0; i < c_names; ++i) dispids[i] = (i32)(7 + i);
+  return kS_OK;
+}
+static i32 TRT_GUEST_ABI ti_invoke(void* self, void* instance, i32 dispid,
+                                   u16 flags, void* params, void* result,
+                                   void* excep, u32* arg_err) {
+  (void)self; (void)result; (void)excep; (void)arg_err;
+  ++g_ti_invoke_calls;
+  g_ti_invoke_instance = instance;
+  g_ti_invoke_dispid = dispid;
+  g_ti_invoke_flags = flags;
+  g_ti_invoke_params = params;
+  return kS_FALSE;
+}
+static i32 TRT_GUEST_ABI ti_notimpl(void* self) {
+  (void)self;
+  return (i32)0x80004001u;  // E_NOTIMPL
+}
+static void* g_ti_vtbl[12] = {
+    (void*)&fake_qi,    (void*)&fake_addref, (void*)&fake_release,
+    (void*)&ti_notimpl, (void*)&ti_notimpl,  (void*)&ti_notimpl,
+    (void*)&ti_notimpl, (void*)&ti_notimpl,  (void*)&ti_notimpl,
+    (void*)&ti_notimpl, (void*)&ti_get_ids,  (void*)&ti_invoke,
+};
+struct fake_typeinfo {
+  void** vtbl;
+  u32 ref;
+};
+static fake_typeinfo g_fake_ti = {g_ti_vtbl, 1};
+// Distinct targets for the exact-vs-case-insensitive symbol probe.
+static int TRT_GUEST_ABI case_probe_upper() { return 1; }
+static int TRT_GUEST_ABI case_probe_lower() { return 2; }
+
 // --- CLSID personality factory for the CoGetClassObject test ---------------
 static fake_unk g_test_obj = {g_fake_vtbl, 1};
 static int test_factory(const void* iid, void** out, void* user) {
@@ -941,6 +988,126 @@ int main() {
     void* p = CoTaskMemAlloc(9);
     CHECK(SizeCB(p) == 9, "combase CoTaskMemSize 9");
     CoTaskMemFree(p);
+  }
+
+  // --- core-smalls Disp* helpers + typelib honesty (audit fix 15) ---------
+  {
+    using DispGetIdsFn = i32 (TRT_GUEST_ABI*)(void*, void*, u32, i32*);
+    using DispInvokeFn = i32 (TRT_GUEST_ABI*)(void*, void*, i32, const void*,
+                                              u32, u16, void*, void*, void*,
+                                              u32*);
+    using LoadTypeLibExFn = i32 (TRT_GUEST_ABI*)(const u16*, u32, void**);
+    using LoadRegTypeLibFn =
+        i32 (TRT_GUEST_ABI*)(const void*, u16, u16, u32, void**);
+    using RegisterTypeLibFn =
+        i32 (TRT_GUEST_ABI*)(void*, const u16*, const u16*);
+    auto DispGetIDsOfNames =
+        resolve<DispGetIdsFn>("oleaut32.dll", "DispGetIDsOfNames");
+    auto DispInvoke = resolve<DispInvokeFn>("oleaut32.dll", "DispInvoke");
+    auto LoadTypeLibEx =
+        resolve<LoadTypeLibExFn>("oleaut32.dll", "LoadTypeLibEx");
+    auto LoadRegTypeLib =
+        resolve<LoadRegTypeLibFn>("oleaut32.dll", "LoadRegTypeLib");
+    auto RegisterTypeLib =
+        resolve<RegisterTypeLibFn>("oleaut32.dll", "RegisterTypeLib");
+    CHECK(DispGetIDsOfNames && DispInvoke && LoadTypeLibEx && LoadRegTypeLib &&
+              RegisterTypeLib,
+          "resolve Disp*/LoadTypeLibEx/LoadRegTypeLib/RegisterTypeLib");
+
+    // DispGetIDsOfNames forwards to ITypeInfo slot 10.
+    u16 name_a[8], name_b[8];
+    wide_from_ascii("Alpha", name_a, 8);
+    wide_from_ascii("Beta", name_b, 8);
+    const u16* names[2] = {name_a, name_b};
+    i32 dispids[2] = {-1, -1};
+    CHECK(DispGetIDsOfNames(&g_fake_ti, (void*)names, 2, dispids) == kS_OK &&
+              dispids[0] == 7 && dispids[1] == 8 && g_ti_getids_calls == 1,
+          "DispGetIDsOfNames forwards to ITypeInfo::GetIDsOfNames");
+    CHECK(DispGetIDsOfNames(nullptr, (void*)names, 2, dispids) ==
+                  kEInvalidArg &&
+              DispGetIDsOfNames(&g_fake_ti, nullptr, 2, dispids) ==
+                  kEInvalidArg &&
+              g_ti_getids_calls == 1,
+          "DispGetIDsOfNames null args -> E_INVALIDARG, no forward");
+
+    // DispInvoke forwards to ITypeInfo slot 11 with instance/dispid/flags.
+    static const u8 iid_null[16] = {};
+    u8 disp_params[32] = {};
+    u8 var_result[24] = {};
+    u32 arg_err = 0;
+    void* instance = (void*)(uintptr_t)0x1234;
+    CHECK(DispInvoke(instance, &g_fake_ti, 7, iid_null, 0,
+                     1 /*DISPATCH_METHOD*/, disp_params, var_result, nullptr,
+                     &arg_err) == kS_FALSE &&
+              g_ti_invoke_calls == 1 &&
+              g_ti_invoke_instance == instance && g_ti_invoke_dispid == 7 &&
+              g_ti_invoke_flags == 1 &&
+              g_ti_invoke_params == (void*)disp_params,
+          "DispInvoke forwards to ITypeInfo::Invoke");
+    CHECK(DispInvoke(instance, &g_fake_ti, 7, kIidIUnknown, 0, 1,
+                     disp_params, var_result, nullptr, &arg_err) ==
+                  (i32)0x80020001u &&
+              g_ti_invoke_calls == 1,
+          "DispInvoke non-NULL riid -> DISP_E_UNKNOWNINTERFACE, no forward");
+    CHECK(DispInvoke(instance, nullptr, 7, iid_null, 0, 1, disp_params,
+                     var_result, nullptr, &arg_err) == kEInvalidArg &&
+              DispInvoke(nullptr, &g_fake_ti, 7, iid_null, 0, 1, disp_params,
+                         var_result, nullptr, &arg_err) == kEInvalidArg &&
+              g_ti_invoke_calls == 1,
+          "DispInvoke null this/ptinfo -> E_INVALIDARG, no forward");
+
+    // Typelib load/register: honest named failures, out nulled.
+    u16 tl_path[16];
+    wide_from_ascii("game.tlb", tl_path, 16);
+    void* tl = (void*)(uintptr_t)0xdead;
+    CHECK(LoadTypeLibEx(tl_path, 0 /*REGKIND_DEFAULT*/, &tl) ==
+                  (i32)0x80029C4Au &&
+              tl == nullptr,
+          "LoadTypeLibEx -> TYPE_E_CANTLOADLIBRARY (no parser)");
+    tl = (void*)(uintptr_t)0xdead;
+    CHECK(LoadTypeLibEx(tl_path, 9 /*bad REGKIND*/, &tl) == kEInvalidArg &&
+              tl == nullptr &&
+              LoadTypeLibEx(nullptr, 0, &tl) == kEInvalidArg,
+          "LoadTypeLibEx bad regkind/path -> E_INVALIDARG");
+    tl = (void*)(uintptr_t)0xdead;
+    CHECK(LoadRegTypeLib(kTestClsid, 1, 0, 0, &tl) == (i32)0x8002801Du &&
+              tl == nullptr,
+          "LoadRegTypeLib -> TYPE_E_LIBNOTREGISTERED");
+    CHECK(RegisterTypeLib(&g_fake_ti, tl_path, nullptr) ==
+                  (i32)0x80004001u &&
+              RegisterTypeLib(nullptr, tl_path, nullptr) == kEInvalidArg,
+          "RegisterTypeLib -> E_NOTIMPL (no typelib registry)");
+  }
+
+  // --- core-smalls symbol case fallback (audit fix 13) ---------------------
+  {
+    void* exact = trt_resolve_export("oleaut32.dll", "VariantInit", 0);
+    CHECK(exact && trt_resolve_export("oleaut32.dll", "variantinit", 0) ==
+                       exact &&
+              trt_resolve_export("oleaut32.dll", "VARIANTINIT", 0) == exact &&
+              trt_resolve_export("OLEAUT32.DLL", "VariantInit", 0) == exact,
+          "symbol case fallback binds wrong-case import to same fn");
+    CHECK(trt_module_query("oleaut32.dll", "VariantInit") == 1 &&
+              trt_module_query("oleaut32.dll", "variantinit") == 1 &&
+              trt_module_query("oleaut32.dll", "VariantInitNope") == 0 &&
+              trt_resolve_export("oleaut32.dll", "VariantInitNope", 0) ==
+                  nullptr,
+          "module query agrees: CI binds, unknown still misses");
+    // Exact wins when two registered names differ only by case; the CI
+    // fallback takes the first table entry (documented in module_table).
+    static const trt_named_fn k_case_fns[] = {
+        {"CaseProbe", (void*)&case_probe_upper},
+        {"caseprobe", (void*)&case_probe_lower},
+    };
+    trt_module_register("coresmalls-test.dll", TRT_ROUTE_BUILTIN, k_case_fns,
+                        2);
+    CHECK(trt_resolve_export("coresmalls-test.dll", "CaseProbe", 0) ==
+                  (void*)&case_probe_upper &&
+              trt_resolve_export("coresmalls-test.dll", "caseprobe", 0) ==
+                  (void*)&case_probe_lower &&
+              trt_resolve_export("coresmalls-test.dll", "CASEPROBE", 0) ==
+                  (void*)&case_probe_upper,
+          "exact symbol wins over case-insensitive fallback");
   }
 
   printf("test_com: %d checks, %d failures\n", checks, failures);
