@@ -1362,6 +1362,9 @@ const mod_default k_defaults[] = {
     {"rasapi32.dll", TRT_ROUTE_BUILTIN},  // R11: truthful-empty RAS
     {"httpapi.dll", TRT_ROUTE_BUILTIN},   // R11: self-hosting unsupported
     {"websocket.dll", TRT_ROUTE_BUILTIN}, // R11: Win32 WebSocket E_NOTIMPL
+    {"mfc140.dll", TRT_ROUTE_BUILTIN},   // R15: MFC/ATL honesty bundle
+    {"mfc140u.dll", TRT_ROUTE_BUILTIN},
+    {"atl140.dll", TRT_ROUTE_BUILTIN},
     {"dinput8.dll", TRT_ROUTE_STUB},     // console input = XInput
     {"dinput.dll", TRT_ROUTE_STUB},
     {"gameinput.dll", TRT_ROUTE_STUB},   // GDK input

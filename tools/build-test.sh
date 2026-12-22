@@ -1795,3 +1795,11 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_crypt.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_crypt"
 "$out/test_crypt"
+# --- 74. MFC/ATL R15 slice 1: real CStringA/CStringW core over the
+#         documented CStringData layout, named-fail CWnd/CDialog
+#         creation + ATL COM registration, real ATL COM-pointer/
+#         HIMETRIC/version helpers, arity gaps = 0. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_mfc.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_mfc"
+"$out/test_mfc"
