@@ -1,5 +1,6 @@
 // tiramisu/src/trt/bridge_net_services.cpp
-// R11 slice 1: sensapi / rasapi32 / httpapi / websocket honest surface,
+// R11 slice 1: sensapi / rasapi32 / websocket honest surface, plus
+// httpapi registration (the real HTTP server is bridge_httpapi.cpp),
 // extracted read-only from the paused honestsurf draft
 // (~/tiramisu-fix-honestsurf, bridge_honest_surfaces.cpp) with the
 // corrections the R11 brief mandates, plus three more the draft/brief
@@ -15,9 +16,9 @@
 //     real surface is 13 functions; the one the draft missed is
 //     WebSocketGetGlobalProperty. Registering invented names would be
 //     a fake surface, so the real 13 are registered instead.
-// Export total is therefore 59 (sensapi 3 + rasapi32 22 + httpapi 21 +
-// websocket 13); the brief's "58" miscounted its own rasapi32 list
-// (11 A/W pairs = 22, not 20).
+// Export total was therefore 59 (sensapi 3 + rasapi32 22 + httpapi 21 +
+// websocket 13); httpapi has since grown to 26 real exports in
+// bridge_httpapi.cpp, for 64 across the four modules.
 //
 // Honesty rule: never fake connected/online/listening. No constant-TRUE
 // network answers, no invented adapter/connection/server/session, no
@@ -36,11 +37,12 @@
 //             NULL connection, handle calls ERROR_INVALID_HANDLE,
 //             RasGetErrorString really formats the codes this bridge
 //             returns.
-//   httpapi   HttpInitialize validates version/flags/reserved, then
-//             everything named-fails: no HTTP server, no fake request
-//             queue/session/listening state (self-hosting unavailable;
-//             UPnP/NAT reachability is a separate item and is not
-//             implied).
+//   httpapi   real HTTP/1.1 server in bridge_httpapi.cpp (sessions,
+//             URL groups, request queues, loopback/LAN listeners that
+//             really listen, 404/503 from the stack itself). SSL,
+//             HTTP/2, auth and async overlapped I/O stay parked named
+//             there; UPnP/NAT reachability is a separate item and is
+//             not implied.
 //   websocket every entry point E_NOTIMPL named, outs nulled. Distinct
 //             from WinHTTP WebSocket, which is real (bridge_winhttp).
 //
@@ -48,6 +50,8 @@
 // the entry point, so telemetry/log readers see the cause, not a bare
 // code.
 #include "bridge_net_services.h"
+
+#include "bridge_httpapi.h"
 
 #include "net_http.h"
 #include "thunk.h"
@@ -475,225 +479,7 @@ u32 TRT_GUEST_ABI trt_ns_RasGetErrorStringW(u32 error, u16* buf, u32 size) {
 
 }  // extern "C"
 
-namespace {
-
-// ---- httpapi.dll: HTTP Server API ----
-// No HTTP server exists here and none is simulated: a title that wants
-// to self-host gets ERROR_NOT_SUPPORTED at HttpInitialize (the
-// documented first call) instead of a fake request queue that never
-// receives anything, and never a listening state it cannot reach.
-// ID/handle-based close/cancel calls answer ERROR_INVALID_HANDLE /
-// ERROR_INVALID_PARAMETER because no such object can exist.
-// HTTPAPI_VERSION is a 4-byte struct passed by value (one x86 slot);
-// the *_ID types are u64 (two x86 slots, wide mask in x86_bridge.cpp).
-u32 http_not_supported(const char* what) {
-  return err_fail("httpapi", what, k_error_not_supported,
-                  "ERROR_NOT_SUPPORTED (httpapi: HTTP server unsupported "
-                  "(self-hosting unavailable))");
-}
-u32 http_invalid_handle(const char* what) {
-  return err_fail("httpapi", what, k_error_invalid_handle,
-                  "ERROR_INVALID_HANDLE (no HTTP request queue can "
-                  "exist here)");
-}
-u32 http_invalid_parameter(const char* what) {
-  return err_fail("httpapi", what, k_error_invalid_parameter,
-                  "ERROR_INVALID_PARAMETER (no HTTP server session or "
-                  "URL group can exist here)");
-}
-
-// HTTP_INITIALIZE_SERVER 0x1 / HTTP_INITIALIZE_CONFIG 0x2 (Wine http.h).
-bool http_flags_valid(u32 flags) {
-  return flags != 0 && (flags & ~0x00000003u) == 0;
-}
-
-}  // namespace
-
 extern "C" {
-
-u32 TRT_GUEST_ABI trt_ns_HttpInitialize(u32 version, u32 flags,
-                                        void* reserved) {
-  // HTTPAPI_VERSION { USHORT major; USHORT minor; } by value: major in
-  // the low half. Only 1.0 and 2.0 exist.
-  const u32 major = version & 0xFFFFu;
-  const u32 minor = version >> 16;
-  if (!((major == 1 || major == 2) && minor == 0) ||
-      !http_flags_valid(flags) || reserved != nullptr) {
-    return err_fail("httpapi", "HttpInitialize",
-                    k_error_invalid_parameter,
-                    "ERROR_INVALID_PARAMETER (version must be 1.0 or "
-                    "2.0, flags SERVER/CONFIG, reserved NULL)");
-  }
-  return http_not_supported("HttpInitialize");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpTerminate(u32 flags, void* reserved) {
-  if (!http_flags_valid(flags) || reserved != nullptr) {
-    return err_fail("httpapi", "HttpTerminate",
-                    k_error_invalid_parameter,
-                    "ERROR_INVALID_PARAMETER (flags SERVER/CONFIG, "
-                    "reserved NULL)");
-  }
-  return http_not_supported("HttpTerminate");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpCreateHttpHandle(void** handle_out,
-                                              u32 reserved) {
-  (void)reserved;
-  if (handle_out) *handle_out = nullptr;
-  return http_not_supported("HttpCreateHttpHandle");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpCreateRequestQueue(u32 version, const u16* name,
-                                                void* security, u32 flags,
-                                                void** handle_out) {
-  (void)version;
-  (void)name;
-  (void)security;
-  (void)flags;
-  if (handle_out) *handle_out = nullptr;
-  return http_not_supported("HttpCreateRequestQueue");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpCloseRequestQueue(void* handle) {
-  (void)handle;
-  return http_invalid_handle("HttpCloseRequestQueue");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpCreateServerSession(u32 version, u64* id_out,
-                                                 u32 reserved) {
-  (void)version;
-  (void)reserved;
-  if (id_out) *id_out = 0;
-  return http_not_supported("HttpCreateServerSession");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpCloseServerSession(u64 id) {
-  (void)id;
-  return http_invalid_parameter("HttpCloseServerSession");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpCreateUrlGroup(u64 session_id, u64* id_out,
-                                            u32 reserved) {
-  (void)session_id;
-  (void)reserved;
-  if (id_out) *id_out = 0;
-  return http_not_supported("HttpCreateUrlGroup");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpCloseUrlGroup(u64 id) {
-  (void)id;
-  return http_invalid_parameter("HttpCloseUrlGroup");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpAddUrlToUrlGroup(u64 group_id, const u16* url,
-                                              u64 context, u32 reserved) {
-  (void)group_id;
-  (void)url;
-  (void)context;
-  (void)reserved;
-  return http_invalid_parameter("HttpAddUrlToUrlGroup");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpRemoveUrlFromUrlGroup(u64 group_id,
-                                                   const u16* url, u32 flags) {
-  (void)group_id;
-  (void)url;
-  (void)flags;
-  return http_invalid_parameter("HttpRemoveUrlFromUrlGroup");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpReceiveHttpRequest(void* queue, u64 request_id,
-                                                u32 flags, void* request,
-                                                u32 size, u32* bytes_out,
-                                                void* overlapped) {
-  (void)queue;
-  (void)request_id;
-  (void)flags;
-  (void)request;
-  (void)size;
-  (void)overlapped;
-  if (bytes_out) *bytes_out = 0;
-  return http_not_supported("HttpReceiveHttpRequest");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpSendHttpResponse(void* queue, u64 request_id,
-                                              u32 flags, void* response,
-                                              void* cache_policy,
-                                              u32* bytes_out, void* reserved1,
-                                              u32 reserved2, void* overlapped,
-                                              void* log_data) {
-  (void)queue;
-  (void)request_id;
-  (void)flags;
-  (void)response;
-  (void)cache_policy;
-  (void)reserved1;
-  (void)reserved2;
-  (void)overlapped;
-  (void)log_data;
-  if (bytes_out) *bytes_out = 0;
-  return http_not_supported("HttpSendHttpResponse");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpCancelHttpRequest(void* queue, u64 request_id,
-                                               void* overlapped) {
-  (void)queue;
-  (void)request_id;
-  (void)overlapped;
-  return http_invalid_handle("HttpCancelHttpRequest");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpWaitForDisconnect(void* queue, u64 connection_id,
-                                               void* overlapped) {
-  (void)queue;
-  (void)connection_id;
-  (void)overlapped;
-  return http_invalid_handle("HttpWaitForDisconnect");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpSetUrlGroupProperty(u64 group_id, u32 property,
-                                                 void* info, u32 length) {
-  (void)group_id;
-  (void)property;
-  (void)info;
-  (void)length;
-  return http_invalid_parameter("HttpSetUrlGroupProperty");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpQueryUrlGroupProperty(u64 group_id, u32 property,
-                                                   void* info, u32 length,
-                                                   u32* return_length) {
-  (void)group_id;
-  (void)property;
-  (void)info;
-  (void)length;
-  if (return_length) *return_length = 0;
-  return http_invalid_parameter("HttpQueryUrlGroupProperty");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpSetServerSessionProperty(u64 session_id,
-                                                      u32 property, void* info,
-                                                      u32 length) {
-  (void)session_id;
-  (void)property;
-  (void)info;
-  (void)length;
-  return http_invalid_parameter("HttpSetServerSessionProperty");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpQueryServerSessionProperty(u64 session_id,
-                                                        u32 property,
-                                                        void* info, u32 length,
-                                                        u32* return_length) {
-  (void)session_id;
-  (void)property;
-  (void)info;
-  (void)length;
-  if (return_length) *return_length = 0;
-  return http_invalid_parameter("HttpQueryServerSessionProperty");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpSetRequestQueueProperty(void* queue, u32 property,
-                                                     void* info, u32 length) {
-  (void)queue;
-  (void)property;
-  (void)info;
-  (void)length;
-  return http_invalid_handle("HttpSetRequestQueueProperty");
-}
-u32 TRT_GUEST_ABI trt_ns_HttpQueryRequestQueueProperty(void* queue,
-                                                       u32 property, void* info,
-                                                       u32 length,
-                                                       u32* return_length) {
-  (void)queue;
-  (void)property;
-  (void)info;
-  (void)length;
-  if (return_length) *return_length = 0;
-  return http_invalid_handle("HttpQueryRequestQueueProperty");
-}
 
 // ---- websocket.dll: Win32 WebSocket Protocol Component API ----
 // Distinct from WinHTTP WebSocket (real, in bridge_winhttp). No
@@ -866,33 +652,6 @@ const trt_named_fn k_rasapi32[] = {
     NS_REAL("RasGetErrorStringW", trt_ns_RasGetErrorStringW),
 };
 
-const trt_named_fn k_httpapi[] = {
-    NS_NAMED("HttpInitialize", trt_ns_HttpInitialize),
-    NS_NAMED("HttpTerminate", trt_ns_HttpTerminate),
-    NS_NAMED("HttpCreateHttpHandle", trt_ns_HttpCreateHttpHandle),
-    NS_NAMED("HttpCreateRequestQueue", trt_ns_HttpCreateRequestQueue),
-    NS_NAMED("HttpCloseRequestQueue", trt_ns_HttpCloseRequestQueue),
-    NS_NAMED("HttpCreateServerSession", trt_ns_HttpCreateServerSession),
-    NS_NAMED("HttpCloseServerSession", trt_ns_HttpCloseServerSession),
-    NS_NAMED("HttpCreateUrlGroup", trt_ns_HttpCreateUrlGroup),
-    NS_NAMED("HttpCloseUrlGroup", trt_ns_HttpCloseUrlGroup),
-    NS_NAMED("HttpAddUrlToUrlGroup", trt_ns_HttpAddUrlToUrlGroup),
-    NS_NAMED("HttpRemoveUrlFromUrlGroup", trt_ns_HttpRemoveUrlFromUrlGroup),
-    NS_NAMED("HttpReceiveHttpRequest", trt_ns_HttpReceiveHttpRequest),
-    NS_NAMED("HttpSendHttpResponse", trt_ns_HttpSendHttpResponse),
-    NS_NAMED("HttpCancelHttpRequest", trt_ns_HttpCancelHttpRequest),
-    NS_NAMED("HttpWaitForDisconnect", trt_ns_HttpWaitForDisconnect),
-    NS_NAMED("HttpSetUrlGroupProperty", trt_ns_HttpSetUrlGroupProperty),
-    NS_NAMED("HttpQueryUrlGroupProperty", trt_ns_HttpQueryUrlGroupProperty),
-    NS_NAMED("HttpSetServerSessionProperty",
-             trt_ns_HttpSetServerSessionProperty),
-    NS_NAMED("HttpQueryServerSessionProperty",
-             trt_ns_HttpQueryServerSessionProperty),
-    NS_NAMED("HttpSetRequestQueueProperty",
-             trt_ns_HttpSetRequestQueueProperty),
-    NS_NAMED("HttpQueryRequestQueueProperty",
-             trt_ns_HttpQueryRequestQueueProperty),
-};
 
 const trt_named_fn k_websocket[] = {
     NS_NAMED("WebSocketCreateClientHandle",
@@ -931,8 +690,7 @@ int trt_bridge_register_net_services(void) {
                       NS_COUNT(k_sensapi));
   trt_module_register("rasapi32.dll", TRT_ROUTE_BUILTIN, k_rasapi32,
                       NS_COUNT(k_rasapi32));
-  trt_module_register("httpapi.dll", TRT_ROUTE_BUILTIN, k_httpapi,
-                      NS_COUNT(k_httpapi));
+  trt_bridge_register_httpapi();
   trt_module_register("websocket.dll", TRT_ROUTE_BUILTIN, k_websocket,
                       NS_COUNT(k_websocket));
   return 0;

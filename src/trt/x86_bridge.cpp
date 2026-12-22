@@ -1238,6 +1238,8 @@ static unsigned lookup_wide_mask(const char* module, const char* symbol) {
         if (sym_eq(symbol, "HttpQueryUrlGroupProperty")) return 0x1;
         if (sym_eq(symbol, "HttpSetServerSessionProperty")) return 0x1;
         if (sym_eq(symbol, "HttpQueryServerSessionProperty")) return 0x1;
+        if (sym_eq(symbol, "HttpReceiveRequestEntityBody")) return 0x2;
+        if (sym_eq(symbol, "HttpSendResponseEntityBody")) return 0x2;
     }
     // run113: oleaut32 DATE doubles (parameter 0 is two guest slots).
     if (mod_eq(module, "oleaut32") &&
@@ -5181,6 +5183,11 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     ARGENTRY("httpapi", "HttpQueryServerSessionProperty", 6)
     ARGENTRY("httpapi", "HttpSetRequestQueueProperty", 4)
     ARGENTRY("httpapi", "HttpQueryRequestQueueProperty", 5)
+    ARGENTRY("httpapi", "HttpShutdownRequestQueue", 1)
+    ARGENTRY("httpapi", "HttpAddUrl", 3)
+    ARGENTRY("httpapi", "HttpRemoveUrl", 2)
+    ARGENTRY("httpapi", "HttpReceiveRequestEntityBody", 8)
+    ARGENTRY("httpapi", "HttpSendResponseEntityBody", 9)
     ARGENTRY("websocket", "WebSocketCreateClientHandle", 3)
     ARGENTRY("websocket", "WebSocketCreateServerHandle", 3)
     ARGENTRY("websocket", "WebSocketBeginClientHandshake", 7)
@@ -5665,6 +5672,36 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "_telli64")) P(0x0);
         if (sym_eq(symbol, "_ultoa")) P(0x2);
         if (sym_eq(symbol, "strspn")) P(0x3);
+    }
+    // httpapi server (bridge_httpapi): pointer slots only; queue
+    // handles / session / group / request IDs are small integers.
+    if (mod_eq(module, "httpapi")) {
+        if (sym_eq(symbol, "HttpInitialize")) P(0x0);
+        if (sym_eq(symbol, "HttpTerminate")) P(0x0);
+        if (sym_eq(symbol, "HttpCreateHttpHandle")) P(0x1);
+        if (sym_eq(symbol, "HttpCreateRequestQueue")) P(0x16);
+        if (sym_eq(symbol, "HttpCloseRequestQueue")) P(0x0);
+        if (sym_eq(symbol, "HttpShutdownRequestQueue")) P(0x0);
+        if (sym_eq(symbol, "HttpCreateServerSession")) P(0x2);
+        if (sym_eq(symbol, "HttpCloseServerSession")) P(0x0);
+        if (sym_eq(symbol, "HttpCreateUrlGroup")) P(0x4);
+        if (sym_eq(symbol, "HttpCloseUrlGroup")) P(0x0);
+        if (sym_eq(symbol, "HttpAddUrlToUrlGroup")) P(0x4);
+        if (sym_eq(symbol, "HttpRemoveUrlFromUrlGroup")) P(0x4);
+        if (sym_eq(symbol, "HttpAddUrl")) P(0x2);
+        if (sym_eq(symbol, "HttpRemoveUrl")) P(0x2);
+        if (sym_eq(symbol, "HttpReceiveHttpRequest")) P(0xD0);
+        if (sym_eq(symbol, "HttpReceiveRequestEntityBody")) P(0xD0);
+        if (sym_eq(symbol, "HttpSendHttpResponse")) P(0x6F0);
+        if (sym_eq(symbol, "HttpSendResponseEntityBody")) P(0x1E0);
+        if (sym_eq(symbol, "HttpCancelHttpRequest")) P(0x8);
+        if (sym_eq(symbol, "HttpWaitForDisconnect")) P(0x8);
+        if (sym_eq(symbol, "HttpSetUrlGroupProperty")) P(0x8);
+        if (sym_eq(symbol, "HttpQueryUrlGroupProperty")) P(0x28);
+        if (sym_eq(symbol, "HttpSetServerSessionProperty")) P(0x8);
+        if (sym_eq(symbol, "HttpQueryServerSessionProperty")) P(0x28);
+        if (sym_eq(symbol, "HttpSetRequestQueueProperty")) P(0x4);
+        if (sym_eq(symbol, "HttpQueryRequestQueueProperty")) P(0x14);
     }
     if (mod_eq(module, "winmm") || mod_eq(module, "winmmbase")) {
         if (sym_eq(symbol, "mciGetErrorStringA") || sym_eq(symbol, "mciGetErrorStringW") ||
