@@ -7906,7 +7906,7 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
         nargs = trt_dynamic_deduce_arg_count(module, symbol);
         char buf[256];
         snprintf(buf, sizeof(buf),
-                 "x86_bridge: [AUTONOMOUS SYNTHESIS] %s!%s deduced stdcall nargs=%d",
+                 "x86_bridge: [HONEST-FAIL] %s!%s deduced stdcall nargs=%d",
                  module, symbol ? symbol : "?", nargs);
         if (ctx->log) ctx->log(buf);
     }
@@ -7928,7 +7928,7 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
     if (!fn) {
         uint32_t syn_val = (uint32_t)trt_dynamic_deduce_return_val(module, symbol);
         char buf[256];
-        snprintf(buf, sizeof(buf), "x86_bridge: unresolved %s!%s -> dynamic synth return 0x%x",
+        snprintf(buf, sizeof(buf), "x86_bridge: [HONEST-FAIL] unresolved %s!%s -> honest-fail return 0x%x",
                  module, symbol ? symbol : "?", syn_val);
         if (ctx->log) ctx->log(buf);
         *out_nargs = nargs;

@@ -1,5 +1,32 @@
 // tiramisu/src/trt/dynamic_api.cpp
-// Universal Dynamic API Synthesizer & Intelligent Blanket Thunking.
+// Honest-fail thunking for unresolved imports (R1, 2026-12-22).
+//
+// Replaces the former "autonomous synthesis" blanket, which returned
+// name-inferred SUCCESS for every unresolved import (pseudo-handles,
+// SteamAPI_Init -> 1, a universal COM object whose QueryInterface
+// answered S_OK for any IID, FMOD/EOS/NvAPI/ags success codes). That
+// masked coverage, contradicted bridge_steam's auth-only policy, and
+// pushed games into states no real Windows produces, crashing later
+// with no named cause.
+//
+// Now the thunk returns the family's documented FAILURE (see
+// trt_dynamic_honest_fail_return), the bind is logged once by name, and
+// telemetry records mod!sym in missing_imports + last_events so the
+// crash queue and the launch verdict see the real gap. Anti-cheat/DRM
+// modules are named NOT SUPPORTED; nothing here shims or bypasses them.
+//
+// Deliberate exceptions (explicit, not silent):
+//  - SteamAPI_RestartAppIfNecessary -> 0 ("no restart"): mirrors
+//    bridge_steam's auth-only policy. It claims nothing about Steam
+//    being present; the following SteamAPI_Init honestly fails, and a
+//    DRM'd build then fails its own verification visibly.
+//  - crs_start_handler -> 0 (false): documented "crash reporter
+//    disabled" answer; no reporter is faked as running.
+//  - Bink* (non-open) -> 0: unreachable in correct code once BinkOpen
+//    has honestly returned NULL; 0 is the no-wait/no-op answer for the
+//    frame-pacing calls that might still be reached.
+//  - tbs.dll -> TBS_E_TPM_NOT_FOUND: already honest before R1, kept.
+//  - stdcall arg-count deduction: ABI necessity, not success.
 #include "dynamic_api.h"
 #include "thunk.h"
 #include "trt.h"
@@ -15,233 +42,147 @@ namespace {
 std::mutex g_synth_mu;
 std::unordered_set<std::string> g_synthesized_symbols;
 
-// Universal COM Object Implementation
-// Vtable containing 256 slots following Microsoft x64 calling convention (TRT_GUEST_ABI / ms_abi).
-// QueryInterface returns the universal COM object itself with S_OK.
-// AddRef returns 2, Release returns 1.
-// All interface methods return S_OK (0).
+bool has_prefix(const char* s, const char* prefix) {
+  return strncmp(s, prefix, strlen(prefix)) == 0;
+}
 
-static int TRT_GUEST_ABI universal_com_QueryInterface(void* self, const void* riid, void** ppv) {
-  (void)riid;
-  if (ppv) {
-    *ppv = self;
-    return 0; // S_OK
+// Sign-extend a 32-bit failure code (HRESULT / NVAPI status) into the
+// 64-bit return register so both eax and rax readers see the failure.
+uint64_t fail32(int32_t v) { return (uint64_t)(int64_t)v; }
+
+constexpr int32_t kENotImpl = (int32_t)0x80004001;  // E_NOTIMPL
+
+bool ci_contains(const char* hay, const char* needle) {
+  const size_t nlen = strlen(needle);
+  if (!nlen) return false;
+  for (const char* p = hay; *p; ++p) {
+    size_t i = 0;
+    while (i < nlen && p[i]) {
+      char a = p[i], b = needle[i];
+      if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+      if (a != b) break;
+      ++i;
+    }
+    if (i == nlen) return true;
   }
-  return (int)0x80004003; // E_POINTER
-}
-
-static uint32_t TRT_GUEST_ABI universal_com_AddRef(void* self) {
-  (void)self;
-  return 2;
-}
-
-static uint32_t TRT_GUEST_ABI universal_com_Release(void* self) {
-  (void)self;
-  return 1;
-}
-
-static int TRT_GUEST_ABI universal_com_stub_method(void* self, void* a1, void* a2, void* a3) {
-  (void)self; (void)a1; (void)a2; (void)a3;
-  return 0; // S_OK
-}
-
-struct UniversalComObject {
-  const void* const* lpVtbl;
-};
-
-static const void* g_universal_com_vtable[256] = { nullptr };
-static UniversalComObject g_universal_com_instance = { nullptr };
-static std::once_flag g_com_init_flag;
-
-void init_universal_com() {
-  g_universal_com_vtable[0] = (const void*)&universal_com_QueryInterface;
-  g_universal_com_vtable[1] = (const void*)&universal_com_AddRef;
-  g_universal_com_vtable[2] = (const void*)&universal_com_Release;
-  for (int i = 3; i < 256; ++i) {
-    g_universal_com_vtable[i] = (const void*)&universal_com_stub_method;
-  }
-  g_universal_com_instance.lpVtbl = g_universal_com_vtable;
+  return false;
 }
 
 } // namespace
 
 extern "C" {
 
-void* trt_dynamic_universal_com_object(void) {
-  std::call_once(g_com_init_flag, init_universal_com);
-  return &g_universal_com_instance;
+int trt_dynamic_is_not_supported_module(const char* module) {
+  if (!module) return 0;
+  // Anti-cheat and DRM/copy-protection: NOT SUPPORTED plainly. Detection
+  // only, for the bind log / telemetry / verdict wording.
+  static const char* const k_not_supported[] = {
+      "easyanticheat", "beclient", "battleye", "vanguard", "ricochet",
+      "xigncode", "gameguard", "nprotect", "punkbuster", "fairfight",
+      "denuvo", "themida", "vmprotect", "securom", "starforce",
+      "enigma", "arxan",
+  };
+  for (const char* name : k_not_supported)
+    if (ci_contains(module, name)) return 1;
+  return 0;
+}
+
+uint64_t trt_dynamic_honest_fail_return(const char* module, const char* symbol) {
+  if (!symbol) return 0;
+  if (symbol[0] == '#') return 0;  // ordinal: NULL/FALSE, never success
+
+  // TPM Base Services: already honest before R1.
+  if ((module && strcmp(module, "tbs.dll") == 0) ||
+      has_prefix(symbol, "Tbsi_") || has_prefix(symbol, "Tbsip_")) {
+    return 0x80284001u;  // TBS_E_TPM_NOT_FOUND
+  }
+
+  // Crash-reporter disable answer (see header exceptions). Before the
+  // generic crash-reporter failure below.
+  if (strcmp(symbol, "crs_start_handler") == 0) return 0;
+
+  // --- Steamworks: auth-only policy; never fake a live client. ---
+  if (strcmp(symbol, "SteamAPI_InitFlat") == 0)
+    return 1;  // k_ESteamAPIInitResult_FailedGeneric
+  if (strcmp(symbol, "SteamAPI_Init") == 0 ||
+      strcmp(symbol, "SteamAPI_InitEx") == 0 ||
+      strcmp(symbol, "SteamAPI_InitSafe") == 0 ||
+      has_prefix(symbol, "SteamAPI_IsSteamRunning"))
+    return 0;  // false: no Steam client here
+  if (has_prefix(symbol, "SteamAPI_RestartAppIfNecessary"))
+    return 0;  // exception, see file header: Init fails next, honestly
+  if (has_prefix(symbol, "SteamAPI_") || has_prefix(symbol, "SteamInternal_") ||
+      has_prefix(symbol, "SteamAppList") || has_prefix(symbol, "SteamApps") ||
+      has_prefix(symbol, "SteamFriends") || has_prefix(symbol, "SteamUtils") ||
+      has_prefix(symbol, "SteamUser") || has_prefix(symbol, "SteamRemoteStorage") ||
+      has_prefix(symbol, "SteamScreenshots") || has_prefix(symbol, "SteamMatchmaking") ||
+      has_prefix(symbol, "SteamNetworking") || has_prefix(symbol, "SteamHTTP") ||
+      has_prefix(symbol, "SteamController") || has_prefix(symbol, "SteamUGC") ||
+      has_prefix(symbol, "SteamInput") || has_prefix(symbol, "SteamGameServer") ||
+      has_prefix(symbol, "SteamInventory") || has_prefix(symbol, "SteamParties"))
+    return 0;  // NULL interface / invalid handle / false
+
+  // --- Audio/video middleware: documented failure codes. ---
+  if (has_prefix(symbol, "FMOD_")) return 64;   // FMOD_ERR_UNSUPPORTED
+  if (has_prefix(symbol, "Ak") || has_prefix(symbol, "AK::"))
+    return 2;                                   // AK_Fail (AK_Success=1)
+  if (has_prefix(symbol, "BinkOpen")) return 0; // NULL handle: no decoder
+  if (has_prefix(symbol, "Bink")) return 0;     // unreachable, see header
+
+  // --- Online / GPU-vendor middleware. ---
+  if (has_prefix(symbol, "EOS_Platform_Create") ||
+      has_prefix(symbol, "EOS_Platform_Get"))
+    return 0;                                   // NULL platform/interface
+  if (has_prefix(symbol, "EOS_")) return 17;    // EOS_NotConfigured
+  if (has_prefix(symbol, "Discord")) return 1;  // DiscordResult_ServiceUnavailable
+  if (strstr(symbol, "QueryInterface") && has_prefix(symbol, "NvAPI"))
+    return 0;                                   // NULL function pointer
+  if (has_prefix(symbol, "NvAPI_Initialize"))
+    return fail32(-160);                        // NVAPI_NVIDIA_NOT_FOUND
+  if (has_prefix(symbol, "NvAPI_"))
+    return fail32(-178);                        // NVAPI_API_NOT_INITIALIZED
+  if (has_prefix(symbol, "agsGetVersion")) return 0;
+  if (has_prefix(symbol, "ags")) return 1;      // AGS_FAILURE
+  if (has_prefix(symbol, "GFSDK_")) return 1;   // nonzero GFSDK failure
+  if (has_prefix(symbol, "Crashpad_") || has_prefix(symbol, "Breakpad_") ||
+      has_prefix(symbol, "sentry_"))
+    return 1;                                   // reporter not running
+
+  // --- Win32 handle creators: NULL, or INVALID_HANDLE_VALUE where that
+  // is the documented failure (CreateFile/FindFirstFile/GetStdHandle). ---
+  if (has_prefix(symbol, "CreateFile") || has_prefix(symbol, "FindFirst") ||
+      has_prefix(symbol, "GetStdHandle"))
+    return fail32(-1);                          // INVALID_HANDLE_VALUE
+  // HRESULT-returning creators reached through a Create* name.
+  if (strstr(symbol, "DXGI") || strstr(symbol, "D3D"))
+    return fail32(kENotImpl);
+  if (has_prefix(symbol, "CoTaskMem")) return 0;  // NULL allocation
+  if (has_prefix(symbol, "Create") || has_prefix(symbol, "Open") ||
+      has_prefix(symbol, "LoadLibrary") || has_prefix(symbol, "GetModuleHandle") ||
+      has_prefix(symbol, "GetProcAddress") || has_prefix(symbol, "BeginPaint") ||
+      has_prefix(symbol, "VirtualAlloc") || has_prefix(symbol, "HeapAlloc") ||
+      has_prefix(symbol, "GlobalAlloc") || has_prefix(symbol, "LocalAlloc"))
+    return 0;                                   // NULL handle/pointer
+
+  // --- Status-code families. ---
+  if (has_prefix(symbol, "Reg")) return 50;     // ERROR_NOT_SUPPORTED
+  if (has_prefix(symbol, "WSAStartup")) return 10093;  // WSANOTINITIALISED
+  if (has_prefix(symbol, "WSA") || has_prefix(symbol, "Wsa"))
+    return fail32(-1);                          // SOCKET_ERROR
+  if (has_prefix(symbol, "Co") || has_prefix(symbol, "D3D") ||
+      has_prefix(symbol, "DXGI") || has_prefix(symbol, "XAudio") ||
+      has_prefix(symbol, "MF") || has_prefix(symbol, "Direct"))
+    return fail32(kENotImpl);                   // HRESULT failure, visible
+
+  // Everything else (BOOL setters/queries, counts, versions, metrics,
+  // VirtualQuery, unknown symbols): FALSE / NULL / 0. A caller that
+  // checks gets the truth; no success value is ever invented.
+  return 0;
 }
 
 uint64_t trt_dynamic_deduce_return_val(const char* module, const char* symbol) {
-  (void)module;
-  if (!symbol) return 0;
-
-  // Ordinal fallback
-  if (symbol[0] == '#') return 0;
-
-  // Hash symbol name for stable, non-zero pseudo-handles
-  uint32_t h = 0x55555555;
-  for (const char* p = symbol; *p; ++p) {
-    h = (h * 33) ^ (unsigned char)(*p);
-  }
-  uint64_t pseudo_handle = 0x77000000ULL | (uint64_t)((h & 0x00FFFFFE) + 2);
-
-  // 1. Steamworks API
-  if (strncmp(symbol, "SteamAPI_Init", 13) == 0 ||
-      strncmp(symbol, "SteamAPI_IsSteamRunning", 23) == 0) {
-    return 1; // true
-  }
-  if (strncmp(symbol, "SteamAPI_RestartAppIfNecessary", 30) == 0) {
-    return 0; // false: no need to restart through Steam client
-  }
-  if (strncmp(symbol, "SteamInternal_CreateInterface", 29) == 0 ||
-      strncmp(symbol, "SteamInternal_FindOrCreateUserInterface", 39) == 0 ||
-      strncmp(symbol, "SteamInternal_FindOrCreateGameServerInterface", 45) == 0 ||
-      strcmp(symbol, "SteamAppList") == 0 ||
-      strcmp(symbol, "SteamApps") == 0 ||
-      strcmp(symbol, "SteamFriends") == 0 ||
-      strcmp(symbol, "SteamUtils") == 0 ||
-      strcmp(symbol, "SteamUser") == 0 ||
-      strcmp(symbol, "SteamUserStats") == 0 ||
-      strcmp(symbol, "SteamRemoteStorage") == 0 ||
-      strcmp(symbol, "SteamScreenshots") == 0 ||
-      strcmp(symbol, "SteamMatchmaking") == 0 ||
-      strcmp(symbol, "SteamMatchmakingServers") == 0 ||
-      strcmp(symbol, "SteamNetworking") == 0 ||
-      strcmp(symbol, "SteamHTTP") == 0 ||
-      strcmp(symbol, "SteamController") == 0 ||
-      strcmp(symbol, "SteamUGC") == 0 ||
-      strcmp(symbol, "SteamInput") == 0) {
-    return (uint64_t)(uintptr_t)trt_dynamic_universal_com_object();
-  }
-  if (strncmp(symbol, "SteamAPI_GetHSteamUser", 22) == 0 ||
-      strncmp(symbol, "SteamAPI_GetHSteamPipe", 22) == 0) {
-    return pseudo_handle;
-  }
-
-  // 2. Audio Middleware (FMOD, Wwise, Bink, OpenAL, Miles)
-  if (strncmp(symbol, "FMOD_", 5) == 0) {
-    return 0; // FMOD_OK (0)
-  }
-  if (strncmp(symbol, "Ak", 2) == 0 || strncmp(symbol, "AK::", 4) == 0) {
-    return 1; // AK_Success (1) in Audiokinetic Wwise SDK
-  }
-  if (strncmp(symbol, "BinkOpen", 8) == 0) {
-    return pseudo_handle;
-  }
-  if (strncmp(symbol, "Bink", 4) == 0) {
-    return 0;
-  }
-
-  // 3. Epic Online Services (EOS) & Discord & Galaxy & NVAPI & AMD AGS & NVIDIA GFSDK
-  if (strncmp(symbol, "EOS_Initialize", 14) == 0 ||
-      strncmp(symbol, "EOS_Shutdown", 12) == 0) {
-    return 0; // EOS_Success (0)
-  }
-  if (strncmp(symbol, "EOS_Platform_Create", 19) == 0 ||
-      strncmp(symbol, "EOS_Platform_Get", 16) == 0) {
-    return pseudo_handle;
-  }
-  if (strncmp(symbol, "DiscordCreate", 13) == 0) {
-    return 0; // DiscordResult_Ok (0)
-  }
-  if (strncmp(symbol, "NvAPI_Initialize", 16) == 0 ||
-      strncmp(symbol, "NvAPI_", 6) == 0) {
-    return 0; // NVAPI_OK (0)
-  }
-  if (strncmp(symbol, "ags", 3) == 0) {
-    return 0; // AGS_SUCCESS (0)
-  }
-  if (strncmp(symbol, "GFSDK_", 6) == 0) {
-    return 0; // GFSDK_OK (0)
-  }
-  if (strncmp(symbol, "Crashpad_", 9) == 0 ||
-      strncmp(symbol, "Breakpad_", 9) == 0 ||
-      strncmp(symbol, "sentry_", 7) == 0 ||
-      strcmp(symbol, "crs_start_handler") == 0) {
-    return 0;
-  }
-
-  // TPM Base Services (tbs.dll) - returns TBS_E_TPM_NOT_FOUND (0x80284001)
-  if ((module && strcmp(module, "tbs.dll") == 0) ||
-      strncmp(symbol, "Tbsi_", 5) == 0 ||
-      strncmp(symbol, "Tbsip_", 6) == 0) {
-    return 0x80284001u;
-  }
-
-  // 4. Handle & Object Creators / Openers / Loaders
-  if (strncmp(symbol, "Create", 6) == 0 ||
-      strncmp(symbol, "Open", 4) == 0 ||
-      strncmp(symbol, "FindFirst", 9) == 0 ||
-      strncmp(symbol, "LoadLibrary", 11) == 0 ||
-      strncmp(symbol, "GetModuleHandle", 15) == 0 ||
-      strncmp(symbol, "GetStdHandle", 12) == 0 ||
-      strncmp(symbol, "BeginPaint", 10) == 0 ||
-      strncmp(symbol, "VirtualAlloc", 12) == 0 ||
-      strncmp(symbol, "HeapAlloc", 9) == 0 ||
-      strncmp(symbol, "GlobalAlloc", 11) == 0 ||
-      strncmp(symbol, "LocalAlloc", 10) == 0) {
-    return pseudo_handle;
-  }
-
-  // 5. Booleans & Success-by-default modifiers
-  if (strncmp(symbol, "QueryPerformance", 16) == 0 ||
-      strncmp(symbol, "GetClientRect", 13) == 0 ||
-      strncmp(symbol, "GetWindowRect", 13) == 0 ||
-      strncmp(symbol, "AdjustWindowRect", 16) == 0 ||
-      strncmp(symbol, "Is", 2) == 0 ||
-      strncmp(symbol, "Set", 3) == 0 ||
-      strncmp(symbol, "Close", 5) == 0 ||
-      strncmp(symbol, "Delete", 6) == 0 ||
-      strncmp(symbol, "Post", 4) == 0 ||
-      strncmp(symbol, "Peek", 4) == 0 ||
-      strncmp(symbol, "Update", 6) == 0 ||
-      strncmp(symbol, "Enable", 6) == 0 ||
-      strncmp(symbol, "Initialize", 10) == 0 ||
-      strncmp(symbol, "Destroy", 7) == 0 ||
-      strncmp(symbol, "Show", 4) == 0 ||
-      strncmp(symbol, "Hide", 4) == 0 ||
-      strncmp(symbol, "Reset", 5) == 0 ||
-      strncmp(symbol, "Play", 4) == 0 ||
-      strncmp(symbol, "Stop", 4) == 0 ||
-      strncmp(symbol, "Pause", 5) == 0 ||
-      strncmp(symbol, "VirtualFree", 11) == 0 ||
-      strncmp(symbol, "HeapFree", 8) == 0 ||
-      strncmp(symbol, "Release", 7) == 0) {
-    return 1;
-  }
-
-  if (strcmp(symbol, "GetSystemMetrics") == 0) {
-    return 1080;
-  }
-
-  // 6. COM / HRESULT / Win32 Status
-  if (strncmp(symbol, "Co", 2) == 0 ||
-      strncmp(symbol, "Reg", 3) == 0 ||
-      strncmp(symbol, "D3D", 3) == 0 ||
-      strncmp(symbol, "DXGI", 4) == 0 ||
-      strncmp(symbol, "XAudio", 6) == 0 ||
-      strncmp(symbol, "MF", 2) == 0 ||
-      strncmp(symbol, "Direct", 6) == 0 ||
-      strncmp(symbol, "Wsa", 3) == 0 ||
-      strncmp(symbol, "WSA", 3) == 0) {
-    return 0; // S_OK / ERROR_SUCCESS
-  }
-
-  // 7. Versioning & Dimensions
-  if (strncmp(symbol, "GetVersion", 10) == 0) {
-    return 0x0A00; // Windows 10
-  }
-  if (strstr(symbol, "Count") || strstr(symbol, "Length") || strstr(symbol, "Size")) {
-    return 1;
-  }
-
-  // 8. Memory queries
-  if (strncmp(symbol, "VirtualQuery", 12) == 0) {
-    return 48; // sizeof(MEMORY_BASIC_INFORMATION64)
-  }
-
-  return 0;
+  return trt_dynamic_honest_fail_return(module, symbol);
 }
 
 int trt_dynamic_deduce_arg_count(const char* module, const char* symbol) {
@@ -329,9 +270,9 @@ int trt_dynamic_is_engine_entrypoint(const char* module, const char* symbol) {
 }
 
 void* trt_dynamic_synthesize_api(const char* module, const char* symbol, uint16_t ordinal) {
-  // Single choke point for every synthesis caller (PE64 imports, PE64/PE32
-  // delay imports, module-table stub routes, x86 traps): never hand back a
-  // fake UnityMain. The loader then fails the import by name.
+  // Single choke point for every caller (PE64 imports, PE64/PE32 delay
+  // imports, module-table stub routes, x86 traps): never hand back a
+  // thunked UnityMain. The loader then fails the import by name.
   if (trt_dynamic_is_engine_entrypoint(module, symbol)) {
     char log_buf[256];
     snprintf(log_buf, sizeof(log_buf),
@@ -349,7 +290,7 @@ void* trt_dynamic_synthesize_api(const char* module, const char* symbol, uint16_
   }
 
   std::string full_key = std::string(mod_name) + "!" + sym_name;
-  uint64_t ret_val = trt_dynamic_deduce_return_val(mod_name, sym_name);
+  uint64_t ret_val = trt_dynamic_honest_fail_return(mod_name, sym_name);
 
   bool first_time = false;
   {
@@ -361,14 +302,19 @@ void* trt_dynamic_synthesize_api(const char* module, const char* symbol, uint16_
   }
 
   if (first_time) {
-    char log_buf[384];
+    // Telemetry parses this line into missing_imports + last_events
+    // (imp:/honestfail: mod!sym); keep the format stable.
+    char log_buf[448];
     snprintf(log_buf, sizeof(log_buf),
-             "trt: [AUTONOMOUS SYNTHESIS] synthesized dynamic API %s!%s (inferred ret=0x%llx)",
-             mod_name, sym_name, (unsigned long long)ret_val);
+             "trt: [HONEST-FAIL] unresolved import %s!%s -> honest-fail thunk (ret=0x%llx)%s",
+             mod_name, sym_name, (unsigned long long)ret_val,
+             trt_dynamic_is_not_supported_module(mod_name)
+                 ? " NOT SUPPORTED (anti-cheat/DRM module)"
+                 : "");
     trt_core_log(log_buf);
   }
 
-  return trt_thunk_make_ext(trt_core_backend(), "SYNTH", mod_name, sym_name, ret_val);
+  return trt_thunk_make_ext(trt_core_backend(), "HONESTFAIL", mod_name, sym_name, ret_val);
 }
 
 } // extern "C"

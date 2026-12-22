@@ -1092,7 +1092,7 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
         void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
         if (!fn && !strict && !trt_runtime_depot_has_source(mod_name) &&
             !is_non_synthesizable_engine_mod(mod_name)) {
-          // Universal Dynamic API Blanket: synthesize fail-visible adaptive thunk
+          // R1: bind an honest-fail thunk (named failure at call time)
           fn = trt_dynamic_synthesize_api(mod_name, sym_name, ordinal);
         }
         if (!fn) {
@@ -1323,7 +1323,7 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
         }
         void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
         if (!fn && !strict) {
-          // Dynamic API Blanket: synthesize intelligent adaptive thunk with deduced return value
+          // R1: bind an honest-fail thunk (named failure at call time)
           fn = trt_dynamic_synthesize_api(mod_name, sym_name, ordinal);
         }
         if (fn) {
@@ -1884,7 +1884,7 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
         void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
         if (!fn && !ordinal) fn = trt_pe32_crt_intrinsic(mod_name, sym_name);
         if (!fn) {
-          // Dynamic API Blanket: synthesize intelligent adaptive thunk with deduced return value
+          // R1: bind an honest-fail thunk (named failure at call time)
           fn = trt_dynamic_synthesize_api(mod_name, sym_name, ordinal);
         }
         u32 slot = 0;
