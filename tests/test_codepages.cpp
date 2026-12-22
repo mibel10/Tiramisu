@@ -101,7 +101,7 @@ int main() {
       {1258, (char)0xE0, 0x00E0}, {874, (char)0xA1, 0x0E01},
       {437, (char)0x81, 0x00FC},  {850, (char)0x81, 0x00FC},
       {866, (char)0x80, 0x0410},  {28591, (char)0xE9, 0x00E9},
-      {28591, (char)0x80, 0x0080}, {20866, (char)0xE0, 0x044E},
+      {28591, (char)0x80, 0x0080}, {20866, (char)0xE0, 0x042E}  // KOI8-R 0xE0 is capital Yu; small yu is 0xC0,
   };
   for (const Sb& s : sbs) {
     CHECK(mb_eq(s.cp, &s.b, 1, &s.u, 1), "SBCS decode");
