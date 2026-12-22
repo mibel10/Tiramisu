@@ -14,6 +14,7 @@
 // exactly (IUnknown + IDXGIObject + IDXGIFactory + IDXGIFactory1 +
 // IDXGIFactory2 = 25 slots).
 #include "bridge_d3d.h"
+#include "bridge_d3d10.h"
 #include "bridge_d3d12.h"
 #include "bridge_esram.h"
 #include "tfx_policy.h"
@@ -1923,6 +1924,19 @@ int TRT_GUEST_ABI fake_sc_Present(void* self, u32 sync, u32 flags) {
 }
 int TRT_GUEST_ABI fake_sc_GetBuffer(void* self, u32 buffer, const void* riid, void** out) {
   (void)self;
+  // D3D10 guests ask for the backbuffer as ID3D10Texture2D /
+  // ID3D10Resource; console DXGI rejects D3D10 IIDs, so translate to
+  // the ID3D11 equivalents before forwarding. The returned raw host
+  // texture is layout-compatible as ID3D10Texture2D, and the D3D10
+  // bridge's unwrap passes raw host objects through.
+  static const u8 k_iid_d3d11_tex2d[16] = {0xf2,0xaa,0x15,0x6f,0x08,0xd2,
+      0x89,0x4e,0x9a,0xb4,0x48,0x95,0x35,0xd3,0x4f,0x9c};
+  static const u8 k_iid_d3d11_resource[16] = {0xf3,0x63,0x8e,0xdc,0x2b,0xd1,
+      0x52,0x49,0xb4,0x7b,0x5e,0x45,0x02,0x6a,0x86,0x2d};
+  if (guid_eq(riid, 0x9b7e4c04u, 0x342c, 0x4106, 0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0))
+    riid = k_iid_d3d11_tex2d;
+  else if (guid_eq(riid, 0x9b7e4c01u, 0x342c, 0x4106, 0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0))
+    riid = k_iid_d3d11_resource;
   if (!g_sc_is_d3d12) g_d3d11_buffers.fetch_add(1, std::memory_order_relaxed);
   void* sc = active_sc();
   void* slot = real_sc_slot(9);
@@ -4748,6 +4762,19 @@ extern "C" void trt_telemetry_note_present(int hr) {
   record_present(0, hr);
 }
 
+// Shared with the D3D10 bridge: DXGI_SWAP_CHAIN_DESC, using the same
+// layout as IDXGIFactory::CreateSwapChain (desc u32 indices 0,1,4,10,
+// 15,16; sampling 7,8; OutputWindow at +48).
+int trt_bridge_create_swapchain_from_desc(const void* dxgi_swap_chain_desc,
+                                          void** out_swapchain) {
+  const auto* desc = static_cast<const u32*>(dxgi_swap_chain_desc);
+  return create_swapchain_impl(g_hooks.device, desc ? desc[0] : 0,
+      desc ? desc[1] : 0, desc ? desc[4] : 0, desc ? desc[10] : 0,
+      desc ? desc[15] : 3, out_swapchain, desktop_swapchain_window(desc),
+      desc ? swapchain_sampling{desc[7], desc[8]} : swapchain_sampling{},
+      desc ? desc[16] : 0);
+}
+
 // D3D11CreateDeviceAndSwapChain(... , out_swapchain, out_device, out_level,
 //                                 out_context)
 extern "C" int TRT_GUEST_ABI trt_D3D11CreateDeviceAndSwapChain(void* adapter, u32 driver_type,
@@ -4767,13 +4794,8 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDeviceAndSwapChain(void* adapter, u3
   if (hr != 0) return hr;
 
   if (out_swapchain) {
-    // DXGI_SWAP_CHAIN_DESC, using the same layout as IDXGIFactory::CreateSwapChain.
-    const auto* desc = static_cast<const u32*>(swapchain_desc);
-    const int result = create_swapchain_impl(g_hooks.device, desc ? desc[0] : 0,
-        desc ? desc[1] : 0, desc ? desc[4] : 0, desc ? desc[10] : 0,
-        desc ? desc[15] : 3, out_swapchain, desktop_swapchain_window(desc),
-        desc ? swapchain_sampling{desc[7], desc[8]} : swapchain_sampling{},
-        desc ? desc[16] : 0);
+    const int result =
+        trt_bridge_create_swapchain_from_desc(swapchain_desc, out_swapchain);
     if (result < 0) {
       record_gfx_hr("d3d11_createdevice", static_cast<u32>(result));
       return result;
@@ -5291,6 +5313,7 @@ int trt_bridge_register_d3d(void) {
                        (int)(sizeof(k_d3d11_fns) / sizeof(k_d3d11_fns[0])));
   trt_module_register("dxgi.dll", TRT_ROUTE_BUILTIN, k_dxgi_fns,
                        (int)(sizeof(k_dxgi_fns) / sizeof(k_dxgi_fns[0])));
+  trt_bridge_register_d3d10();
   return 0;
 }
 

@@ -69,6 +69,9 @@ SPEC_FOR_MODULE = {
     "cryptui": "cryptui",
     "d3d8": "d3d8",
     "d3d9": "d3d9",
+    "d3d10": "d3d10",
+    "d3d10_1": "d3d10_1",
+    "d3d10core": "d3d10core",
     "d3d11": "d3d11",
     # Tiramisu's own d3d9 surface lives in a module that Windows has no spec
     # for; it exports exactly what d3d9.dll does.

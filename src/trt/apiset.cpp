@@ -240,7 +240,7 @@ const apiset_rule k_rules[] = {
     {"api-ms-win-ntuser", "user32.dll"},
     {"api-ms-win-dxgi", "dxgi.dll"},
     {"api-ms-win-d3d11", "d3d11.dll"},
-    {"api-ms-win-d3d10", "d3d11.dll"},
+    {"api-ms-win-d3d10", "d3d10.dll"},
     {"api-ms-win-d3d12", "d3d12.dll"},
     {"api-ms-win-gdi", "gdi32.dll"},
     {"api-ms-win-dinput", "dinput8.dll"},
