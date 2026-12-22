@@ -22,6 +22,10 @@
 #include <string>
 #include <string.h>
 #include <vector>
+#include <set>
+#include <utility>
+#include <cctype>
+#include "bridge_crypt32.h"
 
 extern "C" {
 void TRT_STDCALL trt_SetLastError(u32 e);
@@ -1200,54 +1204,1212 @@ u8 TRT_GUEST_ABI sec_GetUserNameExA(int format, char* buf, u32* len_io) {
   return 1;
 }
 
-i32 TRT_GUEST_ABI sec_EnumerateSecurityPackages(u32* count, void** pkgs) {
-  if (count) *count = 0;
-  if (pkgs) *pkgs = nullptr;
+// SSPI_NTLMV2_IMPL: real NTLMv2 client+server (MS-NLMP) for the NTLM and
+// Negotiate (SPNEGO-wrapped NTLM) packages. Kerberos has no KDC here and
+// Schannel is not implemented in this lane, so neither is enumerated and
+// acquiring either fails SEC_E_SECPKG_NOT_FOUND instead of faking a
+// handshake. Wrong passwords fail the NTProofStr check, a tampered MIC /
+// signature / sealed message fails verification, and no token is ever
+// fabricated: every byte below is derived from the supplied credentials
+// with MD4/MD5/HMAC-MD5/RC4 implemented here (self-contained; the crypt32
+// lane's hash engine is file-static there).
+constexpr i32 SEC_E_OK_ = 0;
+constexpr i32 SEC_I_CONTINUE_ = 0x00090312;
+constexpr i32 SEC_E_INVALID_HANDLE_ = (i32)0x80090301u;
+constexpr i32 SEC_E_SECPKG_NOT_FOUND_ = (i32)0x80090305u;
+constexpr i32 SEC_E_INVALID_TOKEN_ = (i32)0x80090308u;
+constexpr i32 SEC_E_NO_CREDENTIALS_ = (i32)0x8009030Eu;
+constexpr i32 SEC_E_MESSAGE_ALTERED_ = (i32)0x8009030Fu;
+constexpr i32 SEC_E_LOGON_DENIED_ = (i32)0x8009030Cu;
+constexpr i32 SEC_E_BUFFER_TOO_SMALL_ = (i32)0x80090321u;
+constexpr i32 SEC_E_INVALID_PARAMETER_ = (i32)0x8009030Du;
+constexpr u32 SECPKG_CRED_INBOUND_ = 1, SECPKG_CRED_OUTBOUND_ = 2;
+constexpr u32 SECBUFFER_TOKEN_ = 2, SECBUFFER_DATA_ = 1;
+constexpr u32 ISC_REQ_ALLOCATE_ = 0x00000100u;
+// NTLMSSP negotiate flags (MS-NLMP 2.2.2.5).
+constexpr u32 NT_UNICODE = 0x00000001u, NT_REQ_TARGET = 0x00000004u;
+constexpr u32 NT_SIGN = 0x00000010u, NT_SEAL = 0x00000020u;
+constexpr u32 NT_NTLM = 0x00000200u, NT_ALWAYS_SIGN = 0x00008000u;
+constexpr u32 NT_TARGET_DOMAIN = 0x00010000u, NT_ESS = 0x00080000u;
+constexpr u32 NT_TARGET_INFO = 0x00800000u, NT_VERSION = 0x02000000u;
+constexpr u32 NT_128 = 0x20000000u, NT_KEY_EXCH = 0x40000000u;
+constexpr u32 NT_56 = 0x80000000u;
+constexpr u32 NT_SUPPORTED = NT_UNICODE | NT_REQ_TARGET | NT_SIGN | NT_SEAL |
+                             NT_NTLM | NT_ALWAYS_SIGN | NT_TARGET_DOMAIN |
+                             NT_ESS | NT_TARGET_INFO | NT_VERSION | NT_128 |
+                             NT_KEY_EXCH | NT_56;
+constexpr u32 SEC_MAX_TOKEN = 4096, SEC_SIG_SIZE = 16;
+
+// ---- MD4 / MD5 / HMAC-MD5 / RC4 (RFC 1320 / 1321 / 2104) -----------------
+u32 sec_rol(u32 v, int n) { return (v << n) | (v >> (32 - n)); }
+void sec_md4_block(u32 s[4], const u8* p) {
+  u32 x[16];
+  for (int i = 0; i < 16; ++i)
+    x[i] = (u32)p[4*i] | ((u32)p[4*i+1] << 8) | ((u32)p[4*i+2] << 16) |
+           ((u32)p[4*i+3] << 24);
+  u32 a=s[0], b=s[1], c=s[2], d=s[3];
+  auto F=[](u32 X,u32 Y,u32 Z){ return (X&Y)|(~X&Z); };
+  auto G=[](u32 X,u32 Y,u32 Z){ return (X&Y)|(X&Z)|(Y&Z); };
+  auto H=[](u32 X,u32 Y,u32 Z){ return X^Y^Z; };
+  static const int k1[16]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+  static const int k2[16]={0,4,8,12,1,5,9,13,2,6,10,14,3,7,11,15};
+  static const int k3[16]={0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
+  static const int sh1[4]={3,7,11,19}, sh2[4]={3,5,9,13}, sh3[4]={3,9,11,15};
+  // Targets cycle a,d,c,b; arguments are the other three registers in
+  // cyclic order after the target ([ABCD],[DABC],[CDAB],[BCDA]).
+  u32 v[4]={a,b,c,d};
+  auto round=[&](auto fn, const int* kk, const int* sh, u32 add){
+    for (int i=0;i<16;++i){
+      int t=(4-(i%4))%4;
+      v[t]=sec_rol(v[t]+fn(v[(t+1)%4],v[(t+2)%4],v[(t+3)%4])+x[kk[i]]+add,
+                   sh[i%4]);
+    }
+  };
+  round(F,k1,sh1,0); round(G,k2,sh2,0x5a827999u); round(H,k3,sh3,0x6ed9eba1u);
+  a=v[0]; b=v[1]; c=v[2]; d=v[3];
+  s[0]+=a; s[1]+=b; s[2]+=c; s[3]+=d;
+}
+void sec_md5_block(u32 s[4], const u8* p) {
+  static const u32 K[64]={
+    0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+    0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+    0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+    0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+    0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+    0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+    0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+    0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391};
+  static const int S[64]={7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+    5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,
+    4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21};
+  u32 x[16];
+  for (int i = 0; i < 16; ++i)
+    x[i] = (u32)p[4*i] | ((u32)p[4*i+1] << 8) | ((u32)p[4*i+2] << 16) |
+           ((u32)p[4*i+3] << 24);
+  u32 a=s[0], b=s[1], c=s[2], d=s[3];
+  for (int i=0;i<64;++i){
+    u32 f; int g;
+    if (i<16){ f=(b&c)|(~b&d); g=i; }
+    else if (i<32){ f=(d&b)|(~d&c); g=(5*i+1)%16; }
+    else if (i<48){ f=b^c^d; g=(3*i+5)%16; }
+    else { f=c^(b|~d); g=(7*i)%16; }
+    u32 tmp=d; d=c; c=b;
+    b=b+sec_rol(a+f+K[i]+x[g],S[i]); a=tmp;
+  }
+  s[0]+=a; s[1]+=b; s[2]+=c; s[3]+=d;
+}
+void sec_hash(bool md4, const u8* data, size_t len, u8 out[16]) {
+  u32 s[4]={0x67452301u,0xefcdab89u,0x98badcfeu,0x10325476u};
+  size_t off=0;
+  while (off+64<=len){ md4?sec_md4_block(s,data+off):sec_md5_block(s,data+off); off+=64; }
+  u8 tail[128]={}; size_t rem=len-off;
+  if (rem) memcpy(tail,data+off,rem);
+  tail[rem]=0x80;
+  size_t total=(rem<56)?64:128;
+  u64 bits=(u64)len*8;
+  for (int i=0;i<8;++i) tail[total-8+i]=(u8)(bits>>(8*i));
+  md4?sec_md4_block(s,tail):sec_md5_block(s,tail);
+  if (total==128) md4?sec_md4_block(s,tail+64):sec_md5_block(s,tail+64);
+  for (int i=0;i<4;++i) for (int j=0;j<4;++j) out[4*i+j]=(u8)(s[i]>>(8*j));
+}
+void sec_md5(const u8* d, size_t n, u8 o[16]) { sec_hash(false,d,n,o); }
+void sec_hmac_md5(const u8* key, size_t klen, const u8* d1, size_t n1,
+                  const u8* d2, size_t n2, u8 out[16]) {
+  u8 k[64]={};
+  if (klen>64) sec_md5(key,klen,k); else if (klen) memcpy(k,key,klen);
+  std::vector<u8> buf; buf.reserve(64+n1+n2);
+  for (int i=0;i<64;++i) buf.push_back((u8)(k[i]^0x36));
+  if (n1) buf.insert(buf.end(),d1,d1+n1);
+  if (n2) buf.insert(buf.end(),d2,d2+n2);
+  u8 inner[16]; sec_md5(buf.data(),buf.size(),inner);
+  buf.clear();
+  for (int i=0;i<64;++i) buf.push_back((u8)(k[i]^0x5c));
+  buf.insert(buf.end(),inner,inner+16);
+  sec_md5(buf.data(),buf.size(),out);
+}
+struct sec_rc4 { u8 s[256]; u32 i=0, j=0;
+  void init(const u8* key, size_t n){ for(int k=0;k<256;++k)s[k]=(u8)k;
+    u32 jj=0; for(int k=0;k<256;++k){ jj=(jj+s[k]+key[k%n])&255;
+      u8 t=s[k]; s[k]=s[jj]; s[jj]=t; } i=j=0; }
+  void crypt(u8* d, size_t n){ for(size_t k=0;k<n;++k){ i=(i+1)&255;
+      j=(j+s[i])&255; u8 t=s[i]; s[i]=s[j]; s[j]=t;
+      d[k]^=s[(s[i]+s[j])&255]; } }
+};
+void sec_rc4_once(const u8* key, size_t klen, u8* d, size_t n) {
+  sec_rc4 r; r.init(key,klen); r.crypt(d,n);
+}
+
+// ---- small helpers ---------------------------------------------------------
+std::mutex g_sec_mu;
+std::set<void*> g_sec_allocs, g_sec_creds, g_sec_ctxs;
+void* sec_tracked_alloc(size_t n) {
+  void* p = malloc(n ? n : 1);
+  if (p) { std::lock_guard<std::mutex> lk(g_sec_mu); g_sec_allocs.insert(p); }
+  return p;
+}
+i64 sec_filetime_now() {
+  using namespace std::chrono;
+  i64 unix100 = duration_cast<nanoseconds>(
+      system_clock::now().time_since_epoch()).count() / 100;
+  return unix100 + 116444736000000000LL;
+}
+std::string sec_ascii_from_u16(const std::u16string& s) {
+  std::string o; for (u16 c : s) o.push_back(c < 128 ? (char)c : '?'); return o;
+}
+std::u16string sec_upper_u16(std::u16string s) {
+  for (char16_t& c : s) {
+    if (c >= 'a' && c <= 'z') c = (char16_t)(c - 'a' + 'A');
+    else if (c >= 0xe0 && c <= 0xfe && c != 0xf7) c = (char16_t)(c - 0x20);
+  }
+  return s;
+}
+bool sec_ieq_u16(const std::u16string& a, const std::u16string& b) {
+  return sec_upper_u16(a) == sec_upper_u16(b);
+}
+std::vector<u8> sec_utf16le(const std::u16string& s) {
+  std::vector<u8> o; o.reserve(s.size()*2);
+  for (u16 c : s) { o.push_back((u8)c); o.push_back((u8)(c >> 8)); }
+  return o;
+}
+void sec_put16(std::vector<u8>& v, size_t off, u16 x) {
+  v[off]=(u8)x; v[off+1]=(u8)(x>>8);
+}
+void sec_put32(std::vector<u8>& v, size_t off, u32 x) {
+  for (int i=0;i<4;++i) v[off+i]=(u8)(x>>(8*i));
+}
+u16 sec_get16(const u8* p) { return (u16)(p[0] | (p[1] << 8)); }
+u32 sec_get32(const u8* p) {
+  return (u32)p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
+}
+// Security-buffer field inside an NTLMSSP message.
+bool sec_msg_field(const u8* msg, size_t len, size_t off,
+                   const u8** out, u32* out_len) {
+  if (off + 8 > len) return false;
+  u32 flen = sec_get16(msg + off), foff = sec_get32(msg + off + 4);
+  if (flen == 0) { *out = msg; *out_len = 0; return true; }
+  if (foff > len || flen > len - foff) return false;
+  *out = msg + foff; *out_len = flen; return true;
+}
+std::u16string sec_field_u16(const u8* p, u32 n, bool unicode) {
+  std::u16string o;
+  if (unicode) { for (u32 i=0;i+1<n;i+=2) o.push_back(sec_get16(p+i)); }
+  else for (u32 i=0;i<n;++i) o.push_back(p[i]);
+  while (!o.empty() && o.back()==0) o.pop_back();
+  return o;
+}
+void sec_append_field(std::vector<u8>& msg, size_t field_off,
+                      const std::vector<u8>& payload) {
+  sec_put16(msg, field_off, (u16)payload.size());
+  sec_put16(msg, field_off+2, (u16)payload.size());
+  sec_put32(msg, field_off+4, (u32)msg.size());
+  msg.insert(msg.end(), payload.begin(), payload.end());
+}
+void sec_append_version(std::vector<u8>& msg, size_t off) {
+  msg[off]=10; msg[off+1]=0; sec_put16(msg, off+2, 19041);
+  msg[off+4]=msg[off+5]=msg[off+6]=0; msg[off+7]=15;  // NTLMSSP revision
+}
+
+// ---- credentials / contexts -------------------------------------------------
+struct sec_cred {
+  u32 magic = 0x53435244u;  // SCRD
+  int pkg = 0;              // 0=NTLM 1=Negotiate
+  bool inbound = false, outbound = false, has_auth = false;
+  std::u16string user, domain, password;
+};
+struct sec_ctx {
+  u32 magic = 0x53435458u;  // SCTX
+  int pkg = 0; bool server = false, spnego = false, established = false;
+  int stage = 0;            // 0=fresh 1=challenge sent/awaited 2=done
+  bool has_auth = false;
+  std::u16string user, domain, password;      // credential snapshot
+  std::u16string auth_user, auth_domain;      // authenticated identity
+  std::string target;
+  u32 neg_flags = 0, req_flags = 0;
+  u8 server_challenge[8] = {}, exported[16] = {};
+  std::vector<u8> type1, type2;               // kept for the MIC
+  sec_rc4 send_rc4, recv_rc4;
+  u8 send_sign[16] = {}, recv_sign[16] = {};
+  u32 send_seq = 0, recv_seq = 0;
+  i64 start_ft = 0, expiry_ft = 0;
+};
+sec_cred* sec_cred_from(void* handle) {
+  if (!handle) return nullptr;
+  void* p = nullptr; memcpy(&p, handle, sizeof(p));
+  std::lock_guard<std::mutex> lk(g_sec_mu);
+  return g_sec_creds.count(p) ? (sec_cred*)p : nullptr;
+}
+sec_ctx* sec_ctx_from(void* handle) {
+  if (!handle) return nullptr;
+  void* p = nullptr; memcpy(&p, handle, sizeof(p));
+  std::lock_guard<std::mutex> lk(g_sec_mu);
+  return g_sec_ctxs.count(p) ? (sec_ctx*)p : nullptr;
+}
+void sec_write_handle(void* handle, void* p, u32 magic) {
+  if (!handle) return;
+  memcpy(handle, &p, sizeof(p));
+  uintptr_t upper = magic;
+  memcpy((u8*)handle + sizeof(void*), &upper, sizeof(upper));
+}
+bool sec_handle_is_zero(void* handle) {
+  if (!handle) return true;
+  uintptr_t lo=0, hi=0;
+  memcpy(&lo, handle, sizeof(lo));
+  memcpy(&hi, (u8*)handle + sizeof(void*), sizeof(hi));
+  return lo == 0 && hi == 0;
+}
+// SecBufferDesc / SecBuffer (64-bit guest layout).
+struct sec_buf { u32 cb=0, type=0; u8* pv=nullptr; };
+bool sec_read_desc(void* desc, std::vector<sec_buf>* out) {
+  out->clear();
+  if (!desc) return true;
+  u32 count=0; memcpy(&count, (u8*)desc+4, 4);
+  void* arr=nullptr; memcpy(&arr, (u8*)desc+8, sizeof(arr));
+  if (count > 64 || (count && !arr)) return false;
+  for (u32 i=0;i<count;++i){
+    sec_buf b; u8* e=(u8*)arr+i*16;
+    memcpy(&b.cb,e,4); memcpy(&b.type,e+4,4); memcpy(&b.pv,e+8,sizeof(b.pv));
+    out->push_back(b);
+  }
+  return true;
+}
+void sec_write_buf(void* desc, size_t idx, u32 cb, u8* pv) {
+  void* arr=nullptr; memcpy(&arr,(u8*)desc+8,sizeof(arr));
+  if (!arr) return;
+  u8* e=(u8*)arr+idx*16;
+  memcpy(e,&cb,4); memcpy(e+8,&pv,sizeof(pv));
+}
+int sec_find_buf(const std::vector<sec_buf>& bufs, u32 type) {
+  for (size_t i=0;i<bufs.size();++i) if (bufs[i].type==type) return (int)i;
+  return -1;
+}
+// Copy a token into the output descriptor honouring ALLOCATE_MEMORY.
+i32 sec_emit_token(void* out_desc, const std::vector<u8>& tok, u32 req,
+                   bool* allocated) {
+  *allocated = false;
+  if (!out_desc) return tok.empty() ? SEC_E_OK_ : SEC_E_INVALID_PARAMETER_;
+  std::vector<sec_buf> bufs;
+  if (!sec_read_desc(out_desc,&bufs) || bufs.empty())
+    return SEC_E_INVALID_PARAMETER_;
+  int idx = sec_find_buf(bufs, SECBUFFER_TOKEN_);
+  if (idx < 0) idx = 0;
+  if (tok.empty()) { sec_write_buf(out_desc,idx,0,bufs[idx].pv); return SEC_E_OK_; }
+  if (bufs[idx].pv && bufs[idx].cb >= tok.size()) {
+    memcpy(bufs[idx].pv, tok.data(), tok.size());
+    sec_write_buf(out_desc,idx,(u32)tok.size(),bufs[idx].pv);
+    return SEC_E_OK_;
+  }
+  if (req & ISC_REQ_ALLOCATE_) {
+    u8* p=(u8*)sec_tracked_alloc(tok.size());
+    if (!p) return SEC_E_BUFFER_TOO_SMALL_;
+    memcpy(p,tok.data(),tok.size());
+    sec_write_buf(out_desc,idx,(u32)tok.size(),p);
+    *allocated = true;
+    return SEC_E_OK_;
+  }
+  sec_write_buf(out_desc,idx,(u32)tok.size(),bufs[idx].pv);
+  return SEC_E_BUFFER_TOO_SMALL_;
+}
+bool sec_input_token(void* in_desc, std::vector<u8>* tok) {
+  tok->clear();
+  if (!in_desc) return true;
+  std::vector<sec_buf> bufs;
+  if (!sec_read_desc(in_desc,&bufs)) return false;
+  int idx = sec_find_buf(bufs, SECBUFFER_TOKEN_);
+  if (idx < 0 && !bufs.empty()) idx = 0;
+  if (idx < 0) return true;
+  if (bufs[idx].cb && !bufs[idx].pv) return false;
+  if (bufs[idx].cb) tok->assign(bufs[idx].pv, bufs[idx].pv+bufs[idx].cb);
+  return true;
+}
+
+// ---- package info -----------------------------------------------------------
+struct sec_pkg_def { const char* name; const char* comment; u16 rpcid; };
+const sec_pkg_def k_sec_pkgs[2] = {
+  {"NTLM", "NTLM Security Package (NTLMv2 only)", 10},
+  {"Negotiate", "Microsoft Package Negotiator (NTLM only; no Kerberos)", 9},
+};
+constexpr u32 SECPKG_CAPS = 0x1u /*INTEGRITY*/ | 0x2u /*PRIVACY*/ |
+                            0x10u /*CONNECTION*/ | 0x200u /*ACCEPT_WIN32_NAME*/;
+// Build one SecPkgInfo (W or A) plus its strings in a single tracked block.
+// Layout: fCapabilities@0 wVersion@4 wRPCID@6 cbMaxToken@8 Name@16 Comment@24.
+void* sec_make_pkg_info(int pkg, bool wide, size_t* block_size) {
+  const sec_pkg_def& d = k_sec_pkgs[pkg];
+  size_t name_bytes = (strlen(d.name)+1) * (wide?2:1);
+  size_t comm_bytes = (strlen(d.comment)+1) * (wide?2:1);
+  size_t total = 32 + name_bytes + comm_bytes;
+  u8* blk = (u8*)sec_tracked_alloc(total);
+  if (!blk) return nullptr;
+  memset(blk,0,total);
+  u32 caps = SECPKG_CAPS; memcpy(blk,&caps,4);
+  u16 ver=1; memcpy(blk+4,&ver,2); memcpy(blk+6,&d.rpcid,2);
+  u32 max_tok=SEC_MAX_TOKEN; memcpy(blk+8,&max_tok,4);
+  u8* namep = blk+32; u8* commp = blk+32+name_bytes;
+  if (wide) {
+    for (size_t i=0;d.name[i];++i){ u16 c=(u16)(u8)d.name[i]; memcpy(namep+2*i,&c,2); }
+    for (size_t i=0;d.comment[i];++i){ u16 c=(u16)(u8)d.comment[i]; memcpy(commp+2*i,&c,2); }
+  } else {
+    memcpy(namep,d.name,strlen(d.name)+1);
+    memcpy(commp,d.comment,strlen(d.comment)+1);
+  }
+  memcpy(blk+16,&namep,sizeof(namep));
+  memcpy(blk+24,&commp,sizeof(commp));
+  if (block_size) *block_size = total;
+  return blk;
+}
+i32 sec_enumerate(u32* count, void** pkgs, bool wide) {
+  if (!count || !pkgs) return SEC_E_INVALID_PARAMETER_;
+  // One block: array of 2 SecPkgInfo + strings, freed via FreeContextBuffer.
+  size_t sizes[2]={0,0};
+  void* infos[2]={nullptr,nullptr};
+  for (int i=0;i<2;++i){
+    infos[i]=sec_make_pkg_info(i,wide,&sizes[i]);
+    if (!infos[i]) return SEC_E_BUFFER_TOO_SMALL_;
+  }
+  // The two infos are separate tracked blocks; the array block references
+  // copies so a single FreeContextBuffer(array) is the documented contract.
+  // Rebuild as one contiguous block instead:
+  size_t total = 64 + (sizes[0]-32) + (sizes[1]-32);
+  u8* blk=(u8*)sec_tracked_alloc(total);
+  if (!blk) return SEC_E_BUFFER_TOO_SMALL_;
+  memset(blk,0,total);
+  size_t str_off=64;
+  for (int i=0;i<2;++i){
+    memcpy(blk+i*32, infos[i], 32);
+    size_t str_bytes=sizes[i]-32;
+    memcpy(blk+str_off,(u8*)infos[i]+32,str_bytes);
+    // Name is first string, Comment follows it (see sec_make_pkg_info).
+    size_t name_bytes=(strlen(k_sec_pkgs[i].name)+1)*(wide?2:1);
+    u8* namep=blk+str_off; u8* commp=blk+str_off+name_bytes;
+    memcpy(blk+i*32+16,&namep,sizeof(namep));
+    memcpy(blk+i*32+24,&commp,sizeof(commp));
+    str_off+=str_bytes;
+    // Free the temporary single-info block (registered, so unregister).
+    { std::lock_guard<std::mutex> lk(g_sec_mu); g_sec_allocs.erase(infos[i]); }
+    free(infos[i]);
+  }
+  *count=2; *pkgs=blk;
+  return SEC_E_OK_;
+}
+i32 TRT_GUEST_ABI sec_EnumerateSecurityPackagesW(u32* c, void** p) {
+  return sec_enumerate(c,p,true);
+}
+i32 TRT_GUEST_ABI sec_EnumerateSecurityPackagesA(u32* c, void** p) {
+  return sec_enumerate(c,p,false);
+}
+i32 TRT_GUEST_ABI sec_FreeContextBuffer(void* p) {
+  if (!p) return SEC_E_OK_;
+  { std::lock_guard<std::mutex> lk(g_sec_mu);
+    if (!g_sec_allocs.erase(p)) return SEC_E_INVALID_HANDLE_; }
+  free(p);
+  return SEC_E_OK_;
+}
+i32 sec_query_pkg_info(const std::string& name, void** pkg, bool wide) {
+  if (!pkg) return SEC_E_INVALID_PARAMETER_;
+  *pkg=nullptr;
+  for (int i=0;i<2;++i){
+    std::string n=k_sec_pkgs[i].name;
+    bool eq = n.size()==name.size();
+    for (size_t k=0;eq&&k<n.size();++k)
+      eq = tolower((u8)n[k])==tolower((u8)name[k]);
+    if (eq){ *pkg=sec_make_pkg_info(i,wide,nullptr);
+             return *pkg?SEC_E_OK_:SEC_E_BUFFER_TOO_SMALL_; }
+  }
+  trt_core_log("secur32: QuerySecurityPackageInfo unknown/unimplemented "
+               "package -> SEC_E_SECPKG_NOT_FOUND");
+  return SEC_E_SECPKG_NOT_FOUND_;
+}
+std::string sec_read_name_w(const void* p) {
+  std::string o; if (!p) return o;
+  const u16* s=(const u16*)p;
+  for (int i=0;i<256&&s[i];++i) o.push_back(s[i]<128?(char)s[i]:'?');
+  return o;
+}
+std::string sec_read_name_a(const void* p) {
+  std::string o; if (!p) return o;
+  const char* s=(const char*)p;
+  for (int i=0;i<256&&s[i];++i) o.push_back(s[i]);
+  return o;
+}
+i32 TRT_GUEST_ABI sec_QuerySecurityPackageInfoW(void* name, void** pkg) {
+  return sec_query_pkg_info(sec_read_name_w(name),pkg,true);
+}
+i32 TRT_GUEST_ABI sec_QuerySecurityPackageInfoA(void* name, void** pkg) {
+  return sec_query_pkg_info(sec_read_name_a(name),pkg,false);
+}
+
+// ---- AcquireCredentialsHandle ----------------------------------------------
+// SEC_WINNT_AUTH_IDENTITY: User@0 UserLength@8 Domain@16 DomainLength@24
+// Password@32 PasswordLength@40 Flags@44 (64-bit layout).
+bool sec_parse_auth(void* auth, bool wide, sec_cred* cred) {
+  if (!auth) return false;
+  u8* a=(u8*)auth;
+  auto field=[&](size_t poff, size_t loff)->std::u16string{
+    void* p=nullptr; memcpy(&p,a+poff,sizeof(p));
+    u32 len=0; memcpy(&len,a+loff,4);
+    std::u16string o;
+    if (!p) return o;
+    if (len==0) {  // null-terminated
+      if (wide){ const u16* s=(const u16*)p; for(int i=0;i<512&&s[i];++i)o.push_back(s[i]); }
+      else { const char* s=(const char*)p; for(int i=0;i<512&&s[i];++i)o.push_back((u8)s[i]); }
+    } else {
+      if (len>512) len=512;
+      if (wide){ const u16* s=(const u16*)p; for(u32 i=0;i<len;++i)o.push_back(s[i]); }
+      else { const char* s=(const char*)p; for(u32 i=0;i<len;++i)o.push_back((u8)s[i]); }
+    }
+    return o;
+  };
+  cred->user=field(0,8); cred->domain=field(16,24); cred->password=field(32,40);
+  // "DOMAIN\user" in the user field splits when no domain was given.
+  size_t bs=cred->user.find(u'\\');
+  if (bs!=std::u16string::npos && cred->domain.empty()){
+    cred->domain=cred->user.substr(0,bs);
+    cred->user=cred->user.substr(bs+1);
+  }
+  return !cred->user.empty();
+}
+i32 sec_acquire(const std::string& package, u32 cred_use, void* auth,
+                bool wide, void* cred_handle, void* expiry) {
+  if (!cred_handle) return SEC_E_INVALID_PARAMETER_;
+  int pkg=-1;
+  std::string low=package;
+  for (char& c:low) c=(char)tolower((u8)c);
+  if (low=="ntlm") pkg=0;
+  else if (low=="negotiate") pkg=1;
+  else {
+    trt_core_log("secur32: AcquireCredentialsHandle package not implemented "
+                 "(Kerberos needs a KDC, Schannel parked) -> "
+                 "SEC_E_SECPKG_NOT_FOUND");
+    return SEC_E_SECPKG_NOT_FOUND_;
+  }
+  if (!(cred_use & (SECPKG_CRED_INBOUND_|SECPKG_CRED_OUTBOUND_)))
+    return SEC_E_INVALID_PARAMETER_;
+  sec_cred* cred=new sec_cred();
+  cred->pkg=pkg;
+  cred->inbound=(cred_use&SECPKG_CRED_INBOUND_)!=0;
+  cred->outbound=(cred_use&SECPKG_CRED_OUTBOUND_)!=0;
+  cred->has_auth=sec_parse_auth(auth,wide,cred);
+  if (auth && !cred->has_auth){ delete cred; return SEC_E_INVALID_PARAMETER_; }
+  if (cred->outbound && !cred->inbound && !cred->has_auth){
+    // No logged-on password exists to borrow; inventing one would be a lie.
+    delete cred;
+    trt_core_log("secur32: outbound NTLM without credentials -> "
+                 "SEC_E_NO_CREDENTIALS (no default password)");
+    return SEC_E_NO_CREDENTIALS_;
+  }
+  { std::lock_guard<std::mutex> lk(g_sec_mu); g_sec_creds.insert(cred); }
+  sec_write_handle(cred_handle,cred,cred->magic);
+  if (expiry){ i64 e=sec_filetime_now()+8LL*3600*10000000LL;
+               memcpy(expiry,&e,8); }
+  return SEC_E_OK_;
+}
+i32 TRT_GUEST_ABI sec_AcquireCredentialsHandleW(void*, void* package, u32 use,
+    void*, void* auth, void*, void*, void* cred, void* expiry) {
+  return sec_acquire(sec_read_name_w(package),use,auth,true,cred,expiry);
+}
+i32 TRT_GUEST_ABI sec_AcquireCredentialsHandleA(void*, void* package, u32 use,
+    void*, void* auth, void*, void*, void* cred, void* expiry) {
+  return sec_acquire(sec_read_name_a(package),use,auth,false,cred,expiry);
+}
+i32 TRT_GUEST_ABI sec_FreeCredentialsHandle(void* handle) {
+  sec_cred* cred=sec_cred_from(handle);
+  if (!cred) return SEC_E_INVALID_HANDLE_;
+  { std::lock_guard<std::mutex> lk(g_sec_mu); g_sec_creds.erase(cred); }
+  // Scrub the password before freeing.
+  std::fill(cred->password.begin(),cred->password.end(),(char16_t)0);
+  delete cred;
+  sec_write_handle(handle,nullptr,0);
+  return SEC_E_OK_;
+}
+
+// ---- NTLMv2 core (MS-NLMP) -------------------------------------------------
+void sec_ntowfv2(const std::u16string& user, const std::u16string& domain,
+                 const std::u16string& password, u8 out[16]) {
+  std::vector<u8> pw=sec_utf16le(password);
+  u8 nt_hash[16]; sec_hash(true,pw.data(),pw.size(),nt_hash);  // MD4
+  std::vector<u8> id=sec_utf16le(sec_upper_u16(user)+domain);
+  sec_hmac_md5(nt_hash,16,id.data(),id.size(),nullptr,0,out);
+}
+void sec_derive_keys(sec_ctx* ctx) {
+  // MS-NLMP 3.4.5.2 signing/sealing keys from the exported session key.
+  static const char* magics[4]={
+    "session key to client-to-server signing key magic constant",
+    "session key to server-to-client signing key magic constant",
+    "session key to client-to-server sealing key magic constant",
+    "session key to server-to-client sealing key magic constant"};
+  u8 keys[4][16];
+  for (int i=0;i<4;++i){
+    std::vector<u8> buf(ctx->exported,ctx->exported+16);
+    buf.insert(buf.end(),magics[i],magics[i]+strlen(magics[i])+1);
+    sec_md5(buf.data(),buf.size(),keys[i]);
+  }
+  int send_idx = ctx->server?1:0, recv_idx = ctx->server?0:1;
+  memcpy(ctx->send_sign,keys[send_idx],16);
+  memcpy(ctx->recv_sign,keys[recv_idx],16);
+  ctx->send_rc4.init(keys[send_idx+2],16);
+  ctx->recv_rc4.init(keys[recv_idx+2],16);
+  ctx->send_seq=ctx->recv_seq=0;
+  ctx->established=true; ctx->stage=2;
+  ctx->start_ft=sec_filetime_now();
+  ctx->expiry_ft=ctx->start_ft+8LL*3600*10000000LL;
+}
+std::vector<u8> sec_av_pair(u16 id, const std::vector<u8>& val) {
+  std::vector<u8> o(4); sec_put16(o,0,id); sec_put16(o,2,(u16)val.size());
+  o.insert(o.end(),val.begin(),val.end()); return o;
+}
+std::vector<u8> sec_target_info() {
+  std::vector<u8> ti;
+  auto add=[&](u16 id,const std::vector<u8>& v){
+    std::vector<u8> p=sec_av_pair(id,v); ti.insert(ti.end(),p.begin(),p.end()); };
+  add(1,sec_utf16le(u"XBOX"));   // MsvAvNbComputerName
+  add(2,sec_utf16le(u"XBOX"));   // MsvAvNbDomainName
+  std::vector<u8> ts(8); i64 ft=sec_filetime_now();
+  for (int i=0;i<8;++i) ts[i]=(u8)((u64)ft>>(8*i));
+  add(7,ts);                     // MsvAvTimestamp
+  add(0,{});                     // MsvAvEOL
+  return ti;
+}
+// Parse AV pairs; returns false on malformed input.
+bool sec_parse_av(const u8* p, u32 n,
+                  std::vector<std::pair<u16,std::vector<u8>>>* out) {
+  out->clear(); u32 off=0;
+  while (off+4<=n){
+    u16 id=sec_get16(p+off), len=sec_get16(p+off+2); off+=4;
+    if (len>n-off) return false;
+    if (id==0) return true;
+    out->push_back({id,std::vector<u8>(p+off,p+off+len)});
+    off+=len;
+  }
+  return off==n;
+}
+std::vector<u8> sec_build_type1(sec_ctx* ctx) {
+  std::vector<u8> m(40,0);
+  memcpy(m.data(),"NTLMSSP",8); sec_put32(m,8,1);
+  ctx->neg_flags=NT_SUPPORTED;
+  sec_put32(m,12,ctx->neg_flags);
+  sec_append_field(m,16,sec_utf16le(ctx->domain));
+  sec_append_field(m,24,sec_utf16le(u"XBOX"));
+  sec_append_version(m,32);
+  // Payload was appended after the version bytes; field offsets are
+  // absolute so ordering in the buffer does not matter.
+  return m;
+}
+std::vector<u8> sec_build_type2(sec_ctx* ctx) {
+  std::vector<u8> m(56,0);
+  memcpy(m.data(),"NTLMSSP",8); sec_put32(m,8,2);
+  sec_put32(m,20,ctx->neg_flags);
+  memcpy(m.data()+24,ctx->server_challenge,8);
+  sec_append_field(m,12,sec_utf16le(u"XBOX"));
+  sec_append_field(m,40,sec_target_info());
+  sec_append_version(m,48);
+  return m;
+}
+// Client: Type2 -> Type3 (verifies nothing yet; server does).
+i32 sec_client_type3(sec_ctx* ctx, const std::vector<u8>& type2,
+                     std::vector<u8>* type3) {
+  if (type2.size()<56 || memcmp(type2.data(),"NTLMSSP",8) ||
+      sec_get32(type2.data()+8)!=2)
+    return SEC_E_INVALID_TOKEN_;
+  u32 flags=sec_get32(type2.data()+20);
+  if (!(flags&NT_ESS) || !(flags&NT_NTLM)){
+    trt_core_log("secur32: server challenge without ESS/NTLM (NTLMv1) -> "
+                 "SEC_E_UNSUPPORTED_FUNCTION");
+    return SEC_E_UNSUPPORTED_;
+  }
+  ctx->neg_flags=flags&NT_SUPPORTED;
+  memcpy(ctx->server_challenge,type2.data()+24,8);
+  const u8* ti=nullptr; u32 ti_len=0;
+  if (!sec_msg_field(type2.data(),type2.size(),40,&ti,&ti_len))
+    return SEC_E_INVALID_TOKEN_;
+  std::vector<std::pair<u16,std::vector<u8>>> avs;
+  if (!sec_parse_av(ti,ti_len,&avs)) return SEC_E_INVALID_TOKEN_;
+  std::vector<u8> timestamp(8,0); bool have_ts=false;
+  for (auto& av:avs) if (av.first==7 && av.second.size()==8){
+    timestamp=av.second; have_ts=true; }
+  if (!have_ts){ i64 ft=sec_filetime_now();
+    for (int i=0;i<8;++i) timestamp[i]=(u8)((u64)ft>>(8*i)); }
+  u8 client_challenge[8]; trt_csprng_fill(client_challenge,8);
+  // Blob target info: server AVs + MsvAvFlags=2 (MIC present), then EOL.
+  std::vector<u8> blob_ti;
+  for (auto& av:avs){ if (av.first==6) continue;
+    std::vector<u8> p=sec_av_pair(av.first,av.second);
+    blob_ti.insert(blob_ti.end(),p.begin(),p.end()); }
+  { std::vector<u8> f={2,0,0,0};
+    std::vector<u8> p=sec_av_pair(6,f);
+    blob_ti.insert(blob_ti.end(),p.begin(),p.end()); }
+  { std::vector<u8> p=sec_av_pair(0,{});
+    blob_ti.insert(blob_ti.end(),p.begin(),p.end()); }
+  std::vector<u8> blob(28,0);
+  blob[0]=1; blob[1]=1;                       // RespType / HiRespType
+  memcpy(blob.data()+8,timestamp.data(),8);
+  memcpy(blob.data()+16,client_challenge,8);
+  blob.insert(blob.end(),blob_ti.begin(),blob_ti.end());
+  blob.insert(blob.end(),4,0);                // reserved
+  u8 ntowf[16];
+  sec_ntowfv2(ctx->user,ctx->domain,ctx->password,ntowf);
+  u8 proof[16];
+  sec_hmac_md5(ntowf,16,ctx->server_challenge,8,blob.data(),blob.size(),proof);
+  std::vector<u8> nt_resp(proof,proof+16);
+  nt_resp.insert(nt_resp.end(),blob.begin(),blob.end());
+  u8 session_base[16];
+  sec_hmac_md5(ntowf,16,proof,16,nullptr,0,session_base);
+  trt_csprng_fill(ctx->exported,16);
+  std::vector<u8> enc_key(ctx->exported,ctx->exported+16);
+  sec_rc4_once(session_base,16,enc_key.data(),16);  // KeyExchangeKey=base
+  u8 lmv2[16];
+  sec_hmac_md5(ntowf,16,ctx->server_challenge,8,client_challenge,8,lmv2);
+  std::vector<u8> lm_resp(lmv2,lmv2+16);
+  lm_resp.insert(lm_resp.end(),client_challenge,client_challenge+8);
+  std::vector<u8> m(72+16,0);                 // header + version + MIC slot
+  memcpy(m.data(),"NTLMSSP",8); sec_put32(m,8,3);
+  sec_put32(m,60,ctx->neg_flags);
+  sec_append_version(m,64);
+  sec_append_field(m,12,lm_resp);
+  sec_append_field(m,20,nt_resp);
+  sec_append_field(m,28,sec_utf16le(ctx->domain));
+  sec_append_field(m,36,sec_utf16le(ctx->user));
+  sec_append_field(m,44,sec_utf16le(u"XBOX"));
+  sec_append_field(m,52,enc_key);
+  // MIC = HMAC-MD5(ExportedSessionKey, Type1||Type2||Type3[zero MIC]).
+  std::vector<u8> mic_input=ctx->type1;
+  mic_input.insert(mic_input.end(),type2.begin(),type2.end());
+  mic_input.insert(mic_input.end(),m.begin(),m.end());
+  u8 mic[16];
+  sec_hmac_md5(ctx->exported,16,mic_input.data(),mic_input.size(),nullptr,0,mic);
+  memcpy(m.data()+72,mic,16);
+  ctx->auth_user=ctx->user; ctx->auth_domain=ctx->domain;
+  *type3=m;
+  return SEC_E_OK_;
+}
+// Server: verify Type3 against the inbound credential. This is where a
+// wrong password, a tampered proof or a tampered MIC actually fails.
+i32 sec_server_verify(sec_ctx* ctx, const std::vector<u8>& type3) {
+  if (type3.size()<88 || memcmp(type3.data(),"NTLMSSP",8) ||
+      sec_get32(type3.data()+8)!=3)
+    return SEC_E_INVALID_TOKEN_;
+  if (!ctx->has_auth){
+    trt_core_log("secur32: inbound NTLM with no account database -> "
+                 "SEC_E_LOGON_DENIED");
+    return SEC_E_LOGON_DENIED_;
+  }
+  const u8 *nt=nullptr,*dom=nullptr,*usr=nullptr,*key=nullptr;
+  u32 nt_len=0,dom_len=0,usr_len=0,key_len=0;
+  if (!sec_msg_field(type3.data(),type3.size(),20,&nt,&nt_len) ||
+      !sec_msg_field(type3.data(),type3.size(),28,&dom,&dom_len) ||
+      !sec_msg_field(type3.data(),type3.size(),36,&usr,&usr_len) ||
+      !sec_msg_field(type3.data(),type3.size(),52,&key,&key_len))
+    return SEC_E_INVALID_TOKEN_;
+  bool unicode=(sec_get32(type3.data()+60)&NT_UNICODE)!=0;
+  std::u16string user=sec_field_u16(usr,usr_len,unicode);
+  std::u16string domain=sec_field_u16(dom,dom_len,unicode);
+  if (!sec_ieq_u16(user,ctx->user) ||
+      (!ctx->domain.empty() && !domain.empty() &&
+       !sec_ieq_u16(domain,ctx->domain))){
+    trt_core_log("secur32: NTLM user/domain mismatch -> SEC_E_LOGON_DENIED");
+    return SEC_E_LOGON_DENIED_;
+  }
+  if (nt_len<16+28){
+    trt_core_log("secur32: NTLMv1 response refused -> "
+                 "SEC_E_UNSUPPORTED_FUNCTION");
+    return SEC_E_UNSUPPORTED_;
+  }
+  const u8* blob=nt+16; u32 blob_len=nt_len-16;
+  if (blob[0]!=1 || blob[1]!=1) return SEC_E_INVALID_TOKEN_;
+  // NTOWFv2 uses the domain exactly as the client sent it (MS-NLMP).
+  u8 ntowf[16];
+  sec_ntowfv2(user,domain,ctx->password,ntowf);
+  u8 proof[16];
+  sec_hmac_md5(ntowf,16,ctx->server_challenge,8,blob,blob_len,proof);
+  u8 diff=0; for (int i=0;i<16;++i) diff|=(u8)(proof[i]^nt[i]);
+  if (diff){
+    trt_core_log("secur32: NTProofStr mismatch (wrong password) -> "
+                 "SEC_E_LOGON_DENIED");
+    return SEC_E_LOGON_DENIED_;
+  }
+  u8 session_base[16];
+  sec_hmac_md5(ntowf,16,proof,16,nullptr,0,session_base);
+  if (key_len!=16) return SEC_E_INVALID_TOKEN_;
+  memcpy(ctx->exported,key,16);
+  sec_rc4_once(session_base,16,ctx->exported,16);
+  // MIC verification when MsvAvFlags says one is present.
+  std::vector<std::pair<u16,std::vector<u8>>> avs;
+  bool mic_required=false;
+  if (blob_len>=32 && sec_parse_av(blob+28,blob_len-32,&avs))
+    for (auto& av:avs)
+      if (av.first==6 && av.second.size()>=4 && (av.second[0]&2))
+        mic_required=true;
+  if (mic_required){
+    std::vector<u8> zeroed=type3;
+    memset(zeroed.data()+72,0,16);
+    std::vector<u8> mic_input=ctx->type1;
+    mic_input.insert(mic_input.end(),ctx->type2.begin(),ctx->type2.end());
+    mic_input.insert(mic_input.end(),zeroed.begin(),zeroed.end());
+    u8 mic[16];
+    sec_hmac_md5(ctx->exported,16,mic_input.data(),mic_input.size(),
+                 nullptr,0,mic);
+    u8 mdiff=0; for (int i=0;i<16;++i) mdiff|=(u8)(mic[i]^type3[72+i]);
+    if (mdiff){
+      trt_core_log("secur32: MIC mismatch (tampered handshake) -> "
+                   "SEC_E_MESSAGE_ALTERED");
+      return SEC_E_MESSAGE_ALTERED_;
+    }
+  }
+  ctx->auth_user=user; ctx->auth_domain=domain;
+  return SEC_E_OK_;
+}
+
+// ---- SPNEGO (RFC 4178) wrapping for the Negotiate package ------------------
+const u8 k_spnego_oid[]={0x2b,0x06,0x01,0x05,0x05,0x02};
+const u8 k_ntlm_oid[]={0x2b,0x06,0x01,0x04,0x01,0x82,0x37,0x02,0x02,0x0a};
+void sec_der_len(std::vector<u8>& o, size_t n) {
+  if (n<128){ o.push_back((u8)n); return; }
+  u8 tmp[4]; int c=0;
+  while (n){ tmp[c++]=(u8)n; n>>=8; }
+  o.push_back((u8)(0x80|c));
+  while (c) o.push_back(tmp[--c]);
+}
+std::vector<u8> sec_der_tlv(u8 tag, const std::vector<u8>& body) {
+  std::vector<u8> o; o.push_back(tag); sec_der_len(o,body.size());
+  o.insert(o.end(),body.begin(),body.end()); return o;
+}
+std::vector<u8> sec_der_oid(const u8* oid, size_t n) {
+  return sec_der_tlv(0x06,std::vector<u8>(oid,oid+n));
+}
+std::vector<u8> sec_spnego_init(const std::vector<u8>& type1) {
+  std::vector<u8> mech_list=sec_der_tlv(0x30,sec_der_oid(k_ntlm_oid,10));
+  std::vector<u8> init_body=sec_der_tlv(0xa0,mech_list);
+  std::vector<u8> tok=sec_der_tlv(0xa2,sec_der_tlv(0x04,type1));
+  init_body.insert(init_body.end(),tok.begin(),tok.end());
+  std::vector<u8> inner=sec_der_tlv(0xa0,sec_der_tlv(0x30,init_body));
+  std::vector<u8> body=sec_der_oid(k_spnego_oid,6);
+  body.insert(body.end(),inner.begin(),inner.end());
+  return sec_der_tlv(0x60,body);
+}
+std::vector<u8> sec_spnego_resp(int neg_state, const std::vector<u8>* token) {
+  std::vector<u8> body;
+  if (neg_state>=0){
+    std::vector<u8> st=sec_der_tlv(0x02,{(u8)neg_state});
+    std::vector<u8> f=sec_der_tlv(0xa0,st);
+    body.insert(body.end(),f.begin(),f.end());
+    std::vector<u8> mech=sec_der_tlv(0xa1,sec_der_oid(k_ntlm_oid,10));
+    body.insert(body.end(),mech.begin(),mech.end());
+  }
+  if (token){
+    std::vector<u8> f=sec_der_tlv(0xa2,sec_der_tlv(0x04,*token));
+    body.insert(body.end(),f.begin(),f.end());
+  }
+  return sec_der_tlv(0xa1,sec_der_tlv(0x30,body));
+}
+// Walk DER TLVs looking for an OCTET STRING holding an NTLMSSP message, and
+// (for NegTokenResp) the negState enumerated. Bounded, no recursion bombs.
+bool sec_der_read(const u8* p, size_t n, size_t* hdr, size_t* body_len) {
+  if (n<2) return false;
+  size_t off=1; u8 lb=p[off++];
+  size_t len=0;
+  if (lb&0x80){
+    int c=lb&0x7f;
+    if (c==0||c>4||off+(size_t)c>n) return false;
+    for (int i=0;i<c;++i) len=(len<<8)|p[off++];
+  } else len=lb;
+  if (len>n-off) return false;
+  *hdr=off; *body_len=len; return true;
+}
+void sec_spnego_scan(const u8* p, size_t n, int depth,
+                     std::vector<u8>* ntlm, int* neg_state) {
+  if (depth>8) return;
+  size_t off=0;
+  while (off<n){
+    size_t hdr=0, blen=0;
+    if (!sec_der_read(p+off,n-off,&hdr,&blen)) return;
+    u8 tag=p[off]; const u8* body=p+off+hdr;
+    if (tag==0x04 && blen>=8 && !memcmp(body,"NTLMSSP",8))
+      ntlm->assign(body,body+blen);
+    else if (tag==0x02 && blen==1 && neg_state && *neg_state<0)
+      *neg_state=body[0];
+    else if (tag&0x20)  // constructed: descend
+      sec_spnego_scan(body,blen,depth+1,ntlm,neg_state);
+    off+=hdr+blen;
+  }
+}
+bool sec_unwrap_token(sec_ctx* ctx, const std::vector<u8>& in,
+                      std::vector<u8>* ntlm, int* neg_state) {
+  *neg_state=-1;
+  if (in.size()>=8 && !memcmp(in.data(),"NTLMSSP",8)){
+    *ntlm=in; return true;   // raw NTLM (NTLM package, or tolerant peer)
+  }
+  if (!ctx->spnego) return false;
+  ntlm->clear();
+  sec_spnego_scan(in.data(),in.size(),0,ntlm,neg_state);
+  return !ntlm->empty();
+}
+std::vector<u8> sec_wrap_token(sec_ctx* ctx, const std::vector<u8>& ntlm,
+                               bool is_init, int neg_state) {
+  if (!ctx->spnego) return ntlm;
+  if (is_init) return sec_spnego_init(ntlm);
+  return sec_spnego_resp(neg_state,&ntlm);
+}
+u32 sec_ret_flags(sec_ctx* ctx, bool allocated) {
+  u32 f=0x00000004u/*REPLAY*/|0x00000008u/*SEQUENCE*/|0x00000800u/*CONNECTION*/;
+  if (ctx->req_flags&0x00000010u) f|=0x10u;        // CONFIDENTIALITY asked
+  if (ctx->req_flags&0x00010000u) f|=0x00010000u;  // INTEGRITY asked
+  if (allocated) f|=ISC_REQ_ALLOCATE_;
+  return f;
+}
+sec_ctx* sec_new_ctx(sec_cred* cred, bool server, u32 req) {
+  sec_ctx* ctx=new sec_ctx();
+  ctx->pkg=cred->pkg; ctx->spnego=(cred->pkg==1); ctx->server=server;
+  ctx->req_flags=req; ctx->has_auth=cred->has_auth;
+  ctx->user=cred->user; ctx->domain=cred->domain; ctx->password=cred->password;
+  { std::lock_guard<std::mutex> lk(g_sec_mu); g_sec_ctxs.insert(ctx); }
+  return ctx;
+}
+void sec_finish_call(sec_ctx* ctx, void* ctx_out, void* attr_out,
+                     void* expiry, bool allocated) {
+  if (ctx_out) sec_write_handle(ctx_out,ctx,ctx->magic);
+  if (attr_out){ u32 f=sec_ret_flags(ctx,allocated); memcpy(attr_out,&f,4); }
+  if (expiry){ i64 e=sec_filetime_now()+8LL*3600*10000000LL;
+               memcpy(expiry,&e,8); }
+}
+i32 sec_initialize(void* cred_h, void* ctx_in, const std::string& target,
+                   u32 req, void* in_desc, void* ctx_out, void* out_desc,
+                   void* attr_out, void* expiry) {
+  sec_ctx* ctx=sec_ctx_from(ctx_in);
+  if (!ctx){
+    if (ctx_in && !sec_handle_is_zero(ctx_in)) return SEC_E_INVALID_HANDLE_;
+    sec_cred* cred=sec_cred_from(cred_h);
+    if (!cred) return SEC_E_INVALID_HANDLE_;
+    if (!cred->outbound || !cred->has_auth) return SEC_E_NO_CREDENTIALS_;
+    ctx=sec_new_ctx(cred,false,req);
+    ctx->target=target;
+  }
+  if (ctx->server || ctx->established) return SEC_E_INVALID_HANDLE_;
+  ctx->req_flags=req;
+  std::vector<u8> in;
+  if (!sec_input_token(in_desc,&in)) return SEC_E_INVALID_PARAMETER_;
+  bool allocated=false;
+  if (ctx->stage==0){
+    if (!in.empty()) return SEC_E_INVALID_TOKEN_;
+    ctx->type1=sec_build_type1(ctx);
+    std::vector<u8> tok=sec_wrap_token(ctx,ctx->type1,true,-1);
+    i32 st=sec_emit_token(out_desc,tok,req,&allocated);
+    if (st!=SEC_E_OK_) return st;
+    ctx->stage=1;
+    sec_finish_call(ctx,ctx_out,attr_out,expiry,allocated);
+    return SEC_I_CONTINUE_;
+  }
+  // Stage 1: input is the server challenge.
+  std::vector<u8> type2; int neg_state=-1;
+  if (!sec_unwrap_token(ctx,in,&type2,&neg_state)) return SEC_E_INVALID_TOKEN_;
+  if (neg_state==2) return SEC_E_LOGON_DENIED_;  // SPNEGO reject
+  ctx->type2=type2;
+  std::vector<u8> type3;
+  i32 st=sec_client_type3(ctx,type2,&type3);
+  if (st!=SEC_E_OK_) return st;
+  std::vector<u8> tok=sec_wrap_token(ctx,type3,false,-1);
+  st=sec_emit_token(out_desc,tok,req,&allocated);
+  if (st!=SEC_E_OK_) return st;
+  sec_derive_keys(ctx);
+  sec_finish_call(ctx,ctx_out,attr_out,expiry,allocated);
+  return SEC_E_OK_;
+}
+i32 TRT_GUEST_ABI sec_InitializeSecurityContextW(void* cred, void* ctx_in,
+    void* target, u32 req, u32, u32, void* in_desc, u32, void* ctx_out,
+    void* out_desc, u32* attr_out, void* expiry) {
+  return sec_initialize(cred,ctx_in,sec_read_name_w(target),req,in_desc,
+                        ctx_out,out_desc,attr_out,expiry);
+}
+i32 TRT_GUEST_ABI sec_InitializeSecurityContextA(void* cred, void* ctx_in,
+    void* target, u32 req, u32, u32, void* in_desc, u32, void* ctx_out,
+    void* out_desc, u32* attr_out, void* expiry) {
+  return sec_initialize(cred,ctx_in,sec_read_name_a(target),req,in_desc,
+                        ctx_out,out_desc,attr_out,expiry);
+}
+i32 TRT_GUEST_ABI sec_AcceptSecurityContext(void* cred_h, void* ctx_in,
+    void* in_desc, u32 req, u32, void* ctx_out, void* out_desc,
+    u32* attr_out, void* expiry) {
+  sec_ctx* ctx=sec_ctx_from(ctx_in);
+  if (!ctx){
+    if (ctx_in && !sec_handle_is_zero(ctx_in)) return SEC_E_INVALID_HANDLE_;
+    sec_cred* cred=sec_cred_from(cred_h);
+    if (!cred) return SEC_E_INVALID_HANDLE_;
+    if (!cred->inbound) return SEC_E_INVALID_HANDLE_;
+    ctx=sec_new_ctx(cred,true,req);
+  }
+  if (!ctx->server || ctx->established) return SEC_E_INVALID_HANDLE_;
+  ctx->req_flags=req;
+  std::vector<u8> in;
+  if (!sec_input_token(in_desc,&in)) return SEC_E_INVALID_PARAMETER_;
+  std::vector<u8> ntlm; int neg_state=-1;
+  if (!sec_unwrap_token(ctx,in,&ntlm,&neg_state)) return SEC_E_INVALID_TOKEN_;
+  bool allocated=false;
+  if (ctx->stage==0){
+    if (ntlm.size()<32 || memcmp(ntlm.data(),"NTLMSSP",8) ||
+        sec_get32(ntlm.data()+8)!=1)
+      return SEC_E_INVALID_TOKEN_;
+    u32 client_flags=sec_get32(ntlm.data()+12);
+    ctx->type1=ntlm;
+    ctx->neg_flags=(client_flags&NT_SUPPORTED)|NT_UNICODE|NT_NTLM|NT_ESS|
+                   NT_TARGET_INFO|NT_VERSION|NT_128|NT_KEY_EXCH|NT_SIGN|
+                   NT_SEAL|NT_ALWAYS_SIGN|NT_REQ_TARGET|NT_TARGET_DOMAIN;
+    trt_csprng_fill(ctx->server_challenge,8);
+    ctx->type2=sec_build_type2(ctx);
+    std::vector<u8> tok=sec_wrap_token(ctx,ctx->type2,false,1);
+    i32 st=sec_emit_token(out_desc,tok,req,&allocated);
+    if (st!=SEC_E_OK_) return st;
+    ctx->stage=1;
+    sec_finish_call(ctx,ctx_out,attr_out,expiry,allocated);
+    return SEC_I_CONTINUE_;
+  }
+  i32 st=sec_server_verify(ctx,ntlm);
+  if (st!=SEC_E_OK_) return st;
+  sec_derive_keys(ctx);
+  if (ctx->spnego){
+    std::vector<u8> tok=sec_spnego_resp(0,nullptr);  // accept-complete
+    st=sec_emit_token(out_desc,tok,req,&allocated);
+    if (st!=SEC_E_OK_) return st;
+  } else {
+    st=sec_emit_token(out_desc,{},req,&allocated);
+    if (st!=SEC_E_OK_) return st;
+  }
+  sec_finish_call(ctx,ctx_out,attr_out,expiry,allocated);
+  return SEC_E_OK_;
+}
+i32 TRT_GUEST_ABI sec_DeleteSecurityContext(void* handle) {
+  sec_ctx* ctx=sec_ctx_from(handle);
+  if (!ctx) return SEC_E_INVALID_HANDLE_;
+  { std::lock_guard<std::mutex> lk(g_sec_mu); g_sec_ctxs.erase(ctx); }
+  std::fill(ctx->password.begin(),ctx->password.end(),(char16_t)0);
+  memset(ctx->exported,0,16);
+  delete ctx;
+  sec_write_handle(handle,nullptr,0);
+  return SEC_E_OK_;
+}
+
+// ---- QueryContextAttributes / QueryCredentialsAttributes --------------------
+void* sec_tracked_string(const std::string& s, bool wide) {
+  size_t bytes=(s.size()+1)*(wide?2:1);
+  u8* p=(u8*)sec_tracked_alloc(bytes);
+  if (!p) return nullptr;
+  memset(p,0,bytes);
+  if (wide) for (size_t i=0;i<s.size();++i){ u16 c=(u8)s[i]; memcpy(p+2*i,&c,2); }
+  else memcpy(p,s.c_str(),s.size()+1);
+  return p;
+}
+std::string sec_identity_name(const std::u16string& domain,
+                              const std::u16string& user) {
+  std::string d=sec_ascii_from_u16(domain), u=sec_ascii_from_u16(user);
+  return d.empty()?u:(d+"\\"+u);
+}
+i32 sec_query_ctx_attrs(void* ctx_h, u32 attr, void* buf, bool wide) {
+  sec_ctx* ctx=sec_ctx_from(ctx_h);
+  if (!ctx) return SEC_E_INVALID_HANDLE_;
+  if (!buf) return SEC_E_INVALID_PARAMETER_;
+  switch (attr){
+    case 0: {  // SECPKG_ATTR_SIZES
+      u32 v[4]={SEC_MAX_TOKEN,SEC_SIG_SIZE,0,SEC_SIG_SIZE};
+      memcpy(buf,v,16); return SEC_E_OK_; }
+    case 1: {  // SECPKG_ATTR_NAMES
+      std::string name=sec_identity_name(
+          ctx->established?ctx->auth_domain:ctx->domain,
+          ctx->established?ctx->auth_user:ctx->user);
+      void* s=sec_tracked_string(name,wide);
+      if (!s) return SEC_E_BUFFER_TOO_SMALL_;
+      memcpy(buf,&s,sizeof(s)); return SEC_E_OK_; }
+    case 2: {  // SECPKG_ATTR_LIFESPAN
+      i64 v[2]={ctx->start_ft?ctx->start_ft:sec_filetime_now(),
+                ctx->expiry_ft?ctx->expiry_ft:
+                    sec_filetime_now()+8LL*3600*10000000LL};
+      memcpy(buf,v,16); return SEC_E_OK_; }
+    case 4:    // SECPKG_ATTR_STREAM_SIZES: NTLM is not a stream package;
+      // fabricating TLS record sizes here would be a lie.
+      trt_core_log("secur32: STREAM_SIZES on NTLM -> "
+                   "SEC_E_UNSUPPORTED_FUNCTION (not Schannel)");
+      return SEC_E_UNSUPPORTED_;
+    case 9: {  // SECPKG_ATTR_SESSION_KEY
+      if (!ctx->established) return SEC_E_INVALID_HANDLE_;
+      u8* key=(u8*)sec_tracked_alloc(16);
+      if (!key) return SEC_E_BUFFER_TOO_SMALL_;
+      memcpy(key,ctx->exported,16);
+      u32 len=16; memcpy(buf,&len,4);
+      memcpy((u8*)buf+8,&key,sizeof(key));  // pointer after u32 + padding
+      return SEC_E_OK_; }
+    case 10: { // SECPKG_ATTR_PACKAGE_INFO
+      void* info=sec_make_pkg_info(ctx->pkg,wide,nullptr);
+      if (!info) return SEC_E_BUFFER_TOO_SMALL_;
+      memcpy(buf,&info,sizeof(info)); return SEC_E_OK_; }
+    case 12: { // SECPKG_ATTR_NEGOTIATION_INFO
+      void* info=sec_make_pkg_info(ctx->pkg,wide,nullptr);
+      if (!info) return SEC_E_BUFFER_TOO_SMALL_;
+      memcpy(buf,&info,sizeof(info));
+      u32 state=ctx->established?0:2;  // complete / in-progress
+      memcpy((u8*)buf+8,&state,4); return SEC_E_OK_; }
+    case 14: { // SECPKG_ATTR_FLAGS
+      u32 f=sec_ret_flags(ctx,false); memcpy(buf,&f,4); return SEC_E_OK_; }
+    default:
+      return SEC_E_UNSUPPORTED_;
+  }
+}
+i32 TRT_GUEST_ABI sec_QueryContextAttributesW(void* ctx, u32 attr, void* buf) {
+  return sec_query_ctx_attrs(ctx,attr,buf,true);
+}
+i32 TRT_GUEST_ABI sec_QueryContextAttributesA(void* ctx, u32 attr, void* buf) {
+  return sec_query_ctx_attrs(ctx,attr,buf,false);
+}
+i32 TRT_GUEST_ABI sec_QueryCredentialsAttributesW(void* cred_h, u32 attr,
+                                                  void* buf) {
+  sec_cred* cred=sec_cred_from(cred_h);
+  // Preserve the long-standing contract probed by test_telemetry_fixes:
+  // an unusable credential handle answers UNSUPPORTED and touches nothing.
+  if (!cred) return SEC_E_UNSUPPORTED_;
+  if (!buf) return SEC_E_INVALID_PARAMETER_;
+  if (attr==1){  // SECPKG_CRED_ATTR_NAMES
+    if (!cred->has_auth) return SEC_E_NO_CREDENTIALS_;
+    void* s=sec_tracked_string(sec_identity_name(cred->domain,cred->user),true);
+    if (!s) return SEC_E_BUFFER_TOO_SMALL_;
+    memcpy(buf,&s,sizeof(s)); return SEC_E_OK_;
+  }
+  return SEC_E_UNSUPPORTED_;
+}
+i32 TRT_GUEST_ABI sec_QueryCredentialsAttributesA(void* cred_h, u32 attr,
+                                                  void* buf) {
+  sec_cred* cred=sec_cred_from(cred_h);
+  if (!cred) return SEC_E_UNSUPPORTED_;
+  if (!buf) return SEC_E_INVALID_PARAMETER_;
+  if (attr==1){
+    if (!cred->has_auth) return SEC_E_NO_CREDENTIALS_;
+    void* s=sec_tracked_string(sec_identity_name(cred->domain,cred->user),false);
+    if (!s) return SEC_E_BUFFER_TOO_SMALL_;
+    memcpy(buf,&s,sizeof(s)); return SEC_E_OK_;
+  }
   return SEC_E_UNSUPPORTED_;
 }
 
-i32 TRT_GUEST_ABI sec_FreeContextBuffer(void*) { return 0; }
-
-i32 TRT_GUEST_ABI sec_AcquireCredentialsHandle(void*, void*, u32, void*, void*,
-                                               void*, void*, void*, void*) {
-  return SEC_E_UNSUPPORTED_;
+// ---- MakeSignature / VerifySignature / EncryptMessage / DecryptMessage -----
+// MS-NLMP 3.4.4/3.4.5 with ESS: signature = version(1) || RC4_seal(
+// HMAC-MD5(sign_key, seq || message)[0..8]) || seq. The sealing RC4 state
+// is shared between signing and sealing per direction, as on the wire.
+void sec_make_sig(sec_ctx* ctx, const u8* msg, size_t len, u8 sig[16]) {
+  u8 seq_le[4]; for (int i=0;i<4;++i) seq_le[i]=(u8)(ctx->send_seq>>(8*i));
+  u8 mac[16];
+  sec_hmac_md5(ctx->send_sign,16,seq_le,4,msg,len,mac);
+  u32 ver=1; memcpy(sig,&ver,4);
+  memcpy(sig+4,mac,8);
+  ctx->send_rc4.crypt(sig+4,8);
+  memcpy(sig+12,seq_le,4);
+  ctx->send_seq++;
 }
-
-i32 TRT_GUEST_ABI sec_InitializeSecurityContext(void*, void*, void*, u32, u32,
-                                                u32, void*, u32, void*, void*,
-                                                u32*, void*) {
-  return SEC_E_UNSUPPORTED_;
+bool sec_verify_sig(sec_ctx* ctx, const u8* msg, size_t len, const u8* sig) {
+  if (sec_get32(sig)!=1) return false;
+  if (sec_get32(sig+12)!=ctx->recv_seq) return false;  // replay/reorder
+  u8 seq_le[4]; for (int i=0;i<4;++i) seq_le[i]=(u8)(ctx->recv_seq>>(8*i));
+  u8 mac[16];
+  sec_hmac_md5(ctx->recv_sign,16,seq_le,4,msg,len,mac);
+  u8 checksum[8]; memcpy(checksum,sig+4,8);
+  ctx->recv_rc4.crypt(checksum,8);
+  ctx->recv_seq++;
+  u8 diff=0; for (int i=0;i<8;++i) diff|=(u8)(checksum[i]^mac[i]);
+  return diff==0;
 }
-
-i32 TRT_GUEST_ABI sec_AcceptSecurityContext(void*, void*, void*, u32, u32,
-                                            void*, void*, u32*, void*) {
-  return SEC_E_UNSUPPORTED_;
+bool sec_gather_data(const std::vector<sec_buf>& bufs, std::vector<u8>* data,
+                     std::vector<int>* data_idx) {
+  data->clear(); data_idx->clear();
+  for (size_t i=0;i<bufs.size();++i){
+    if (bufs[i].type!=SECBUFFER_DATA_) continue;
+    if (bufs[i].cb && !bufs[i].pv) return false;
+    data_idx->push_back((int)i);
+    if (bufs[i].cb) data->insert(data->end(),bufs[i].pv,bufs[i].pv+bufs[i].cb);
+  }
+  return true;
 }
-
-i32 TRT_GUEST_ABI sec_FreeCredOrSecHandle(void*) { return 0; }
-
-i32 TRT_GUEST_ABI sec_QuerySecurityPackageInfo(void*, void** pkg) {
-  if (pkg) *pkg = nullptr;
-  return SEC_E_UNSUPPORTED_;
+i32 TRT_GUEST_ABI sec_MakeSignature(void* ctx_h, u32, void* desc, u64) {
+  sec_ctx* ctx=sec_ctx_from(ctx_h);
+  if (!ctx || !ctx->established) return SEC_E_INVALID_HANDLE_;
+  std::vector<sec_buf> bufs;
+  if (!sec_read_desc(desc,&bufs)) return SEC_E_INVALID_PARAMETER_;
+  int tok=sec_find_buf(bufs,SECBUFFER_TOKEN_);
+  if (tok<0 || !bufs[tok].pv || bufs[tok].cb<SEC_SIG_SIZE)
+    return SEC_E_BUFFER_TOO_SMALL_;
+  std::vector<u8> data; std::vector<int> idx;
+  if (!sec_gather_data(bufs,&data,&idx)) return SEC_E_INVALID_PARAMETER_;
+  u8 sig[16]; sec_make_sig(ctx,data.data(),data.size(),sig);
+  memcpy(bufs[tok].pv,sig,16);
+  sec_write_buf(desc,tok,16,bufs[tok].pv);
+  return SEC_E_OK_;
 }
-
-i32 TRT_GUEST_ABI sec_QueryContextAttributes(void*, u32, void*) {
-  return SEC_E_UNSUPPORTED_;
+i32 TRT_GUEST_ABI sec_VerifySignature(void* ctx_h, void* desc, u64, u32* qop) {
+  sec_ctx* ctx=sec_ctx_from(ctx_h);
+  if (!ctx || !ctx->established) return SEC_E_INVALID_HANDLE_;
+  std::vector<sec_buf> bufs;
+  if (!sec_read_desc(desc,&bufs)) return SEC_E_INVALID_PARAMETER_;
+  int tok=sec_find_buf(bufs,SECBUFFER_TOKEN_);
+  if (tok<0 || !bufs[tok].pv || bufs[tok].cb<SEC_SIG_SIZE)
+    return SEC_E_INVALID_TOKEN_;
+  std::vector<u8> data; std::vector<int> idx;
+  if (!sec_gather_data(bufs,&data,&idx)) return SEC_E_INVALID_PARAMETER_;
+  if (!sec_verify_sig(ctx,data.data(),data.size(),bufs[tok].pv)){
+    trt_core_log("secur32: VerifySignature failed -> SEC_E_MESSAGE_ALTERED");
+    return SEC_E_MESSAGE_ALTERED_;
+  }
+  if (qop) *qop=0;
+  return SEC_E_OK_;
 }
-
-i32 TRT_GUEST_ABI sec_CryptoMsgOp(void*, u32, void*, u64) {
-  return SEC_E_UNSUPPORTED_;
+i32 TRT_GUEST_ABI sec_EncryptMessage(void* ctx_h, u32, void* desc, u64) {
+  sec_ctx* ctx=sec_ctx_from(ctx_h);
+  if (!ctx || !ctx->established) return SEC_E_INVALID_HANDLE_;
+  std::vector<sec_buf> bufs;
+  if (!sec_read_desc(desc,&bufs)) return SEC_E_INVALID_PARAMETER_;
+  int tok=sec_find_buf(bufs,SECBUFFER_TOKEN_);
+  if (tok<0 || !bufs[tok].pv || bufs[tok].cb<SEC_SIG_SIZE)
+    return SEC_E_BUFFER_TOO_SMALL_;
+  std::vector<u8> plain; std::vector<int> idx;
+  if (!sec_gather_data(bufs,&plain,&idx)) return SEC_E_INVALID_PARAMETER_;
+  // Seal first, then sign the plaintext (receiver mirrors this order, so
+  // the shared RC4 state stays in lock-step).
+  std::vector<u8> sealed=plain;
+  ctx->send_rc4.crypt(sealed.data(),sealed.size());
+  u8 sig[16]; sec_make_sig(ctx,plain.data(),plain.size(),sig);
+  size_t off=0;
+  for (int i:idx){
+    if (bufs[i].cb) memcpy(bufs[i].pv,sealed.data()+off,bufs[i].cb);
+    off+=bufs[i].cb;
+  }
+  memcpy(bufs[tok].pv,sig,16);
+  sec_write_buf(desc,tok,16,bufs[tok].pv);
+  return SEC_E_OK_;
 }
-
-// No SSPI package can be acquired here (no Schannel/NTLM/Kerberos provider
-// on the console, and a fake TLS/NTLM handshake would be a security lie),
-// so token completion/control on a context that cannot exist is the same
-// honest SEC_E_UNSUPPORTED_FUNCTION the acquire path returns.
+i32 TRT_GUEST_ABI sec_DecryptMessage(void* ctx_h, void* desc, u64, u32* qop) {
+  sec_ctx* ctx=sec_ctx_from(ctx_h);
+  if (!ctx || !ctx->established) return SEC_E_INVALID_HANDLE_;
+  std::vector<sec_buf> bufs;
+  if (!sec_read_desc(desc,&bufs)) return SEC_E_INVALID_PARAMETER_;
+  int tok=sec_find_buf(bufs,SECBUFFER_TOKEN_);
+  if (tok<0 || !bufs[tok].pv || bufs[tok].cb<SEC_SIG_SIZE)
+    return SEC_E_INVALID_TOKEN_;
+  std::vector<u8> sealed; std::vector<int> idx;
+  if (!sec_gather_data(bufs,&sealed,&idx)) return SEC_E_INVALID_PARAMETER_;
+  std::vector<u8> plain=sealed;
+  ctx->recv_rc4.crypt(plain.data(),plain.size());
+  if (!sec_verify_sig(ctx,plain.data(),plain.size(),bufs[tok].pv)){
+    trt_core_log("secur32: DecryptMessage integrity failed -> "
+                 "SEC_E_MESSAGE_ALTERED");
+    return SEC_E_MESSAGE_ALTERED_;
+  }
+  size_t off=0;
+  for (int i:idx){
+    if (bufs[i].cb) memcpy(bufs[i].pv,plain.data()+off,bufs[i].cb);
+    off+=bufs[i].cb;
+  }
+  if (qop) *qop=0;
+  return SEC_E_OK_;
+}
+// ApplyControlToken is Schannel shutdown/control territory and
+// SetContextAttributes has no NTLM attribute we honour: both stay
+// honest SEC_E_UNSUPPORTED_FUNCTION. CompleteAuthToken on a real
+// context is a genuine no-op for NTLM (token already complete).
 i32 TRT_GUEST_ABI sec_ApplyControlToken(void*, void*) {
   return SEC_E_UNSUPPORTED_;
 }
-i32 TRT_GUEST_ABI sec_CompleteAuthToken(void*, void*) {
-  return SEC_E_UNSUPPORTED_;
+i32 TRT_GUEST_ABI sec_CompleteAuthToken(void* ctx_h, void*) {
+  return sec_ctx_from(ctx_h) ? SEC_E_OK_ : SEC_E_INVALID_HANDLE_;
 }
 i32 TRT_GUEST_ABI sec_SetContextAttributes(void*, u32, void*, u32) {
   return SEC_E_UNSUPPORTED_;
@@ -1259,28 +2421,28 @@ i32 TRT_GUEST_ABI sec_SetContextAttributes(void*, u32, void*, u32) {
 // SEC_E_UNSUPPORTED_FUNCTION rather than a null table crashing callers
 // that dereference it (curl/OpenSSL SSPI loaders do).
 i32 TRT_GUEST_ABI sec_Unsupported() { return SEC_E_UNSUPPORTED_; }
-void* TRT_GUEST_ABI sec_InitSecurityInterface(void) {
-  // Publish only the fully initialized v1 table. Credentials attributes
+void* sec_security_table(bool wide) {
+  // Publish only fully initialized v1 tables. Credentials attributes
   // have a three-argument ABI, unlike the two-argument package query.
-  static void* table[] = {
+  static void* table_w[] = {
       (void*)(uintptr_t)1,  // dwVersion
-      (void*)&sec_EnumerateSecurityPackages,
-      (void*)&sec_QueryContextAttributes,  // QueryCredentialsAttributes (same unsupported contract)
-      (void*)&sec_AcquireCredentialsHandle,
-      (void*)&sec_FreeCredOrSecHandle,   // FreeCredentialsHandle
+      (void*)&sec_EnumerateSecurityPackagesW,
+      (void*)&sec_QueryCredentialsAttributesW,
+      (void*)&sec_AcquireCredentialsHandleW,
+      (void*)&sec_FreeCredentialsHandle,
       (void*)&sec_Unsupported,           // Reserved2
-      (void*)&sec_InitializeSecurityContext,
+      (void*)&sec_InitializeSecurityContextW,
       (void*)&sec_AcceptSecurityContext,
       (void*)&sec_CompleteAuthToken,
-      (void*)&sec_FreeCredOrSecHandle,   // DeleteSecurityContext
+      (void*)&sec_DeleteSecurityContext,
       (void*)&sec_ApplyControlToken,
-      (void*)&sec_QueryContextAttributes,
+      (void*)&sec_QueryContextAttributesW,
       (void*)&sec_Unsupported,          // ImpersonateSecurityContext
       (void*)&sec_Unsupported,          // RevertSecurityContext
-      (void*)&sec_CryptoMsgOp,          // MakeSignature
-      (void*)&sec_CryptoMsgOp,          // VerifySignature
+      (void*)&sec_MakeSignature,
+      (void*)&sec_VerifySignature,
       (void*)&sec_FreeContextBuffer,
-      (void*)&sec_QuerySecurityPackageInfo,
+      (void*)&sec_QuerySecurityPackageInfoW,
       (void*)&sec_Unsupported,          // Reserved3
       (void*)&sec_Unsupported,          // Reserved4
       (void*)&sec_Unsupported,          // ExportSecurityContext
@@ -1288,11 +2450,47 @@ void* TRT_GUEST_ABI sec_InitSecurityInterface(void) {
       (void*)&sec_Unsupported,          // AddCredentials
       (void*)&sec_Unsupported,          // Reserved8
       (void*)&sec_Unsupported,          // QuerySecurityContextToken
-      (void*)&sec_CryptoMsgOp,          // EncryptMessage
-      (void*)&sec_CryptoMsgOp,          // DecryptMessage
+      (void*)&sec_EncryptMessage,
+      (void*)&sec_DecryptMessage,
       (void*)&sec_SetContextAttributes,
   };
-  return table;
+  static void* table_a[] = {
+      (void*)(uintptr_t)1,
+      (void*)&sec_EnumerateSecurityPackagesA,
+      (void*)&sec_QueryCredentialsAttributesA,
+      (void*)&sec_AcquireCredentialsHandleA,
+      (void*)&sec_FreeCredentialsHandle,
+      (void*)&sec_Unsupported,
+      (void*)&sec_InitializeSecurityContextA,
+      (void*)&sec_AcceptSecurityContext,
+      (void*)&sec_CompleteAuthToken,
+      (void*)&sec_DeleteSecurityContext,
+      (void*)&sec_ApplyControlToken,
+      (void*)&sec_QueryContextAttributesA,
+      (void*)&sec_Unsupported,
+      (void*)&sec_Unsupported,
+      (void*)&sec_MakeSignature,
+      (void*)&sec_VerifySignature,
+      (void*)&sec_FreeContextBuffer,
+      (void*)&sec_QuerySecurityPackageInfoA,
+      (void*)&sec_Unsupported,
+      (void*)&sec_Unsupported,
+      (void*)&sec_Unsupported,
+      (void*)&sec_Unsupported,
+      (void*)&sec_Unsupported,
+      (void*)&sec_Unsupported,
+      (void*)&sec_Unsupported,
+      (void*)&sec_EncryptMessage,
+      (void*)&sec_DecryptMessage,
+      (void*)&sec_SetContextAttributes,
+  };
+  return wide ? table_w : table_a;
+}
+void* TRT_GUEST_ABI sec_InitSecurityInterfaceW(void) {
+  return sec_security_table(true);
+}
+void* TRT_GUEST_ABI sec_InitSecurityInterfaceA(void) {
+  return sec_security_table(false);
 }
 
 i32 TRT_GUEST_ABI sec_LsaConnectUntrusted(void** handle) {
@@ -5700,30 +6898,30 @@ int trt_bridge_register_sys_extras(void) {
   static const trt_named_fn k_secur32[] = {
       {"GetUserNameExW", (void*)&sec_GetUserNameExW},
       {"GetUserNameExA", (void*)&sec_GetUserNameExA},
-      {"EnumerateSecurityPackagesW", (void*)&sec_EnumerateSecurityPackages},
-      {"EnumerateSecurityPackagesA", (void*)&sec_EnumerateSecurityPackages},
+      {"EnumerateSecurityPackagesW", (void*)&sec_EnumerateSecurityPackagesW},
+      {"EnumerateSecurityPackagesA", (void*)&sec_EnumerateSecurityPackagesA},
       {"FreeContextBuffer", (void*)&sec_FreeContextBuffer},
-      {"AcquireCredentialsHandleW", (void*)&sec_AcquireCredentialsHandle},
-      {"AcquireCredentialsHandleA", (void*)&sec_AcquireCredentialsHandle},
-      {"InitializeSecurityContextW", (void*)&sec_InitializeSecurityContext},
-      {"InitializeSecurityContextA", (void*)&sec_InitializeSecurityContext},
+      {"AcquireCredentialsHandleW", (void*)&sec_AcquireCredentialsHandleW},
+      {"AcquireCredentialsHandleA", (void*)&sec_AcquireCredentialsHandleA},
+      {"InitializeSecurityContextW", (void*)&sec_InitializeSecurityContextW},
+      {"InitializeSecurityContextA", (void*)&sec_InitializeSecurityContextA},
       {"AcceptSecurityContext", (void*)&sec_AcceptSecurityContext},
-      {"DeleteSecurityContext", (void*)&sec_FreeCredOrSecHandle},
-      {"FreeCredentialsHandle", (void*)&sec_FreeCredOrSecHandle},
-      {"QuerySecurityPackageInfoW", (void*)&sec_QuerySecurityPackageInfo},
-      {"QuerySecurityPackageInfoA", (void*)&sec_QuerySecurityPackageInfo},
-      {"QueryContextAttributesW", (void*)&sec_QueryContextAttributes},
-      {"QueryContextAttributesA", (void*)&sec_QueryContextAttributes},
-      {"EncryptMessage", (void*)&sec_CryptoMsgOp},
-      {"DecryptMessage", (void*)&sec_CryptoMsgOp},
-      {"MakeSignature", (void*)&sec_CryptoMsgOp},
-      {"VerifySignature", (void*)&sec_CryptoMsgOp},
+      {"DeleteSecurityContext", (void*)&sec_DeleteSecurityContext},
+      {"FreeCredentialsHandle", (void*)&sec_FreeCredentialsHandle},
+      {"QuerySecurityPackageInfoW", (void*)&sec_QuerySecurityPackageInfoW},
+      {"QuerySecurityPackageInfoA", (void*)&sec_QuerySecurityPackageInfoA},
+      {"QueryContextAttributesW", (void*)&sec_QueryContextAttributesW},
+      {"QueryContextAttributesA", (void*)&sec_QueryContextAttributesA},
+      {"EncryptMessage", (void*)&sec_EncryptMessage},
+      {"DecryptMessage", (void*)&sec_DecryptMessage},
+      {"MakeSignature", (void*)&sec_MakeSignature},
+      {"VerifySignature", (void*)&sec_VerifySignature},
       {"ApplyControlToken", (void*)&sec_ApplyControlToken},
       {"CompleteAuthToken", (void*)&sec_CompleteAuthToken},
       {"SetContextAttributesW", (void*)&sec_SetContextAttributes},
       {"SetContextAttributesA", (void*)&sec_SetContextAttributes},
-      {"InitSecurityInterfaceW", (void*)&sec_InitSecurityInterface},
-      {"InitSecurityInterfaceA", (void*)&sec_InitSecurityInterface},
+      {"InitSecurityInterfaceW", (void*)&sec_InitSecurityInterfaceW},
+      {"InitSecurityInterfaceA", (void*)&sec_InitSecurityInterfaceA},
       {"LsaConnectUntrusted", (void*)&sec_LsaConnectUntrusted},
       {"LsaDeregisterLogonProcess", (void*)&sec_LsaDeregisterLogonProcess},
       {"LsaLookupAuthenticationPackage",
