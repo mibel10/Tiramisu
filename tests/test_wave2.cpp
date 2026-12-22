@@ -970,8 +970,10 @@ void test_wave2f_dxgi_abi() {
         using desc1_fn = int (TRT_GUEST_ABI *)(void*, void*);
         u8 d1[160];
         CHECK(slot<desc1_fn>(out, 27)(out, d1) == 0 &&
-                  *(u32*)(d1 + 96) == 10u && *(float*)(d1 + 140) > 0.0f,
-              "IDXGIOutput6::GetDesc1(slot 27) fills BitsPerColor=10 + MaxLuminance");
+                  *(u32*)(d1 + 96) == 8u && *(u32*)(d1 + 100) == 0u &&
+                  *(float*)(d1 + 140) == 80.0f &&
+                  *(float*)(d1 + 144) == 80.0f,
+              "hdr-honesty: GetDesc1 is SDR (8bpc, G22 P709, 80-nit), no fake HDR panel");
         slot<rel_fn>(out, 2)(out);
       }
       slot<rel_fn>(adp2, 2)(adp2);
@@ -1792,15 +1794,120 @@ void test_dxgi_waitable() {
   using check_cs_fn = int (TRT_GUEST_ABI *)(void*, u32, u32*);
   using set_cs_fn = int (TRT_GUEST_ABI *)(void*, u32);
   u32 cs_flags = 0xffffffffu;
-  CHECK(slot<set_hdr_fn>(sc, 40)(sc, 1, 0, nullptr) == (int)0x887A0004u,
-        "waitable: SetHDRMetaData(HDR10) fails DXGI_ERROR_UNSUPPORTED (HDR parked)");
+  u8 hdr10_meta[28] = {};
+  u8 hdr10plus_meta[72] = {};
+  CHECK(slot<set_hdr_fn>(sc, 40)(sc, 1, 28, hdr10_meta) == (int)0x887A0004u,
+        "waitable: SetHDRMetaData(well-formed HDR10) fails DXGI_ERROR_UNSUPPORTED (HDR parked)");
+  CHECK(slot<set_hdr_fn>(sc, 40)(sc, 2, 72, hdr10plus_meta) == (int)0x887A0004u,
+        "hdr-honesty: SetHDRMetaData(well-formed HDR10+) fails UNSUPPORTED");
+  CHECK(slot<set_hdr_fn>(sc, 40)(sc, 1, 0, nullptr) == (int)0x80070057u &&
+            slot<set_hdr_fn>(sc, 40)(sc, 2, 28, hdr10_meta) == (int)0x80070057u &&
+            slot<set_hdr_fn>(sc, 40)(sc, 9, 0, nullptr) == (int)0x80070057u &&
+            slot<set_hdr_fn>(sc, 40)(sc, 0, 28, hdr10_meta) == (int)0x80070057u,
+        "hdr-honesty: malformed SetHDRMetaData is E_INVALIDARG, not fake success");
   CHECK(slot<set_hdr_fn>(sc, 40)(sc, 0, 0, nullptr) == 0,
         "waitable: SetHDRMetaData(NONE) succeeds");
   CHECK(slot<check_cs_fn>(sc, 37)(sc, 12, &cs_flags) == 0 && cs_flags == 0,
         "waitable: CheckColorSpaceSupport(HDR10 colorspace) reports unsupported");
+  CHECK(slot<check_cs_fn>(sc, 37)(sc, 1, &cs_flags) == 0 && cs_flags == 0 &&
+            slot<check_cs_fn>(sc, 37)(sc, 0, &cs_flags) == 0 && cs_flags == 1,
+        "hdr-honesty: scRGB G10 unsupported, only SDR G22 P709 present-supported");
+  CHECK(slot<check_cs_fn>(sc, 37)(sc, 999, &cs_flags) == (int)0x80070057u &&
+            cs_flags == 0 &&
+            slot<check_cs_fn>(sc, 37)(sc, 0, nullptr) == (int)0x80070057u,
+        "hdr-honesty: unknown colorspace / null flags is E_INVALIDARG");
   CHECK(slot<set_cs_fn>(sc, 38)(sc, 12) == (int)0x887A0004u &&
+            slot<set_cs_fn>(sc, 38)(sc, 1) == (int)0x887A0004u &&
+            slot<set_cs_fn>(sc, 38)(sc, 999) == (int)0x80070057u &&
             slot<set_cs_fn>(sc, 38)(sc, 0) == 0,
-        "waitable: SetColorSpace1 rejects HDR, accepts SDR default");
+        "waitable: SetColorSpace1 rejects HDR/scRGB, accepts SDR default");
+
+  // hdr-honesty: output mode enumeration / closest-mode / ResizeTarget /
+  // containing output / present validation all tell the same 60Hz SDR story.
+  {
+    using enum_out_fn2 = int (TRT_GUEST_ABI *)(void*, u32, void**);
+    using modes_fn = int (TRT_GUEST_ABI *)(void*, u32, u32, u32*, void*);
+    using closest_fn = int (TRT_GUEST_ABI *)(void*, const void*, void*, void*);
+    using containing_fn = int (TRT_GUEST_ABI *)(void*, void**);
+    using resize_target_fn = int (TRT_GUEST_ABI *)(void*, const void*);
+    using feature_fn = int (TRT_GUEST_ABI *)(void*, u32, void*, u32);
+    void* out = nullptr;
+    CHECK(adapter && slot<enum_out_fn2>(adapter, 7)(adapter, 0, &out) == 0 && out,
+          "hdr-honesty: EnumOutputs(0) returns the virtual output");
+    u32 mode_count = 0;
+    u32 modes[2][7] = {};
+    CHECK(out && slot<modes_fn>(out, 8)(out, 28, 0, &mode_count, nullptr) == 0 &&
+              mode_count == 2,
+          "hdr-honesty: SDR format enumerates modes");
+    mode_count = 2;
+    CHECK(out && slot<modes_fn>(out, 8)(out, 87, 0, &mode_count, modes) == 0 &&
+              modes[0][2] == 60 && modes[0][3] == 1 && modes[0][4] == 87 &&
+              modes[0][5] == 1 && modes[1][2] == 60,
+          "hdr-honesty: every enumerated mode is 60/1 progressive SDR");
+    for (u32 fmt : {10u, 24u, 2u, 71u, 9999u}) {
+      mode_count = 77;
+      CHECK(out && slot<modes_fn>(out, 8)(out, fmt, 0, &mode_count, modes) == 0 &&
+                mode_count == 0,
+            "hdr-honesty: HDR/unsupported scanout format enumerates zero modes");
+    }
+    mode_count = 2;
+    CHECK(out && slot<modes_fn>(out, 8)(out, 28, 0x8000u, &mode_count, modes) ==
+                     (int)0x80070057u,
+          "hdr-honesty: unknown DXGI_ENUM_MODES flag is E_INVALIDARG");
+    // Closest mode: 120Hz request matches closest real mode, labelled 60/1.
+    u32 want[8] = {1920, 1080, 120, 1, 28, 1, 0, 0};
+    u32 got[8] = {};
+    CHECK(out && slot<closest_fn>(out, 9)(out, want, got, nullptr) == 0 &&
+              got[2] == 60 && got[3] == 1 && got[4] == 28,
+          "hdr-honesty: FindClosestMatchingMode(120Hz) returns truthful 60/1");
+    want[4] = 24;  // R10G10B10A2 HDR scanout
+    CHECK(out && slot<closest_fn>(out, 9)(out, want, got, nullptr) ==
+                     (int)0x887A0002u,
+          "hdr-honesty: FindClosestMatchingMode(R10) is DXGI_ERROR_NOT_FOUND");
+    want[4] = 28; want[5] = 2;  // interlaced
+    CHECK(out && slot<closest_fn>(out, 9)(out, want, got, nullptr) ==
+                     (int)0x887A0002u,
+          "hdr-honesty: FindClosestMatchingMode(interlaced) is NOT_FOUND");
+    want[5] = 1; want[2] = 60000; want[3] = 1001;
+    CHECK(out && slot<closest_fn>(out, 9)(out, want, got, nullptr) == 0 &&
+              got[2] == 60,
+          "hdr-honesty: 59.94 request matches the 60Hz mode");
+    // ResizeTarget to an unadvertised mode fails by name.
+    u32 rt[7] = {1920, 1080, 120, 1, 28, 1, 0};
+    CHECK(slot<resize_target_fn>(sc, 14)(sc, rt) == (int)0x887A0022u,
+          "hdr-honesty: ResizeTarget(120Hz) fails NOT_CURRENTLY_AVAILABLE");
+    rt[2] = 60; rt[4] = 24;
+    CHECK(slot<resize_target_fn>(sc, 14)(sc, rt) == (int)0x887A0022u,
+          "hdr-honesty: ResizeTarget(R10 HDR format) fails NOT_CURRENTLY_AVAILABLE");
+    // Containing output is the same honest virtual output (SDR GetDesc1).
+    void* containing = nullptr;
+    CHECK(slot<containing_fn>(sc, 15)(sc, &containing) == 0 && containing,
+          "hdr-honesty: GetContainingOutput returns an output");
+    if (containing) {
+      u8 d1[160] = {};
+      using desc1_fn2 = int (TRT_GUEST_ABI *)(void*, void*);
+      CHECK(slot<desc1_fn2>(containing, 27)(containing, d1) == 0 &&
+                *(u32*)(d1 + 96) == 8u && *(float*)(d1 + 140) == 80.0f,
+            "hdr-honesty: containing output GetDesc1 is SDR, not host HDR caps");
+    }
+    // Tearing feature query + unknown feature.
+    u32 tearing = 0xffffffffu;
+    CHECK(slot<feature_fn>(fac, 28)(fac, 0, &tearing, 4) == 0 && tearing == 0,
+          "hdr-honesty: CheckFeatureSupport(ALLOW_TEARING) is FALSE");
+    CHECK(slot<feature_fn>(fac, 28)(fac, 7, &tearing, 4) == (int)0x80070057u &&
+              slot<feature_fn>(fac, 28)(fac, 0, &tearing, 8) == (int)0x80070057u,
+          "hdr-honesty: unknown DXGI_FEATURE / wrong size is E_INVALIDARG");
+    // Present validation: sync interval range + DO_NOT_WAIT.
+    CHECK(slot<present_fn>(sc, 8)(sc, 5, 0) == (int)0x887A0001u,
+          "hdr-honesty: Present(sync=5) is DXGI_ERROR_INVALID_CALL");
+    void* sc_dn = make_sc(0x40u);
+    CHECK(slot<present_fn>(sc_dn, 8)(sc_dn, 4, 0) == 0,
+          "hdr-honesty: DO_NOT_WAIT setup present queues a frame");
+    const long long dn_start = monotonic_ms();
+    const int dn_hr = slot<present_fn>(sc_dn, 8)(sc_dn, 0, 0x8u);
+    CHECK(dn_hr == (int)0x887A000Au && monotonic_ms() - dn_start < 40,
+          "hdr-honesty: Present(DO_NOT_WAIT) full queue is WAS_STILL_DRAWING, no block");
+  }
 
   // Factory honesty: no WARP adapter, LUID must match the reported adapter.
   using warp_fn = int (TRT_GUEST_ABI *)(void*, const void*, void**);
