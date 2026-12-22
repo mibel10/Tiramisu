@@ -10,10 +10,11 @@
 //      -> no console equivalent yet: must BIND (game still boots) and
 //         fail visibly at the call site (never a silent success).
 //   4. d3dcompiler_47.dll!D3DCompile (DELAY-loaded)
-//      -> delay import: bound eagerly, unresolved -> fail-visible stub,
-//         the load must NOT die because an optional DLL is missing.
+//      -> delay import: armed lazy at load, binds at first call via the
+//         SYSTEM loader; the load must NOT die because an optional DLL
+//         is missing (absence fails at first call, as on Windows).
 //   5. kernel32.dll!SetLastError/GetLastError (DELAY-loaded)
-//      -> a delay import that RESOLVES: the eagerly bound IAT slots must
+//      -> a delay import that RESOLVES: the lazily bound IAT slots must
 //         reach the real bridge implementation (set a value, read it back),
 //         not a stub that returns 0.
 //

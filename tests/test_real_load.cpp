@@ -6,10 +6,11 @@
 //      them and the call REACHES the real function.
 //   2. a module the console does not have (advapi32) still binds, and its
 //      call site names itself instead of silently succeeding.
-//   3. a DELAY-loaded DLL (d3dcompiler_47) does not kill the load when it
-//      cannot be resolved; the call site names itself.
+//   3. a DELAY-loaded DLL (d3dcompiler_47, SYSTEM-route on console) is
+//      armed lazy at load and binds at first call through the system
+//      loader; nothing is resolved or synthesized at map time.
 //   4. a DELAY-loaded DLL that DOES resolve (kernel32 SetLastError /
-//      GetLastError) is bound eagerly to the real implementation.
+//      GetLastError) binds at first call to the real implementation.
 //
 // The guest is a real PE64 built by the Windows-target clang, imported
 // through the same module table the console host uses.
@@ -107,6 +108,7 @@ extern "C" u64 g_fake_calls;
 extern "C" u64 fake_wait_on_address(void);
 extern "C" u64 fake_winrt_create_string(void);
 extern "C" u64 fake_delay_helper(void);
+extern "C" u64 fake_d3dcompile(void);
 asm(
   ".text\n"
   ".globl fake_wait_on_address\n"
@@ -124,6 +126,10 @@ asm(
   "  incq g_fake_calls(%rip)\n"
   "  xorl %eax, %eax\n"
   "  ret\n"
+  ".globl fake_d3dcompile\n"
+  "fake_d3dcompile:\n"
+  "  movl $0x80004001, %eax\n"  // E_NOTIMPL: no compiler bound offline
+  "  ret\n"
 );
 extern "C" u64 g_fake_calls = 0;
 
@@ -135,10 +141,17 @@ void* fake_system_load(const char* module, const char* symbol) {
   if (strcmp(module, "combase.dll") == 0 &&
       strcmp(symbol, "WindowsCreateString") == 0)
     return (void*)&fake_winrt_create_string;
-  // the delay-load helper the linker emits: never called, because we bind
-  // delay imports eagerly at load time
+  // the delay-load helper the linker emits: never called, because delay
+  // slots are armed with trampolines that bind at first call
   if (strcmp(module, "delayimp.dll") == 0 && strcmp(symbol, "__delayLoadHelper2") == 0)
     return (void*)&fake_delay_helper;
+  // d3dcompiler_47 is SYSTEM-route: on console the OS DLL provides the
+  // real D3DCompile; offline this fake stands in for it (E_NOTIMPL).
+  // Without it, lazy delay-load correctly raises 0xc06d007f at first
+  // call instead of synthesizing a stub at load time.
+  if (strcmp(module, "d3dcompiler_47.dll") == 0 &&
+      strcmp(symbol, "D3DCompile") == 0)
+    return (void*)&fake_d3dcompile;
   return nullptr;
 }
 
@@ -234,16 +247,18 @@ int main(int argc, char** argv) {
         "api-set contract redirected (synch -> kernel32)");
   CHECK(log_has("apiset api-ms-win-core-winrt-l1-1-0.dll -> combase.dll"),
         "api-set contract redirected (winrt -> combase)");
-  CHECK(log_has("DELAY import d3dcompiler_47.dll"),
-        "delay import bound and logged");
-  CHECK(log_has("DELAY import kernel32.dll"),
-        "resolvable delay DLL bound through the normal loader path");
-  CHECK(log_has("delay imports modules=2 bound=3 stub=0 skipped=0"),
-        "delay summary: 2 modules, 3 bindings (kernel32 real + synthesized D3DCompile), 0 skipped");
+  CHECK(log_has("DELAY import d3dcompiler_47.dll armed=1 (lazy"),
+        "delay import armed lazy at load, nothing resolved yet");
+  CHECK(log_has("DELAY import kernel32.dll armed=2 (lazy"),
+        "resolvable delay DLL armed lazy through the normal loader path");
+  CHECK(log_has("delay imports modules=2 armed=3 skipped=0 (lazy)"),
+        "delay summary: 2 modules, 3 slots armed lazy, 0 skipped");
   CHECK(log_has("advapi32.dll"),
         "advapi32 is a real module now (the registry bridge)");
-  CHECK(log_has("d3dcompiler_47.dll!D3DCompile called (unimplemented)"),
-        "delay-import call site names itself");
+  CHECK(log_has("DELAY d3dcompiler_47.dll!D3DCompile bound at first call (lazy)"),
+        "delay D3DCompile binds at first call via SYSTEM loader");
+  CHECK(log_has("DELAY kernel32.dll!SetLastError bound at first call (lazy)"),
+        "delay kernel32 binds at first call to the real bridge");
   // HISTORY: originally both synch and winrt contracts fell through to
   // fake_system_load (>= 2 fake calls). Then kernel32's WaitOnAddress moved
   // to the REAL bridge (g_fake_calls == 1). Now combase.dll is ALSO a real
