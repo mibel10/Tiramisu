@@ -171,7 +171,7 @@ int main(int, char**) {
   CHECK(hr == 0, "GetImageInfoFromMemory S_OK");
   CHECK(info[0] == 2 && info[1] == 1, "info width/height");
   CHECK(info[6] == 28, "info format R8G8B8A8");
-  CHECK(info[7] == 4, "info resource type TEXTURE2D");
+  CHECK(info[7] == 3, "info resource type TEXTURE2D");  // D3D11_RESOURCE_DIMENSION_TEXTURE2D=3 (4=TEXTURE3D; SRV dimension TEXTURE2D=4 is a different enum)
 
   // ==================== DDS DXT5 from memory ====================
   u8 dds[128 + 16];
