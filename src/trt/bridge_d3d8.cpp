@@ -48,6 +48,7 @@
 // binds one set of GPU hooks and both generations of games drive them.
 #include "bridge_d3d8.h"
 #include "bridge_d3d9.h"
+#include "telemetry_present.h"
 #include "thunk.h"
 
 #include <stdio.h>
@@ -1148,7 +1149,15 @@ int TRT_GUEST_ABI dev8_Clear(void*, u32, const void*, u32 flags, u32 color,
 }
 int TRT_GUEST_ABI dev8_Present(void*, const void*, const void*, const void*,
                                void*) {
-  if (hooks().present) hooks().present(hooks().user);
+  // Layers onto the shared d3d9 host present hook; tag the source so
+  // telemetry counts it as D3D8, not D3D9 (telemetry_present.h). The
+  // host backend reports the real Present result; no backend bound =
+  // nothing on screen = not counted.
+  if (hooks().present) {
+    trt_telemetry_present_source(TRT_PRESENT_D3D8);
+    hooks().present(hooks().user);
+    trt_telemetry_present_source(-1);
+  }
   return D3D_OK_;
 }
 d8_obj* implicit_backbuffer();
@@ -2267,7 +2276,11 @@ int TRT_GUEST_ABI dev8_GetPaletteEntries(void*, u32 pal, void* out) {
 // ---- additional swap chains ----
 int TRT_GUEST_ABI swap8_Present(void*, const void*, const void*, void*,
                                 const void*) {
-  if (hooks().present) hooks().present(hooks().user);
+  if (hooks().present) {
+    trt_telemetry_present_source(TRT_PRESENT_D3D8);
+    hooks().present(hooks().user);
+    trt_telemetry_present_source(-1);
+  }
   return D3D_OK_;
 }
 int TRT_GUEST_ABI swap8_GetBackBuffer(void*, u32 index, u32, void** out) {

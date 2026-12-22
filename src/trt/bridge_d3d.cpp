@@ -14,6 +14,7 @@
 // exactly (IUnknown + IDXGIObject + IDXGIFactory + IDXGIFactory1 +
 // IDXGIFactory2 = 25 slots).
 #include "bridge_d3d.h"
+#include "telemetry_present.h"
 #include "bridge_d3d10.h"
 #include "bridge_d3d12.h"
 #include "bridge_esram.h"
@@ -432,6 +433,15 @@ std::atomic<u32> g_output_mode_changes_logged{0};
 std::atomic<u32> g_d3d11_devices{0}, g_d3d11_swapchains{0}, g_d3d11_buffers{0};
 std::atomic<u32> g_d3d11_presents{0}, g_d3d11_visible_presents{0};
 std::atomic<int> g_d3d11_last_present{0};
+// Telemetry render completeness (Slice 4): REAL successful guest
+// presents by guest API (telemetry_present.h), frame-gen generated
+// presents apart, and the last present resolution. g_d3d11_visible_
+// presents above keeps its render-stats meaning (successful DXGI-path
+// presents incl. generated); telemetry `presents` is the real total.
+std::atomic<u64> g_presents_by_backend[TRT_PRESENT_BACKEND_COUNT]{};
+std::atomic<u64> g_presents_generated{0};
+std::atomic<u32> g_present_res_w{0}, g_present_res_h{0};
+thread_local int g_pending_present_source = -1;
 std::atomic<u32> g_d3d11_swap_effect{3}, g_d3d11_buffer_count{2};
 std::atomic<u32> g_d3d11_stable_backbuffer{0};
 std::atomic<u32> g_d3d11_sample_count{1}, g_d3d11_sample_quality{0};
@@ -1409,28 +1419,59 @@ void record_gfx_hr(const char* prefix, u32 hr) {
   trt_telemetry_gfx_error(buf);
 }
 
+// The one present funnel (Slice 4): every real guest present from every
+// graphics path lands here exactly once, tagged by guest API (see
+// telemetry_present.h for the layering / double-count analysis).
 // generated=true only for the frame-gen interpolated present call site
-// below: funnel first_present/sustained count real guest presents only.
-void record_present(u32 flags, int hr, bool generated = false) {
+// below: funnel first_present/sustained and the real counters exclude
+// generated frames; the perf histogram keeps them (presented cadence).
+// res_w/res_h 0 = unknown at this path, keeps the previous resolution.
+void record_present(u32 flags, int hr, int backend, bool generated = false,
+                    u32 res_w = 0, u32 res_h = 0) {
   if (flags & 1u /* DXGI_PRESENT_TEST */) return;
-  // Frame-time histogram + first-present phase (perf audit fix #1).
-  // Covers D3D11/FNA/GL presents funnelled here, incl. FG-generated
-  // frames (presented cadence); D3D9/VK/GDI presents do not reach this
-  // hook today, same limitation as the presents counter.
+  if (backend < 0 || backend >= TRT_PRESENT_BACKEND_COUNT)
+    backend = TRT_PRESENT_D3D11;
   if (hr == 0 && trt_telemetry_perf_present) trt_telemetry_perf_present();
   if (hr == 0 && trt_telemetry_funnel_present)
     trt_telemetry_funnel_present(generated ? 1 : 0);
   if (static_cast<u32>(hr) == 0x887A0005u /* DXGI_ERROR_DEVICE_REMOVED */) {
     record_gfx_hr("device_removed", static_cast<u32>(hr));
   }
-  if (!g_sc_is_d3d12) {
+  if (hr == 0) {
+    if (generated) {
+      g_presents_generated.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      g_presents_by_backend[backend].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (res_w && res_h) {
+      g_present_res_w.store(res_w, std::memory_order_relaxed);
+      g_present_res_h.store(res_h, std::memory_order_relaxed);
+    }
+  }
+  // Render-stats counters keep their DXGI-path meaning (D3D11/FNA/GL
+  // host-chain presents incl. generated); D3D12/D3D9-family/VK presents
+  // are telemetry-counted above but are not D3D11 presents.
+  if (backend == TRT_PRESENT_D3D11 || backend == TRT_PRESENT_GL) {
     g_d3d11_last_present.store(hr, std::memory_order_relaxed);
     if (hr == 0) g_d3d11_visible_presents.fetch_add(1, std::memory_order_relaxed);
     g_d3d11_presents.fetch_add(1, std::memory_order_relaxed);
   }
-  if (hr == 0 && !g_sc_presented.exchange(true)) {
+  if (hr == 0 && !generated && !g_sc_presented.exchange(true)) {
     trt_core_log("d3d: guest presented its first frame");
     if (trt_telemetry_progress) trt_telemetry_progress("first_frame");
+  }
+}
+
+// DXGI proxy presents: guest resolution is the configured D3D11 size,
+// or the D3D12 swapchain desc size.
+void record_dxgi_present(u32 flags, int hr, bool generated = false) {
+  if (g_sc_is_d3d12) {
+    record_present(flags, hr, TRT_PRESENT_D3D12, generated, g_sc_width,
+                   g_sc_height);
+  } else {
+    record_present(flags, hr, TRT_PRESENT_D3D11, generated,
+                   g_d3d11_width.load(std::memory_order_relaxed),
+                   g_d3d11_height.load(std::memory_order_relaxed));
   }
 }
 
@@ -1713,7 +1754,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
       guest_pace_until(anchor - lead);
     }
     const int hr = invoke_sc_present(sc, slot, sync, safe_flags, present1_params);
-    record_present(safe_flags, hr);
+    record_dxgi_present(safe_flags, hr);
     return hr;
   }
 
@@ -1800,7 +1841,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
       std::lock_guard<std::mutex> lock(g_guest_pacer_mu);
       trt_tfx_pacer_record_display(&g_tfx_pacer, disp_ns);
     }
-    record_present(safe_flags, hr);
+    record_dxgi_present(safe_flags, hr);
     return hr;
   }
 
@@ -1845,7 +1886,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
         std::lock_guard<std::mutex> lock(g_guest_pacer_mu);
         trt_tfx_pacer_record_display(&g_tfx_pacer, gen_disp_ns);
       }
-      record_present(safe_flags, gen_p_hr, true);
+      record_dxgi_present(safe_flags, gen_p_hr, true);
     } else if (fg_hr < 0) {
       g_fg_has_prev.store(false, std::memory_order_release);
       record_tfx_pass_stats(tfx_cfg, gen_desc, false, false, &frame_snap);
@@ -1857,7 +1898,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
             std::chrono::nanoseconds(pacer_plan.real_target_ns)));
       }
       const int fb_hr = invoke_sc_present(sc, slot, sync, safe_flags, present1_params);
-      record_present(safe_flags, fb_hr);
+      record_dxgi_present(safe_flags, fb_hr);
       tfx_release_snapshot_resources(frame_snap);
       return fb_hr;
     }
@@ -1892,7 +1933,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
     std::lock_guard<std::mutex> lock(g_guest_pacer_mu);
     trt_tfx_pacer_record_display(&g_tfx_pacer, real_disp_ns);
   }
-  record_present(safe_flags, real_hr);
+  record_dxgi_present(safe_flags, real_hr);
   tfx_release_snapshot_resources(frame_snap);
   return real_hr;
 }
@@ -1911,7 +1952,7 @@ int TRT_GUEST_ABI fake_sc_Present(void* self, u32 sync, u32 flags) {
     } else {
       using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
       hr = ((fn_t)slot)(sc, sync, safe_flags);
-      record_present(safe_flags, hr);
+      record_dxgi_present(safe_flags, hr);
     }
   } else if (g_sc_is_d3d12) {
     g_sc_backbuf_idx = (g_sc_backbuf_idx + 1u) % (g_sc_buf_count ? g_sc_buf_count : 2u);
@@ -2197,7 +2238,7 @@ int TRT_GUEST_ABI fake_sc_Present1(void* self, u32 sync, u32 flags, const void* 
     } else {
       using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, const void*);
       hr = ((fn_t)slot)(sc, sync, safe_flags, params);
-      record_present(safe_flags, hr);
+      record_dxgi_present(safe_flags, hr);
     }
     sc_latency_on_present(sync, safe_flags, start, hr);
     return hr;
@@ -4750,7 +4791,45 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDevice(void* adapter, u32 driver_typ
 }
 
 extern "C" u64 trt_telemetry_presents(void) {
-  return g_d3d11_visible_presents.load(std::memory_order_relaxed);
+  u64 total = 0;
+  for (const auto& c : g_presents_by_backend)
+    total += c.load(std::memory_order_relaxed);
+  return total;
+}
+
+extern "C" void trt_telemetry_present_breakdown(u64* out_by_backend,
+                                                u64* out_generated,
+                                                u32* out_res_w,
+                                                u32* out_res_h) {
+  if (out_by_backend) {
+    for (int i = 0; i < TRT_PRESENT_BACKEND_COUNT; ++i)
+      out_by_backend[i] =
+          g_presents_by_backend[i].load(std::memory_order_relaxed);
+  }
+  if (out_generated)
+    *out_generated = g_presents_generated.load(std::memory_order_relaxed);
+  if (out_res_w) *out_res_w = g_present_res_w.load(std::memory_order_relaxed);
+  if (out_res_h) *out_res_h = g_present_res_h.load(std::memory_order_relaxed);
+}
+
+// Host backends (D3D9-family/VK/GL) report the completed host Present
+// for a guest frame here; see telemetry_present.h. flags 0: these paths
+// have no DXGI_PRESENT_TEST equivalent.
+extern "C" void trt_telemetry_note_present_backend(int backend, int hr,
+                                                   u32 w, u32 h) {
+  record_present(0, hr, backend, false, w, h);
+}
+
+extern "C" void trt_telemetry_present_source(int backend) {
+  g_pending_present_source = backend;
+}
+
+extern "C" int trt_telemetry_take_present_source(void) {
+  const int backend = g_pending_present_source;
+  g_pending_present_source = -1;
+  return (backend >= 0 && backend < TRT_PRESENT_BACKEND_COUNT)
+             ? backend
+             : TRT_PRESENT_D3D9;
 }
 
 // FNA guests present the host swapchain from their own thread and never go
@@ -4758,8 +4837,10 @@ extern "C" u64 trt_telemetry_presents(void) {
 // The FNA3D D3D11 driver calls this after a successful host-adopted
 // Present; it is exactly record_present() for a real present (flags 0:
 // FNA passes 0 or DXGI_PRESENT_ALLOW_TEARING, never DXGI_PRESENT_TEST).
+// Counted in the d3d11 bucket: the FNA3D driver presents the host D3D11
+// chain, and its external call signature stays unchanged.
 extern "C" void trt_telemetry_note_present(int hr) {
-  record_present(0, hr);
+  record_present(0, hr, TRT_PRESENT_D3D11);
 }
 
 // Shared with the D3D10 bridge: DXGI_SWAP_CHAIN_DESC, using the same
@@ -4942,6 +5023,15 @@ void trt_gpu_reset_render_stats(void) {
   g_d3d11_presents.store(0, std::memory_order_relaxed);
   g_d3d11_visible_presents.store(0, std::memory_order_relaxed);
   g_d3d11_last_present.store(0, std::memory_order_relaxed);
+  for (auto& c : g_presents_by_backend)
+    c.store(0, std::memory_order_relaxed);
+  g_presents_generated.store(0, std::memory_order_relaxed);
+  g_present_res_w.store(0, std::memory_order_relaxed);
+  g_present_res_h.store(0, std::memory_order_relaxed);
+  g_pending_present_source = -1;
+  // A non-DXGI title never creates a swapchain to clear this, so the
+  // per-launch reset owns first_frame for every backend.
+  g_sc_presented.store(false, std::memory_order_relaxed);
   g_d3d11_swap_effect.store(3, std::memory_order_relaxed);
   g_d3d11_buffer_count.store(2, std::memory_order_relaxed);
   g_d3d11_stable_backbuffer.store(0, std::memory_order_relaxed);

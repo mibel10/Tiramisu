@@ -18,7 +18,7 @@
 #include <vector>
 
 namespace longan { void draw_guest_pointer(); }
-extern "C" void trt_telemetry_note_present(int hr);
+#include "../trt/telemetry_present.h"
 
 namespace gl_rt {
 
@@ -285,7 +285,8 @@ inline void hk_swap_buffers(u64, void*) {
   longan::draw_guest_pointer();
   // This is the host swap chain, so the D3D proxy never sees the result.
   const HRESULT hr = g_glrt.swap->Present(1, 0);
-  trt_telemetry_note_present((int)hr);
+  trt_telemetry_note_present_backend(TRT_PRESENT_GL, (int)hr, g_glrt.width,
+                                     g_glrt.height);
 }
 
 inline u32 hk_compile_program(u32 gl_prog, const char* vs_hlsl, u32 vs_len,

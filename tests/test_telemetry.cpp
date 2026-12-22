@@ -24,6 +24,9 @@
 #include <vector>
 
 extern "C" void trt_video_set_app_mem_mb(uint64_t mb);
+extern "C" void trt_telemetry_note_present_backend(int backend, int hr,
+                                                   uint32_t w, uint32_t h);
+extern "C" void trt_gpu_reset_render_stats(void);
 extern "C" void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name);
 extern "C" void* trt_thunk_make(const trt_backend* be, const char* kind,
                                 const char* mod, const char* sym);
@@ -1522,6 +1525,37 @@ int main() {
     CHECK(json.find("\"funnel_stage\":\"input\"") != std::string::npos &&
               json.find("clean_exit") == std::string::npos,
           "funnel: nonzero exit keeps prior stage, no clean_exit");
+
+    // Render completeness (Slice 4): per-backend breakdown serialized
+    // with the funnel schema; presents = real total (sum), generated
+    // apart, res from the last sized present, presents_gdi absent.
+    trt_gpu_reset_render_stats();
+    longan::telemetry_begin_session("RenderGame", "render.exe");
+    trt_telemetry_note_present_backend(2, 0, 1280, 720);   // d3d9 x2
+    trt_telemetry_note_present_backend(2, 0, 1280, 720);
+    trt_telemetry_note_present_backend(5, 0, 1920, 1080);  // vk
+    trt_telemetry_note_present_backend(4, 0, 640, 480);    // ddraw
+    trt_telemetry_note_present_backend(6, (int)0x887A0005, 0, 0);  // failed gl
+    json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+    CHECK(json.find("\"presents\":4") != std::string::npos &&
+              json.find("\"presents_d3d11\":0") != std::string::npos &&
+              json.find("\"presents_d3d9\":2") != std::string::npos &&
+              json.find("\"presents_vk\":1") != std::string::npos &&
+              json.find("\"presents_ddraw\":1") != std::string::npos &&
+              json.find("\"presents_gl\":0") != std::string::npos &&
+              json.find("\"presents_d3d12\":0") != std::string::npos &&
+              json.find("\"presents_d3d8\":0") != std::string::npos &&
+              json.find("\"presents_generated\":0") != std::string::npos,
+          "render: breakdown serialized, presents is the real total");
+    CHECK(json.find("\"res_w\":640") != std::string::npos &&
+              json.find("\"res_h\":480") != std::string::npos,
+          "render: res_w/res_h from last sized present");
+    CHECK(json.find("presents_gdi") == std::string::npos,
+          "render: presents_gdi absent (not measured, not zero)");
+    CHECK(json.find("\"funnel_stage\":\"first_present\"") !=
+              std::string::npos,
+          "render: non-DXGI present reaches first_present funnel stage");
+    trt_gpu_reset_render_stats();
 
     // Opt-in off: nothing queued even with funnel marks.
     longan::telemetry_begin_session("FunnelGame", "funnel.exe");

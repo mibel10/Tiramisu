@@ -49,6 +49,13 @@
 
 extern "C" uint64_t trt_video_app_mem_mb(void);
 extern "C" uint64_t trt_telemetry_presents(void);
+// Render breakdown (Slice 4, bridge_d3d.cpp): per-backend real presents
+// in trt_present_backend order (d3d11,d3d12,d3d9,d3d8,ddraw,vk,gl),
+// generated apart, last present resolution.
+extern "C" void trt_telemetry_present_breakdown(uint64_t* out_by_backend,
+                                                uint64_t* out_generated,
+                                                uint32_t* out_res_w,
+                                                uint32_t* out_res_h);
 extern "C" const char* trt_telemetry_last_api(void);
 extern "C" void x86_copy_last_import_global(char* out, size_t cap);
 extern "C" int trt_telemetry_loaded_modules(char* buf, int cap);
@@ -500,6 +507,23 @@ struct telemetry_record_fields {
   uint32_t input_count = 0;
   int audio_started = 0;
   uint32_t save_count = 0;
+  // Render completeness (Slice 4). Serialized only with the funnel
+  // schema (session begun): counters always emitted then (0 = measured,
+  // none), res only when a present reported a size. presents (above)
+  // is the REAL total across backends and equals the sum of the
+  // per-backend counters; presents_generated is apart. presents_gdi is
+  // deliberately absent: GDI window-DC pixels never reach the screen
+  // (no compositor), so it is not measured, not zero.
+  uint64_t presents_d3d11 = 0;
+  uint64_t presents_d3d12 = 0;
+  uint64_t presents_d3d9 = 0;
+  uint64_t presents_d3d8 = 0;
+  uint64_t presents_ddraw = 0;
+  uint64_t presents_vk = 0;
+  uint64_t presents_gl = 0;
+  uint64_t presents_generated = 0;
+  uint32_t res_w = 0;
+  uint32_t res_h = 0;
 };
 
 void append_json_string_array(std::string& json, const char* key,
@@ -565,6 +589,15 @@ std::string sanitize_short_field(std::string_view raw, size_t max_len) {
 // `label` stays reserved and is NOT emitted. No stage_loader_ms /
 // stage_first_present_ms / stage_clean_exit_ms keys exist; that timing
 // rides perf:ph load=/fp= and session_secs.
+// Render completeness (2026-12-22, Slice 4) emits presents_d3d11/
+// d3d12/d3d9/d3d8/ddraw/vk/gl + presents_generated + res_w/res_h with
+// the funnel schema. presents_d3d9/vk/d3d12/generated/res were reserved
+// in Slice 1; presents_d3d11/d3d8/ddraw/gl are added to the ingest
+// allowlist in the same change. `presents` is now the REAL total across
+// all backends (generated excluded, sum of the breakdown) -- presence
+// of presents_d3d11 marks this schema; older records' presents is
+// D3D11/FNA-only including generated. presents_gdi stays reserved and
+// unemitted (GDI has no path to screen; absent = not measured).
 // Perf instrumentation (2026-12-22) adds NO new top-level keys: its
 // "perf:..." summary lines ride the allowlisted progress/last_events
 // arrays (append_perf_summary), so no allowlist change is needed for it.
@@ -606,6 +639,19 @@ std::string serialize_record_raw(const telemetry_record_fields& r) {
     json += ",\"input_count\":";   json += std::to_string(r.input_count);
     json += ",\"audio_started\":"; json += std::to_string(r.audio_started ? 1 : 0);
     json += ",\"save_count\":";    json += std::to_string(r.save_count);
+    json += ",\"presents_d3d11\":"; json += std::to_string(r.presents_d3d11);
+    json += ",\"presents_d3d12\":"; json += std::to_string(r.presents_d3d12);
+    json += ",\"presents_d3d9\":";  json += std::to_string(r.presents_d3d9);
+    json += ",\"presents_d3d8\":";  json += std::to_string(r.presents_d3d8);
+    json += ",\"presents_ddraw\":"; json += std::to_string(r.presents_ddraw);
+    json += ",\"presents_vk\":";    json += std::to_string(r.presents_vk);
+    json += ",\"presents_gl\":";    json += std::to_string(r.presents_gl);
+    json += ",\"presents_generated\":";
+    json += std::to_string(r.presents_generated);
+    if (r.res_w && r.res_h) {
+      json += ",\"res_w\":"; json += std::to_string(r.res_w);
+      json += ",\"res_h\":"; json += std::to_string(r.res_h);
+    }
   }
   json += ",\"settings\":\"";     json += json_escape(r.settings);     json += '"';
   json += ",\"fault_code\":\"";   json += json_escape(r.fault_code);   json += '"';
@@ -1469,6 +1515,16 @@ void fill_funnel(telemetry_record_fields& r) {
   r.input_count = g_funnel_input_count.load(std::memory_order_relaxed);
   r.audio_started = g_funnel_audio_started.load(std::memory_order_relaxed) ? 1 : 0;
   r.save_count = g_funnel_save_count.load(std::memory_order_relaxed);
+  uint64_t by_backend[7] = {};
+  trt_telemetry_present_breakdown(by_backend, &r.presents_generated,
+                                  &r.res_w, &r.res_h);
+  r.presents_d3d11 = by_backend[0];
+  r.presents_d3d12 = by_backend[1];
+  r.presents_d3d9 = by_backend[2];
+  r.presents_d3d8 = by_backend[3];
+  r.presents_ddraw = by_backend[4];
+  r.presents_vk = by_backend[5];
+  r.presents_gl = by_backend[6];
 }
 
 // Merge the perf summary into a record's progress/last_events within their

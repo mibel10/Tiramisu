@@ -31,8 +31,9 @@ const maximal = {
   stage_input_ms: 200, stage_audio_ms: 300, stage_save_ms: 400,
   stage_sustained_ms: 10000, input_count: 42, audio_started: 1,
   save_count: 2, hung: 0, no_progress_secs: 10, heartbeat_stale_secs: 0,
-  presents_d3d9: 0, presents_vk: 0, presents_gdi: 0,
-  presents_d3d12: 0, presents_generated: 3600, res_w: 1920, res_h: 1080,
+  presents_d3d11: 7200, presents_d3d9: 0, presents_vk: 0, presents_gdi: 0,
+  presents_d3d12: 0, presents_d3d8: 0, presents_ddraw: 0, presents_gl: 0,
+  presents_generated: 3600, res_w: 1920, res_h: 1080,
 };
 
 test('maximal guest record survives ingest intact', () => {
@@ -114,6 +115,30 @@ test('measured-zero funnel/heartbeat counters are kept (not dropped)', () => {
   assert.equal(out.audio_started, 0);
   assert.equal(out.save_count, 0);
   assert.equal(out.hung, 0);
+});
+
+test('render breakdown validation drops out-of-contract values', () => {
+  const out = cleanRecord({
+    kind: 'launch', presents: 300, presents_d3d11: 100, presents_d3d9: 50,
+    presents_d3d8: 25, presents_ddraw: 25, presents_vk: 50,
+    presents_gl: 50, presents_d3d12: -1, presents_generated: 1.5,
+    res_w: 0, res_h: 99999,
+  });
+  assert.ok(out);
+  assert.equal(out.presents_d3d11, 100);
+  assert.equal(out.presents_d3d9, 50);
+  assert.equal(out.presents_d3d8, 25);
+  assert.equal(out.presents_ddraw, 25);
+  assert.equal(out.presents_vk, 50);
+  assert.equal(out.presents_gl, 50);
+  for (const k of ['presents_d3d12', 'presents_generated', 'res_w', 'res_h']) {
+    assert.equal(k in out, false, `key must be dropped: ${k}`);
+  }
+  // Measured-zero breakdown counters are kept (schema marker).
+  const zero = cleanRecord({ kind: 'launch', presents: 0,
+    presents_d3d11: 0, presents_generated: 0 });
+  assert.equal(zero.presents_d3d11, 0);
+  assert.equal(zero.presents_generated, 0);
 });
 
 test('non-launch/crash kinds rejected', () => {
