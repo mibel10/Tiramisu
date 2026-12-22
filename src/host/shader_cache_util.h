@@ -4,12 +4,19 @@
 #pragma once
 
 #include <d3dcompiler.h>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 #include "settings.h"
+
+// Perf counters (audit fix #1); weak so offline TUs need no host telemetry.
+extern "C" void trt_telemetry_perf_shader(uint64_t duration_us, int ok)
+    __attribute__((weak));
+extern "C" void trt_telemetry_perf_shader_cache(int hit)
+    __attribute__((weak));
 
 namespace longan {
 
@@ -44,14 +51,25 @@ inline bool d3d_compile_cached(const char* src, size_t len, const char* target,
     swprintf(cso_path, 512, L"%hs\\hlsl_%016llx.cso", cache_dir, (unsigned long long)key);
 
     if (SUCCEEDED(D3DReadFileToBlob(cso_path, out_code)) && *out_code) {
+      if (trt_telemetry_perf_shader_cache) trt_telemetry_perf_shader_cache(1);
       return true; // Cache hit: instant microsecond load from disk
     }
+    if (trt_telemetry_perf_shader_cache) trt_telemetry_perf_shader_cache(0);
   }
 
   ID3DBlob* code = nullptr;
   ID3DBlob* errs = nullptr;
   const char* ep = (entry && *entry) ? entry : "main";
+  const auto perf_t0 = std::chrono::steady_clock::now();
   HRESULT hr = D3DCompile(src, len, nullptr, nullptr, nullptr, ep, target, 0, 0, &code, &errs);
+  if (trt_telemetry_perf_shader) {
+    trt_telemetry_perf_shader(
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - perf_t0)
+                .count()),
+        SUCCEEDED(hr) && code ? 1 : 0);
+  }
   if (errs) errs->Release();
 
   if (SUCCEEDED(hr) && code) {

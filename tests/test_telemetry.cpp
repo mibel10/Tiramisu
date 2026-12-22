@@ -1240,6 +1240,115 @@ int main() {
           "instrumentation: launch JSON carries access, regs, acc event, delay entry");
   }
 
+
+  // 9. Perf instrumentation (2026-12-22, audit fix #1): phase timestamps,
+  //    frame-time histogram, shader/IO counters, serialized as perf:...
+  //    lines inside progress/last_events (no new top-level keys).
+  {
+    longan::telemetry_begin_session("PerfGame", "perf.exe");
+    CHECK(longan::telemetry_perf_summary().empty(),
+          "perf: empty session emits no perf lines");
+    longan::telemetry_perf_mark_phase_ms(longan::perf_phase::load, 1200);
+    longan::telemetry_perf_mark_phase_ms(longan::perf_phase::synthesize, 300);
+    longan::telemetry_perf_mark_phase_ms(longan::perf_phase::load, 9999);
+    // 100 frames: 1x4ms, 90x16ms, 5x20ms, 3x33ms, 1x120ms.
+    longan::telemetry_perf_frame_us(4000);
+    for (int i = 0; i < 90; ++i) longan::telemetry_perf_frame_us(16000);
+    for (int i = 0; i < 5; ++i) longan::telemetry_perf_frame_us(20000);
+    for (int i = 0; i < 3; ++i) longan::telemetry_perf_frame_us(33000);
+    longan::telemetry_perf_frame_us(120000);
+    longan::telemetry_perf_frame_us(20000000);  // >10s pause: excluded
+    longan::telemetry_perf_shader_compile(5000, true);
+    longan::telemetry_perf_shader_compile(15000, false);
+    longan::telemetry_perf_shader_cache(true);
+    longan::telemetry_perf_shader_cache(true);
+    longan::telemetry_perf_shader_cache(false);
+    longan::telemetry_perf_io(false, 2048, 3000);
+    longan::telemetry_perf_io(false, 1024, 1000);
+    longan::telemetry_perf_io(true, 4096, 2000);
+    const auto perf = longan::telemetry_perf_summary();
+    CHECK(perf.size() == 5, "perf: summary has ph/ft/fh/sh/io lines");
+    if (perf.size() == 5) {
+      CHECK(perf[0] == "perf:ph=load:1200,synth:300,fp:-",
+            "perf: phase line, first mark wins, fp unset");
+      CHECK(perf[1] == "perf:ft=n=100,avg10=176,p95=25,mx=120",
+            "perf: frame count/avg/p95-bucket/max exact");
+      CHECK(perf[2] == "perf:fh=1,90,5,3,0,0,1",
+            "perf: histogram buckets exact, >10s pause excluded");
+      CHECK(perf[3] == "perf:sh=c=2,ms=20,mx=15,hit=2,miss=1,fail=1",
+            "perf: shader compile/cache counters exact");
+      CHECK(perf[4] == "perf:io=r=2,rbk=3,w=1,wbk=4,ms=6,mx=3",
+            "perf: IO counters exact");
+    }
+    bool perf_capped = true;
+    for (const auto& line : perf) perf_capped = perf_capped && line.size() <= 72;
+    CHECK(perf_capped, "perf: every line survives server 72-char cap");
+
+    // Record merge: perf lines land in BOTH progress and last_events within
+    // caps, priority diagnostics are not evicted for perf data.
+    for (int i = 0; i < 20; ++i)
+      longan::telemetry_mark_progress("m" + std::to_string(i));
+    longan::telemetry_note_event("fault:acc=w:0x10@perf.dll+0x1");
+    for (int i = 0; i < 20; ++i)
+      longan::telemetry_note_event("api:noise" + std::to_string(i));
+    longan::telemetry_launch_input pli;
+    pli.phase = longan::launch_phase::native_entry;
+    pli.outcome = longan::launch_outcome::returned;
+    CHECK(longan::telemetry_record_launch(local_state, true, pli),
+          "perf: launch record queued");
+    const auto pfiles = longan::telemetry_queue_files(local_state);
+    const std::string pjson = pfiles.empty() ? std::string() : slurp(pfiles.back());
+    auto count_occ = [&pjson](const char* needle) {
+      size_t n = 0, pos = 0;
+      while ((pos = pjson.find(needle, pos)) != std::string::npos) {
+        ++n; pos += strlen(needle);
+      }
+      return n;
+    };
+    CHECK(count_occ("perf:ph=load:1200") == 2 &&
+              count_occ("perf:fh=1,90,5,3,0,0,1") == 2 &&
+              count_occ("perf:io=r=2") == 2,
+          "perf: lines ride both progress and last_events in JSON");
+    CHECK(pjson.find("fault:acc=w:0x10@perf.dll+0x1") != std::string::npos,
+          "perf: priority fault event retained alongside perf lines");
+    auto array_len = [&pjson](const char* key) {
+      const std::string pat = std::string("\"") + key + "\":[";
+      const size_t b = pjson.find(pat);
+      if (b == std::string::npos) return size_t(999);
+      const size_t e = pjson.find(']', b);
+      if (e == std::string::npos || e == b + pat.size()) return size_t(0);
+      size_t n = 1;
+      for (size_t i = b + pat.size(); i < e; ++i)
+        if (pjson[i] == ',') ++n;
+      return n;
+    };
+    CHECK(array_len("progress") <= 16 && array_len("last_events") <= 10,
+          "perf: progress/last_events caps hold with perf merged");
+    CHECK(pjson.find("\"perf_phases\"") == std::string::npos &&
+              pjson.find("\"perf_frame") == std::string::npos,
+          "perf: no new top-level keys (allowlist-safe)");
+
+    // Present hook sets first-present; C hooks feed the same counters;
+    // a new session resets everything.
+    longan::telemetry_begin_session("PerfGame2", "perf2.exe");
+    CHECK(longan::telemetry_perf_summary().empty(),
+          "perf: new session resets counters");
+    trt_telemetry_perf_present();
+    trt_telemetry_perf_io(0, 10240, 5000);
+    trt_telemetry_perf_shader(7000, 1);
+    trt_telemetry_perf_shader_cache(1);
+    const auto perf2 = longan::telemetry_perf_summary();
+    bool fp_set = false, io_seen = false, sh_seen = false;
+    for (const auto& line : perf2) {
+      if (line.rfind("perf:ph=", 0) == 0 &&
+          line.find(",fp:-") == std::string::npos) fp_set = true;
+      if (line == "perf:io=r=1,rbk=10,w=0,wbk=0,ms=5,mx=5") io_seen = true;
+      if (line == "perf:sh=c=1,ms=7,mx=7,hit=1,miss=0,fail=0") sh_seen = true;
+    }
+    CHECK(fp_set, "perf: present hook stamps first-present phase");
+    CHECK(io_seen && sh_seen, "perf: C hooks feed IO/shader counters");
+  }
+
   system((std::string("rm -rf ") + root_tmpl).c_str());
   printf("%s: %d checks, %d failed\n",
          g_failures ? "RESULT: FAIL" : "RESULT: ALL PASS", g_checks, g_failures);
