@@ -3733,6 +3733,11 @@ int TRT_STDCALL trt_OemToCharA(const char* src,char* dest) {
   return trt_WideCharToMultiByte(0,0,w.data(),-1,dest,mn,nullptr,nullptr) == mn ? 1 : 0;
 }
 extern "C" int TRT_GUEST_ABI trt_GetTextExtentPoint32W(void*,const u16*,int,void*);
+// Tabbed text drawing lives in bridge_gdi.cpp (raster text path); the
+// exports belong to user32, so they register here as well as in gdi32.
+extern "C" int TRT_GUEST_ABI trt_gdi_TabbedTextOutA(void*,int,int,const char*,int,int,const int*,int);
+extern "C" int TRT_GUEST_ABI trt_gdi_TabbedTextOutW(void*,int,int,const u16*,int,int,const int*,int);
+extern "C" u32 TRT_GUEST_ABI trt_gdi_GetTabbedTextExtentA(void*,const char*,int,int,const int*);
 u32 TRT_STDCALL trt_GetTabbedTextExtentW(void* dc,const u16* s,int n,int tabs,const int* stops) {
   if (!s || n<0 || n>32767 || tabs<0 || tabs>4096 || (tabs && !stops) ||
       !trt_user32_dc_is_valid(dc)) return 0;
@@ -6412,6 +6417,9 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"DialogBoxIndirectParamA", (void*)&trt_DialogBoxIndirectParamA},
   {"OemToCharA", (void*)&trt_OemToCharA},
   {"GetTabbedTextExtentW", (void*)&trt_GetTabbedTextExtentW},
+  {"TabbedTextOutA", (void*)&trt_gdi_TabbedTextOutA},
+  {"TabbedTextOutW", (void*)&trt_gdi_TabbedTextOutW},
+  {"GetTabbedTextExtentA", (void*)&trt_gdi_GetTabbedTextExtentA},
   {"TranslateMDISysAccel", (void*)&trt_TranslateMDISysAccel},
   {"DrawTextW", (void*)&trt_DrawTextW},
   {"DrawTextA", (void*)&trt_DrawTextA},

@@ -90,6 +90,7 @@ bool apply_rop(u32 rop, u32 d, u32 s, u32 p, u32* out) {
     case 0x00F00021u: *out = p; return true;                          // PATCOPY
     case 0x005A0049u: *out = p ^ d; return true;                      // PATINVERT
     case 0x00BB0226u: *out = (~s) | d; return true;                   // MERGEPAINT
+    case 0x00AA0029u: *out = d; return true;                          // DSTCOPY
     default: return false;
   }
 }
@@ -1378,6 +1379,175 @@ bool stretch(void* hdc_dst, i32 x, i32 y, i32 w, i32 h, void* hdc_src, i32 sx,
     }
   }
   maybe_dump(d);
+  return true;
+}
+
+namespace {
+// Monochrome mask bit at (x,y); outside the mask reads as 1 (draw), which
+// matches GDI tiling a too-small mask as opaque rather than clipping.
+bool mask_bit(const u8* bits, i32 w, i32 h, i32 stride, i32 x, i32 y) {
+  if (!bits) return true;
+  if (x < 0 || y < 0 || x >= w || y >= h) return true;
+  return (bits[(size_t)y * (size_t)stride + (size_t)(x / 8)] >>
+          (7 - (x & 7))) & 1u;
+}
+bool rop_supported(u32 rop) {
+  u32 out;
+  return apply_rop(rop, 0x123456u, 0x654321u, 0xABCDEFu, &out);
+}
+}  // namespace
+
+bool mask_blit(void* hdc_dst, i32 x, i32 y, i32 cx, i32 cy, void* hdc_src,
+               i32 sx, i32 sy, const u8* mask_bits, i32 mask_w, i32 mask_h,
+               i32 mask_stride, i32 mx, i32 my, u32 rop4, u32 pat_colorref) {
+  const u32 rop_fg = rop4 & 0x00FFFFFFu;
+  // MAKEROP4(fore, back) = ((back & 0xFF0000) << 8) | fore: only the
+  // background ROP3's ternary byte survives, in bits 24..31. Rebuild the
+  // full ROP3 for the ternary codes this surface implements; anything
+  // else stays unrecognised and the call fails named, drawing nothing.
+  u32 rop_bg = 0xFFFFFFFFu;
+  switch ((rop4 >> 24) & 0xFFu) {
+    case 0xCC: rop_bg = 0x00CC0020u; break;  // SRCCOPY
+    case 0xEE: rop_bg = 0x00EE0086u; break;  // SRCPAINT
+    case 0x88: rop_bg = 0x008800C6u; break;  // SRCAND
+    case 0x66: rop_bg = 0x00660046u; break;  // SRCINVERT
+    case 0x33: rop_bg = 0x00330008u; break;  // NOTSRCCOPY
+    case 0x55: rop_bg = 0x00550009u; break;  // DSTINVERT
+    case 0x00: rop_bg = 0x00000042u; break;  // BLACKNESS
+    case 0xFF: rop_bg = 0x00FF0062u; break;  // WHITENESS
+    case 0xF0: rop_bg = 0x00F00021u; break;  // PATCOPY
+    case 0x5A: rop_bg = 0x005A0049u; break;  // PATINVERT
+    case 0xBB: rop_bg = 0x00BB0226u; break;  // MERGEPAINT
+    case 0xAA: rop_bg = 0x00AA0029u; break;  // DSTCOPY (leave dest)
+    default: break;
+  }
+  if (!rop_supported(rop_fg)) return false;
+  if (mask_bits && !rop_supported(rop_bg)) return false;
+  std::lock_guard<std::mutex> lk(g_mu);
+  surface* d = ensure_locked(hdc_dst, 0, 0, nullptr);
+  if (!d) return false;
+  surface* src = ensure_locked(hdc_src, 0, 0, nullptr);
+  if (!src) return false;
+  if (cx <= 0 || cy <= 0) return true;
+  const u32 pat = px_of(pat_colorref) & 0xFFFFFFu;
+  u32* tmp = (u32*)malloc(sizeof(u32) * (size_t)cx * (size_t)cy);
+  if (!tmp) return false;
+  for (i32 j = 0; j < cy; ++j)
+    for (i32 i = 0; i < cx; ++i)
+      tmp[(size_t)j * (size_t)cx + (size_t)i] = get_clipped(src, sx + i, sy + j);
+  for (i32 j = 0; j < cy; ++j) {
+    for (i32 i = 0; i < cx; ++i) {
+      const bool fg = mask_bit(mask_bits, mask_w, mask_h, mask_stride,
+                               mx + i, my + j);
+      u32 out;
+      if (!apply_rop(fg ? rop_fg : rop_bg, get_clipped(d, x + i, y + j),
+                     tmp[(size_t)j * (size_t)cx + (size_t)i], pat, &out))
+        continue;  // unreachable: both halves pre-validated
+      put(d, x + i, y + j, out & 0xFFFFFFu);
+    }
+  }
+  free(tmp);
+  maybe_dump(d);
+  return true;
+}
+
+bool plg_blit(void* hdc_dst, const i32* pts, void* hdc_src, i32 sx, i32 sy,
+              i32 cx, i32 cy, const u8* mask_bits, i32 mask_w, i32 mask_h,
+              i32 mask_stride, i32 mx, i32 my) {
+  if (!pts || cx <= 0 || cy <= 0) return false;
+  const double x0 = pts[0], y0 = pts[1];
+  const double ax = (double)pts[2] - x0, ay = (double)pts[3] - y0;  // -> UR
+  const double bx = (double)pts[4] - x0, by = (double)pts[5] - y0;  // -> LL
+  const double det = ax * by - ay * bx;
+  if (det == 0.0) return false;  // degenerate parallelogram
+  std::lock_guard<std::mutex> lk(g_mu);
+  surface* d = ensure_locked(hdc_dst, 0, 0, nullptr);
+  if (!d) return false;
+  surface* src = ensure_locked(hdc_src, 0, 0, nullptr);
+  if (!src) return false;
+  u32* tmp = (u32*)malloc(sizeof(u32) * (size_t)cx * (size_t)cy);
+  if (!tmp) return false;
+  for (i32 j = 0; j < cy; ++j)
+    for (i32 i = 0; i < cx; ++i)
+      tmp[(size_t)j * (size_t)cx + (size_t)i] = get_clipped(src, sx + i, sy + j);
+  i32 min_x = pts[0], max_x = pts[0], min_y = pts[1], max_y = pts[1];
+  const i32 corners[4][2] = {{pts[0], pts[1]}, {pts[2], pts[3]},
+                             {pts[4], pts[5]},
+                             {pts[2] + pts[4] - pts[0], pts[3] + pts[5] - pts[1]}};
+  for (auto& c : corners) {
+    if (c[0] < min_x) min_x = c[0];
+    if (c[0] > max_x) max_x = c[0];
+    if (c[1] < min_y) min_y = c[1];
+    if (c[1] > max_y) max_y = c[1];
+  }
+  for (i32 y = min_y; y <= max_y; ++y) {
+    for (i32 x = min_x; x <= max_x; ++x) {
+      const double dx = (double)x - x0, dy = (double)y - y0;
+      const double u = (dx * by - dy * bx) / det;
+      const double v = (ax * dy - ay * dx) / det;
+      if (u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0) continue;
+      const i32 si = (i32)(u * (double)cx), sj = (i32)(v * (double)cy);
+      if (!mask_bit(mask_bits, mask_w, mask_h, mask_stride, mx + si, my + sj))
+        continue;
+      put(d, x, y, tmp[(size_t)sj * (size_t)cx + (size_t)si] & 0xFFFFFFu);
+    }
+  }
+  free(tmp);
+  maybe_dump(d);
+  return true;
+}
+
+bool flood_fill(void* hdc, i32 x, i32 y, u32 colorref, u32 brush_colorref,
+                int mode) {
+  if (mode != 0 && mode != 1) return false;
+  std::lock_guard<std::mutex> lk(g_mu);
+  surface* s = ensure_locked(hdc, 0, 0, nullptr);
+  if (!s || !s->px) return false;
+  if (x < 0 || y < 0 || x >= s->w || y >= s->h) return false;
+  if (x < s->clip_l || y < s->clip_t || x >= s->clip_r || y >= s->clip_b)
+    return false;
+  const size_t seed = (size_t)y * (size_t)s->w + (size_t)x;
+  if (s->mask && !s->mask[seed]) return false;
+  const u32 target = px_of(colorref) & 0xFFFFFFu;
+  const u32 fill = px_of(brush_colorref) & 0xFFFFFFu;
+  const u32 seed_px = s->px[seed] & 0xFFFFFFu;
+  if (mode == 0 && seed_px == target) return false;  // seed on the border
+  if (mode == 1 && seed_px != target) return false;  // nothing to replace
+  if (fill == seed_px && mode == 1) return true;     // already that colour
+  std::vector<u8> seen((size_t)s->w * (size_t)s->h, 0);
+  auto inside = [&](i32 px, i32 py) -> bool {
+    if (px < s->clip_l || py < s->clip_t || px >= s->clip_r ||
+        py >= s->clip_b || px < 0 || py < 0 || px >= s->w || py >= s->h)
+      return false;
+    const size_t idx = (size_t)py * (size_t)s->w + (size_t)px;
+    if (s->mask && !s->mask[idx]) return false;
+    const u32 c = s->px[idx] & 0xFFFFFFu;
+    return mode == 0 ? (c != target && c != fill) : (c == target);
+  };
+  std::vector<i32> stack;
+  stack.push_back(x);
+  stack.push_back(y);
+  while (!stack.empty()) {
+    const i32 cy = stack.back(); stack.pop_back();
+    const i32 cx = stack.back(); stack.pop_back();
+    if (!inside(cx, cy)) continue;
+    i32 lx = cx;
+    while (inside(lx - 1, cy)) --lx;
+    bool above = false, below = false;
+    for (i32 px = lx; inside(px, cy); ++px) {
+      const size_t idx = (size_t)cy * (size_t)s->w + (size_t)px;
+      if (seen[idx]) continue;
+      seen[idx] = 1;
+      s->px[idx] = fill;
+      if (inside(px, cy - 1)) {
+        if (!above) { stack.push_back(px); stack.push_back(cy - 1); above = true; }
+      } else above = false;
+      if (inside(px, cy + 1)) {
+        if (!below) { stack.push_back(px); stack.push_back(cy + 1); below = true; }
+      } else below = false;
+    }
+  }
+  maybe_dump(s);
   return true;
 }
 
