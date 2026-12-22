@@ -554,19 +554,300 @@ int main(int argc, char** argv) {
     CHECK(send_w(prog, 0x000D, 64, (i64)(uintptr_t)ptext) == 7 &&
           ptext[0] == 'L', "control WM_SETTEXT/GETTEXT");
 
-    // unimplemented classes fail honestly (slice 4b)
+    // ---- slice 4b: SysListView32 items/columns/subitems ----
+    struct lvitem { u32 mask; i32 item; i32 sub; u32 state; u32 smask;
+                    const u16* text; i32 cch; i32 image; i64 lparam;
+                    i32 indent; i32 group; };
+    struct lvcol { u32 mask; u32 fmt; i32 cx; const u16* text; i32 cch;
+                   i32 sub; i32 image; i32 order; i32 cxmin; i32 cxdef;
+                   i32 cxideal; };
+    struct lv_cmp {
+      static int TRT_GUEST_ABI by_lparam(i64 a, i64 b, i64) {
+        return a < b ? -1 : (a > b ? 1 : 0);
+      }
+    };
     void* lv = make("SysListView32", 114);
-    CHECK(lv == nullptr, "SysListView32 CreateWindow fails (not faked)");
+    CHECK(lv != nullptr, "SysListView32 creates (slice 4b)");
+    lvcol lc = {};
+    lc.mask = 0x1 | 0x2 | 0x4;  // LVCF_FMT|WIDTH|TEXT
+    lc.fmt = 0; lc.cx = 120; lc.text = u16str("Name", buf);
+    const i64 col0 = send_w(lv, 0x1061, 0, (i64)(uintptr_t)&lc);  // INSERTCOLUMNW
+    lc.cx = 80; lc.text = u16str("Size", buf2);
+    const i64 col1 = send_w(lv, 0x1061, 1, (i64)(uintptr_t)&lc);
+    u16 col_text[64] = {};
+    lvcol lg = {};
+    lg.mask = 0x2 | 0x4; lg.text = col_text; lg.cch = 64;
+    CHECK(col0 == 0 && col1 == 1 &&
+          send_w(lv, 0x105F, 1, (i64)(uintptr_t)&lg) == 1 &&
+          lg.cx == 80 && col_text[0] == 'S' &&
+          send_w(lv, 0x101D, 0, 0) == 120,
+          "LVM_INSERTCOLUMNW/GETCOLUMNW/GETCOLUMNWIDTH round-trip");
+    send_w(lv, 0x101E, 0, 150);  // LVM_SETCOLUMNWIDTH
+    CHECK(send_w(lv, 0x101D, 0, 0) == 150, "LVM_SETCOLUMNWIDTH round-trip");
+    void* lv_header = (void*)(uintptr_t)send_w(lv, 0x101F, 0, 0);  // GETHEADER
+    CHECK(lv_header != nullptr &&
+          send_w(lv_header, 0x1200, 0, 0) == 2,
+          "LVM_GETHEADER real SysHeader32 child with synced columns");
+
+    lvitem li = {};
+    li.mask = 0x1 | 0x4;  // LVIF_TEXT|LVIF_PARAM
+    li.item = 0; li.text = u16str("beta", buf); li.lparam = 30;
+    const i64 item0 = send_w(lv, 0x104D, 0, (i64)(uintptr_t)&li);  // INSERTITEMW
+    li.item = 1; li.text = u16str("alpha", buf2); li.lparam = 10;
+    const i64 item1 = send_w(lv, 0x104D, 0, (i64)(uintptr_t)&li);
+    li.item = 2; li.text = u16str("gamma", buf); li.lparam = 20;
+    send_w(lv, 0x104D, 0, (i64)(uintptr_t)&li);
+    CHECK(item0 == 0 && item1 == 1 && send_w(lv, 0x1004, 0, 0) == 3,
+          "LVM_INSERTITEMW/count");
+    // subitem text on item 0, column 1
+    lvitem ls = {};
+    ls.mask = 0x1; ls.item = 0; ls.sub = 1; ls.text = u16str("42 KB", buf);
+    CHECK(send_w(lv, 0x104C, 0, (i64)(uintptr_t)&ls) == 1,
+          "LVM_SETITEMW subitem");
+    u16 sub_text[64] = {};
+    lvitem lsg = {};
+    lsg.mask = 0x1; lsg.item = 0; lsg.sub = 1; lsg.text = sub_text; lsg.cch = 64;
+    CHECK(send_w(lv, 0x104B, 0, (i64)(uintptr_t)&lsg) == 1 &&
+          sub_text[0] == '4' && sub_text[3] == 'K',
+          "LVM_GETITEMW subitem text round-trip");
+    u16 item_text[64] = {};
+    lvitem lig = {};
+    lig.sub = 0; lig.text = item_text; lig.cch = 64;
+    CHECK(send_w(lv, 0x1073, 1, (i64)(uintptr_t)&lig) == 5 &&
+          item_text[0] == 'a',
+          "LVM_GETITEMTEXTW returns text + length");
+    // selection state + next-item search
+    lvitem lst = {};
+    lst.state = 0x2; lst.smask = 0x2;  // LVIS_SELECTED
+    send_w(lv, 0x102B, 2, (i64)(uintptr_t)&lst);  // SETITEMSTATE
+    CHECK(send_w(lv, 0x1032, 0, 0) == 1 &&
+          send_w(lv, 0x100C, -1, 0x2) == 2 &&
+          send_w(lv, 0x102C, 2, 0x2) == 0x2,
+          "LVM_SETITEMSTATE/GETSELECTEDCOUNT/GETNEXTITEM(selected)");
+    // find by string (partial, case-insensitive) and by param
+    struct lvfind { u32 flags; u32 pad; const u16* text; i64 lparam;
+                    i32 pt[2]; u32 vk; };
+    lvfind lf = {};
+    lf.flags = 0x2 | 0x8;  // LVFI_STRING|LVFI_PARTIAL
+    lf.text = u16str("GAM", buf);
+    CHECK(send_w(lv, 0x1053, -1, (i64)(uintptr_t)&lf) == 2,
+          "LVM_FINDITEMW partial case-insensitive");
+    lf.flags = 0x1; lf.lparam = 10;  // LVFI_PARAM
+    CHECK(send_w(lv, 0x1053, -1, (i64)(uintptr_t)&lf) == 1,
+          "LVM_FINDITEMW by lParam");
+    // sort by lParam via guest comparator: alpha(10) gamma(20) beta(30)
+    CHECK(send_w(lv, 0x1030, 0, (i64)(uintptr_t)&lv_cmp::by_lparam) == 1,
+          "LVM_SORTITEMS guest comparator runs");
+    memset(item_text, 0, sizeof(item_text));
+    send_w(lv, 0x1073, 0, (i64)(uintptr_t)&lig);
+    const bool sorted_first = item_text[0] == 'a';
+    memset(item_text, 0, sizeof(item_text));
+    send_w(lv, 0x1073, 2, (i64)(uintptr_t)&lig);
+    CHECK(sorted_first && item_text[0] == 'b' &&
+          send_w(lv, 0x100C, -1, 0x2) == 1,
+          "LVM_SORTITEMS order real, selection follows item");
+    // column order array
+    i32 order[2] = {1, 0};
+    i32 order_out[2] = {0, 0};
+    CHECK(send_w(lv, 0x103A, 2, (i64)(uintptr_t)order) == 1 &&
+          send_w(lv, 0x103B, 2, (i64)(uintptr_t)order_out) == 1 &&
+          order_out[0] == 1 && order_out[1] == 0,
+          "LVM_SETCOLUMNORDERARRAY/GET round-trip");
+    // delete item + column (subitem data goes with the column)
+    CHECK(send_w(lv, 0x1008, 0, 0) == 1 && send_w(lv, 0x1004, 0, 0) == 2,
+          "LVM_DELETEITEM shifts");
+    CHECK(send_w(lv, 0x101C, 1, 0) == 1 &&
+          send_w(lv, 0x101D, 1, 0) == 0,
+          "LVM_DELETECOLUMN removes column");
+    // extended style mask semantics + colors
+    send_w(lv, 0x1036, 0x1, 0x1);   // SETEXTENDEDLISTVIEWSTYLE gridlines
+    send_w(lv, 0x1001, 0x00112233, 0);  // SETBKCOLOR
+    CHECK(send_w(lv, 0x1037, 0, 0) == 0x1 &&
+          send_w(lv, 0x1000, 0, 0) == 0x00112233,
+          "LVM extended style + bk color round-trip");
+    // hittest/editlabel honesty: nothing rendered, no edit session
+    u8 hit[24] = {};
+    CHECK(send_w(lv, 0x1012, 0, (i64)(uintptr_t)hit) == -1 &&
+          *(i32*)(hit + 12) == -1 &&
+          send_w(lv, 0x1076, 0, 0) == 0,
+          "LVM_HITTEST nowhere, LVM_EDITLABELW NULL (not faked)");
+    send_w(lv, 0x1009, 0, 0);  // DELETEALLITEMS
+    CHECK(send_w(lv, 0x1004, 0, 0) == 0, "LVM_DELETEALLITEMS empties");
+    // ANSI variants + LPSTR_TEXTCALLBACK round-trip
+    lvitem la = {};
+    la.mask = 0x1; la.item = 0;
+    la.text = (const u16*)"ansi";
+    char ansi_out[16] = {};
+    lvitem lag = {};
+    lag.text = (const u16*)ansi_out; lag.cch = 16;
+    CHECK(send_w(lv, 0x1007, 0, (i64)(uintptr_t)&la) == 0 &&
+          send_w(lv, 0x102D, 0, (i64)(uintptr_t)&lag) == 4 &&
+          ansi_out[0] == 'a' && ansi_out[3] == 'i',
+          "LVM_INSERTITEMA/GETITEMTEXTA round-trip");
+    la.item = 1; la.text = (const u16*)(uintptr_t)-1;
+    lvitem lcb = {};
+    lcb.mask = 0x1; lcb.item = 1; lcb.text = item_text; lcb.cch = 64;
+    CHECK(send_w(lv, 0x104D, 0, (i64)(uintptr_t)&la) == 1 &&
+          send_w(lv, 0x104B, 0, (i64)(uintptr_t)&lcb) == 1 &&
+          lcb.text == (const u16*)(uintptr_t)-1 &&
+          send_w(lv, 0x10B4, 1, 0) > 0 &&
+          send_w(lv, 0x10B5, (u64)send_w(lv, 0x10B4, 1, 0), 0) == 1,
+          "LPSTR_TEXTCALLBACK round-trips, MAPINDEXTOID/MAPIDTOINDEX");
+
+    // owner-data virtual count + sparse selection state
+    void* lv_virt = create_w(0, u16str("SysListView32", buf), nullptr,
+                             kChild | 0x1000u | 0x1u,  // OWNERDATA|REPORT
+                             0, 0, 100, 20, parent, (void*)(uintptr_t)116,
+                             nullptr, nullptr);
+    send_w(lv_virt, 0x102F, 5, 0);  // LVM_SETITEMCOUNT
+    send_w(lv_virt, 0x102B, 2, (i64)(uintptr_t)&lst);
+    CHECK(lv_virt && send_w(lv_virt, 0x1004, 0, 0) == 5 &&
+          send_w(lv_virt, 0x1032, 0, 0) == 1 &&
+          send_w(lv_virt, 0x100C, -1, 0x2) == 2,
+          "LVS_OWNERDATA SETITEMCOUNT + selection state");
+
+    // ---- slice 4b: SysTreeView32 nodes/expand/selection ----
+    struct tvitem { u32 mask; u32 pad; void* item; u32 state; u32 smask;
+                    const u16* text; i32 cch; i32 image; i32 selimage;
+                    i32 children; i64 lparam; };
+    struct tvinsert { void* parent; void* after; tvitem item; };
+    struct tv_cmp {
+      static int TRT_GUEST_ABI by_lparam_desc(i64 a, i64 b, i64) {
+        return a > b ? -1 : (a < b ? 1 : 0);
+      }
+    };
+    void* tv = make("SysTreeView32", 117);
+    CHECK(tv != nullptr, "SysTreeView32 creates (slice 4b)");
+    auto tv_insert = [&](void* parent_node, void* after, const char* text,
+                         i64 lparam, u16* tbuf) {
+      tvinsert ins = {};
+      ins.parent = parent_node;
+      ins.after = after;
+      ins.item.mask = 0x1 | 0x4;  // TVIF_TEXT|TVIF_PARAM
+      ins.item.text = u16str(text, tbuf);
+      ins.item.lparam = lparam;
+      return (void*)(uintptr_t)send_w(tv, 0x1132, 0, (i64)(uintptr_t)&ins);
+    };
+    void* const kRoot = (void*)(uintptr_t)-0x10000ll;
+    void* const kLast = (void*)(uintptr_t)-0xFFFell;
+    void* const kSort = (void*)(uintptr_t)-0xFFFDll;
+    void* root_a = tv_insert(kRoot, kLast, "Animals", 1, buf);
+    void* root_b = tv_insert(kRoot, kLast, "Plants", 2, buf2);
+    void* child_cat = tv_insert(root_a, kLast, "Cat", 11, buf);
+    void* child_dog = tv_insert(root_a, kLast, "Dog", 12, buf2);
+    void* child_oak = tv_insert(root_b, kSort, "Oak", 21, buf);
+    CHECK(root_a && root_b && child_cat && child_dog && child_oak &&
+          root_a != root_b && child_cat != child_dog &&
+          send_w(tv, 0x1105, 0, 0) == 5,
+          "TVM_INSERTITEMW roots+children, distinct handles, count");
+    // collapsed by default: only roots visible
+    CHECK(send_w(tv, 0x1110, 0, 0) == 2 &&
+          send_w(tv, 0x110A, 0x4, (i64)(uintptr_t)root_a) ==
+              (i64)(uintptr_t)child_cat &&
+          send_w(tv, 0x110A, 0x3, (i64)(uintptr_t)child_cat) ==
+              (i64)(uintptr_t)root_a,
+          "TVM collapsed visible count, CHILD/PARENT navigation");
+    // expand Animals: Cat+Dog become visible, Plants still collapsed
+    CHECK(send_w(tv, 0x1102, 0x2, (i64)(uintptr_t)root_a) == 1 &&
+          send_w(tv, 0x1110, 0, 0) == 4 &&
+          send_w(tv, 0x110A, 0x6, (i64)(uintptr_t)root_a) ==
+              (i64)(uintptr_t)child_cat &&
+          send_w(tv, 0x110A, 0x6, (i64)(uintptr_t)child_dog) ==
+              (i64)(uintptr_t)root_b,
+          "TVM_EXPAND reveals children, NEXTVISIBLE walks them");
+    tvitem tvg = {};
+    u16 tv_text[64] = {};
+    tvg.mask = 0x1 | 0x4 | 0x8 | 0x40;  // TEXT|PARAM|STATE|CHILDREN
+    tvg.item = root_a; tvg.text = tv_text; tvg.cch = 64; tvg.smask = 0xFFFFFFFFu;
+    CHECK(send_w(tv, 0x113E, 0, (i64)(uintptr_t)&tvg) == 1 &&
+          tv_text[0] == 'A' && tvg.lparam == 1 &&
+          (tvg.state & 0x20u) != 0 && tvg.children == 1,
+          "TVM_GETITEMW text/param/expanded-state/children");
+    // toggle collapses again; ENSUREVISIBLE re-expands ancestors
+    send_w(tv, 0x1102, 0x3, (i64)(uintptr_t)root_a);  // TVE_TOGGLE
+    const bool collapsed = send_w(tv, 0x1110, 0, 0) == 2;
+    CHECK(collapsed &&
+          send_w(tv, 0x1114, 0, (i64)(uintptr_t)child_dog) == 1 &&
+          send_w(tv, 0x1110, 0, 0) == 4,
+          "TVM_EXPAND toggle collapses, ENSUREVISIBLE re-expands");
+    // selection: caret + TVIS_SELECTED coherence
+    CHECK(send_w(tv, 0x110B, 0x9, (i64)(uintptr_t)child_cat) == 1 &&
+          send_w(tv, 0x110A, 0x9, 0) == (i64)(uintptr_t)child_cat &&
+          send_w(tv, 0x1127, (u64)(uintptr_t)child_cat, 0x2) == 0x2 &&
+          send_w(tv, 0x1146, 0, 0) == 1,
+          "TVM_SELECTITEM caret/selected state/count");
+    // set item text/state directly
+    tvitem ts = {};
+    ts.mask = 0x1 | 0x8;
+    ts.item = child_dog;
+    ts.text = u16str("Doggo", buf);
+    ts.state = 0x10; ts.smask = 0x10;  // TVIS_BOLD
+    memset(tv_text, 0, sizeof(tv_text));
+    tvg.item = child_dog; tvg.text = tv_text;
+    CHECK(send_w(tv, 0x113F, 0, (i64)(uintptr_t)&ts) == 1 &&
+          send_w(tv, 0x113E, 0, (i64)(uintptr_t)&tvg) == 1 &&
+          tv_text[0] == 'D' && tv_text[3] == 'g' && (tvg.state & 0x10u),
+          "TVM_SETITEMW text + bold state round-trip");
+    // sort children of Animals by text: Cat, Doggo (already) then CB desc
+    struct tvsortcb { void* parent; void* fn; i64 lparam; };
+    tvsortcb scb = {root_a, (void*)&tv_cmp::by_lparam_desc, 0};
+    CHECK(send_w(tv, 0x1115, 0, (i64)(uintptr_t)&scb) == 1 &&
+          send_w(tv, 0x110A, 0x4, (i64)(uintptr_t)root_a) ==
+              (i64)(uintptr_t)child_dog,
+          "TVM_SORTCHILDRENCB guest comparator reorders siblings");
+    CHECK(send_w(tv, 0x1113, 0, (i64)(uintptr_t)root_a) == 1 &&
+          send_w(tv, 0x110A, 0x4, (i64)(uintptr_t)root_a) ==
+              (i64)(uintptr_t)child_cat,
+          "TVM_SORTCHILDREN alphabetical");
+    // indent/colors/extended style round-trips
+    send_w(tv, 0x1107, 24, 0);                    // SETINDENT
+    send_w(tv, 0x111D, 0, 0x00ABCDEF);            // SETBKCOLOR
+    send_w(tv, 0x112C, 0x4, 0x4);                 // SETEXTENDEDSTYLE
+    CHECK(send_w(tv, 0x1106, 0, 0) == 24 &&
+          send_w(tv, 0x111F, 0, 0) == 0x00ABCDEF &&
+          send_w(tv, 0x112D, 0, 0) == 0x4,
+          "TVM indent/bk/extended-style round-trip");
+    // hittest/editlabel honesty
+    u8 tvhit[24] = {};
+    CHECK(send_w(tv, 0x1111, 0, (i64)(uintptr_t)tvhit) == 0 &&
+          *(u64*)(tvhit + 16) == 0 &&
+          send_w(tv, 0x1141, 0, (i64)(uintptr_t)child_cat) == 0,
+          "TVM_HITTEST nowhere, TVM_EDITLABELW NULL (not faked)");
+    // delete subtree, then all
+    CHECK(send_w(tv, 0x1101, 0, (i64)(uintptr_t)root_b) == 1 &&
+          send_w(tv, 0x1105, 0, 0) == 3,
+          "TVM_DELETEITEM removes subtree");
+    CHECK(send_w(tv, 0x1101, 0, (i64)(uintptr_t)kRoot) == 1 &&
+          send_w(tv, 0x1105, 0, 0) == 0 &&
+          send_w(tv, 0x110A, 0x9, 0) == 0,
+          "TVM_DELETEITEM TVI_ROOT clears all + caret");
+    tvinsert ins_a = {};
+    ins_a.parent = kRoot; ins_a.after = kLast;
+    ins_a.item.mask = 0x1;
+    ins_a.item.text = (const u16*)"ansi-root";
+    void* ansi_root = (void*)(uintptr_t)send_w(tv, 0x1100, 0,
+                                                (i64)(uintptr_t)&ins_a);
+    memset(tv_text, 0, sizeof(tv_text));
+    tvg.item = ansi_root; tvg.text = tv_text; tvg.mask = 0x1; tvg.cch = 64;
+    CHECK(ansi_root && send_w(tv, 0x1105, 0, 0) == 1 &&
+          send_w(tv, 0x113E, 0, (i64)(uintptr_t)&tvg) == 1 &&
+          tv_text[0] == 'a' && tv_text[4] == '-',
+          "TVM_INSERTITEMA text stored, GETITEMW reads it");
+
+    // still-unimplemented classes fail honestly
+    void* comboex = make("ComboBoxEx32", 118);
+    CHECK(comboex == nullptr, "ComboBoxEx32 CreateWindow fails (not faked)");
     typedef int (TRT_GUEST_ABI * fn_iccx)(const void*);
     auto iccx_fn = (fn_iccx)trt_resolve_module(nullptr, "comctl32.dll",
                                                "InitCommonControlsEx", 0);
     struct iccx_s { u32 size; u32 icc; };
     iccx_s good = {8, 0x20 | 0x08 | 0x8000};        // PROGRESS|TAB|LINK
-    iccx_s bad = {8, 0x01};                          // LISTVIEW
+    iccx_s listtree = {8, 0x01 | 0x02};             // LISTVIEW|TREEVIEW
+    iccx_s bad = {8, 0x200};                        // USEREX (ComboBoxEx)
     iccx_s unknown = {8, 0x80000000u};
-    CHECK(iccx_fn(&good) == 1 && iccx_fn(&bad) == 0 &&
-          iccx_fn(&unknown) == 0,
-          "InitCommonControlsEx truth table (supported TRUE, listview/unknown FALSE)");
+    CHECK(iccx_fn(&good) == 1 && iccx_fn(&listtree) == 1 &&
+          iccx_fn(&bad) == 0 && iccx_fn(&unknown) == 0,
+          "InitCommonControlsEx truth table (list/tree TRUE, userex/unknown FALSE)");
 
     // subclass chain: newest first, DefSubclassProc advances, refdata/id
     typedef int (TRT_GUEST_ABI * fn_setsub2)(void*, void*, u64, u64);
