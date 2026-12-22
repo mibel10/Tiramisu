@@ -327,7 +327,7 @@ bool reg_path_at_or_under(const char* path, const char* prefix) {
   }
   return path[n] == 0 || path[n] == '\\';
 }
-bool reg_wow64_shared(const char* rel) {  // rel is under SOFTWARE\
+bool reg_wow64_shared(const char* rel) {  // rel is under the SOFTWARE key
   static const char* const k_shared[] = {
       "Microsoft\\COM3", "Microsoft\\Cryptography\\Calais", "Microsoft\\CTF",
       "Microsoft\\DFS", "Microsoft\\Driver Signing",

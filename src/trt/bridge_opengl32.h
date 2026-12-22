@@ -77,7 +77,7 @@ static inline u32 trt_gl_dxgi_to_tex_fmt(u32 dxgi) {
   switch (dxgi) {
     case TRT_DXGI_BC1_UNORM: return TRT_GL_TEX_BC1;
     case TRT_DXGI_BC2_UNORM: return TRT_GL_TEX_BC2;
-    case TRT_DXGI_BC3_UNORM: return TRT_DXGI_BC3;
+    case TRT_DXGI_BC3_UNORM: return TRT_GL_TEX_BC3;
     case TRT_DXGI_BC1_UNORM_SRGB: return TRT_GL_TEX_BC1_SRGB;
     case TRT_DXGI_BC2_UNORM_SRGB: return TRT_GL_TEX_BC2_SRGB;
     case TRT_DXGI_BC3_UNORM_SRGB: return TRT_GL_TEX_BC3_SRGB;

@@ -31,12 +31,6 @@
 
 namespace {
 
-size_t wcslen_(const u16* s) {
-  size_t n = 0;
-  while (s && s[n]) ++n;
-  return n;
-}
-
 void utf16_to_utf8(const u16* in, char* out, size_t cap) {
   size_t o = 0;
   for (size_t i = 0; in && in[i] && o + 1 < cap; ++i) {
