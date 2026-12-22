@@ -1763,3 +1763,9 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_urlmon.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_urlmon"
 "$out/test_urlmon"
+# --- 70. DirectMusic R6 slice 1: honest shell (Performance8/Loader8/
+#         Composer8/IDirectMusic8), named E_NOTIMPL PlaySegment/
+#         Download/InitAudio-audiopath/Loader-load, truthful empty
+#         EnumPort, named REGDB_E_CLASSNOTREG for Segment & co. ---
+clang++ -std=c++20 -O2 -Wall -no-pie   tests/test_dmusic.cpp "$out/libtrt.a" -lpthread   -o "$out/test_dmusic"
+"$out/test_dmusic"

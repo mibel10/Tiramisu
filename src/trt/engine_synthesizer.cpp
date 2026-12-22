@@ -62,6 +62,7 @@
 #include "bridge_version.h"
 #include "bridge_imm32.h"
 #include "bridge_urlmon.h"
+#include "bridge_dmusic.h"
 #include "bridge_wininet.h"
 #include "bridge_winhttp.h"
 #include "bridge_iphlpapi.h"
@@ -324,6 +325,15 @@ bool directplay_module_lower(const std::string& m) {
   return base == "dplayx.dll" || base == "dplay.dll" ||
          base == "dpnet.dll" || base == "dpnhpast.dll" ||
          base == "dpvoice.dll" || base == "dpnlobby.dll";
+}
+
+bool directmusic_module_lower(const std::string& m) {
+  const std::string base = base_name_lower(m);
+  return base == "dmusic.dll" || base == "dmsynth.dll" ||
+         base == "dmloader.dll" || base == "dmime.dll" ||
+         base == "dmstyle.dll" || base == "dmband.dll" ||
+         base == "dmcompos.dll" || base == "dmusic32.dll" ||
+         base == "dmscript.dll";
 }
 
 // Build version for the verdict staleness stamp; set by the host.
@@ -2255,6 +2265,7 @@ int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_pro
   trt_bridge_register_wininet();
   trt_bridge_register_winhttp();
   trt_bridge_register_urlmon();
+  trt_bridge_register_dmusic();
   trt_bridge_register_iphlpapi();
   trt_bridge_register_crypt32();
   trt_bridge_register_prng();
@@ -2575,10 +2586,12 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
   }
 
   std::vector<std::string> directplay;
+  std::vector<std::string> directmusic;
   for (const auto& m : prof->imported_modules) {
     if (m.empty()) continue;
     if (anti_cheat_module_lower(m)) ac.push_back(m);
     if (directplay_module_lower(m)) directplay.push_back(m);
+    if (directmusic_module_lower(m)) directmusic.push_back(m);
     if (trt_runtime_depot_has_source(m.c_str()) && !on_disk(m)) {
       char path[1024];
       if (trt_runtime_find_depot_dll(m.c_str(), path, sizeof(path)) == 0 &&
@@ -2618,6 +2631,12 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
     block(TRT_PRE_DIRECTPLAY,
           "DirectPlay multiplayer imported (" + join(directplay, 3) +
               "): DirectPlay is not supported here");
+  }
+  if (!directmusic.empty()) {
+    // Not a blocker: the title runs, its DirectMusic score is silent.
+    note("DirectMusic score unsupported (silent): imported (" +
+         join(directmusic, 3) +
+         "); no DirectMusic synthesizer here, music will not play");
   }
   if (ac.empty() && prof->anti_cheat_files.empty() && prof->needs_anticheat) {
     block(TRT_PRE_ANTI_CHEAT,
