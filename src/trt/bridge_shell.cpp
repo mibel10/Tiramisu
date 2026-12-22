@@ -9,14 +9,26 @@
 //   CSIDL_COMMON_APPDATA     -> C:\ProgramData
 //   CSIDL_PERSONAL == MYDOCUMENTS; CSIDL_PROGRAM_FILES -> C:\Program Files
 //   (trans-audit D-07: 0x0026 was wrongly mapped to AppData\Local\Low).
-//   The rest fail visibly with the csidl in the log.
+//   R9 slice 1: the full filesystem CSIDL set is mapped (0x001D-0x0021
+//   were mis-mapped to Public folders/Desktop); CSIDL_FLAG_* bits
+//   (0xFF00) are masked before lookup. Virtual CSIDLs (DRIVES, NETWORK,
+//   CONTROLS, PRINTERS, BITBUCKET, CONNECTIONS, INTERNET) fail visibly
+//   with the csidl in the log -- there is no such folder on console.
 //
-// SHGetKnownFolderPath maps the FOLDERID_* GUIDs games actually pass
-// (Documents {FDD39AD0..}, LocalAppData {F1B32785..}, Profile {5E6C858F..},
-// Roaming AppData {3EB685DB..}, ProgramData {62AB5D82..}).
+// SHGetKnownFolderPath maps FOLDERID_* GUIDs by FULL 16-byte compare
+// (R9 slice 1; the old 8-byte match also hid wrong GUID tails for
+// SavedGames/ProgramData/ProgramFilesX86 -- now the real GUIDs).
 //
-// Both wide and ANSI entry points fill a MAX_PATH (260) buffer; the VFS
-// mkdirs the folder when the SHF_FLAG_CREATE bit (0x8000) is set.
+// Both wide and ANSI entry points fill a MAX_PATH (260) buffer.
+// Directory creation rule (should_create_folder): create when
+// CSIDL_FLAG_CREATE/KF_FLAG_CREATE is set, or for profile-class
+// folders (under C:\users\player, C:\Users\Public, C:\ProgramData)
+// on a current-path query -- real Windows profile dirs always exist.
+// A default-path query (SHGFP_TYPE_DEFAULT / KF_FLAG_DEFAULT_PATH)
+// without CREATE never creates anything.
+//
+// SHFileOperationA/W is a real VFS copy/move/delete/rename (R9 slice
+// 1), not the old 0xDE7A named failure. See the fileop section.
 #include "bridge_shell.h"
 #include "bridge_user32.h"
 #include "pe.h"
@@ -27,14 +39,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
-#include <direct.h>  // _mkdir
+#include <direct.h>  // _mkdir/_rmdir
+#include <io.h>      // _findfirst (SHFileOperation enumeration)
 #include <sys/stat.h>  // struct _stat (shfi_stat)
 #else
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <dirent.h>  // opendir (SHFileOperation enumeration)
 #include <errno.h>
+#include <unistd.h>  // rmdir/unlink
 #endif
 
 namespace shellhelpers {
@@ -119,92 +135,72 @@ void TRT_STDCALL shell_SHGetSettings(u32* flags, u32 mask) {
   if (key) trt_RegCloseKey((uintptr_t)key);
 }
 
-// csidl -> vfs path (utf8). Returns 0 = known, 1 = unsupported (named).
+// csidl -> guest path (utf8). Returns 0 = known, 1 = unsupported (named).
+// CSIDL_FLAG_* bits (CREATE 0x8000, DONT_VERIFY 0x4000, DONT_UNEXPAND
+// 0x2000, NO_ALIAS 0x1000, PER_USER_INIT 0x0800) live in the high byte;
+// mask them off so a flagged query still hits its folder (R9 slice 1:
+// previously only 0x8000 was stripped, so DONT_VERIFY E_FAILed).
 int csidl_path(u32 csidl, char* out, u32 cap) {
-  u32 base = csidl & ~CSIDL_FLAG_CREATE;
-  switch (base) {
-    case 0x0028:  // CSIDL_PROFILE
-      snprintf(out, cap, "C:\\users\\player");
-      break;
-    case 0x0005:  // CSIDL_PERSONAL / CSIDL_MYDOCUMENTS
-      snprintf(out, cap, "C:\\users\\player\\Documents");
-      break;
-    case 0x001C:  // CSIDL_LOCAL_APPDATA
-      snprintf(out, cap, "C:\\users\\player\\AppData\\Local");
-      break;
-    case 0x001A:  // CSIDL_ROAMING_APPDATA
-      snprintf(out, cap, "C:\\users\\player\\AppData\\Roaming");
-      break;
-    case 0x0023:  // CSIDL_COMMON_APPDATA
-      snprintf(out, cap, "C:\\ProgramData");
-      break;
-    case 0x0026:  // CSIDL_PROGRAM_FILES (trans-audit D-07: was LocalLow)
-      snprintf(out, cap, "C:\\Program Files");
-      break;
-    case 0x002A:  // CSIDL_PROGRAM_FILESX86
-      snprintf(out, cap, "C:\\Program Files (x86)");
-      break;
-    case 0x0024:  // CSIDL_WINDOWS
-      snprintf(out, cap, "C:\\Windows");
-      break;
-    case 0x0025:  // CSIDL_SYSTEM
-      snprintf(out, cap, "C:\\Windows\\System32");
-      break;
-    case 0x0014:  // CSIDL_FONTS
-      snprintf(out, cap, "C:\\Windows\\Fonts");
-      break;
-    case 0x000B:  // CSIDL_STARTMENU
-      snprintf(out, cap, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu");
-      break;
-    case 0x0002:  // CSIDL_PROGRAMS
-      snprintf(out, cap, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs");
-      break;
-    case 0x0007:  // CSIDL_STARTUP
-      snprintf(out, cap, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup");
-      break;
-    case 0x000D:  // CSIDL_MYMUSIC
-      snprintf(out, cap, "C:\\users\\player\\Music");
-      break;
-    case 0x000E:  // CSIDL_MYVIDEO
-      snprintf(out, cap, "C:\\users\\player\\Videos");
-      break;
-    case 0x0000:  // CSIDL_DESKTOP
-      snprintf(out, cap, "C:\\users\\player\\Desktop");
-      break;
-    case 0x0015:  // CSIDL_TEMPLATES
-      snprintf(out, cap, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Templates");
-      break;
-    case 0x0008:  // CSIDL_RECENT
-      snprintf(out, cap, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Recent");
-      break;
-    case 0x0009:  // CSIDL_SENDTO
-      snprintf(out, cap, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\SendTo");
-      break;
-    case 0x002E:  // CSIDL_COMMON_DOCUMENTS
-      snprintf(out, cap, "C:\\Users\\Public\\Documents");
-      break;
-    case 0x0021:  // CSIDL_COMMON_FAVORITES
-      snprintf(out, cap, "C:\\Users\\Public\\Favorites");
-      break;
-    case 0x001D:  // CSIDL_COMMON_PICTURES
-      snprintf(out, cap, "C:\\Users\\Public\\Pictures");
-      break;
-    case 0x001E:  // CSIDL_COMMON_MUSIC
-      snprintf(out, cap, "C:\\Users\\Public\\Music");
-      break;
-    case 0x001F:  // CSIDL_COMMON_VIDEO
-      snprintf(out, cap, "C:\\Users\\Public\\Videos");
-      break;
-    case 0x0020:  // CSIDL_DESKTOPDIRECTORY
-      snprintf(out, cap, "C:\\users\\player\\Desktop");
-      break;
-    case 0x0027:  // CSIDL_MYPICTURES
-      snprintf(out, cap, "C:\\users\\player\\Pictures");
-      break;
-    default:
-      return 1;
+  struct entry { u32 id; const char* path; };
+  static const entry table[] = {
+      {0x0000, "C:\\users\\player\\Desktop"},              // DESKTOP
+      {0x0002, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"},  // PROGRAMS
+      {0x0005, "C:\\users\\player\\Documents"},            // PERSONAL
+      {0x0006, "C:\\users\\player\\Favorites"},            // FAVORITES
+      {0x0007, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},  // STARTUP
+      {0x0008, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Recent"},   // RECENT
+      {0x0009, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"},   // SENDTO
+      {0x000B, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"},  // STARTMENU
+      {0x000C, "C:\\users\\player\\Documents"},            // MYDOCUMENTS (alias of PERSONAL)
+      {0x000D, "C:\\users\\player\\Music"},                // MYMUSIC
+      {0x000E, "C:\\users\\player\\Videos"},               // MYVIDEO
+      {0x0010, "C:\\users\\player\\Desktop"},              // DESKTOPDIRECTORY
+      {0x0013, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Network Shortcuts"},  // NETHOOD
+      {0x0014, "C:\\Windows\\Fonts"},                      // FONTS
+      {0x0015, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Templates"},  // TEMPLATES
+      {0x0016, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu"},           // COMMON_STARTMENU
+      {0x0017, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"},  // COMMON_PROGRAMS
+      {0x0018, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},  // COMMON_STARTUP
+      {0x0019, "C:\\Users\\Public\\Desktop"},              // COMMON_DESKTOPDIRECTORY
+      {0x001A, "C:\\users\\player\\AppData\\Roaming"},     // APPDATA (roaming)
+      {0x001B, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Printer Shortcuts"},  // PRINTHOOD
+      {0x001C, "C:\\users\\player\\AppData\\Local"},       // LOCAL_APPDATA
+      {0x001D, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},  // ALTSTARTUP
+      {0x001E, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},  // COMMON_ALTSTARTUP
+      {0x001F, "C:\\Users\\Public\\Favorites"},            // COMMON_FAVORITES
+      {0x0020, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCache"},    // INTERNET_CACHE
+      {0x0021, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCookies"},  // COOKIES
+      {0x0022, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\History"},      // HISTORY
+      {0x0023, "C:\\ProgramData"},                        // COMMON_APPDATA
+      {0x0024, "C:\\Windows"},                            // WINDOWS
+      {0x0025, "C:\\Windows\\System32"},                  // SYSTEM
+      {0x0026, "C:\\Program Files"},                      // PROGRAM_FILES
+      {0x0027, "C:\\users\\player\\Pictures"},             // MYPICTURES
+      {0x0028, "C:\\users\\player"},                       // PROFILE
+      {0x0029, "C:\\Windows\\SysWOW64"},                  // SYSTEMX86
+      {0x002A, "C:\\Program Files (x86)"},                // PROGRAM_FILESX86
+      {0x002B, "C:\\Program Files\\Common Files"},        // PROGRAM_FILES_COMMON
+      {0x002C, "C:\\Program Files (x86)\\Common Files"},  // PROGRAM_FILES_COMMONX86
+      {0x002D, "C:\\ProgramData\\Microsoft\\Windows\\Templates"},  // COMMON_TEMPLATES
+      {0x002E, "C:\\Users\\Public\\Documents"},            // COMMON_DOCUMENTS
+      {0x002F, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"},  // COMMON_ADMINTOOLS
+      {0x0030, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"},  // ADMINTOOLS
+      {0x0035, "C:\\Users\\Public\\Music"},                // COMMON_MUSIC
+      {0x0036, "C:\\Users\\Public\\Pictures"},             // COMMON_PICTURES
+      {0x0037, "C:\\Users\\Public\\Videos"},               // COMMON_VIDEO
+      {0x003B, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\Burn\\Burn"},  // CDBURN_AREA
+  };
+  const u32 base = csidl & 0xFFu;
+  for (const entry& e : table) {
+    if (e.id == base) {
+      snprintf(out, cap, "%s", e.path);
+      return 0;
+    }
   }
-  return 0;
+  // Virtual CSIDLs (INTERNET 0x01, CONTROLS 0x03, PRINTERS 0x04,
+  // BITBUCKET 0x0A, DRIVES 0x11, NETWORK 0x12, CONNECTIONS 0x31) and
+  // anything unknown: no filesystem path exists; caller logs + E_FAILs.
+  return 1;
 }
 
 // mkdir through the VFS so the game can write its save immediately
@@ -228,6 +224,31 @@ void ensure_dir(const char* vfs_path) {
   shellhelpers::mk_dir(host);
 }
 
+// Profile-class folders always exist on a real Windows profile, so a
+// current-path query materializes them (games probing AppData\Roaming
+// must never walk past root). Everything else is created only when the
+// caller explicitly asked (CSIDL_FLAG_CREATE / KF_FLAG_CREATE), and a
+// default-path query without CREATE creates nothing (R9 slice 1: this
+// used to create unconditionally, so a read-only probe grew trees).
+bool is_profile_class(const char* guest_path) {
+  static const char* prefixes[] = {"C:\\users\\player", "C:\\Users\\Public",
+                                   "C:\\ProgramData"};
+  for (const char* p : prefixes) {
+    const size_t n = strlen(p);
+    if (strncmp(guest_path, p, n) == 0 &&
+        (guest_path[n] == 0 || guest_path[n] == '\\'))
+      return true;
+  }
+  return false;
+}
+
+bool should_create_folder(const char* guest_path, bool flag_create,
+                          bool default_path_query) {
+  if (flag_create) return true;
+  if (default_path_query) return false;
+  return is_profile_class(guest_path);
+}
+
 void utf8_to_utf16(const char* in, u16* out, u32 cap) {
   u32 o = 0;
   for (u32 i = 0; in[i] && o + 1 < cap; ++i) out[o++] = (u16)(u8)in[i];
@@ -246,10 +267,9 @@ int TRT_GUEST_ABI shell_SHGetFolderPathW(void* hwnd, u32 csidl, void* token,
     log_line(line);
     return E_FAIL_;
   }
-  // Standard Windows profile directories always exist on a real machine;
-  // materialize them on C: so games probing AppData\Roaming never walk past root.
   const bool flag_create = ((csidl | flags) & CSIDL_FLAG_CREATE) != 0;
-  ensure_dir(p8);
+  // flags is SHGFP_TYPE: 0 = CURRENT, 1 = DEFAULT (default-path query).
+  if (should_create_folder(p8, flag_create, flags == 1)) ensure_dir(p8);
   utf8_to_utf16(p8, path_out, k_max_path);
   char line[160];
   snprintf(line, sizeof(line), "shell: SHGetFolderPathW csidl=0x%x -> %s%s",
@@ -268,8 +288,9 @@ int TRT_GUEST_ABI shell_SHGetFolderPathA(void* /*hwnd*/, u32 csidl, void* /*toke
     log_line(line);
     return E_FAIL_;
   }
-  (void)flags;
-  ensure_dir(path_out);
+  const bool flag_create = ((csidl | flags) & CSIDL_FLAG_CREATE) != 0;
+  if (should_create_folder(path_out, flag_create, flags == 1))
+    ensure_dir(path_out);
   char line[160];
   snprintf(line, sizeof(line), "shell: SHGetFolderPathA csidl=0x%x -> %s",
            csidl, path_out);
@@ -277,72 +298,153 @@ int TRT_GUEST_ABI shell_SHGetFolderPathA(void* /*hwnd*/, u32 csidl, void* /*toke
   return S_OK_;
 }
 
-// ---- FOLDERID GUIDs (first 8 bytes identify; games use these five) ----
+// ---- FOLDERID GUIDs: FULL 16-byte compare (R9 slice 1) ----
+// The old table matched only Data1/Data2/Data3 (8 bytes), which both
+// accepted near-miss GUIDs and hid wrong tails in its own comments:
+// SavedGames was {4C5C32FA-BB47-4C5C-...} (real: 4C5C32FF-BB9D-43B0-...,
+// wrong even in the matched bytes, so the real GUID never resolved),
+// ProgramData and ProgramFilesX86 tails were also wrong. GUIDs below
+// are the knownfolders.h values, verified against Microsoft's
+// KNOWNFOLDERID reference 2026-12-22.
 struct guid8 { u32 a; u16 b, c; };
 int knownfolder_path(const u8* g, char* out, u32 cap) {
-  const guid8* id = (const guid8*)g;
-  struct { u32 a; u16 b, c; const char* path; } table[] = {
+  struct entry { u32 a; u16 b, c; u8 d[8]; const char* path; };
+  static const entry table[] = {
       // FOLDERID_Documents {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
-      {0xFDD39AD0u, 0x238F, 0x46AF, "C:\\users\\player\\Documents"},
+      {0xFDD39AD0u, 0x238F, 0x46AF, {0xAD,0xB4,0x6C,0x85,0x48,0x03,0x69,0xC7}, "C:\\users\\player\\Documents"},
       // FOLDERID_LocalAppData {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
-      {0xF1B32785u, 0x6FBA, 0x4FCF, "C:\\users\\player\\AppData\\Local"},
+      {0xF1B32785u, 0x6FBA, 0x4FCF, {0x9D,0x55,0x7B,0x8E,0x7F,0x15,0x70,0x91}, "C:\\users\\player\\AppData\\Local"},
       // FOLDERID_Profile {5E6C858F-0E22-4760-9AFE-EA3317B67173}
-      {0x5E6C858Fu, 0x0E22, 0x4760, "C:\\users\\player"},
+      {0x5E6C858Fu, 0x0E22, 0x4760, {0x9A,0xFE,0xEA,0x33,0x17,0xB6,0x71,0x73}, "C:\\users\\player"},
       // FOLDERID_RoamingAppData {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}
-      {0x3EB685DBu, 0x65F9, 0x4CF6, "C:\\users\\player\\AppData\\Roaming"},
-      // FOLDERID_ProgramData {62AB5D82-FDC1-4DC3-9A70-5B0E9E5C6EB4}
-      {0x62AB5D82u, 0xFDC1, 0x4DC3, "C:\\ProgramData"},
-      // FOLDERID_SavedGames {4C5C32FA-BB47-4C5C-B1A7-17439CE19972}
-      {0x4C5C32FAu, 0xBB47, 0x4C5C, "C:\\users\\player\\Saved Games"},
+      {0x3EB685DBu, 0x65F9, 0x4CF6, {0xA0,0x3A,0xE3,0xEF,0x65,0x72,0x9F,0x3D}, "C:\\users\\player\\AppData\\Roaming"},
+      // FOLDERID_ProgramData {62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}
+      {0x62AB5D82u, 0xFDC1, 0x4DC3, {0xA9,0xDD,0x07,0x0D,0x1D,0x49,0x5D,0x97}, "C:\\ProgramData"},
+      // FOLDERID_SavedGames {4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}
+      {0x4C5C32FFu, 0xBB9D, 0x43B0, {0xB5,0xB4,0x2D,0x72,0xE5,0x4E,0xAA,0xA4}, "C:\\users\\player\\Saved Games"},
       // FOLDERID_LocalAppDataLow {A520A1A4-1780-4FF6-BD18-167343C5AF16}
       // (Unity Application.persistentDataPath)
-      {0xA520A1A4u, 0x1780, 0x4FF6, "C:\\users\\player\\AppData\\LocalLow"},
+      {0xA520A1A4u, 0x1780, 0x4FF6, {0xBD,0x18,0x16,0x73,0x43,0xC5,0xAF,0x16}, "C:\\users\\player\\AppData\\LocalLow"},
       // FOLDERID_Desktop {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
-      {0xB4BFCC3Au, 0xDB2C, 0x424C, "C:\\users\\player\\Desktop"},
+      {0xB4BFCC3Au, 0xDB2C, 0x424C, {0xB0,0x29,0x7F,0xE9,0x9A,0x87,0xC6,0x41}, "C:\\users\\player\\Desktop"},
       // FOLDERID_Pictures {33E28130-4E1E-4676-835A-98395C3BC3BB}
-      {0x33E28130u, 0x4E1E, 0x4676, "C:\\users\\player\\Pictures"},
+      {0x33E28130u, 0x4E1E, 0x4676, {0x83,0x5A,0x98,0x39,0x5C,0x3B,0xC3,0xBB}, "C:\\users\\player\\Pictures"},
       // FOLDERID_Music {4BD8D571-6D19-48D3-BE97-422220080E43}
-      {0x4BD8D571u, 0x6D19, 0x48D3, "C:\\users\\player\\Music"},
+      {0x4BD8D571u, 0x6D19, 0x48D3, {0xBE,0x97,0x42,0x22,0x20,0x08,0x0E,0x43}, "C:\\users\\player\\Music"},
       // FOLDERID_Videos {18989B1D-99B5-455B-841C-AB7C74E4DDFC}
-      {0x18989B1Du, 0x99B5, 0x455B, "C:\\users\\player\\Videos"},
+      {0x18989B1Du, 0x99B5, 0x455B, {0x84,0x1C,0xAB,0x7C,0x74,0xE4,0xDD,0xFC}, "C:\\users\\player\\Videos"},
       // FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
-      {0x374DE290u, 0x123F, 0x4565, "C:\\users\\player\\Downloads"},
+      {0x374DE290u, 0x123F, 0x4565, {0x91,0x64,0x39,0xC4,0x92,0x5E,0x46,0x7B}, "C:\\users\\player\\Downloads"},
       // FOLDERID_Public {DFDF76A2-C82A-4D63-906A-5644AC457385}
-      {0xDFDF76A2u, 0xC82A, 0x4D63, "C:\\Users\\Public"},
+      {0xDFDF76A2u, 0xC82A, 0x4D63, {0x90,0x6A,0x56,0x44,0xAC,0x45,0x73,0x85}, "C:\\Users\\Public"},
       // FOLDERID_ProgramFiles {905E63B6-C1BF-494E-B29C-65B732D3D21A}
-      {0x905E63B6u, 0xC1BF, 0x494E, "C:\\Program Files"},
-      // FOLDERID_ProgramFilesX86 {7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA1E}
-      {0x7C5A40EFu, 0xA0FB, 0x4BFC, "C:\\Program Files (x86)"},
+      {0x905E63B6u, 0xC1BF, 0x494E, {0xB2,0x9C,0x65,0xB7,0x32,0xD3,0xD2,0x1A}, "C:\\Program Files"},
+      // FOLDERID_ProgramFilesX86 {7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}
+      {0x7C5A40EFu, 0xA0FB, 0x4BFC, {0x87,0x4A,0xC0,0xF2,0xE0,0xB9,0xFA,0x8E}, "C:\\Program Files (x86)"},
+      // FOLDERID_ProgramFilesX64 {6D809377-6AF0-444B-8957-A3773F02200E}
+      {0x6D809377u, 0x6AF0, 0x444B, {0x89,0x57,0xA3,0x77,0x3F,0x02,0x20,0x0E}, "C:\\Program Files"},
       // FOLDERID_Windows {F38BF404-1D43-42F2-9305-67DE0B28FC23}
-      {0xF38BF404u, 0x1D43, 0x42F2, "C:\\Windows"},
+      {0xF38BF404u, 0x1D43, 0x42F2, {0x93,0x05,0x67,0xDE,0x0B,0x28,0xFC,0x23}, "C:\\Windows"},
       // FOLDERID_System {1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}
-      {0x1AC14E77u, 0x02E7, 0x4E5D, "C:\\Windows\\System32"},
+      {0x1AC14E77u, 0x02E7, 0x4E5D, {0xB7,0x44,0x2E,0xB1,0xAE,0x51,0x98,0xB7}, "C:\\Windows\\System32"},
       // FOLDERID_Fonts {FD228CB7-AE11-4AE3-864C-16F3910AB8FE}
-      {0xFD228CB7u, 0xAE11, 0x4AE3, "C:\\Windows\\Fonts"},
+      {0xFD228CB7u, 0xAE11, 0x4AE3, {0x86,0x4C,0x16,0xF3,0x91,0x0A,0xB8,0xFE}, "C:\\Windows\\Fonts"},
+      // FOLDERID_SystemX86 {D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}
+      {0xD65231B0u, 0xB2F1, 0x4857, {0xA4,0xCE,0xA8,0xE7,0xC6,0xEA,0x7D,0x27}, "C:\\Windows\\SysWOW64"},
+      // FOLDERID_ProgramFilesCommon {F7F1ED05-9F6D-47A2-AAAE-29D317C6F066}
+      {0xF7F1ED05u, 0x9F6D, 0x47A2, {0xAA,0xAE,0x29,0xD3,0x17,0xC6,0xF0,0x66}, "C:\\Program Files\\Common Files"},
+      // FOLDERID_ProgramFilesCommonX86 {DE974D24-D9C6-4D3E-BF91-F4455120B917}
+      {0xDE974D24u, 0xD9C6, 0x4D3E, {0xBF,0x91,0xF4,0x45,0x51,0x20,0xB9,0x17}, "C:\\Program Files (x86)\\Common Files"},
+      // FOLDERID_ProgramFilesCommonX64 {6365D5A7-0F0D-45E5-87F6-0DA56B6A4F7D}
+      {0x6365D5A7u, 0x0F0D, 0x45E5, {0x87,0xF6,0x0D,0xA5,0x6B,0x6A,0x4F,0x7D}, "C:\\Program Files\\Common Files"},
+      // FOLDERID_PublicDocuments {ED4824AF-DCE4-45A8-81E2-FC7965083634}
+      {0xED4824AFu, 0xDCE4, 0x45A8, {0x81,0xE2,0xFC,0x79,0x65,0x08,0x36,0x34}, "C:\\Users\\Public\\Documents"},
+      // FOLDERID_PublicPictures {B6EBFB86-6907-413C-9AF7-4FC2ABF07CC5}
+      {0xB6EBFB86u, 0x6907, 0x413C, {0x9A,0xF7,0x4F,0xC2,0xAB,0xF0,0x7C,0xC5}, "C:\\Users\\Public\\Pictures"},
+      // FOLDERID_PublicMusic {3214FAB5-9757-4298-BB61-92A9DEAA44FF}
+      {0x3214FAB5u, 0x9757, 0x4298, {0xBB,0x61,0x92,0xA9,0xDE,0xAA,0x44,0xFF}, "C:\\Users\\Public\\Music"},
+      // FOLDERID_PublicVideos {2400183A-6185-49FB-A2D8-4A392A602BA3}
+      {0x2400183Au, 0x6185, 0x49FB, {0xA2,0xD8,0x4A,0x39,0x2A,0x60,0x2B,0xA3}, "C:\\Users\\Public\\Videos"},
+      // FOLDERID_PublicDesktop {C4AA340D-F20F-4863-AFEF-F87EF2E6BA25}
+      {0xC4AA340Du, 0xF20F, 0x4863, {0xAF,0xEF,0xF8,0x7E,0xF2,0xE6,0xBA,0x25}, "C:\\Users\\Public\\Desktop"},
+      // FOLDERID_PublicDownloads {3D644C9B-1FB8-4F30-9B45-F670235F79C0}
+      {0x3D644C9Bu, 0x1FB8, 0x4F30, {0x9B,0x45,0xF6,0x70,0x23,0x5F,0x79,0xC0}, "C:\\Users\\Public\\Downloads"},
+      // FOLDERID_StartMenu {625B53C3-AB48-4EC1-BA1F-A1EF4146FC19}
+      {0x625B53C3u, 0xAB48, 0x4EC1, {0xBA,0x1F,0xA1,0xEF,0x41,0x46,0xFC,0x19}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"},
+      // FOLDERID_Programs {A77F5D77-2E2B-44C3-A6A2-ABA601054A51}
+      {0xA77F5D77u, 0x2E2B, 0x44C3, {0xA6,0xA2,0xAB,0xA6,0x01,0x05,0x4A,0x51}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"},
+      // FOLDERID_Startup {B97D20BB-F46A-4C97-BA10-5E3608430854}
+      {0xB97D20BBu, 0xF46A, 0x4C97, {0xBA,0x10,0x5E,0x36,0x08,0x43,0x08,0x54}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
+      // FOLDERID_Recent {AE50C081-EBD2-438A-8655-8A092E34987A}
+      {0xAE50C081u, 0xEBD2, 0x438A, {0x86,0x55,0x8A,0x09,0x2E,0x34,0x98,0x7A}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Recent"},
+      // FOLDERID_SendTo {8983036C-27C0-404B-8F08-102D10DCFD74}
+      {0x8983036Cu, 0x27C0, 0x404B, {0x8F,0x08,0x10,0x2D,0x10,0xDC,0xFD,0x74}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"},
+      // FOLDERID_Templates {A63293E8-664E-48DB-A079-DF759E0509F7}
+      {0xA63293E8u, 0x664E, 0x48DB, {0xA0,0x79,0xDF,0x75,0x9E,0x05,0x09,0xF7}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Templates"},
+      // FOLDERID_Favorites {1777F761-68AD-4D8A-87BD-30B759FA33DD}
+      {0x1777F761u, 0x68AD, 0x4D8A, {0x87,0xBD,0x30,0xB7,0x59,0xFA,0x33,0xDD}, "C:\\users\\player\\Favorites"},
+      // FOLDERID_History {D9DC8A3B-B784-432E-A781-5A1130A75963}
+      {0xD9DC8A3Bu, 0xB784, 0x432E, {0xA7,0x81,0x5A,0x11,0x30,0xA7,0x59,0x63}, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\History"},
+      // FOLDERID_InternetCache {352481E8-33BE-4251-BA85-6007CAEDCF9D}
+      {0x352481E8u, 0x33BE, 0x4251, {0xBA,0x85,0x60,0x07,0xCA,0xED,0xCF,0x9D}, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCache"},
+      // FOLDERID_Cookies {2B0F765D-C0E9-4171-908E-08A611B84FF6}
+      {0x2B0F765Du, 0xC0E9, 0x4171, {0x90,0x8E,0x08,0xA6,0x11,0xB8,0x4F,0xF6}, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCookies"},
+      // FOLDERID_AdminTools {724EF170-A42D-4FEF-9F26-B60E846FBA4F}
+      {0x724EF170u, 0xA42D, 0x4FEF, {0x9F,0x26,0xB6,0x0E,0x84,0x6F,0xBA,0x4F}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"},
+      // FOLDERID_CommonStartMenu {A4115719-D62E-491D-AA7C-E74B8BE3B067}
+      {0xA4115719u, 0xD62E, 0x491D, {0xAA,0x7C,0xE7,0x4B,0x8B,0xE3,0xB0,0x67}, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu"},
+      // FOLDERID_CommonPrograms {0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}
+      {0x0139D44Eu, 0x6AFE, 0x49F2, {0x86,0x90,0x3D,0xAF,0xCA,0xE6,0xFF,0xB8}, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"},
+      // FOLDERID_CommonStartup {82A5EA35-D9CD-47C5-9629-E15D2F714E6E}
+      {0x82A5EA35u, 0xD9CD, 0x47C5, {0x96,0x29,0xE1,0x5D,0x2F,0x71,0x4E,0x6E}, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
+      // FOLDERID_CommonAdminTools {D0384E7D-BAC3-4797-8F14-CBA229B392B5}
+      {0xD0384E7Du, 0xBAC3, 0x4797, {0x8F,0x14,0xCB,0xA2,0x29,0xB3,0x92,0xB5}, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"},
+      // FOLDERID_CommonTemplates {B94237E7-57AC-4347-9151-B08C6C32D1F7}
+      {0xB94237E7u, 0x57AC, 0x4347, {0x91,0x51,0xB0,0x8C,0x6C,0x32,0xD1,0xF7}, "C:\\ProgramData\\Microsoft\\Windows\\Templates"},
+      // FOLDERID_NetHood {C5ABBF53-E17F-4121-8900-86626FC2C973}
+      {0xC5ABBF53u, 0xE17F, 0x4121, {0x89,0x00,0x86,0x62,0x6F,0xC2,0xC9,0x73}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Network Shortcuts"},
+      // FOLDERID_PrintHood {9274BD8D-CFD1-41C3-B35E-B13F55A758F4}
+      {0x9274BD8Du, 0xCFD1, 0x41C3, {0xB3,0x5E,0xB1,0x3F,0x55,0xA7,0x58,0xF4}, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Printer Shortcuts"},
+      // FOLDERID_UserProfiles {0762D272-C50A-4BB0-A382-697DCD729B80}
+      {0x0762D272u, 0xC50A, 0x4BB0, {0xA3,0x82,0x69,0x7D,0xCD,0x72,0x9B,0x80}, "C:\\Users"},
+      // FOLDERID_Contacts {56784854-C6CB-462B-8169-88E350ACB882}
+      {0x56784854u, 0xC6CB, 0x462B, {0x81,0x69,0x88,0xE3,0x50,0xAC,0xB8,0x82}, "C:\\users\\player\\Contacts"},
+      // FOLDERID_Links {BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}
+      {0xBFB9D5E0u, 0xC6A9, 0x404C, {0xB2,0xB2,0xAE,0x6D,0xB6,0xAF,0x49,0x68}, "C:\\users\\player\\Links"},
+      // FOLDERID_CDBurning {9E52AB10-F80D-49DF-ACB8-4330F5687855}
+      {0x9E52AB10u, 0xF80D, 0x49DF, {0xAC,0xB8,0x43,0x30,0xF5,0x68,0x78,0x55}, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\Burn\\Burn"},
   };
-  for (u32 i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
-    if (id->a == table[i].a && id->b == table[i].b && id->c == table[i].c) {
-      snprintf(out, cap, "%s", table[i].path);
+  u32 a; u16 b, c;
+  memcpy(&a, g, 4);
+  memcpy(&b, g + 4, 2);
+  memcpy(&c, g + 6, 2);
+  for (const entry& e : table) {
+    if (a == e.a && b == e.b && c == e.c && memcmp(g + 8, e.d, 8) == 0) {
+      snprintf(out, cap, "%s", e.path);
       return 0;
     }
   }
+  // Unknown/virtual FOLDERID (incl. SkyDrive/OneDrive: no such folder
+  // on console): caller logs the full GUID and E_FAILs. Never invent.
   return 1;
 }
 
 int TRT_GUEST_ABI shell_SHGetKnownFolderPath(const u8* rfid, u32 flags,
                                              void* token, u16** path_out) {
-  (void)flags; (void)token;
+  (void)token;
   if (!path_out) return E_INVALIDARG_;
   *path_out = nullptr;
   if (!rfid) return E_INVALIDARG_;
   char p8[k_max_path];
   if (knownfolder_path(rfid, p8, sizeof(p8)) != 0) {
-    char guid[40];
-    // print the first field for the log
-    char line[128];
+    char guid[64];
+    char line[160];
     guid8 id;
     memcpy(&id, rfid, sizeof(id));
-    snprintf(guid, sizeof(guid), "{%08X-%04X-%04X-...}", id.a, id.b, id.c);
+    snprintf(guid, sizeof(guid),
+             "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", id.a,
+             id.b, id.c, rfid[8], rfid[9], rfid[10], rfid[11], rfid[12],
+             rfid[13], rfid[14], rfid[15]);
     snprintf(line, sizeof(line),
              "shell: SHGetKnownFolderPath %s -> E_FAIL (no mapping)",
              guid);
@@ -350,7 +452,11 @@ int TRT_GUEST_ABI shell_SHGetKnownFolderPath(const u8* rfid, u32 flags,
     { char st_line[160]; snprintf(st_line, sizeof(st_line), "strtrace: SHGetKnownFolderPath -> guid=%s path=NULL (E_FAIL)", guid); log_line(st_line); }
     return E_FAIL_;
   }
-  ensure_dir(p8);
+  // KF_FLAG_CREATE 0x8000 forces creation; KF_FLAG_DEFAULT_PATH 0x400
+  // is a default-path query (no creation without CREATE).
+  if (should_create_folder(p8, (flags & 0x8000u) != 0,
+                           (flags & 0x0400u) != 0))
+    ensure_dir(p8);
   const u32 len = (u32)strlen(p8);
   u16* buf = (u16*)malloc(((size_t)len + 1) * sizeof(u16));
   if (!buf) return (int)0x8007000Eu;  // E_OUTOFMEMORY
@@ -516,15 +622,953 @@ u16** TRT_GUEST_ABI shell_CommandLineToArgvW(const u16* cmdline, i32* count) {
   return argv_buf;
 }
 
-// ---- SHFileOperationW (UnityPlayer): file copy/move/delete/rename.
-// v0: no shell file ops — fail VISIBLY with the op code named so the work
-// item is in the log, never silently pretend success.
-int TRT_GUEST_ABI shell_SHFileOperationW(void* /*op*/) {
-  char line[128];
+// ---- SHFileOperationA/W: real VFS copy/move/delete/rename (R9 slice 1) --
+// UnityPlayer imports this; the old body returned undocumented 0xDE7A.
+// Semantics (shellapi.h / Wine shlfileop):
+//   wFunc FO_MOVE=1 FO_COPY=2 FO_DELETE=3 FO_RENAME=4. pFrom/pTo are
+//   double-NUL-terminated multi-string lists. Without
+//   FOF_MULTIDESTFILES, pTo is the single destination (a directory for
+//   multiple sources / an existing directory; a new name for one file
+//   or one directory). With it, sources pair 1:1 with destinations.
+//   Wildcards (* ? in the final component) expand by enumerating the
+//   source directory in the VFS. Directories recurse (FOF_NORECURSION
+//   limits to the top level). FOF_RENAMEONCOLLISION renames the
+//   destination to "Copy of <name>", "Copy (2) of <name>", ... and
+//   FOF_WANTMAPPINGHANDLE reports those renames in hNameMappings
+//   (SHNAMEMAPPING array, NULL-terminated; SHFreeNameMappings frees).
+//   There is no recycle bin and no confirmation UI on console:
+//   FOF_ALLOWUNDO on FO_DELETE without FOF_NOCONFIRMATION fails named
+//   DE_OPCANCELLED (we will not pretend undo exists or silently make
+//   the delete permanent); with NOCONFIRMATION it proceeds as a
+//   permanent delete and logs that undo is unavailable. Other
+//   confirmations (overwrite, create destination dir, delete) proceed
+//   and log, because the operation itself is what the caller asked
+//   for and there is no user surface to ask on.
+//   Return 0 only on full success; otherwise a documented DE_* or
+//   Win32 error code, fAnyOperationsAborted=TRUE, and the items that
+//   could be processed still are. All guest paths resolve through
+//   trt_vfs_resolve_utf16; UNC paths and unmounted drives are refused
+//   named, and the VFS clamps ".." at the drive root, so nothing here
+//   can touch a host path outside the VFS mapping. Drive roots
+//   themselves are never deleted/moved (DE_ROOTDIR).
+namespace fileop {
+
+constexpr u32 FO_MOVE_ = 1, FO_COPY_ = 2, FO_DELETE_ = 3, FO_RENAME_ = 4;
+constexpr u16 FOF_MULTIDESTFILES_ = 0x0001, FOF_RENAMEONCOLLISION_ = 0x0008,
+              FOF_NOCONFIRMATION_ = 0x0010, FOF_WANTMAPPINGHANDLE_ = 0x0020,
+              FOF_ALLOWUNDO_ = 0x0040, FOF_FILESONLY_ = 0x0080,
+              FOF_NORECURSION_ = 0x1000;
+// Documented SHFileOperation return codes (shellapi DE_*).
+constexpr int DE_SAMEFILE_ = 0x71, DE_MANYSRC1DEST_ = 0x72,
+              DE_ROOTDIR_ = 0x74, DE_OPCANCELLED_ = 0x75,
+              DE_DESTSUBTREE_ = 0x76,
+              DE_MANYDEST_ = 0x7A, DE_INVALIDFILES_ = 0x7C,
+              DE_FLDDESTISFILE_ = 0x7E, DE_FILEDESTISFLD_ = 0x80,
+              DE_UNKNOWN_ERROR_ = 0x402;
+constexpr int ERR_FILE_NOT_FOUND_ = 2, ERR_PATH_NOT_FOUND_ = 3,
+              ERR_ACCESS_DENIED_ = 5, ERR_INVALID_PARAMETER_ = 87,
+              ERR_ALREADY_EXISTS_ = 183;
+
+struct ctx {
+  u16 flags = 0;
+  bool aborted = false;
+  int first_error = 0;
+  int done = 0;
+  // (requested guest dest, actual guest dest) for collision renames
+  std::vector<std::pair<std::string, std::string>> mappings;
+  void fail(int code, const char* what, const std::string& guest) {
+    aborted = true;
+    if (!first_error) first_error = code;
+    char line[320];
+    snprintf(line, sizeof(line), "shell: SHFileOperation %s '%s' -> %d",
+             what, guest.c_str(), code);
+    log_line(line);
+  }
+};
+
+bool is_sep(char c) { return c == '\\' || c == '/'; }
+
+std::string strip_trailing_seps(std::string p) {
+  while (p.size() > 3 && is_sep(p.back())) p.pop_back();
+  return p;
+}
+
+std::string guest_basename(const std::string& p) {
+  const std::string t = strip_trailing_seps(p);
+  const size_t pos = t.find_last_of("\\/");
+  return pos == std::string::npos ? t : t.substr(pos + 1);
+}
+
+std::string guest_parent(const std::string& p) {
+  const std::string t = strip_trailing_seps(p);
+  const size_t pos = t.find_last_of("\\/");
+  if (pos == std::string::npos) return "";
+  if (pos == 2 && t.size() > 2 && t[1] == ':') return t.substr(0, 3);
+  return t.substr(0, pos);
+}
+
+std::string join_guest(const std::string& dir, const std::string& name) {
+  if (dir.empty()) return name;
+  if (is_sep(dir.back())) return dir + name;
+  return dir + "\\" + name;
+}
+
+bool is_drive_root(const std::string& p) {
+  std::string t = p;
+  while (t.size() > 2 && is_sep(t.back())) t.pop_back();
+  return t.size() == 2 && t[1] == ':' &&
+         ((t[0] >= 'a' && t[0] <= 'z') || (t[0] >= 'A' && t[0] <= 'Z'));
+}
+
+bool has_wildcard(const std::string& p) {
+  const std::string base = guest_basename(p);
+  return base.find('*') != std::string::npos ||
+         base.find('?') != std::string::npos;
+}
+
+char lower_ascii(char c) {
+  return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+bool wildcard_match(const char* pat, const char* name) {
+  // DOS glob: * = any run, ? = one char, ASCII case-insensitive.
+  // "*.*" and "foo.*" also match extensionless names (DOS rule).
+  const size_t plen = strlen(pat);
+  if (plen >= 2 && pat[plen - 2] == '.' && pat[plen - 1] == '*' &&
+      strchr(name, '.') == nullptr) {
+    std::string shorter(pat, plen - 2);
+    if (wildcard_match(shorter.c_str(), name)) return true;
+  }
+  const char* star = nullptr;
+  const char* retry = nullptr;
+  while (*name) {
+    if (*pat == '?') {
+      ++pat; ++name;
+    } else if (*pat == '*') {
+      star = pat++;
+      retry = name;
+    } else if (lower_ascii(*pat) == lower_ascii(*name)) {
+      ++pat; ++name;
+    } else if (star) {
+      pat = star + 1;
+      name = ++retry;
+    } else {
+      return false;
+    }
+  }
+  while (*pat == '*') ++pat;
+  return *pat == 0;
+}
+
+// utf8 -> utf16 (proper decode; the byte-wise utf8_to_utf16 above is
+// only safe for the ASCII folder paths it was written for).
+std::vector<u16> utf8_to_utf16_str(const std::string& in) {
+  std::vector<u16> out;
+  size_t i = 0;
+  while (i < in.size()) {
+    const u8 c = (u8)in[i];
+    u32 cp = 0;
+    size_t n = 0;
+    if (c < 0x80) { cp = c; n = 1; }
+    else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+    if (n == 0 || i + n > in.size()) { cp = 0xFFFD; n = 1; }
+    else {
+      for (size_t k = 1; k < n; ++k) {
+        const u8 cc = (u8)in[i + k];
+        if ((cc & 0xC0) != 0x80) { cp = 0xFFFD; n = 1; break; }
+        cp = (cp << 6) | (cc & 0x3F);
+      }
+    }
+    i += n;
+    if (cp >= 0x10000) {
+      cp -= 0x10000;
+      out.push_back((u16)(0xD800 + (cp >> 10)));
+      out.push_back((u16)(0xDC00 + (cp & 0x3FF)));
+    } else {
+      out.push_back((u16)cp);
+    }
+  }
+  out.push_back(0);
+  return out;
+}
+
+// Guest path -> host path through the VFS. Refuses UNC (no network
+// shares exist) and anything the VFS cannot resolve (unmounted drive).
+bool resolve_guest(const std::string& guest, std::string& host) {
+  if (guest.empty()) return false;
+  if (guest.size() >= 2 && is_sep(guest[0]) && is_sep(guest[1]) &&
+      !(guest.size() >= 4 && (guest[2] == '?' || guest[2] == '.') &&
+        is_sep(guest[3]))) {
+    return false;  // UNC \\server\share: refused, named by caller
+  }
+  const std::vector<u16> wide = utf8_to_utf16_str(guest);
+  char buf[1024];
+  if (trt_vfs_resolve_utf16(wide.data(), buf, sizeof(buf)) != 0)
+    return false;
+  host = buf;
+  return true;
+}
+
+bool host_stat(const std::string& host, bool* is_dir) {
+#ifdef _WIN32
+  struct _stat st;
+  if (_stat(host.c_str(), &st) != 0) return false;
+  *is_dir = (st.st_mode & _S_IFDIR) != 0;
+#else
+  struct stat st;
+  if (lstat(host.c_str(), &st) != 0) return false;
+  *is_dir = S_ISDIR(st.st_mode);
+#endif
+  return true;
+}
+
+bool host_list_dir(const std::string& host, std::vector<std::string>& names) {
+#ifdef _WIN32
+  std::string pat = host;
+  if (!pat.empty() && !is_sep(pat.back())) pat += '\\';
+  pat += '*';
+  struct _finddata_t fd;
+  const intptr_t h = _findfirst(pat.c_str(), &fd);
+  if (h == -1) return false;
+  do {
+    if (strcmp(fd.name, ".") != 0 && strcmp(fd.name, "..") != 0)
+      names.push_back(fd.name);
+  } while (_findnext(h, &fd) == 0);
+  _findclose(h);
+  return true;
+#else
+  DIR* d = opendir(host.c_str());
+  if (!d) return false;
+  while (struct dirent* ent = readdir(d)) {
+    if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
+      names.push_back(ent->d_name);
+  }
+  closedir(d);
+  return true;
+#endif
+}
+
+bool mkdir_p_host(const std::string& host) {
+  if (host.empty()) return false;
+  std::string cur = host;
+  for (size_t i = 1; i < cur.size(); ++i) {
+    if (is_sep(cur[i])) {
+      const char saved = cur[i];
+      cur[i] = 0;
+      shellhelpers::mk_dir(cur.c_str());  // EEXIST is fine
+      cur[i] = saved;
+    }
+  }
+  shellhelpers::mk_dir(cur.c_str());
+  bool is_dir = false;
+  return host_stat(host, &is_dir) && is_dir;
+}
+
+bool copy_file_host(const std::string& src, const std::string& dst) {
+  FILE* in = fopen(src.c_str(), "rb");
+  if (!in) return false;
+  FILE* out = fopen(dst.c_str(), "wb");
+  if (!out) { fclose(in); return false; }
+  char buf[65536];
+  bool ok = true;
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+    if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+  }
+  if (ferror(in)) ok = false;
+  fclose(in);
+  if (fclose(out) != 0) ok = false;
+  if (!ok) remove(dst.c_str());  // never leave a partial copy looking whole
+  return ok;
+}
+
+int remove_host(const std::string& host, bool is_dir) {
+  if (is_dir) {
+#ifdef _WIN32
+    return _rmdir(host.c_str());
+#else
+    return rmdir(host.c_str());
+#endif
+  }
+  return remove(host.c_str());
+}
+
+// Recursive delete of a host path already inside the VFS. Returns
+// false (and records) if anything survives.
+bool delete_tree(ctx& c, const std::string& guest, const std::string& host,
+                 bool is_dir) {
+  if (!is_dir) {
+    if (remove_host(host, false) != 0) {
+      c.fail(ERR_ACCESS_DENIED_, "delete failed on", guest);
+      return false;
+    }
+    return true;
+  }
+  std::vector<std::string> names;
+  if (!host_list_dir(host, names)) {
+    c.fail(ERR_ACCESS_DENIED_, "cannot enumerate directory", guest);
+    return false;
+  }
+  bool ok = true;
+  for (const std::string& name : names) {
+    const std::string child_host = host + "/" + name;
+    const std::string child_guest = join_guest(guest, name);
+    bool child_is_dir = false;
+    if (!host_stat(child_host, &child_is_dir)) continue;  // vanished
+    if (child_is_dir && (c.flags & FOF_NORECURSION_)) {
+      ok = false;  // subdirectories are left, by request
+      continue;
+    }
+    if (!delete_tree(c, child_guest, child_host, child_is_dir)) ok = false;
+  }
+  if (remove_host(host, true) != 0) {
+    if (c.flags & FOF_NORECURSION_) {
+      char line[320];
+      snprintf(line, sizeof(line),
+               "shell: SHFileOperation delete '%s' -> directory left "
+               "(FOF_NORECURSION, subdirectories remain)",
+               guest.c_str());
+      log_line(line);
+      c.aborted = true;
+      if (!c.first_error) c.first_error = DE_OPCANCELLED_;
+    } else {
+      c.fail(ERR_ACCESS_DENIED_, "delete directory failed on", guest);
+    }
+    return false;
+  }
+  return ok;
+}
+
+// Recursive copy; dst dir is created/merged. FOF_NORECURSION creates
+// the destination directory but does not descend into it.
+bool copy_tree(ctx& c, const std::string& src_guest, const std::string& src,
+               const std::string& dst_guest, const std::string& dst,
+               bool src_is_dir) {
+  if (!src_is_dir) {
+    if (!copy_file_host(src, dst)) {
+      c.fail(ERR_ACCESS_DENIED_, "copy failed on", src_guest);
+      return false;
+    }
+    return true;
+  }
+  if (!mkdir_p_host(dst)) {
+    c.fail(ERR_PATH_NOT_FOUND_, "cannot create destination directory",
+           dst_guest);
+    return false;
+  }
+  if (c.flags & FOF_NORECURSION_) {
+    char line[320];
+    snprintf(line, sizeof(line),
+             "shell: SHFileOperation copy '%s' -> directory created, "
+             "contents skipped (FOF_NORECURSION)",
+             src_guest.c_str());
+    log_line(line);
+    return true;
+  }
+  std::vector<std::string> names;
+  if (!host_list_dir(src, names)) {
+    c.fail(ERR_ACCESS_DENIED_, "cannot enumerate directory", src_guest);
+    return false;
+  }
+  bool ok = true;
+  for (const std::string& name : names) {
+    const std::string child_src = src + "/" + name;
+    bool child_is_dir = false;
+    if (!host_stat(child_src, &child_is_dir)) continue;
+    if (!copy_tree(c, join_guest(src_guest, name), child_src,
+                   join_guest(dst_guest, name), dst + "/" + name,
+                   child_is_dir))
+      ok = false;
+  }
+  return ok;
+}
+
+// Move one item whose destination does not yet exist (or is a
+// directory to merge into): host rename first, copy+delete across
+// VFS roots / filesystems.
+bool move_item(ctx& c, const std::string& src_guest, const std::string& src,
+               const std::string& dst_guest, const std::string& dst,
+               bool src_is_dir, bool dst_exists) {
+  if (!dst_exists && rename(src.c_str(), dst.c_str()) == 0) return true;
+  if (!copy_tree(c, src_guest, src, dst_guest, dst, src_is_dir))
+    return false;
+  // Copy landed; remove the source. For a merged directory this is
+  // the recursive delete of the original tree.
+  ctx del_ctx;
+  del_ctx.flags = c.flags & (u16)~FOF_NORECURSION_;
+  if (!delete_tree(del_ctx, src_guest, src, src_is_dir)) {
+    c.aborted = true;
+    if (!c.first_error)
+      c.first_error = del_ctx.first_error ? del_ctx.first_error
+                                          : DE_UNKNOWN_ERROR_;
+    char line[320];
+    snprintf(line, sizeof(line),
+             "shell: SHFileOperation move '%s' -> copied but source "
+             "could not be removed",
+             src_guest.c_str());
+    log_line(line);
+    return false;
+  }
+  return true;
+}
+
+// Expand one pFrom entry: wildcard entries become every matching
+// child of the source directory; plain entries pass through (their
+// existence is checked per item so partial failures still process
+// the rest). Returns false if a wildcard matched nothing.
+bool expand_source(ctx& c, const std::string& guest,
+                   std::vector<std::string>& out) {
+  if (!has_wildcard(guest)) {
+    out.push_back(guest);
+    return true;
+  }
+  const std::string parent = guest_parent(guest);
+  const std::string pattern = guest_basename(guest);
+  std::string parent_host;
+  if (!resolve_guest(parent.empty() ? "." : parent, parent_host)) {
+    c.fail(ERR_PATH_NOT_FOUND_, "wildcard source directory unresolvable",
+           guest);
+    return false;
+  }
+  std::vector<std::string> names;
+  if (!host_list_dir(parent_host, names)) {
+    c.fail(ERR_PATH_NOT_FOUND_, "wildcard source directory missing", guest);
+    return false;
+  }
+  size_t matched = 0;
+  for (const std::string& name : names) {
+    if (!wildcard_match(pattern.c_str(), name.c_str())) continue;
+    if (c.flags & FOF_FILESONLY_) {
+      bool is_dir = false;
+      if (host_stat(parent_host + "/" + name, &is_dir) && is_dir) continue;
+    }
+    out.push_back(parent.empty() ? name : join_guest(parent, name));
+    ++matched;
+  }
+  if (matched == 0) {
+    c.fail(ERR_FILE_NOT_FOUND_, "wildcard matched no files", guest);
+    return false;
+  }
+  return true;
+}
+
+// "Copy of <name>", "Copy (2) of <name>", ... in the same directory,
+// first name that does not exist in the VFS.
+std::string collision_name(const std::string& guest_dest) {
+  const std::string parent = guest_parent(guest_dest);
+  const std::string base = guest_basename(guest_dest);
+  for (int n = 1; n < 1000; ++n) {
+    char candidate[512];
+    if (n == 1)
+      snprintf(candidate, sizeof(candidate), "Copy of %s", base.c_str());
+    else
+      snprintf(candidate, sizeof(candidate), "Copy (%d) of %s", n,
+               base.c_str());
+    const std::string guest =
+        parent.empty() ? std::string(candidate)
+                       : join_guest(parent, candidate);
+    std::string host;
+    bool is_dir = false;
+    if (!resolve_guest(guest, host) || !host_stat(host, &is_dir))
+      return guest;
+  }
+  return guest_dest;
+}
+
+bool host_path_inside(const std::string& parent, const std::string& child) {
+  // Host paths from the VFS use '/' joins; compare case-insensitively
+  // (guest semantics) on a component boundary.
+  if (child.size() <= parent.size()) return false;
+  for (size_t i = 0; i < parent.size(); ++i)
+    if (lower_ascii(parent[i]) != lower_ascii(child[i])) return false;
+  return is_sep(child[parent.size()]);
+}
+
+bool host_paths_equal(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (lower_ascii(a[i]) != lower_ascii(b[i])) return false;
+  return true;
+}
+
+// True when the resolved host path IS a drive root, however the
+// guest spelled it ("C:\\", "C:\\users\\..", relative ".." at root).
+bool resolves_to_drive_root(const std::string& guest,
+                            const std::string& host) {
+  std::string h = host;
+  while (h.size() > 1 && is_sep(h.back())) h.pop_back();
+  std::vector<std::string> roots = {"C:\\"};
+  if (guest.size() >= 2 && guest[1] == ':')
+    roots.push_back(guest.substr(0, 2) + "\\");
+  for (const std::string& root : roots) {
+    std::string root_host;
+    if (!resolve_guest(root, root_host)) continue;
+    while (root_host.size() > 1 && is_sep(root_host.back()))
+      root_host.pop_back();
+    if (host_paths_equal(root_host, h)) return true;
+  }
+  return false;
+}
+
+// One copy/move/rename item to a fully determined guest destination.
+bool transfer_item(ctx& c, u32 wfunc, const std::string& src_guest,
+                   const std::string& dst_guest_in) {
+  if (is_drive_root(src_guest)) {
+    c.fail(DE_ROOTDIR_, "refusing to copy/move a drive root", src_guest);
+    return false;
+  }
+  std::string src_host, dst_host;
+  if (!resolve_guest(src_guest, src_host)) {
+    c.fail(ERR_PATH_NOT_FOUND_, "source outside VFS / unresolvable",
+           src_guest);
+    return false;
+  }
+  bool src_is_dir = false;
+  if (!host_stat(src_host, &src_is_dir)) {
+    c.fail(ERR_FILE_NOT_FOUND_, "source does not exist", src_guest);
+    return false;
+  }
+  if (resolves_to_drive_root(src_guest, src_host)) {
+    c.fail(DE_ROOTDIR_, "refusing to copy/move a drive root", src_guest);
+    return false;
+  }
+  std::string dst_guest = dst_guest_in;
+  if (!resolve_guest(dst_guest, dst_host)) {
+    c.fail(ERR_PATH_NOT_FOUND_, "destination outside VFS / unresolvable",
+           dst_guest);
+    return false;
+  }
+  bool dst_is_dir = false;
+  bool dst_exists = host_stat(dst_host, &dst_is_dir);
+  if (host_paths_equal(src_host, dst_host)) {
+    if (c.flags & FOF_RENAMEONCOLLISION_) {
+      // Copying a file onto itself with collision renaming is the
+      // classic "make a copy here" pattern.
+      dst_guest = collision_name(dst_guest);
+      if (!resolve_guest(dst_guest, dst_host)) {
+        c.fail(ERR_PATH_NOT_FOUND_, "collision destination unresolvable",
+               dst_guest);
+        return false;
+      }
+      c.mappings.push_back({dst_guest_in, dst_guest});
+      dst_exists = false;
+      dst_is_dir = false;
+    } else {
+      c.fail(DE_SAMEFILE_, "source and destination are the same file",
+             src_guest);
+      return false;
+    }
+  }
+  if (src_is_dir && host_path_inside(src_host, dst_host)) {
+    c.fail(DE_DESTSUBTREE_, "destination is inside the source directory",
+           dst_guest);
+    return false;
+  }
+  if (dst_exists && src_is_dir && !dst_is_dir) {
+    c.fail(DE_FLDDESTISFILE_, "cannot copy a directory onto a file",
+           dst_guest);
+    return false;
+  }
+  if (dst_exists && !src_is_dir && dst_is_dir) {
+    c.fail(DE_FILEDESTISFLD_, "cannot copy a file onto a directory",
+           dst_guest);
+    return false;
+  }
+  if (dst_exists && (c.flags & FOF_RENAMEONCOLLISION_) &&
+      !(src_is_dir && dst_is_dir)) {
+    const std::string renamed = collision_name(dst_guest);
+    c.mappings.push_back({dst_guest, renamed});
+    dst_guest = renamed;
+    if (!resolve_guest(dst_guest, dst_host)) {
+      c.fail(ERR_PATH_NOT_FOUND_, "collision destination unresolvable",
+             dst_guest);
+      return false;
+    }
+    dst_exists = false;
+    dst_is_dir = false;
+  }
+  // Destination parent must exist; create it (logged) rather than
+  // failing a save-copy because a folder is missing.
+  const std::string dst_parent_guest = guest_parent(dst_guest);
+  if (!dst_parent_guest.empty()) {
+    std::string parent_host;
+    bool parent_is_dir = false;
+    if (resolve_guest(dst_parent_guest, parent_host) &&
+        !host_stat(parent_host, &parent_is_dir)) {
+      if (!mkdir_p_host(parent_host)) {
+        c.fail(ERR_PATH_NOT_FOUND_, "cannot create destination directory",
+               dst_parent_guest);
+        return false;
+      }
+      char line[320];
+      snprintf(line, sizeof(line),
+               "shell: SHFileOperation created destination directory '%s' "
+               "(no confirmation UI on console)",
+               dst_parent_guest.c_str());
+      log_line(line);
+    }
+  }
+  if (dst_exists && !src_is_dir && !(c.flags & FOF_NOCONFIRMATION_)) {
+    char line[320];
+    snprintf(line, sizeof(line),
+             "shell: SHFileOperation overwriting '%s' without "
+             "FOF_NOCONFIRMATION (no confirmation UI on console)",
+             dst_guest.c_str());
+    log_line(line);
+  }
+  bool ok;
+  if (wfunc == FO_COPY_) {
+    ok = copy_tree(c, src_guest, src_host, dst_guest, dst_host, src_is_dir);
+  } else {  // FO_MOVE_ / FO_RENAME_
+    if (dst_exists && !src_is_dir) remove_host(dst_host, false);
+    ok = move_item(c, src_guest, src_host, dst_guest, dst_host, src_is_dir,
+                   dst_exists && src_is_dir);
+  }
+  if (ok) ++c.done;
+  return ok;
+}
+
+struct mapping_hdr {
+  u32 magic;  // 'TRTM'
+  u32 count;
+  u32 wide;
+  u32 reserved;
+};
+constexpr u32 k_mapping_magic = 0x4D545254u;  // "TRTM"
+struct mapping_entry {
+  void* psz_old;
+  void* psz_new;
+  i32 cch_old;
+  i32 cch_new;
+};
+
+// hNameMappings points at a NULL-terminated SHNAMEMAPPING[A/W] array;
+// our header sits 16 bytes before it so SHFreeNameMappings can free
+// the whole block (entries + strings) in one free().
+void* build_mappings(const ctx& c, bool wide) {
+  const size_t count = c.mappings.size();
+  size_t string_bytes = 0;
+  for (const auto& m : c.mappings) {
+    if (wide) {
+      string_bytes += (utf8_to_utf16_str(m.first).size() +
+                       utf8_to_utf16_str(m.second).size()) * sizeof(u16);
+    } else {
+      string_bytes += m.first.size() + 1 + m.second.size() + 1;
+    }
+  }
+  const size_t total = sizeof(mapping_hdr) +
+                       (count + 1) * sizeof(mapping_entry) + string_bytes;
+  u8* block = (u8*)malloc(total);
+  if (!block) return nullptr;
+  mapping_hdr hdr{k_mapping_magic, (u32)count, wide ? 1u : 0u, 0};
+  memcpy(block, &hdr, sizeof(hdr));
+  mapping_entry* entries =
+      (mapping_entry*)(block + sizeof(mapping_hdr));
+  u8* strings = block + sizeof(mapping_hdr) +
+                (count + 1) * sizeof(mapping_entry);
+  for (size_t i = 0; i < count; ++i) {
+    const std::string& old_g = c.mappings[i].first;
+    const std::string& new_g = c.mappings[i].second;
+    if (wide) {
+      const std::vector<u16> ow = utf8_to_utf16_str(old_g);
+      const std::vector<u16> nw = utf8_to_utf16_str(new_g);
+      entries[i].psz_old = strings;
+      memcpy(strings, ow.data(), ow.size() * sizeof(u16));
+      strings += ow.size() * sizeof(u16);
+      entries[i].psz_new = strings;
+      memcpy(strings, nw.data(), nw.size() * sizeof(u16));
+      strings += nw.size() * sizeof(u16);
+      entries[i].cch_old = (i32)ow.size() - 1;
+      entries[i].cch_new = (i32)nw.size() - 1;
+    } else {
+      entries[i].psz_old = strings;
+      memcpy(strings, old_g.c_str(), old_g.size() + 1);
+      strings += old_g.size() + 1;
+      entries[i].psz_new = strings;
+      memcpy(strings, new_g.c_str(), new_g.size() + 1);
+      strings += new_g.size() + 1;
+      entries[i].cch_old = (i32)old_g.size();
+      entries[i].cch_new = (i32)new_g.size();
+    }
+  }
+  entries[count] = {nullptr, nullptr, 0, 0};
+  return entries;
+}
+
+void free_mappings(void* h) {
+  if (!h) return;
+  u8* block = (u8*)h - sizeof(mapping_hdr);
+  mapping_hdr hdr;
+  memcpy(&hdr, block, sizeof(hdr));
+  if (hdr.magic != k_mapping_magic) {
+    log_line("shell: SHFreeNameMappings -> foreign handle, not freeing");
+    return;
+  }
+  free(block);
+}
+
+int run(ctx& c, u32 wfunc, const std::vector<std::string>& from,
+        const std::vector<std::string>& to) {
+  if (wfunc != FO_MOVE_ && wfunc != FO_COPY_ && wfunc != FO_DELETE_ &&
+      wfunc != FO_RENAME_) {
+    c.fail(DE_INVALIDFILES_, "unknown wFunc", std::to_string(wfunc));
+    return c.first_error;
+  }
+  if (from.empty()) {
+    c.fail(DE_INVALIDFILES_, "empty pFrom list", "");
+    return c.first_error;
+  }
+
+  if (wfunc == FO_DELETE_) {
+    if ((c.flags & FOF_ALLOWUNDO_) &&
+        !(c.flags & FOF_NOCONFIRMATION_)) {
+      // No recycle bin exists. Without NOCONFIRMATION the caller is
+      // relying on the undo/confirmation contract; refuse named
+      // instead of silently making the delete permanent.
+      c.fail(DE_OPCANCELLED_,
+             "FOF_ALLOWUNDO without FOF_NOCONFIRMATION: no recycle bin "
+             "on console, delete refused",
+             from[0]);
+      return c.first_error;
+    }
+    if (c.flags & FOF_ALLOWUNDO_) {
+      log_line("shell: SHFileOperation FO_DELETE FOF_ALLOWUNDO -> "
+               "permanent delete (no recycle bin on console; "
+               "FOF_NOCONFIRMATION set)");
+    }
+    std::vector<std::string> sources;
+    for (const std::string& f : from) expand_source(c, f, sources);
+    for (const std::string& src_guest : sources) {
+      if (is_drive_root(src_guest)) {
+        c.fail(DE_ROOTDIR_, "refusing to delete a drive root", src_guest);
+        continue;
+      }
+      std::string host;
+      if (!resolve_guest(src_guest, host)) {
+        c.fail(ERR_PATH_NOT_FOUND_, "delete target outside VFS / "
+               "unresolvable", src_guest);
+        continue;
+      }
+      bool is_dir = false;
+      if (!host_stat(host, &is_dir)) {
+        c.fail(ERR_FILE_NOT_FOUND_, "delete target does not exist",
+               src_guest);
+        continue;
+      }
+      if (resolves_to_drive_root(src_guest, host)) {
+        c.fail(DE_ROOTDIR_, "refusing to delete a drive root", src_guest);
+        continue;
+      }
+      if (!(c.flags & FOF_NOCONFIRMATION_)) {
+        char line[320];
+        snprintf(line, sizeof(line),
+                 "shell: SHFileOperation deleting '%s' without "
+                 "FOF_NOCONFIRMATION (no confirmation UI on console)",
+                 src_guest.c_str());
+        log_line(line);
+      }
+      if (delete_tree(c, src_guest, host, is_dir)) ++c.done;
+    }
+    return c.first_error;
+  }
+
+  if (wfunc == FO_RENAME_) {
+    if (from.size() != 1 || to.size() != 1 || has_wildcard(from[0])) {
+      c.fail(DE_INVALIDFILES_,
+             "FO_RENAME needs exactly one source and one new name",
+             from[0]);
+      return c.first_error;
+    }
+    std::string dst = to[0];
+    if (dst.find_first_of("\\/") == std::string::npos &&
+        !(dst.size() >= 2 && dst[1] == ':')) {
+      const std::string parent = guest_parent(from[0]);
+      if (!parent.empty()) dst = join_guest(parent, dst);
+    }
+    // Rename onto an existing name without collision renaming is an
+    // error, not an overwrite (unlike FO_MOVE).
+    std::string dst_host;
+    bool dst_is_dir = false;
+    if (resolve_guest(dst, dst_host) && host_stat(dst_host, &dst_is_dir) &&
+        !(c.flags & FOF_RENAMEONCOLLISION_)) {
+      std::string src_host;
+      if (!resolve_guest(from[0], src_host) ||
+          !host_paths_equal(src_host, dst_host)) {
+        c.fail(ERR_ALREADY_EXISTS_, "rename destination already exists",
+               dst);
+        return c.first_error;
+      }
+    }
+    transfer_item(c, wfunc, from[0], dst);
+    return c.first_error;
+  }
+
+  // FO_COPY / FO_MOVE
+  if (to.empty()) {
+    c.fail(DE_INVALIDFILES_, "empty pTo list", from[0]);
+    return c.first_error;
+  }
+  if (c.flags & FOF_MULTIDESTFILES_) {
+    bool any_wildcard = false;
+    for (const std::string& f : from) any_wildcard |= has_wildcard(f);
+    if (any_wildcard || from.size() != to.size()) {
+      c.fail(DE_MANYDEST_,
+             "FOF_MULTIDESTFILES needs one destination per source and "
+             "no wildcards",
+             from[0]);
+      return c.first_error;
+    }
+    for (size_t i = 0; i < from.size(); ++i)
+      transfer_item(c, wfunc, from[i], to[i]);
+    return c.first_error;
+  }
+  if (to.size() != 1) {
+    c.fail(DE_MANYDEST_,
+           "multiple pTo entries without FOF_MULTIDESTFILES", to[0]);
+    return c.first_error;
+  }
+  std::vector<std::string> sources;
+  for (const std::string& f : from) expand_source(c, f, sources);
+  if (sources.empty()) return c.first_error ? c.first_error
+                                            : DE_INVALIDFILES_;
+  const std::string& dest = to[0];
+  std::string dest_host;
+  bool dest_is_dir = false;
+  const bool dest_exists =
+      resolve_guest(dest, dest_host) && host_stat(dest_host, &dest_is_dir);
+  const bool dest_trailing_sep = !dest.empty() && is_sep(dest.back());
+  // Destination is a directory when it exists as one, ends in a
+  // separator, or several sources target it. A single source to a
+  // nonexistent destination takes that destination as its new name
+  // (file copy-as / directory rename semantics).
+  const bool dest_is_directory =
+      (dest_exists && dest_is_dir) || dest_trailing_sep ||
+      sources.size() > 1;
+  if (sources.size() > 1 && dest_exists && !dest_is_dir) {
+    c.fail(DE_MANYSRC1DEST_,
+           "multiple sources but destination is a file", dest);
+    return c.first_error;
+  }
+  for (const std::string& src_guest : sources) {
+    const std::string dst_guest =
+        dest_is_directory
+            ? join_guest(strip_trailing_seps(dest),
+                         guest_basename(src_guest))
+            : dest;
+    transfer_item(c, wfunc, src_guest, dst_guest);
+  }
+  return c.first_error;
+}
+
+// Parse a double-NUL-terminated multi-string. Caps guard against a
+// caller handing us a single-NUL string (we would otherwise walk off
+// into whatever follows it in guest memory).
+bool parse_list_w(const u16* p, std::vector<std::string>& out) {
+  size_t scanned = 0;
+  while (p[0] != 0) {
+    size_t len = 0;
+    while (p[len] != 0) {
+      ++len;
+      if (++scanned > 65536 || len > 4096) return false;
+    }
+    char buf[4096];
+    if (trt_utf16_to_utf8(p, buf, sizeof(buf)) != 0) return false;
+    out.push_back(buf);
+    if (out.size() > 1024) return false;
+    p += len + 1;
+    ++scanned;
+  }
+  return true;
+}
+
+bool parse_list_a(const char* p, std::vector<std::string>& out) {
+  size_t scanned = 0;
+  while (p[0] != 0) {
+    size_t len = 0;
+    while (p[len] != 0) {
+      ++len;
+      if (++scanned > 65536 || len > 4096) return false;
+    }
+    // ANSI bytes are Latin-1 here; re-encode as utf8 for the core.
+    std::string s;
+    for (size_t i = 0; i < len; ++i) {
+      const u8 ch = (u8)p[i];
+      if (ch < 0x80) {
+        s.push_back((char)ch);
+      } else {
+        s.push_back((char)(0xC0 | (ch >> 6)));
+        s.push_back((char)(0x80 | (ch & 0x3F)));
+      }
+    }
+    out.push_back(s);
+    if (out.size() > 1024) return false;
+    p += len + 1;
+    ++scanned;
+  }
+  return true;
+}
+
+// SHFILEOPSTRUCT[A/W] PE64 layout: hwnd@0, wFunc@8, pFrom@16, pTo@24,
+// fFlags(u16)@32, fAnyOperationsAborted(i32)@36, hNameMappings@40,
+// lpszProgressTitle@48.
+int entry(void* op, bool wide) {
+  if (!op) {
+    log_line("shell: SHFileOperation NULL op -> ERROR_INVALID_PARAMETER");
+    return ERR_INVALID_PARAMETER_;
+  }
+  u8* s = (u8*)op;
+  u32 wfunc = 0;
+  u16 flags = 0;
+  void* p_from = nullptr;
+  void* p_to = nullptr;
+  void* title = nullptr;
+  memcpy(&wfunc, s + 8, 4);
+  memcpy(&p_from, s + 16, 8);
+  memcpy(&p_to, s + 24, 8);
+  memcpy(&flags, s + 32, 2);
+  memcpy(&title, s + 48, 8);
+  ctx c;
+  c.flags = flags;
+  std::vector<std::string> from, to;
+  bool parsed = p_from != nullptr &&
+                (wide ? parse_list_w((const u16*)p_from, from)
+                      : parse_list_a((const char*)p_from, from));
+  if (parsed && p_to)
+    parsed = wide ? parse_list_w((const u16*)p_to, to)
+                  : parse_list_a((const char*)p_to, to);
+  int rc;
+  if (!parsed) {
+    c.fail(DE_INVALIDFILES_, "pFrom/pTo missing or not a double-NUL list",
+           "");
+    rc = c.first_error;
+  } else {
+    rc = run(c, wfunc, from, to);
+  }
+  const i32 aborted = c.aborted ? 1 : 0;
+  memcpy(s + 36, &aborted, 4);
+  void* mappings = nullptr;
+  if (flags & FOF_WANTMAPPINGHANDLE_) mappings = build_mappings(c, wide);
+  memcpy(s + 40, &mappings, 8);
+  char line[256];
   snprintf(line, sizeof(line),
-           "shell: SHFileOperationW -> 0xDE7A (named: no shell file ops yet)");
+           "shell: SHFileOperation%s wFunc=%u flags=0x%04x sources=%zu "
+           "done=%d aborted=%d -> %d%s",
+           wide ? "W" : "A", wfunc, flags, from.size(), c.done, aborted,
+           rc, title ? " (progress title ignored: no UI)" : "");
   log_line(line);
-  return 0xDE7A;
+  return rc;
+}
+
+}  // namespace fileop
+
+int TRT_GUEST_ABI shell_SHFileOperationW(void* op) {
+  return fileop::entry(op, true);
+}
+
+int TRT_GUEST_ABI shell_SHFileOperationA(void* op) {
+  return fileop::entry(op, false);
 }
 
 void TRT_GUEST_ABI shell_DragAcceptFiles(void* hwnd, int accept) {
@@ -1276,10 +2320,7 @@ u32 TRT_GUEST_ABI shell_DragQueryFileA(void* hdrop, u32 idx, char* buf, u32 cch)
   return 0;
 }
 
-// ---- SHFileOperationA (A twin of the named-failure W form) ----------------
-int TRT_GUEST_ABI shell_SHFileOperationA(void* op) {
-  return shell_SHFileOperationW(op);
-}
+// SHFileOperationA is defined with the W form in the fileop section above.
 
 // ---- Shell_NotifyIconA (A twin of the W form) ------------------------------
 int TRT_GUEST_ABI shell_Shell_NotifyIconA(u32 msg, void* nid) {
@@ -1442,11 +2483,14 @@ int TRT_GUEST_ABI shell_SHGetFolderLocation(void* hwnd, int csidl, void* token,
   if (!ppidl) return (int)0x80070057;
   if (reserved) return (int)0x80070057;
   *ppidl = nullptr;
-  const u32 base = (u32)csidl & 0xFFFF;
+  const u32 base = (u32)csidl & 0xFF;
   switch (base) {
-    case 0x0000: case 0x0011: case 0x0012: case 0x0013: case 0x0014:
-    case 0x0022: case 0x0023: {
-      // virtual folders (Desktop, Drives, Network, Controls, BitBucket...)
+    case 0x0000: case 0x0001: case 0x0003: case 0x0004: case 0x000A:
+    case 0x0011: case 0x0012: case 0x0031: {
+      // virtual folders (Desktop, Internet, Controls, Printers,
+      // BitBucket, Drives, Network, Connections): PIDL only, no path.
+      // (R9 slice 1: NETHOOD/FONTS/HISTORY/COMMON_APPDATA were wrongly
+      // in this list; they are filesystem folders and resolve below.)
       *ppidl = pidl_from_csidl(base);
       return *ppidl ? 0 : (int)0x8007000E;
     }
@@ -1611,12 +2655,14 @@ int TRT_GUEST_ABI shell_SHILCreateFromPath(const u16* path, void** ppidl,
 
 int TRT_GUEST_ABI shell_SHGetKnownFolderIDList(const u8* rfid, u32 flags,
                                                void* token, void** ppidl) {
-  (void)flags; (void)token;
+  (void)token;
   if (!rfid || !ppidl) return E_INVALIDARG_;
   *ppidl = nullptr;
   char p8[k_max_path];
   if (knownfolder_path(rfid, p8, sizeof(p8)) != 0) return E_FAIL_;
-  ensure_dir(p8);
+  if (should_create_folder(p8, (flags & 0x8000u) != 0,
+                           (flags & 0x0400u) != 0))
+    ensure_dir(p8);
   *ppidl = pidl_from_path(p8);
   return *ppidl ? S_OK_ : (int)0x8007000Eu;
 }
@@ -1696,7 +2742,10 @@ void TRT_GUEST_ABI shell_SHFree(void* p) {
 }
 
 void TRT_GUEST_ABI shell_SHFreeNameMappings(void* h) {
-  (void)h;
+  // Frees the SHNAMEMAPPING array SHFileOperation built for
+  // FOF_WANTMAPPINGHANDLE (entries + strings, one block). A foreign
+  // handle is logged and left alone rather than freed blind.
+  fileop::free_mappings(h);
 }
 
 int TRT_GUEST_ABI shell_IsUserAnAdmin(void) {

@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <initializer_list>
+#include <string>
+#include <utility>
+#include <vector>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -346,6 +350,470 @@ int main(int argc, char** argv) {
     rb_info rbi = {sizeof(rb_info), -1, -1};
     CHECK(qrb_a("C:\\", &rbi) == 0 && rbi.i64Size == 0 && rbi.i64NumItems == 0,
           "SHQueryRecycleBinA returns S_OK with empty bin");
+  }
+
+  // ---- R9 slice 1: SHFileOperation real + folder-path correctness ----
+  {
+    typedef int (TRT_GUEST_ABI * fn_fileop)(void*);
+    typedef int (TRT_GUEST_ABI * fn_folder_w)(void*, u32, void*, u32, u16*);
+    typedef int (TRT_GUEST_ABI * fn_known)(const u8*, u32, void*, u16**);
+    typedef void (TRT_GUEST_ABI * fn_free_map)(void*);
+    typedef int (TRT_GUEST_ABI * fn_folder_loc)(void*, int, void*, u32, void**);
+    typedef int (TRT_GUEST_ABI * fn_path_from_idlist)(const void*, u16*);
+    auto fileop_w = (fn_fileop)trt_resolve_module(nullptr, "shell32.dll",
+                                                  "SHFileOperationW", 0);
+    auto fileop_a = (fn_fileop)trt_resolve_module(nullptr, "shell32.dll",
+                                                  "SHFileOperationA", 0);
+    auto folder_w = (fn_folder_w)trt_resolve_module(nullptr, "shell32.dll",
+                                                    "SHGetFolderPathW", 0);
+    auto known = (fn_known)trt_resolve_module(nullptr, "shell32.dll",
+                                              "SHGetKnownFolderPath", 0);
+    auto free_map = (fn_free_map)trt_resolve_module(nullptr, "shell32.dll",
+                                                    "SHFreeNameMappings", 0);
+    auto folder_loc = (fn_folder_loc)trt_resolve_module(
+        nullptr, "shell32.dll", "SHGetFolderLocation", 0);
+    auto path_from_idlist = (fn_path_from_idlist)trt_resolve_module(
+        nullptr, "shell32.dll", "SHGetPathFromIDListW", 0);
+    CHECK(fileop_w && fileop_a && folder_w && known && free_map &&
+              folder_loc && path_from_idlist,
+          "R9: SHFileOperationA/W + folder APIs resolve");
+
+    // host-side helpers over the VFS scratch mount
+    auto host_mkdir_p = [](const std::string& p) {
+      std::string cur = p;
+      for (size_t i = 1; i < cur.size(); ++i) {
+        if (cur[i] == '/') { cur[i] = 0; mkdir(cur.c_str(), 0755); cur[i] = '/'; }
+      }
+      mkdir(cur.c_str(), 0755);
+    };
+    auto host_write = [&](const std::string& p, const char* content) {
+      host_mkdir_p(p.substr(0, p.find_last_of('/')));
+      FILE* f = fopen(p.c_str(), "wb");
+      if (f) { fwrite(content, 1, strlen(content), f); fclose(f); }
+    };
+    auto host_read = [](const std::string& p) {
+      std::string out;
+      FILE* f = fopen(p.c_str(), "rb");
+      if (!f) return out;
+      char buf[256];
+      size_t n;
+      while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+      fclose(f);
+      return out;
+    };
+    auto host_exists = [](const std::string& p) {
+      struct stat st;
+      return stat(p.c_str(), &st) == 0;
+    };
+    auto w2a = [](const u16* w) {
+      std::string out;
+      if (w) for (; *w; ++w) out.push_back((char)*w);
+      return out;
+    };
+    const std::string fo = std::string(drive) + "/fo";
+    host_write(fo + "/src/a.txt", "alpha");
+    host_write(fo + "/src/sub/b.txt", "beta");
+    host_write(fo + "/m1.txt", "m1");
+    host_write(fo + "/m2.txt", "m2");
+    host_write(fo + "/wild/x.txt", "x");
+    host_write(fo + "/wild/y.txt", "y");
+    host_write(fo + "/wild/z.dat", "z");
+    host_write(fo + "/mv.txt", "mv");
+    host_write(fo + "/del.txt", "del");
+    host_write(fo + "/deltree/inner.txt", "inner");
+    host_write(fo + "/ren.txt", "ren");
+    host_write(fo + "/col/file.txt", "orig");
+    host_write(fo + "/colsrc/file.txt", "newcontent");
+    host_write(fo + "/undo.txt", "undo");
+    host_write(fo + "/fo2/top.txt", "top");
+    host_write(fo + "/fo2/subdir/nested.txt", "nested");
+    host_write(fo + "/nr/file.txt", "nr");
+    host_write(fo + "/nr/sub/x.txt", "x");
+    host_write(fo + "/mvdir/inner.txt", "mvdir");
+    host_mkdir_p(fo + "/out1");
+
+    struct fileop_struct {
+      void* hwnd; u32 wfunc; u32 pad0;
+      const void* from; const void* to;
+      u16 flags; u16 pad1; i32 aborted;
+      void* mappings; const void* title;
+    };
+    static_assert(sizeof(fileop_struct) == 56, "SHFILEOPSTRUCT PE64 layout");
+    auto wlist = [](std::initializer_list<const char*> items) {
+      std::vector<u16> out;
+      for (const char* s : items) {
+        for (; *s; ++s) out.push_back((u16)(u8)*s);
+        out.push_back(0);
+      }
+      out.push_back(0);
+      return out;
+    };
+    // FO_MOVE=1 FO_COPY=2 FO_DELETE=3 FO_RENAME=4; FOF_NOCONFIRMATION=0x10
+    auto run_w = [&](u32 wfunc, std::initializer_list<const char*> from,
+                     std::initializer_list<const char*> to, u16 flags,
+                     i32* aborted_out, void** mappings_out) {
+      std::vector<u16> wf = wlist(from);
+      std::vector<u16> wt = wlist(to);
+      fileop_struct op{};
+      op.wfunc = wfunc;
+      op.from = wf.data();
+      op.to = to.size() ? (const void*)wt.data() : nullptr;
+      op.flags = flags;
+      op.aborted = -1;
+      const int rc = fileop_w(&op);
+      if (aborted_out) *aborted_out = op.aborted;
+      if (mappings_out) *mappings_out = op.mappings;
+      return rc;
+    };
+    i32 aborted = -1;
+    void* mappings = nullptr;
+
+    // FO_COPY single file into an existing directory
+    CHECK(run_w(2, {"C:\\fo\\src\\a.txt"}, {"C:\\fo\\out1"}, 0x10,
+                &aborted, nullptr) == 0 && aborted == 0 &&
+              host_read(fo + "/out1/a.txt") == "alpha",
+          "R9: FO_COPY file into existing dir");
+    // FO_COPY directory tree to a nonexistent destination (rename shape)
+    CHECK(run_w(2, {"C:\\fo\\src"}, {"C:\\fo\\out2"}, 0x10, &aborted,
+                nullptr) == 0 &&
+              host_read(fo + "/out2/a.txt") == "alpha" &&
+              host_read(fo + "/out2/sub/b.txt") == "beta",
+          "R9: FO_COPY dir tree recursively");
+    // multi-source double-NUL list to a new directory (trailing slash)
+    CHECK(run_w(2, {"C:\\fo\\m1.txt", "C:\\fo\\m2.txt"}, {"C:\\fo\\out3\\"},
+                0x10, &aborted, nullptr) == 0 &&
+              host_exists(fo + "/out3/m1.txt") &&
+              host_exists(fo + "/out3/m2.txt"),
+          "R9: FO_COPY multi-source double-NUL list");
+    // wildcard expansion
+    CHECK(run_w(2, {"C:\\fo\\wild\\*.txt"}, {"C:\\fo\\out4\\"}, 0x10,
+                &aborted, nullptr) == 0 &&
+              host_exists(fo + "/out4/x.txt") &&
+              host_exists(fo + "/out4/y.txt") &&
+              !host_exists(fo + "/out4/z.dat"),
+          "R9: FO_COPY wildcard *.txt expands, .dat excluded");
+    // FOF_MULTIDESTFILES pairing
+    CHECK(run_w(2, {"C:\\fo\\m1.txt", "C:\\fo\\m2.txt"},
+                {"C:\\fo\\md1.txt", "C:\\fo\\md2.txt"}, 0x11, &aborted,
+                nullptr) == 0 &&
+              host_read(fo + "/md1.txt") == "m1" &&
+              host_read(fo + "/md2.txt") == "m2",
+          "R9: FO_COPY FOF_MULTIDESTFILES pairs 1:1");
+    CHECK(run_w(2, {"C:\\fo\\m1.txt", "C:\\fo\\m2.txt"}, {"C:\\fo\\mdx.txt"},
+                0x11, &aborted, nullptr) == 0x7A && aborted == 1,
+          "R9: MULTIDESTFILES count mismatch -> DE_MANYDEST + aborted");
+    // FO_MOVE rename, then move into a directory
+    CHECK(run_w(1, {"C:\\fo\\mv.txt"}, {"C:\\fo\\moved.txt"}, 0x10,
+                &aborted, nullptr) == 0 &&
+              !host_exists(fo + "/mv.txt") &&
+              host_read(fo + "/moved.txt") == "mv",
+          "R9: FO_MOVE rename");
+    CHECK(run_w(1, {"C:\\fo\\moved.txt"}, {"C:\\fo\\out1"}, 0x10, &aborted,
+                nullptr) == 0 &&
+              host_exists(fo + "/out1/moved.txt"),
+          "R9: FO_MOVE into existing dir");
+    // FO_MOVE directory tree
+    CHECK(run_w(1, {"C:\\fo\\mvdir"}, {"C:\\fo\\mvdir2"}, 0x10, &aborted,
+                nullptr) == 0 &&
+              !host_exists(fo + "/mvdir") &&
+              host_read(fo + "/mvdir2/inner.txt") == "mvdir",
+          "R9: FO_MOVE dir tree");
+    // FO_DELETE file + tree
+    CHECK(run_w(3, {"C:\\fo\\del.txt"}, {}, 0x10, &aborted, nullptr) == 0 &&
+              !host_exists(fo + "/del.txt"),
+          "R9: FO_DELETE file");
+    CHECK(run_w(3, {"C:\\fo\\deltree"}, {}, 0x10, &aborted, nullptr) == 0 &&
+              !host_exists(fo + "/deltree"),
+          "R9: FO_DELETE dir tree");
+    // FO_RENAME with a bare new name
+    CHECK(run_w(4, {"C:\\fo\\ren.txt"}, {"renamed.txt"}, 0x10, &aborted,
+                nullptr) == 0 &&
+              host_read(fo + "/renamed.txt") == "ren",
+          "R9: FO_RENAME bare name");
+    CHECK(run_w(4, {"C:\\fo\\renamed.txt"}, {"m1.txt"}, 0x10, &aborted,
+                nullptr) == 183 && aborted == 1 &&
+              host_exists(fo + "/renamed.txt"),
+          "R9: FO_RENAME onto existing -> ERROR_ALREADY_EXISTS, untouched");
+    // FOF_RENAMEONCOLLISION + FOF_WANTMAPPINGHANDLE
+    mappings = nullptr;
+    CHECK(run_w(2, {"C:\\fo\\colsrc\\file.txt"}, {"C:\\fo\\col\\"},
+                0x10 | 0x08 | 0x20, &aborted, &mappings) == 0 &&
+              host_read(fo + "/col/file.txt") == "orig" &&
+              host_read(fo + "/col/Copy of file.txt") == "newcontent",
+          "R9: RENAMEONCOLLISION -> 'Copy of file.txt', original kept");
+    {
+      struct mapping_entry { void* oldp; void* newp; i32 cch_old; i32 cch_new; };
+      auto* entries = (mapping_entry*)mappings;
+      CHECK(entries && entries[0].oldp && entries[0].newp &&
+                w2a((const u16*)entries[0].oldp) == "C:\\fo\\col\\file.txt" &&
+                w2a((const u16*)entries[0].newp) ==
+                    "C:\\fo\\col\\Copy of file.txt" &&
+                entries[1].oldp == nullptr,
+            "R9: WANTMAPPINGHANDLE reports old->new, NULL-terminated");
+      free_map(mappings);
+      free_map(nullptr);  // must be a safe no-op
+    }
+    // same-file copy: DE_SAMEFILE without, collision copy with the flag
+    CHECK(run_w(2, {"C:\\fo\\m1.txt"}, {"C:\\fo\\m1.txt"}, 0x10, &aborted,
+                nullptr) == 0x71 && aborted == 1,
+          "R9: copy onto itself -> DE_SAMEFILE");
+    CHECK(run_w(2, {"C:\\fo\\m1.txt"}, {"C:\\fo\\m1.txt"}, 0x10 | 0x08,
+                &aborted, nullptr) == 0 &&
+              host_read(fo + "/Copy of m1.txt") == "m1",
+          "R9: copy onto itself + RENAMEONCOLLISION -> 'Copy of m1.txt'");
+    // partial failure: valid items still processed, aborted set
+    CHECK(run_w(2, {"C:\\fo\\m1.txt", "C:\\fo\\missing.txt"},
+                {"C:\\fo\\out5\\"}, 0x10, &aborted, nullptr) != 0 &&
+              aborted == 1 && host_exists(fo + "/out5/m1.txt"),
+          "R9: partial failure -> nonzero + aborted, valid item copied");
+    // FOF_ALLOWUNDO: refused without NOCONFIRMATION, permanent with it
+    CHECK(run_w(3, {"C:\\fo\\undo.txt"}, {}, 0x40, &aborted, nullptr) ==
+                  0x75 &&
+              aborted == 1 && host_exists(fo + "/undo.txt"),
+          "R9: ALLOWUNDO w/o NOCONFIRMATION -> DE_OPCANCELLED, untouched");
+    CHECK(run_w(3, {"C:\\fo\\undo.txt"}, {}, 0x40 | 0x10, &aborted,
+                nullptr) == 0 &&
+              !host_exists(fo + "/undo.txt"),
+          "R9: ALLOWUNDO + NOCONFIRMATION -> permanent delete");
+    // VFS escape / unmounted drive / UNC refused named
+    CHECK(run_w(3, {"Q:\\evil.txt"}, {}, 0x10, &aborted, nullptr) != 0 &&
+              aborted == 1,
+          "R9: delete on unmounted drive refused");
+    CHECK(run_w(3, {"\\\\server\\share\\evil.txt"}, {}, 0x10, &aborted,
+                nullptr) != 0 &&
+              aborted == 1,
+          "R9: delete via UNC path refused");
+    CHECK(run_w(2, {"C:\\fo\\m1.txt"}, {"Q:\\x.txt"}, 0x10, &aborted,
+                nullptr) != 0 &&
+              aborted == 1,
+          "R9: copy to unmounted drive refused");
+    CHECK(run_w(3, {"C:\\"}, {}, 0x10, &aborted, nullptr) == 0x74 &&
+              aborted == 1,
+          "R9: delete drive root -> DE_ROOTDIR");
+    CHECK(run_w(3, {"C:\\users\\.."}, {}, 0x10, &aborted, nullptr) ==
+                  0x74 &&
+              aborted == 1 && host_exists(fo + "/m1.txt"),
+          "R9: delete root via .. -> DE_ROOTDIR, tree untouched");
+    // FOF_FILESONLY wildcard: directories skipped
+    CHECK(run_w(2, {"C:\\fo\\fo2\\*.*"}, {"C:\\fo\\out7\\"}, 0x10 | 0x80,
+                &aborted, nullptr) == 0 &&
+              host_exists(fo + "/out7/top.txt") &&
+              !host_exists(fo + "/out7/subdir"),
+          "R9: FOF_FILESONLY wildcard skips directories");
+    // FOF_NORECURSION delete: top files go, subdirectories stay
+    CHECK(run_w(3, {"C:\\fo\\nr"}, {}, 0x10 | 0x1000, &aborted, nullptr) !=
+                  0 &&
+              aborted == 1 && !host_exists(fo + "/nr/file.txt") &&
+              host_exists(fo + "/nr/sub/x.txt"),
+          "R9: FOF_NORECURSION delete leaves subdirectories, aborted");
+    // error shapes
+    CHECK(fileop_w(nullptr) != 0, "R9: SHFileOperationW(NULL) -> error");
+    CHECK(run_w(99, {"C:\\fo\\m1.txt"}, {"C:\\fo\\x.txt"}, 0x10, &aborted,
+                nullptr) != 0 &&
+              aborted == 1,
+          "R9: unknown wFunc -> error + aborted");
+    {
+      fileop_struct op{};
+      op.wfunc = 2;
+      op.from = nullptr;
+      op.flags = 0x10;
+      CHECK(fileop_w(&op) != 0 && op.aborted == 1,
+            "R9: NULL pFrom -> error + aborted");
+    }
+    // A twin smoke test
+    {
+      const char from_a[] = "C:\\fo\\m2.txt\0";
+      const char to_a[] = "C:\\fo\\out6\\\0";
+      fileop_struct op{};
+      op.wfunc = 2;
+      op.from = from_a;
+      op.to = to_a;
+      op.flags = 0x10;
+      CHECK(fileop_a(&op) == 0 && op.aborted == 0 &&
+                host_read(fo + "/out6/m2.txt") == "m2",
+            "R9: SHFileOperationA copy smoke");
+    }
+
+    // ---- folder-path correctness ----
+    // ensure_dir policy: default-path query creates nothing, CREATE
+    // creates, profile-class current query materializes.
+    {
+      u16 path[260];
+      const std::string cookies_host =
+          std::string(drive) +
+          "/users/player/AppData/Local/Microsoft/Windows/INetCookies";
+      CHECK(folder_w(nullptr, 0x0021, nullptr, 1, path) == 0 &&
+                w2a(path) ==
+                    "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCookies" &&
+                !host_exists(cookies_host),
+            "R9: CSIDL_COOKIES default query -> INetCookies, not created");
+      CHECK(folder_w(nullptr, 0x8021, nullptr, 1, path) == 0 &&
+                host_exists(cookies_host),
+            "R9: CSIDL_COOKIES|FLAG_CREATE -> directory created");
+      const std::string favorites_host =
+          std::string(drive) + "/users/player/Favorites";
+      CHECK(folder_w(nullptr, 0x0006, nullptr, 0, path) == 0 &&
+                host_exists(favorites_host),
+            "R9: CSIDL_FAVORITES current query materializes profile dir");
+    }
+    // CSIDL table (SHGFP_TYPE_DEFAULT: path only, no creation)
+    {
+      const std::pair<u32, const char*> cases[] = {
+          {0x0000, "C:\\users\\player\\Desktop"},
+          {0x0005, "C:\\users\\player\\Documents"},
+          {0x0006, "C:\\users\\player\\Favorites"},
+          {0x000C, "C:\\users\\player\\Documents"},
+          {0x0010, "C:\\users\\player\\Desktop"},
+          {0x0016, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu"},
+          {0x0017, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"},
+          {0x0018, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
+          {0x0019, "C:\\Users\\Public\\Desktop"},
+          {0x001A, "C:\\users\\player\\AppData\\Roaming"},
+          {0x001C, "C:\\users\\player\\AppData\\Local"},
+          {0x001D, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
+          {0x001E, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
+          {0x001F, "C:\\Users\\Public\\Favorites"},
+          {0x0020, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCache"},
+          {0x0021, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCookies"},
+          {0x0022, "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\History"},
+          {0x0023, "C:\\ProgramData"},
+          {0x0026, "C:\\Program Files"},
+          {0x0028, "C:\\users\\player"},
+          {0x0029, "C:\\Windows\\SysWOW64"},
+          {0x002B, "C:\\Program Files\\Common Files"},
+          {0x002C, "C:\\Program Files (x86)\\Common Files"},
+          {0x002D, "C:\\ProgramData\\Microsoft\\Windows\\Templates"},
+          {0x002E, "C:\\Users\\Public\\Documents"},
+          {0x002F, "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"},
+          {0x0030, "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"},
+          {0x0035, "C:\\Users\\Public\\Music"},
+          {0x0036, "C:\\Users\\Public\\Pictures"},
+          {0x0037, "C:\\Users\\Public\\Videos"},
+      };
+      int bad = 0;
+      for (const auto& cs : cases) {
+        u16 path[260];
+        if (folder_w(nullptr, cs.first, nullptr, 1, path) != 0 ||
+            w2a(path) != cs.second) {
+          printf("  FAIL csidl 0x%02x -> %s (want %s)\n", cs.first,
+                 w2a(path).c_str(), cs.second);
+          ++bad;
+        }
+      }
+      CHECK(bad == 0, "R9: CSIDL table incl. fixed 0x1D-0x21 + new values");
+      // CSIDL_FLAG_* variants hit the same mapping
+      u16 path[260];
+      CHECK(folder_w(nullptr, 0x4005, nullptr, 1, path) == 0 &&
+                w2a(path) == "C:\\users\\player\\Documents",
+            "R9: CSIDL_PERSONAL|DONT_VERIFY resolves");
+      CHECK(folder_w(nullptr, 0x4020, nullptr, 1, path) == 0 &&
+                w2a(path).find("INetCache") != std::string::npos,
+            "R9: CSIDL_INTERNET_CACHE|DONT_VERIFY resolves");
+      CHECK(folder_w(nullptr, 0x1005, nullptr, 1, path) == 0 &&
+                folder_w(nullptr, 0x2005, nullptr, 1, path) == 0 &&
+                folder_w(nullptr, 0x0805, nullptr, 1, path) == 0,
+            "R9: NO_ALIAS/DONT_UNEXPAND/PER_USER_INIT flags masked");
+      // virtual CSIDLs stay honest E_FAIL
+      int vbad = 0;
+      for (u32 v : {0x0001u, 0x0003u, 0x0004u, 0x000Au, 0x0011u, 0x0012u,
+                    0x0031u}) {
+        if ((u32)folder_w(nullptr, v, nullptr, 1, path) != 0x80004005u)
+          ++vbad;
+      }
+      CHECK(vbad == 0, "R9: virtual CSIDLs -> E_FAIL (named, no fake path)");
+    }
+    // FOLDERID full-GUID table + near-miss rejection
+    {
+      auto make_guid = [](const char* text, u8 out[16]) {
+        std::string hex;
+        for (const char* p = text; *p; ++p)
+          if ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+              (*p >= 'A' && *p <= 'F'))
+            hex.push_back(*p);
+        auto field = [&](size_t pos, size_t len) {
+          return (u32)strtoul(hex.substr(pos, len).c_str(), nullptr, 16);
+        };
+        const u32 a = field(0, 8);
+        const u32 b = field(8, 4);
+        const u32 c = field(12, 4);
+        out[0] = (u8)a; out[1] = (u8)(a >> 8); out[2] = (u8)(a >> 16);
+        out[3] = (u8)(a >> 24);
+        out[4] = (u8)b; out[5] = (u8)(b >> 8);
+        out[6] = (u8)c; out[7] = (u8)(c >> 8);
+        for (int i = 0; i < 8; ++i) out[8 + i] = (u8)field(16 + 2 * i, 2);
+      };
+      const std::pair<const char*, const char*> cases[] = {
+          {"{FDD39AD0-238F-46AF-ADB4-6C85480369C7}", "C:\\users\\player\\Documents"},
+          {"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}", "C:\\users\\player\\Saved Games"},
+          {"{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}", "C:\\ProgramData"},
+          {"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}", "C:\\Program Files (x86)"},
+          {"{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}", "C:\\Windows\\SysWOW64"},
+          {"{F7F1ED05-9F6D-47A2-AAAE-29D317C6F066}", "C:\\Program Files\\Common Files"},
+          {"{DE974D24-D9C6-4D3E-BF91-F4455120B917}", "C:\\Program Files (x86)\\Common Files"},
+          {"{ED4824AF-DCE4-45A8-81E2-FC7965083634}", "C:\\Users\\Public\\Documents"},
+          {"{B6EBFB86-6907-413C-9AF7-4FC2ABF07CC5}", "C:\\Users\\Public\\Pictures"},
+          {"{3214FAB5-9757-4298-BB61-92A9DEAA44FF}", "C:\\Users\\Public\\Music"},
+          {"{2400183A-6185-49FB-A2D8-4A392A602BA3}", "C:\\Users\\Public\\Videos"},
+          {"{625B53C3-AB48-4EC1-BA1F-A1EF4146FC19}", "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"},
+          {"{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}", "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"},
+          {"{B97D20BB-F46A-4C97-BA10-5E3608430854}", "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
+          {"{AE50C081-EBD2-438A-8655-8A092E34987A}", "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Recent"},
+          {"{8983036C-27C0-404B-8F08-102D10DCFD74}", "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"},
+          {"{A63293E8-664E-48DB-A079-DF759E0509F7}", "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Templates"},
+          {"{1777F761-68AD-4D8A-87BD-30B759FA33DD}", "C:\\users\\player\\Favorites"},
+          {"{D9DC8A3B-B784-432E-A781-5A1130A75963}", "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\History"},
+          {"{352481E8-33BE-4251-BA85-6007CAEDCF9D}", "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCache"},
+          {"{2B0F765D-C0E9-4171-908E-08A611B84FF6}", "C:\\users\\player\\AppData\\Local\\Microsoft\\Windows\\INetCookies"},
+          {"{724EF170-A42D-4FEF-9F26-B60E846FBA4F}", "C:\\users\\player\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"},
+          {"{A4115719-D62E-491D-AA7C-E74B8BE3B067}", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu"},
+          {"{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"},
+          {"{82A5EA35-D9CD-47C5-9629-E15D2F714E6E}", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"},
+          {"{DFDF76A2-C82A-4D63-906A-5644AC457385}", "C:\\Users\\Public"},
+      };
+      int bad = 0;
+      for (const auto& cs : cases) {
+        u8 guid[16];
+        make_guid(cs.first, guid);
+        u16* out = nullptr;
+        if (known(guid, 0, nullptr, &out) != 0 || !out ||
+            w2a(out) != cs.second) {
+          printf("  FAIL folderid %s -> %s (want %s)\n", cs.first,
+                 out ? w2a(out).c_str() : "(null)", cs.second);
+          ++bad;
+        }
+        free(out);
+      }
+      CHECK(bad == 0, "R9: FOLDERID table resolves by full GUID");
+      // near-miss: same first 8 bytes, different tail -> E_FAIL
+      u8 guid[16];
+      u16* out = nullptr;
+      make_guid("{FDD39AD0-238F-46AF-ADB4-6C85480369C8}", guid);
+      CHECK((u32)known(guid, 0, nullptr, &out) == 0x80004005u && !out,
+            "R9: near-miss FOLDERID (tail differs) -> E_FAIL");
+      // the old wrong SavedGames GUID must not resolve any more
+      make_guid("{4C5C32FA-BB47-4C5C-B1A7-17439CE19972}", guid);
+      CHECK((u32)known(guid, 0, nullptr, &out) == 0x80004005u && !out,
+            "R9: old wrong SavedGames GUID -> E_FAIL");
+      // SkyDrive/OneDrive: no such folder on console, honest E_FAIL
+      make_guid("{A52BBA46-E9E1-435F-B3D9-28DAA648C0F6}", guid);
+      CHECK((u32)known(guid, 0, nullptr, &out) == 0x80004005u && !out,
+            "R9: FOLDERID_SkyDrive -> E_FAIL (no OneDrive on console)");
+    }
+    // SHGetFolderLocation: HISTORY is a filesystem folder now
+    {
+      void* pidl = nullptr;
+      u16 path[260];
+      CHECK(folder_loc(nullptr, 0x0022, nullptr, 0, &pidl) == 0 && pidl &&
+                path_from_idlist(pidl, path) == 1 &&
+                w2a(path).find("History") != std::string::npos,
+            "R9: SHGetFolderLocation(HISTORY) -> filesystem PIDL");
+      free(pidl);
+      pidl = nullptr;
+      CHECK(folder_loc(nullptr, 0x0011, nullptr, 0, &pidl) == 0 && pidl &&
+                path_from_idlist(pidl, path) == 0,
+            "R9: SHGetFolderLocation(DRIVES) -> virtual PIDL, no path");
+      free(pidl);
+    }
   }
 
   free(file);
