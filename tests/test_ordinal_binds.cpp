@@ -88,10 +88,16 @@ const char* bstr_text(const var24& v) {
 void set_bstr(var24& v, const char* narrow) {
   memset(&v, 0, sizeof(v));
   v.vt = VT_BSTR_;
-  u16* w = (u16*)malloc((strlen(narrow) + 1) * sizeof(u16));
-  for (size_t i = 0; i <= strlen(narrow); ++i) w[i] = (u16)(u8)narrow[i];
+  // A real BSTR carries a u32 byte-length prefix (R13 conversion reads
+  // it via SysStringLen, as oleaut32 does).
+  const size_t len = strlen(narrow);
+  u8* raw = (u8*)malloc(4 + (len + 1) * sizeof(u16));
+  *(u32*)raw = (u32)(len * sizeof(u16));
+  u16* w = (u16*)(raw + 4);
+  for (size_t i = 0; i <= len; ++i) w[i] = (u16)(u8)narrow[i];
   *(void**)v.data = w;
 }
+void free_bstr(var24& v) { free((u8*)*(void**)v.data - 4); }
 
 // ---- 1. the ordinal exports the corpus imports really exist --------------
 void test_ordinal_registration() {
@@ -174,7 +180,7 @@ void test_variant_change_type() {
   hr = p_change(&dst, &src, 0, VT_I4_);
   CHECK(hr == 0 && dst.vt == VT_I4_ && *(i32*)dst.data == 123,
         "VariantChangeType(\"123\" -> VT_I4) parses to 123");
-  free(*(void**)src.data);  // test-owned buffer: SysFreeString wants its own block
+  free_bstr(src);
 
   // VT_BSTR -> VT_R8 (fractional text must survive: strtod, not atoi)
   set_bstr(src, "1.5");
@@ -182,14 +188,14 @@ void test_variant_change_type() {
   hr = p_change(&dst, &src, 0, VT_R8_);
   CHECK(hr == 0 && dst.vt == VT_R8_ && *(double*)dst.data == 1.5,
         "VariantChangeType(\"1.5\" -> VT_R8) parses to 1.5");
-  free(*(void**)src.data);  // test-owned buffer: SysFreeString wants its own block
+  free_bstr(src);
 
   // Non-numeric text must fail, not silently become 0.
   set_bstr(src, "not-a-number");
   memset(&dst, 0, sizeof(dst));
   hr = p_change(&dst, &src, 0, VT_I4_);
   CHECK(hr != 0, "VariantChangeType(\"not-a-number\" -> VT_I4) -> DISP_E_TYPEMISMATCH");
-  free(*(void**)src.data);  // test-owned buffer: SysFreeString wants its own block
+  free_bstr(src);
 
   // Same type copies.
   memset(&src, 0, sizeof(src));
@@ -246,10 +252,12 @@ void test_safe_array_create() {
   CHECK(p_get(sa, &idx, &back) == 0 && back == 0x1234,
         "SafeArrayGetElement(index 3) returns what was stored");
 
-  // A dimension this bridge cannot model must fail visibly.
+  // R13: multi-dimensional arrays are modelled (column-major).
   struct { u32 elements; i32 lower; } multi[2] = {{2, 0}, {2, 0}};
-  CHECK(p_create(3, 2, multi) == nullptr,
-        "SafeArrayCreate(2 dims) -> NULL (1-D only, fails visibly)");
+  u16* sa2 = p_create(3, 2, multi);
+  CHECK(sa2 != nullptr && p_dim(sa2) == 2,
+        "SafeArrayCreate(2 dims) -> 2-D array (R13)");
+  if (sa2) p_destroy(sa2);
   p_destroy(sa);
 }
 

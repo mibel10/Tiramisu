@@ -258,7 +258,7 @@ static int test_lane9_wine_msix_exports() {
     *(u16*)v2 = 3; *(i32*)(v2 + 8) = 4;
     chk(pAdd && pAdd(v1, v2, vr) == 0 && *(i32*)(vr + 8) == 14, "oleaut32: VarAdd");
     chk(pSub && pSub(v1, v2, vr) == 0 && *(i32*)(vr + 8) == 6, "oleaut32: VarSub");
-    chk(pMul && pMul(v1, v2, vr) == 0 && *(double*)(vr + 8) == 40.0, "oleaut32: VarMul");
+    chk(pMul && pMul(v1, v2, vr) == 0 && *(u16*)vr == 3 && *(i32*)(vr + 8) == 40, "oleaut32: VarMul I4*I4=I4 (R13 typing)");
     chk(pDiv && pDiv(v1, v2, vr) == 0 && *(double*)(vr + 8) == 2.5, "oleaut32: VarDiv");
     chk(pCmp && pCmp(v1, v2, 0, 0) == 2, "oleaut32: VarCmp GT");
 
@@ -387,6 +387,494 @@ static int test_lane9_wine_msix_exports() {
   return fail;
 }
 
+
+// ---- R13: oleaut32 depth (Variant/SafeArray/BSTR/stream/Var*) ----
+static int test_r13_oleaut32() {
+  int fail = 0;
+  auto chk = [&](bool cond, const char* msg) {
+    if (!cond) { printf("FAIL [r13]: %s\n", msg); ++fail; }
+  };
+  auto res = [](const char* dll, const char* name) -> void* {
+    return trt_resolve_export(dll, name, 0);
+  };
+  using Change_t = i32(TRT_GUEST_ABI*)(void*, const void*, u16, u16);
+  using VarClear_t = i32(TRT_GUEST_ABI*)(void*);
+  using VarCopy_t = i32(TRT_GUEST_ABI*)(void*, const void*);
+  using SysAlloc_t = u16*(TRT_GUEST_ABI*)(const u16*);
+  using SysAllocLen_t = u16*(TRT_GUEST_ABI*)(const u16*, u32);
+  using SysAllocByteLen_t = u16*(TRT_GUEST_ABI*)(const char*, u32);
+  using SysFree_t = void(TRT_GUEST_ABI*)(u16*);
+  using SysLen_t = u32(TRT_GUEST_ABI*)(const u16*);
+  using SysReAlloc_t = int(TRT_GUEST_ABI*)(u16**, const u16*);
+  auto pChange = (Change_t)res("oleaut32.dll", "VariantChangeType");
+  auto pClear = (VarClear_t)res("oleaut32.dll", "VariantClear");
+  auto pCopy = (VarCopy_t)res("oleaut32.dll", "VariantCopy");
+  auto pSysA = (SysAlloc_t)res("oleaut32.dll", "SysAllocString");
+  auto pSysALen = (SysAllocLen_t)res("oleaut32.dll", "SysAllocStringLen");
+  auto pSysAB = (SysAllocByteLen_t)res("oleaut32.dll", "SysAllocStringByteLen");
+  auto pSysFree = (SysFree_t)res("oleaut32.dll", "SysFreeString");
+  auto pSysLen = (SysLen_t)res("oleaut32.dll", "SysStringLen");
+  auto pSysByteLen = (SysLen_t)res("oleaut32.dll", "SysStringByteLen");
+  auto pReAlloc = (SysReAlloc_t)res("oleaut32.dll", "SysReAllocString");
+  chk(pChange && pClear && pCopy && pSysA && pSysALen && pSysAB && pSysFree &&
+          pSysLen && pSysByteLen && pReAlloc,
+      "r13: core oleaut32 exports resolve");
+  if (!pChange) return fail + 1;
+  const i32 kOverflow = (i32)0x8002000Au;
+  const i32 kMismatch = (i32)0x80020005u;
+  alignas(8) u8 src[24], dst[24];
+  auto set_i4 = [&](i32 v) { memset(src, 0, 24); *(u16*)src = 3; *(i32*)(src + 8) = v; };
+  auto set_r8 = [&](double v) { memset(src, 0, 24); *(u16*)src = 5; *(double*)(src + 8) = v; };
+  auto set_bstr = [&](const char16_t* s) {
+    memset(src, 0, 24); *(u16*)src = 8;
+    *(u16**)(src + 8) = pSysA((const u16*)s);
+  };
+  auto dst_bstr_eq = [&](const char* want) {
+    if (*(u16*)dst != 8) return false;
+    const u16* b = *(u16**)(dst + 8);
+    if (!b) return false;
+    u32 i = 0;
+    for (; want[i]; ++i) if (b[i] != (u16)want[i]) return false;
+    return b[i] == 0 && pSysLen(b) == i;
+  };
+  auto conv = [&](u16 vt) {
+    memset(dst, 0, 24);
+    return pChange(dst, src, 0, vt);
+  };
+
+  // VariantChangeType matrix + overflow + rounding.
+  set_i4(-42);
+  chk(conv(8) == 0 && dst_bstr_eq("-42"), "r13: I4->BSTR");
+  pClear(dst);
+  set_bstr(u"2.5");
+  chk(conv(3) == 0 && *(i32*)(dst + 8) == 2, "r13: BSTR 2.5->I4 bankers to 2");
+  pClear(src);
+  set_bstr(u"3.5");
+  chk(conv(3) == 0 && *(i32*)(dst + 8) == 4, "r13: BSTR 3.5->I4 bankers to 4");
+  pClear(src);
+  set_bstr(u"3000000000");
+  chk(conv(3) == kOverflow, "r13: BSTR->I4 overflow named");
+  chk(conv(19) == 0 && *(u32*)(dst + 8) == 3000000000u, "r13: BSTR->UI4");
+  pClear(src);
+  set_r8(1e20);
+  chk(conv(3) == kOverflow, "r13: R8 1e20->I4 overflow, no truncation");
+  set_r8(32767.5);
+  chk(conv(2) == kOverflow, "r13: R8 32767.5->I2 overflow after rounding");
+  set_r8(-32768.5);
+  chk(conv(2) == 0 && *(i16*)(dst + 8) == -32768, "r13: R8 -32768.5->I2 bankers");
+  memset(src, 0, 24); *(u16*)src = 21; *(u64*)(src + 8) = ~0ull;
+  chk(conv(8) == 0 && dst_bstr_eq("18446744073709551615"), "r13: UI8 max->BSTR");
+  pClear(dst);
+  chk(conv(20) == kOverflow, "r13: UI8 max->I8 overflow");
+  memset(src, 0, 24); *(u16*)src = 11; *(i16*)(src + 8) = -1;
+  chk(conv(8) == 0 && dst_bstr_eq("True"), "r13: BOOL->BSTR True");
+  pClear(dst);
+  chk(conv(3) == 0 && *(i32*)(dst + 8) == -1, "r13: BOOL->I4 -1");
+  set_bstr(u"True");
+  chk(conv(11) == 0 && *(i16*)(dst + 8) == -1, "r13: BSTR True->BOOL");
+  pClear(src);
+  set_bstr(u"2026-12-22 13:05:00");
+  chk(conv(7) == 0, "r13: BSTR ISO->DATE");
+  {
+    alignas(8) u8 back[24] = {0};
+    chk(pChange(back, dst, 0, 8) == 0 && *(u16*)back == 8 &&
+            *(u16**)(back + 8) && (*(u16**)(back + 8))[0] == u'1' &&
+            (*(u16**)(back + 8))[1] == u'2',
+        "r13: DATE->BSTR m/d/yyyy");
+    pClear(back);
+  }
+  pClear(src);
+  memset(src, 0, 24); *(u16*)src = 6; *(i64*)(src + 8) = 123456789;
+  chk(conv(8) == 0 && dst_bstr_eq("12345.6789"), "r13: CY->BSTR exact");
+  pClear(dst);
+  chk(conv(5) == 0 && *(double*)(dst + 8) > 12345.6788 &&
+          *(double*)(dst + 8) < 12345.6790,
+      "r13: CY->R8");
+  set_bstr(u"2.50");
+  chk(conv(14) == 0 && *(u16*)dst == 14, "r13: BSTR->DECIMAL");
+  {
+    alignas(8) u8 back[24] = {0};
+    chk(pChange(back, dst, 0, 8) == 0 && *(u16*)back == 8,
+        "r13: DECIMAL->BSTR resolves");
+    const u16* b = *(u16**)(back + 8);
+    chk(b && b[0] == u'2' && b[1] == u'.' && b[2] == u'5' && b[3] == 0,
+        "r13: DECIMAL 2.50->BSTR 2.5");
+    pClear(back);
+  }
+  pClear(src);
+  memset(src, 0, 24);  // VT_EMPTY
+  chk(conv(3) == 0 && *(i32*)(dst + 8) == 0, "r13: EMPTY->I4 0");
+  chk(conv(11) == 0 && *(i16*)(dst + 8) == 0, "r13: EMPTY->BOOL False");
+  memset(src, 0, 24); *(u16*)src = 1;  // VT_NULL
+  chk(conv(3) == kMismatch, "r13: NULL->I4 type mismatch");
+  memset(src, 0, 24); *(u16*)src = 36;  // VT_RECORD
+  chk(conv(3) == kMismatch, "r13: RECORD->I4 named mismatch, not faked");
+  memset(src, 0, 24); *(u16*)src = 9;  // VT_DISPATCH null
+  chk(conv(13) == 0 && *(u16*)dst == 13 && *(void**)(dst + 8) == nullptr,
+      "r13: DISPATCH null->UNKNOWN null");
+  chk(conv(8) == kMismatch, "r13: DISPATCH->BSTR default property not faked");
+  // BYREF source + in-place conversion + failure leaves dst untouched.
+  {
+    i32 cell = 77;
+    memset(src, 0, 24); *(u16*)src = 3 | 0x4000; *(void**)(src + 8) = &cell;
+    chk(conv(8) == 0 && dst_bstr_eq("77"), "r13: BYREF I4->BSTR");
+    pClear(dst);
+  }
+  set_bstr(u"123");
+  chk(pChange(src, src, 0, 3) == 0 && *(u16*)src == 3 &&
+          *(i32*)(src + 8) == 123,
+      "r13: in-place BSTR->I4");
+  set_bstr(u"not-a-number");
+  memset(dst, 0, 24); *(u16*)dst = 3; *(i32*)(dst + 8) = 55;
+  chk(pChange(dst, src, 0, 3) == kMismatch && *(i32*)(dst + 8) == 55,
+      "r13: failed conversion leaves dst untouched");
+  pClear(src);
+
+  // BSTR semantics.
+  {
+    u16* z = pSysALen(nullptr, 3);
+    chk(z && pSysLen(z) == 3 && z[0] == 0 && z[1] == 0 && z[2] == 0 && z[3] == 0,
+        "r13: SysAllocStringLen(NULL,3) zero-filled");
+    pSysFree(z);
+    const u16 with_nul[3] = {u'A', 0, u'B'};
+    u16* e = pSysALen(with_nul, 3);
+    chk(e && pSysLen(e) == 3 && pSysByteLen(e) == 6 && e[2] == u'B',
+        "r13: BSTR embedded NUL preserved in length");
+    pSysFree(e);
+    u16* rb = pSysA((const u16*)u"gone");
+    chk(pReAlloc(&rb, nullptr) == 1 && rb == nullptr,
+        "r13: SysReAllocString(NULL) frees and nulls");
+    u16* bb = pSysAB(nullptr, 4);
+    chk(bb && pSysByteLen(bb) == 4 && ((u8*)bb)[0] == 0 && ((u8*)bb)[3] == 0,
+        "r13: SysAllocStringByteLen(NULL,4) zero-filled");
+    pSysFree(bb);
+    alignas(8) u8 nv[24] = {0}, nv2[24] = {0};
+    *(u16*)nv = 8;  // NULL BSTR
+    chk(pCopy(nv2, nv) == 0 && *(u16*)nv2 == 8 &&
+            *(void**)(nv2 + 8) == nullptr,
+        "r13: VariantCopy NULL BSTR stays NULL");
+  }
+
+  // SafeArray: 2-D, bounds, locking, redim, descriptor layout.
+  {
+    using SaCreate_t = void*(TRT_GUEST_ABI*)(u32, u32, const void*);
+    using SaDestroy_t = i32(TRT_GUEST_ABI*)(void*);
+    using SaPut_t = i32(TRT_GUEST_ABI*)(void*, const i32*, const void*);
+    using SaGet_t = i32(TRT_GUEST_ABI*)(void*, const i32*, void*);
+    using SaBound_t = i32(TRT_GUEST_ABI*)(void*, u32, i32*);
+    using SaDim_t = u32(TRT_GUEST_ABI*)(void*);
+    using SaAccess_t = i32(TRT_GUEST_ABI*)(void*, void**);
+    using SaLock_t = i32(TRT_GUEST_ABI*)(void*);
+    using SaRedim_t = i32(TRT_GUEST_ABI*)(void*, const void*);
+    using SaCopy_t = i32(TRT_GUEST_ABI*)(void*, void**);
+    using SaAllocDesc_t = i32(TRT_GUEST_ABI*)(u16, u32, void**);
+    using SaAllocData_t = i32(TRT_GUEST_ABI*)(void*);
+    auto pSaCreate = (SaCreate_t)res("oleaut32.dll", "SafeArrayCreate");
+    auto pSaDestroy = (SaDestroy_t)res("oleaut32.dll", "SafeArrayDestroy");
+    auto pSaPut = (SaPut_t)res("oleaut32.dll", "SafeArrayPutElement");
+    auto pSaGet = (SaGet_t)res("oleaut32.dll", "SafeArrayGetElement");
+    auto pSaUB = (SaBound_t)res("oleaut32.dll", "SafeArrayGetUBound");
+    auto pSaLB = (SaBound_t)res("oleaut32.dll", "SafeArrayGetLBound");
+    auto pSaDim = (SaDim_t)res("oleaut32.dll", "SafeArrayGetDim");
+    auto pSaAccess = (SaAccess_t)res("oleaut32.dll", "SafeArrayAccessData");
+    auto pSaUnaccess = (SaLock_t)res("oleaut32.dll", "SafeArrayUnaccessData");
+    auto pSaUnlock = (SaLock_t)res("oleaut32.dll", "SafeArrayUnlock");
+    auto pSaRedim = (SaRedim_t)res("oleaut32.dll", "SafeArrayRedim");
+    auto pSaCopy = (SaCopy_t)res("oleaut32.dll", "SafeArrayCopy");
+    auto pSaAllocDescEx = (SaAllocDesc_t)res("oleaut32.dll", "SafeArrayAllocDescriptorEx");
+    auto pSaAllocData = (SaAllocData_t)res("oleaut32.dll", "SafeArrayAllocData");
+    chk(pSaCreate && pSaDestroy && pSaPut && pSaGet && pSaUB && pSaLB &&
+            pSaDim && pSaAccess && pSaUnaccess && pSaUnlock && pSaRedim &&
+            pSaCopy && pSaAllocDescEx && pSaAllocData,
+        "r13: SafeArray exports resolve");
+    // rgsabound is rightmost-first: dim2 = 3 elems @10, dim1 = 2 @0.
+    const u32 bounds[4] = {3, 10, 2, 0};
+    void* sa = pSaCreate(3, 2, bounds);
+    chk(sa != nullptr, "r13: SafeArrayCreate 2-D");
+    if (sa) {
+      i32 ub = -1, lb = -1;
+      chk(pSaDim(sa) == 2, "r13: SafeArrayGetDim 2");
+      chk(pSaUB(sa, 2, &ub) == 0 && ub == 12, "r13: UBound dim2 = 12");
+      chk(pSaLB(sa, 1, &lb) == 0 && lb == 0, "r13: LBound dim1 = 0");
+      chk(pSaUB(sa, 3, &ub) != 0, "r13: UBound dim3 rejected");
+      // Descriptor layout a guest may read directly.
+      chk(*(u16*)sa == 2 && *(u32*)((u8*)sa + 4) == 4 &&
+              *(void**)((u8*)sa + 16) != nullptr,
+          "r13: SAFEARRAY layout cDims/cbElements/pvData");
+      const i32 idx_a[2] = {1, 12};
+      const i32 idx_b[2] = {0, 10};
+      const i32 idx_oob[2] = {2, 10};
+      i32 v = 4242, got = 0;
+      chk(pSaPut(sa, idx_a, &v) == 0, "r13: PutElement [1,12]");
+      v = 7;
+      chk(pSaPut(sa, idx_b, &v) == 0, "r13: PutElement [0,10]");
+      chk(pSaGet(sa, idx_a, &got) == 0 && got == 4242,
+          "r13: GetElement [1,12] round-trip");
+      chk(pSaPut(sa, idx_oob, &v) != 0, "r13: PutElement out of bounds");
+      // Column-major: [1,10] is flat 1, [0,11] is flat 2.
+      void* data = nullptr;
+      chk(pSaAccess(sa, &data) == 0 && data &&
+              ((i32*)data)[0] == 7 && ((i32*)data)[5] == 4242,
+          "r13: column-major data layout");
+      chk(pSaPut(sa, idx_b, &v) == (i32)0x8002000Du,
+          "r13: PutElement while locked -> ARRAYISLOCKED");
+      chk(pSaDestroy(sa) == (i32)0x8002000Du,
+          "r13: Destroy while locked -> ARRAYISLOCKED");
+      chk(pSaUnaccess(sa) == 0, "r13: UnaccessData");
+      chk(pSaUnlock(sa) == (i32)0x8000FFFFu,
+          "r13: Unlock below zero -> E_UNEXPECTED");
+      // Redim rightmost dim 3 -> 4 (append), then 4 -> 2 (truncate).
+      const u32 grow[2] = {4, 10};
+      chk(pSaRedim(sa, grow) == 0, "r13: Redim grow rightmost");
+      chk(pSaUB(sa, 2, &ub) == 0 && ub == 13, "r13: UBound after grow");
+      got = -1;
+      chk(pSaGet(sa, idx_a, &got) == 0 && got == 4242,
+          "r13: Redim preserves elements");
+      const u32 shrink[2] = {2, 10};
+      chk(pSaRedim(sa, shrink) == 0, "r13: Redim shrink rightmost");
+      chk(pSaGet(sa, idx_a, &got) != 0, "r13: truncated index now OOB");
+      void* copy = nullptr;
+      chk(pSaCopy(sa, &copy) == 0 && copy && pSaDim(copy) == 2,
+          "r13: SafeArrayCopy 2-D");
+      if (copy) pSaDestroy(copy);
+      chk(pSaDestroy(sa) == 0, "r13: SafeArrayDestroy 2-D");
+    }
+    // AllocDescriptorEx + manual bounds + AllocData (guest pattern).
+    void* desc = nullptr;
+    chk(pSaAllocDescEx(3, 1, &desc) == 0 && desc != nullptr,
+        "r13: SafeArrayAllocDescriptorEx");
+    if (desc) {
+      *(u32*)((u8*)desc + 24) = 4;        // rgsabound[0].cElements
+      *(i32*)((u8*)desc + 28) = -2;       // rgsabound[0].lLbound
+      chk(pSaAllocData(desc) == 0, "r13: SafeArrayAllocData from bounds");
+      const i32 idx[1] = {-2};
+      i32 v = 99, got = 0;
+      chk(pSaPut(desc, idx, &v) == 0 && pSaGet(desc, idx, &got) == 0 &&
+              got == 99,
+          "r13: descriptor-built array put/get at lower bound");
+      pSaDestroy(desc);
+    }
+  }
+
+  // IStream over HGLOBAL + clone sharing + ILockBytes.
+  {
+    using GlobalAlloc_t = void*(TRT_GUEST_ABI*)(u32, u64);
+    using GlobalFree_t = void*(TRT_GUEST_ABI*)(void*);
+    using GlobalSize_t = u64(TRT_GUEST_ABI*)(void*);
+    using CreateStm_t = int(TRT_GUEST_ABI*)(void*, int, void**);
+    using GetHG_t = int(TRT_GUEST_ABI*)(void*, void**);
+    auto pGAlloc = (GlobalAlloc_t)res("kernel32.dll", "GlobalAlloc");
+    auto pGFree = (GlobalFree_t)res("kernel32.dll", "GlobalFree");
+    auto pGSize = (GlobalSize_t)res("kernel32.dll", "GlobalSize");
+    auto pCreateStm = (CreateStm_t)res("ole32.dll", "CreateStreamOnHGlobal");
+    auto pGetHG = (GetHG_t)res("ole32.dll", "GetHGlobalFromStream");
+    auto pCreateLkb = (CreateStm_t)res("ole32.dll", "CreateILockBytesOnHGlobal");
+    auto pGetHGLkb = (GetHG_t)res("ole32.dll", "GetHGlobalFromILockBytes");
+    chk(pGAlloc && pGFree && pGSize && pCreateStm && pGetHG && pCreateLkb &&
+            pGetHGLkb,
+        "r13: stream/HGLOBAL exports resolve");
+    if (pGAlloc && pCreateStm) {
+      void* hg = pGAlloc(0x42, 16);
+      chk(hg != nullptr, "r13: GlobalAlloc");
+      memcpy(hg, "prefilled-data!!", 16);
+      void* stm = nullptr;
+      chk(pCreateStm(hg, 0, &stm) == 0 && stm != nullptr,
+          "r13: CreateStreamOnHGlobal(prefilled)");
+      if (stm) {
+        void** vt = *(void***)stm;
+        using Read_t = int(TRT_GUEST_ABI*)(void*, void*, u32, u32*);
+        using Write_t = int(TRT_GUEST_ABI*)(void*, const void*, u32, u32*);
+        using Seek_t = int(TRT_GUEST_ABI*)(void*, i64, u32, u64*);
+        using Stat_t = int(TRT_GUEST_ABI*)(void*, void*, u32);
+        using Clone_t = int(TRT_GUEST_ABI*)(void*, void**);
+        using Rel_t = u32(TRT_GUEST_ABI*)(void*);
+        char buf[32] = {0};
+        u32 rd = 0, wr = 0;
+        u64 pos = 0;
+        chk(((Read_t)vt[3])(stm, buf, 16, &rd) == 0 && rd == 16 &&
+                memcmp(buf, "prefilled-data!!", 16) == 0,
+            "r13: stream reads prefilled HGLOBAL at GlobalSize");
+        chk(((Seek_t)vt[5])(stm, 0, 0, &pos) == 0 && pos == 0,
+            "r13: stream Seek to start");
+        chk(((Write_t)vt[4])(stm, "HELLO", 5, &wr) == 0 && wr == 5,
+            "r13: stream Write in place");
+        void* hg2 = nullptr;
+        chk(pGetHG(stm, &hg2) == 0 && hg2 == hg &&
+                memcmp(hg, "HELLOlled-data!!", 16) == 0,
+            "r13: GetHGlobal identity + write-back when it fits");
+        // Seek past end, write: gap zero-filled, size grows, new handle.
+        chk(((Seek_t)vt[5])(stm, 20, 0, &pos) == 0 && pos == 20,
+            "r13: stream Seek past end");
+        chk(((Write_t)vt[4])(stm, "END", 3, &wr) == 0, "r13: stream gap write");
+        u8 stat[80] = {0};
+        chk(((Stat_t)vt[12])(stm, stat, 0) == 0 &&
+                *(u64*)(stat + 16) == 23,
+            "r13: stream Stat size 23");
+        void* hg3 = nullptr;
+        chk(pGetHG(stm, &hg3) == 0 && hg3 && hg3 != hg &&
+                pGSize(hg3) >= 23 &&
+                memcmp((u8*)hg3 + 20, "END", 3) == 0 &&
+                ((u8*)hg3)[17] == 0 && ((u8*)hg3)[19] == 0,
+            "r13: GetHGlobal grown handle, zero gap");
+        // Clone shares data, own seek pointer.
+        void* clone = nullptr;
+        chk(((Clone_t)vt[13])(stm, &clone) == 0 && clone != nullptr,
+            "r13: stream Clone");
+        if (clone) {
+          void** cvt = *(void***)clone;
+          chk(((Seek_t)cvt[5])(clone, 0, 0, &pos) == 0,
+              "r13: clone Seek independent");
+          memset(buf, 0, sizeof(buf));
+          chk(((Read_t)cvt[3])(clone, buf, 5, &rd) == 0 &&
+                  memcmp(buf, "HELLO", 5) == 0,
+              "r13: clone reads shared data");
+          chk(((Write_t)cvt[4])(clone, "WORLD", 5, &wr) == 0,
+              "r13: clone writes shared data");
+          ((Rel_t)cvt[2])(clone);
+        }
+        chk(((Seek_t)vt[5])(stm, 5, 0, &pos) == 0, "r13: seek to clone write");
+        memset(buf, 0, sizeof(buf));
+        chk(((Read_t)vt[3])(stm, buf, 5, &rd) == 0 &&
+                memcmp(buf, "WORLD", 5) == 0,
+            "r13: clone write visible in original");
+        chk(((Seek_t)vt[5])(stm, -100, 0, &pos) == (int)0x80030019u,
+            "r13: negative Seek -> STG_E_SEEKERROR");
+        ((Rel_t)vt[2])(stm);
+      }
+      if (hg) pGFree(hg);
+      // ILockBytes ReadAt/WriteAt vtbl.
+      void* lkb = nullptr;
+      chk(pCreateLkb(nullptr, 1, &lkb) == 0 && lkb != nullptr,
+          "r13: CreateILockBytesOnHGlobal");
+      if (lkb) {
+        void** vt = *(void***)lkb;
+        using ReadAt_t = int(TRT_GUEST_ABI*)(void*, u64, void*, u32, u32*);
+        using WriteAt_t = int(TRT_GUEST_ABI*)(void*, u64, const void*, u32, u32*);
+        using Rel_t = u32(TRT_GUEST_ABI*)(void*);
+        u32 wr = 0, rd = 0;
+        char buf[16] = {0};
+        chk(((WriteAt_t)vt[4])(lkb, 4, "lockbytes", 9, &wr) == 0 && wr == 9,
+            "r13: ILockBytes::WriteAt offset");
+        chk(((ReadAt_t)vt[3])(lkb, 4, buf, 9, &rd) == 0 && rd == 9 &&
+                memcmp(buf, "lockbytes", 9) == 0,
+            "r13: ILockBytes::ReadAt offset");
+        void* hg4 = nullptr;
+        chk(pGetHGLkb(lkb, &hg4) == 0 && hg4 &&
+                memcmp((u8*)hg4 + 4, "lockbytes", 9) == 0,
+            "r13: GetHGlobalFromILockBytes");
+        ((Rel_t)vt[2])(lkb);  // delete-on-release frees the HGLOBAL
+      }
+    }
+  }
+
+  // Var arithmetic + conversion family.
+  {
+    using VarBin_t = i32(TRT_GUEST_ABI*)(const void*, const void*, void*);
+    using VarUn_t = i32(TRT_GUEST_ABI*)(const void*, void*);
+    auto var_bin = [&](const char* name, u16 vta, i64 a, u16 vtb, i64 b,
+                       u8* out) {
+      auto fn = (VarBin_t)res("oleaut32.dll", name);
+      if (!fn) return (i32)-1;
+      alignas(8) u8 va[24] = {0}, vb[24] = {0};
+      *(u16*)va = vta; memcpy(va + 8, &a, 8);
+      *(u16*)vb = vtb; memcpy(vb + 8, &b, 8);
+      memset(out, 0, 24);
+      return fn(va, vb, out);
+    };
+    alignas(8) u8 out[24];
+    chk(var_bin("VarAnd", 3, 0x0F, 3, 0x33, out) == 0 &&
+            *(i32*)(out + 8) == 0x03, "r13: VarAnd");
+    chk(var_bin("VarOr", 3, 0x0F, 3, 0x30, out) == 0 &&
+            *(i32*)(out + 8) == 0x3F, "r13: VarOr");
+    chk(var_bin("VarXor", 11, -1, 11, 0, out) == 0 && *(u16*)out == 11 &&
+            *(i16*)(out + 8) == -1, "r13: VarXor BOOL stays BOOL");
+    chk(var_bin("VarEqv", 11, -1, 11, -1, out) == 0 &&
+            *(i16*)(out + 8) == -1, "r13: VarEqv");
+    chk(var_bin("VarImp", 11, -1, 11, 0, out) == 0 &&
+            *(i16*)(out + 8) == 0, "r13: VarImp");
+    chk(var_bin("VarMod", 3, -7, 3, 3, out) == 0 &&
+            *(i32*)(out + 8) == -1, "r13: VarMod sign of dividend");
+    chk(var_bin("VarIDiv", 3, -7, 3, 2, out) == 0 &&
+            *(i32*)(out + 8) == -3, "r13: VarIDiv truncates");
+    chk(var_bin("VarMod", 3, 7, 3, 0, out) == (i32)0x80020012u,
+        "r13: VarMod by zero named");
+    chk(var_bin("VarMul", 3, 100000, 3, 100000, out) == 0 &&
+            *(u16*)out == 5 && *(double*)(out + 8) == 1e10,
+        "r13: VarMul I4 overflow promotes R8");
+    // VarPow / Int / Fix / Round need R8 operands.
+    auto var_un_r8 = [&](const char* name, double a, u8* o) {
+      auto fn = (VarUn_t)res("oleaut32.dll", name);
+      if (!fn) return (i32)-1;
+      alignas(8) u8 va[24] = {0};
+      *(u16*)va = 5; *(double*)(va + 8) = a;
+      memset(o, 0, 24);
+      return fn(va, o);
+    };
+    chk(var_un_r8("VarInt", -1.5, out) == 0 && *(double*)(out + 8) == -2.0,
+        "r13: VarInt floors");
+    chk(var_un_r8("VarFix", -1.5, out) == 0 && *(double*)(out + 8) == -1.0,
+        "r13: VarFix truncates");
+    {
+      auto pPow = (VarBin_t)res("oleaut32.dll", "VarPow");
+      alignas(8) u8 va[24] = {0}, vb[24] = {0};
+      *(u16*)va = 3; *(i32*)(va + 8) = 2;
+      *(u16*)vb = 3; *(i32*)(vb + 8) = 10;
+      memset(out, 0, 24);
+      chk(pPow && pPow(va, vb, out) == 0 && *(double*)(out + 8) == 1024.0,
+          "r13: VarPow");
+      using VarRound_t = i32(TRT_GUEST_ABI*)(const void*, i32, void*);
+      auto pRound = (VarRound_t)res("oleaut32.dll", "VarRound");
+      *(u16*)va = 5; *(double*)(va + 8) = 2.5;
+      memset(out, 0, 24);
+      chk(pRound && pRound(va, 0, out) == 0 && *(double*)(out + 8) == 2.0,
+          "r13: VarRound bankers");
+    }
+    // Conversion family spot checks across the matrix.
+    using FromStr64_t = i32(TRT_GUEST_ABI*)(const u16*, u32, u32, u64*);
+    auto pUI8Str = (FromStr64_t)res("oleaut32.dll", "VarUI8FromStr");
+    u64 u64v = 0;
+    chk(pUI8Str && pUI8Str((const u16*)u"18446744073709551615", 0, 0, &u64v) == 0 &&
+            u64v == ~0ull,
+        "r13: VarUI8FromStr max");
+    using CyFromR8_t = i32(TRT_GUEST_ABI*)(double, i64*);
+    auto pCyR8 = (CyFromR8_t)res("oleaut32.dll", "VarCyFromR8");
+    i64 cy = 0;
+    chk(pCyR8 && pCyR8(1.23456, &cy) == 0 && cy == 12346,
+        "r13: VarCyFromR8 rounds to 4dp");
+    using I1FromR8_t = i32(TRT_GUEST_ABI*)(double, signed char*);
+    auto pI1R8 = (I1FromR8_t)res("oleaut32.dll", "VarI1FromR8");
+    signed char i1v = 0;
+    chk(pI1R8 && pI1R8(200.0, &i1v) == kOverflow,
+        "r13: VarI1FromR8 overflow named");
+    using DecFromStr_t = i32(TRT_GUEST_ABI*)(const u16*, u32, u32, void*);
+    using BstrFromDec_t = i32(TRT_GUEST_ABI*)(const void*, u32, u32, u16**);
+    auto pDecStr = (DecFromStr_t)res("oleaut32.dll", "VarDecFromStr");
+    auto pBstrDec = (BstrFromDec_t)res("oleaut32.dll", "VarBstrFromDec");
+    alignas(8) u8 dec[16] = {0};
+    u16* db = nullptr;
+    chk(pDecStr && pBstrDec &&
+            pDecStr((const u16*)u"-123.4500", 0, 0, dec) == 0 &&
+            pBstrDec(dec, 0, 0, &db) == 0 && db && db[0] == u'-' &&
+            db[1] == u'1' && db[4] == u'.' && db[5] == u'4' && db[6] == u'5' &&
+            db[7] == 0,
+        "r13: VarDecFromStr -> VarBstrFromDec round-trip");
+    if (db) pSysFree(db);
+    using DateFromStr_t = i32(TRT_GUEST_ABI*)(const u16*, u32, u32, double*);
+    auto pDateStr = (DateFromStr_t)res("oleaut32.dll", "VarDateFromStr");
+    double dv = 0;
+    chk(pDateStr && pDateStr((const u16*)u"12/22/2026", 0, 0, &dv) == 0 &&
+            dv > 46000.0 && dv < 47000.0,
+        "r13: VarDateFromStr");
+    chk(res("oleaut32.dll", "VarAnd") && res("oleaut32.dll", "VarUI4FromDec") &&
+            res("oleaut32.dll", "VarBoolFromCy") &&
+            res("oleaut32.dll", "VarBstrFromUI8"),
+        "r13: conversion family exports resolve");
+  }
+
+  printf("r13_oleaut32: %s (%d failures)\n", fail ? "FAILED" : "PASS", fail);
+  return fail;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     printf("usage: test_ole <guest.exe>\n");
@@ -469,6 +957,7 @@ int main(int argc, char** argv) {
           "CoWaitForMultipleHandles WAITALL on signaled pair -> S_OK");
   }
 
+  failures += test_r13_oleaut32();
   free(file);
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);

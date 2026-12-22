@@ -36,6 +36,12 @@ static void line(const char* s) { trt_core_log(s); }
 extern "C" u32 TRT_STDCALL trt_WaitForMultipleObjects(u32 count,
                                                       const u64* handles,
                                                       bool wait_all, u32 ms);
+// HGLOBAL family (bridge_kernel32_gap.cpp): the handle IS the heap
+// pointer, sized by the heap registry. CreateStreamOnHGlobal needs the
+// real size and must free through GlobalFree, never free().
+extern "C" void* TRT_STDCALL trt_GlobalAlloc(u32 flags, u64 bytes);
+extern "C" void* TRT_STDCALL trt_GlobalFree(void* h);
+extern "C" u64 TRT_STDCALL trt_GlobalSize(void* h);
 
 extern "C" {
 
@@ -519,11 +525,15 @@ u16* TRT_GUEST_ABI ole_SysAllocString(const u16* s) {
   return str;
 }
 u16* TRT_GUEST_ABI ole_SysAllocStringLen(const u16* s, u32 chars) {
-  u8* raw = (u8*)malloc((chars + 1) * 2 + 4);
+  if (chars > 0x3FFFFFFFu) return nullptr;  // byte length would wrap u32
+  u8* raw = (u8*)malloc(((size_t)chars + 1) * 2 + 4);
   if (!raw) return nullptr;
   *(u32*)raw = chars * 2;
   u16* str = (u16*)(raw + 4);
-  if (s && chars) memcpy(str, s, chars * 2);
+  // NULL source: oleaut32 hands back a zero-filled string of `chars`
+  // (the old code left malloc garbage in it).
+  if (s && chars) memcpy(str, s, (size_t)chars * 2);
+  else if (chars) memset(str, 0, (size_t)chars * 2);
   str[chars] = 0;
   return str;
 }
@@ -548,12 +558,18 @@ u16* TRT_GUEST_ABI ole_SysAllocStringByteLen(const char* s, u32 len) {
   *(u32*)raw = len;
   u8* str = raw + 4;
   if (s && len) memcpy(str, s, len);
+  else if (len) memset(str, 0, len);  // NULL source: zero-filled
   str[len] = 0;
   str[len + 1] = 0;
   return (u16*)str;
 }
 int TRT_GUEST_ABI ole_SysReAllocString(u16** p, const u16* s) {
   if (!p) return 0;
+  if (!s) {  // oleaut32: frees *p, sets it NULL, succeeds
+    ole_SysFreeString(*p);
+    *p = nullptr;
+    return 1;
+  }
   u16* n = ole_SysAllocString(s);
   if (!n) return 0;
   ole_SysFreeString(*p);
@@ -722,6 +738,7 @@ i32 TRT_GUEST_ABI ole_VariantCopy(void* dst, const void* src) {
   switch (svt) {
     case kVtBstr: {
       const u16* b = *(const u16* const*)((const u8*)src + 8);
+      if (!b) return S_OK_;  // NULL BSTR copies as NULL, not ""
       u16* nb = ole_SysAllocStringByteLen((const char*)b,
                                           ole_SysStringByteLen(b));
       *(void**)((u8*)dst + 8) = nb;
@@ -793,13 +810,34 @@ i32 TRT_GUEST_ABI ole_VariantCopyInd(void* dst, const void* src) {
   return ole_VariantCopy(dst, tmp);
 }
 
-// ---- OLEAUT: VariantChangeType (oleaut32 ordinal 12) ----
-// The ordinal table used to point 12 at VariantInit, so a title converting a
-// value got its destination zeroed and no conversion. This implements the
-// conversions automation actually performs: VT_EMPTY, VT_I2/I4/I8, VT_R4/R8,
-// VT_BOOL and VT_BSTR in either direction. An unsupported pair returns
-// DISP_E_TYPEMISMATCH instead of quietly producing garbage.
+// ---- OLEAUT: VariantChangeType (oleaut32 ordinal 12), R13 depth ----
+// Full automation conversion matrix over the scalar VARIANT types:
+// EMPTY/NULL, I1/UI1/I2/UI2/I4/UI4/I8/UI8/INT/UINT, R4/R8, BOOL, DATE,
+// CY, DECIMAL, BSTR, ERROR, and DISPATCH<->UNKNOWN via QueryInterface.
+// Semantics follow Wine dlls/oleaut32/variant.c + vartype.c:
+//  - float/string -> integer rounds to nearest, ties to even (bankers);
+//  - out-of-range is DISP_E_OVERFLOW, never a silent truncation (the old
+//    code cast double straight to i32/i16, which is UB past the range);
+//  - BOOL is -1/0 and formats as True/False; "True"/"False" parse back;
+//  - DATE is days since 1899-12-30 with the fraction's sign following
+//    the day; BSTR dates parse ISO (yyyy-mm-dd[ hh:mm:ss]) and the
+//    m/d/yyyy form VarBstrFromDate emits;
+//  - CY is i64 scaled by 10000; DECIMAL is the 96-bit scaled integer
+//    that overlays the VARIANT header (scale @2, sign @3, Hi32 @4,
+//    Lo64 @8);
+//  - VT_BYREF and VT_VARIANT sources are dereferenced first;
+//  - arrays, records and dispatch-to-scalar (default-property) requests
+//    fail named DISP_E_TYPEMISMATCH instead of faking a value.
+// The result is built in a temp so dst == src (in-place) is safe, and a
+// failed conversion leaves dst untouched (Wine clears only on success
+// paths that produced a value; callers rely on not losing the source).
 #define OLE_DISP_E_TYPEMISMATCH_ ((i32)0x80020005u)
+constexpr i32 kDispEOverflow = (i32)0x8002000Au;
+constexpr u16 kVtNull = 1;
+constexpr u16 kVtCy = 6;
+constexpr u16 kVtDate = 7;
+constexpr u16 kVtError = 10;
+constexpr u16 kVtDecimal = 14;
 
 static void ole_wide_from_chars(const char* s, u16* out, u32 cap) {
   u32 i = 0;
@@ -807,101 +845,630 @@ static void ole_wide_from_chars(const char* s, u16* out, u32 cap) {
   out[i] = 0;
 }
 
-// Narrow text of a VARIANT that holds a BSTR (no conversion, byte-for-byte),
-// or the empty string when the variant is VT_EMPTY.
-i32 TRT_GUEST_ABI ole_VariantChangeType(void* dst, const void* src, u16 flags,
-                                        u16 vt) {
-  (void)flags;
-  if (!dst || !src) return E_INVALIDARG_;
-  const u16 svt = *(const u16*)src;
-  const u8* sdata = (const u8*)src + 8;
-  u8* ddata = (u8*)dst + 8;
-  if (svt == vt) return ole_VariantCopy(dst, src);
-
-  // A textual view of the source, used by every numeric target.
-  char text[64];
-  text[0] = 0;
-  if (svt == 8 /* VT_BSTR */) {
-    const u16* b = *(const u16* const*)sdata;
-    if (!b) return OLE_DISP_E_TYPEMISMATCH_;
-    u32 i = 0;
-    for (; b[i] && i + 1 < sizeof(text); ++i) text[i] = (char)(b[i] & 0x7f);
-    text[i] = 0;
+// Narrow an ASCII BSTR to text. Returns false on a non-ASCII code unit
+// (no locale conversion is faked) or an over-long string.
+static bool ole_bstr_to_ascii(const u16* b, char* out, u32 cap) {
+  if (!b) return false;
+  const u32 len = ole_SysStringLen(b);
+  if (len + 1 > cap) return false;
+  for (u32 i = 0; i < len; ++i) {
+    if (b[i] >= 0x80) return false;
+    out[i] = (char)b[i];
   }
-
-  if (vt == 8 /* VT_BSTR */) {
-    if (svt == 8) {
-      ole_VariantCopy(dst, src);
-      return S_OK_;
-    }
-    if (svt == 3) snprintf(text, sizeof(text), "%d", *(const i32*)sdata);
-    else if (svt == 2) snprintf(text, sizeof(text), "%d", (int)*(const i16*)sdata);
-    else if (svt == 5) snprintf(text, sizeof(text), "%g", *(const double*)sdata);
-    else if (svt == 4) snprintf(text, sizeof(text), "%g", (double)*(const float*)sdata);
-    else if (svt == 20) snprintf(text, sizeof(text), "%lld", (long long)*(const i64*)sdata);
-    else if (svt == 11) snprintf(text, sizeof(text), "%d", *(const i16*)sdata ? -1 : 0);
-    else if (svt == 0) text[0] = 0;  // VT_EMPTY -> empty BSTR
-    else return OLE_DISP_E_TYPEMISMATCH_;
-    u16 wide[64];
-    ole_wide_from_chars(text, wide, 64);
-    u16* b = ole_SysAllocString(wide);
-    if (!b) return (i32)0x8007000Eu;  // E_OUTOFMEMORY
-    ole_VariantClear(dst);
-    *(u16*)dst = 8;
-    *(void**)((u8*)dst + 8) = b;
-    return S_OK_;
-  }
-
-  if (vt == 3 || vt == 2 || vt == 20 || vt == 5 || vt == 4) {
-    double num = 0.0;
-    if (svt == 8) {
-      char* end = nullptr;
-      num = strtod(text, &end);
-      if (end == text) return OLE_DISP_E_TYPEMISMATCH_;  // not a number
-    } else if (svt == 3) {
-      num = (double)*(const i32*)sdata;
-    } else if (svt == 2) {
-      num = (double)*(const i16*)sdata;
-    } else if (svt == 20) {
-      num = (double)*(const i64*)sdata;
-    } else if (svt == 5) {
-      num = *(const double*)sdata;
-    } else if (svt == 4) {
-      num = (double)*(const float*)sdata;
-    } else if (svt == 11) {
-      num = *(const i16*)sdata ? -1.0 : 0.0;
-    } else if (svt != 0) {
-      return OLE_DISP_E_TYPEMISMATCH_;
-    }
-    ole_VariantClear(dst);
-    *(u16*)dst = vt;
-    if (vt == 3) *(i32*)ddata = (i32)num;
-    else if (vt == 2) *(i16*)ddata = (i16)num;
-    else if (vt == 20) *(i64*)ddata = (i64)num;
-    else if (vt == 5) *(double*)ddata = num;
-    else *(float*)ddata = (float)num;
-    return S_OK_;
-  }
-  return OLE_DISP_E_TYPEMISMATCH_;
+  out[len] = 0;
+  return true;
 }
 
-// ---- OLEAUT: safe arrays (1D, no lock tracking; Wine dlls/oleaut32/safearray.c) ----
+// Days-from-civil (Howard Hinnant) for DATE parse/format, self-contained
+// because the SystemTime helpers live further down this TU.
+static i64 ole_r13_days_from_civil(i64 y, u32 m, u32 d) {
+  y -= m <= 2;
+  const i64 era = (y >= 0 ? y : y - 399) / 400;
+  const u32 yoe = (u32)(y - era * 400);
+  const u32 doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const u32 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (i64)doe - 719468;
+}
+static void ole_r13_civil_from_days(i64 z, i64* y, u32* m, u32* d) {
+  z += 719468;
+  const i64 era = (z >= 0 ? z : z - 146096) / 146097;
+  const u32 doe = (u32)(z - era * 146097);
+  const u32 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const i64 yy = (i64)yoe + era * 400;
+  const u32 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const u32 mp = (5 * doy + 2) / 153;
+  *d = doy - (153 * mp + 2) / 5 + 1;
+  *m = mp + (mp < 10 ? 3 : -9);
+  *y = yy + (*m <= 2);
+}
+constexpr i64 kOleR13EpochDays = -25569;  // 1899-12-30 vs 1970-01-01
+
+static bool ole_r13_date_to_text(double v, char* buf, u32 cap) {
+  if (!(v >= -657434.0 && v <= 2958465.0)) return false;  // 100..9999
+  const i64 day_part = (i64)v;
+  double frac = v - (double)day_part;
+  if (frac < 0) frac = -frac;
+  i64 y;
+  u32 m, d;
+  ole_r13_civil_from_days(day_part + kOleR13EpochDays, &y, &m, &d);
+  i64 total_ms = (i64)(frac * 86400000.0 + 0.5);
+  if (total_ms >= 86400000) total_ms = 86399999;
+  const u32 hh = (u32)(total_ms / 3600000);
+  const u32 mm = (u32)((total_ms / 60000) % 60);
+  const u32 ss = (u32)((total_ms / 1000) % 60);
+  if (day_part == 0 && (hh || mm || ss))
+    snprintf(buf, cap, "%u:%02u:%02u", hh, mm, ss);
+  else if (!hh && !mm && !ss)
+    snprintf(buf, cap, "%u/%u/%lld", m, d, (long long)y);
+  else
+    snprintf(buf, cap, "%u/%u/%lld %u:%02u:%02u", m, d, (long long)y, hh,
+             mm, ss);
+  return true;
+}
+
+// Parse "yyyy-mm-dd[ hh:mm[:ss]]", "m/d/yyyy[ hh:mm[:ss]]" or a bare
+// "hh:mm[:ss]" into an OLE DATE. Anything else is a type mismatch.
+static bool ole_r13_text_to_date(const char* s, double* out) {
+  while (*s == ' ' || *s == '\t') ++s;
+  long a = 0, b = 0, c = 0;
+  int n = 0;
+  i64 year = 0;
+  u32 month = 0, day = 0;
+  bool have_date = false;
+  if (sscanf(s, "%ld-%ld-%ld%n", &a, &b, &c, &n) == 3 && a > 31) {
+    year = a; month = (u32)b; day = (u32)c; have_date = true;
+  } else if (sscanf(s, "%ld/%ld/%ld%n", &a, &b, &c, &n) == 3) {
+    month = (u32)a; day = (u32)b; year = c; have_date = true;
+  } else {
+    n = 0;
+  }
+  const char* rest = s + n;
+  long hh = 0, mm = 0, ss = 0;
+  bool have_time = false;
+  while (*rest == ' ' || *rest == '\t') ++rest;
+  if (*rest) {
+    int tn = 0;
+    if (sscanf(rest, "%ld:%ld:%ld%n", &hh, &mm, &ss, &tn) >= 2) {
+      have_time = true;
+      rest += tn;
+    } else if (!have_date) {
+      return false;
+    }
+    while (*rest == ' ' || *rest == '\t') ++rest;
+    // AM/PM suffix.
+    if ((rest[0] == 'A' || rest[0] == 'a' || rest[0] == 'P' ||
+         rest[0] == 'p') &&
+        (rest[1] == 'M' || rest[1] == 'm')) {
+      if ((rest[0] == 'P' || rest[0] == 'p') && hh < 12) hh += 12;
+      if ((rest[0] == 'A' || rest[0] == 'a') && hh == 12) hh = 0;
+      rest += 2;
+      while (*rest == ' ' || *rest == '\t') ++rest;
+    }
+    if (*rest) return false;
+  }
+  if (!have_date && !have_time) return false;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59)
+    return false;
+  double days = 0.0;
+  if (have_date) {
+    if (month < 1 || month > 12 || day < 1 || day > 31 || year < 100 ||
+        year > 9999)
+      return false;
+    // Reject rolled-over dates (Feb 30) by round-tripping the civil date.
+    const i64 dd = ole_r13_days_from_civil(year, month, day);
+    i64 ry;
+    u32 rm, rd;
+    ole_r13_civil_from_days(dd, &ry, &rm, &rd);
+    if (ry != year || rm != month || rd != day) return false;
+    days = (double)(dd - kOleR13EpochDays);
+  }
+  const double frac =
+      ((double)hh * 3600.0 + (double)mm * 60.0 + (double)ss) / 86400.0;
+  *out = days + (days < 0 ? -frac : frac);
+  return true;
+}
+
+// DECIMAL <-> long double / text. Layout inside the VARIANT: vt @0,
+// scale @2, sign @3 (0x80 = negative), Hi32 @4, Lo64 @8.
+static long double ole_r13_decimal_value(const u8* v) {
+  const u8 scale = v[2];
+  const bool neg = (v[3] & 0x80) != 0;
+  u32 hi;
+  u64 lo;
+  memcpy(&hi, v + 4, 4);
+  memcpy(&lo, v + 8, 8);
+  long double val = (long double)hi * 18446744073709551616.0L +
+                    (long double)lo;
+  for (u8 i = 0; i < scale; ++i) val /= 10.0L;
+  return neg ? -val : val;
+}
+// Build a DECIMAL (in a zeroed 24-byte VARIANT image) from long double,
+// choosing the smallest scale that represents it to 28 significant
+// digits. Overflow past 96 bits is DISP_E_OVERFLOW.
+static i32 ole_r13_decimal_from_ld(long double val, u8* v) {
+  if (val != val || val > 7.9228162514264337593543950335e28L ||
+      val < -7.9228162514264337593543950335e28L)
+    return kDispEOverflow;
+  const bool neg = val < 0;
+  long double mag = neg ? -val : val;
+  u8 scale = 0;
+  // Scale up while there is a fractional part worth keeping and room.
+  while (scale < 28 && mag < 7.9e27L) {
+    const long double ip = floorl(mag);
+    if (fabsl(mag - ip) < 1e-12L) break;
+    mag *= 10.0L;
+    ++scale;
+  }
+  mag = rintl(mag);
+  // Trailing zeros from the scale-up can be folded back.
+  while (scale > 0) {
+    const long double q = mag / 10.0L;
+    if (q != floorl(q)) break;
+    mag = q;
+    --scale;
+  }
+  const long double hi_ld = floorl(mag / 18446744073709551616.0L);
+  const long double lo_ld = mag - hi_ld * 18446744073709551616.0L;
+  if (hi_ld > 4294967295.0L) return kDispEOverflow;
+  const u32 hi = (u32)hi_ld;
+  const u64 lo = (u64)lo_ld;
+  memset(v, 0, 24);
+  *(u16*)v = kVtDecimal;
+  v[2] = scale;
+  v[3] = (neg && mag != 0) ? 0x80 : 0;
+  memcpy(v + 4, &hi, 4);
+  memcpy(v + 8, &lo, 8);
+  return S_OK_;
+}
+static void ole_r13_decimal_to_text(const u8* v, char* buf, u32 cap) {
+  const u8 scale = v[2];
+  const bool neg = (v[3] & 0x80) != 0;
+  u32 hi;
+  u64 lo;
+  memcpy(&hi, v + 4, 4);
+  memcpy(&lo, v + 8, 8);
+  // 96-bit to decimal digits via repeated division by 10^9.
+  u32 limbs[3] = {(u32)(lo & 0xFFFFFFFFu), (u32)(lo >> 32), hi};
+  char rev[40];
+  int nd = 0;
+  bool any = true;
+  while (any) {
+    u64 rem = 0;
+    for (int i = 2; i >= 0; --i) {
+      const u64 cur = (rem << 32) | limbs[i];
+      limbs[i] = (u32)(cur / 1000000000u);
+      rem = cur % 1000000000u;
+    }
+    any = limbs[0] || limbs[1] || limbs[2];
+    if (any) {
+      for (int i = 0; i < 9; ++i) {
+        rev[nd++] = (char)('0' + (rem % 10));
+        rem /= 10;
+      }
+    } else {
+      if (rem == 0 && nd == 0) rev[nd++] = '0';
+      while (rem) {
+        rev[nd++] = (char)('0' + (rem % 10));
+        rem /= 10;
+      }
+    }
+  }
+  // rev[] holds digits least-significant first; insert the point.
+  char digits[48];
+  int total = nd > scale ? nd : scale + 1;
+  for (int i = 0; i < total; ++i)
+    digits[i] = i < nd ? rev[nd - 1 - i] : '0';
+  // Leading zeros were padded at the front conceptually: rebuild.
+  if (nd <= scale) {
+    digits[0] = '0';
+    for (int i = 0; i < scale - nd; ++i) digits[1 + i] = '0';
+    for (int i = 0; i < nd; ++i) digits[1 + (scale - nd) + i] = rev[nd - 1 - i];
+    total = scale + 1;
+  }
+  digits[total] = 0;
+  if (scale == 0) {
+    snprintf(buf, cap, "%s%s", neg ? "-" : "", digits);
+  } else {
+    const int intlen = total - scale;
+    snprintf(buf, cap, "%s%.*s.%s", neg ? "-" : "", intlen, digits,
+             digits + intlen);
+  }
+}
+
+// Numeric view of a scalar source. Integer sources also fill the exact
+// __int128 when they fit, so 64-bit conversions never round-trip double.
+struct ole_r13_num {
+  long double ld = 0;
+  __int128 exact = 0;
+  bool has_exact = false;
+  bool is_bool = false;
+};
+static bool ole_r13_source_number(const u8* src, u16 svt, ole_r13_num* n) {
+  const u8* d = src + 8;
+  switch (svt) {
+    case kVtEmpty: n->ld = 0; n->exact = 0; n->has_exact = true; return true;
+    case kVtI1: n->exact = (int)*(const signed char*)d; break;
+    case kVtUi1: n->exact = *(const u8*)d; break;
+    case kVtI2: n->exact = *(const i16*)d; break;
+    case kVtUi2: n->exact = *(const u16*)d; break;
+    case kVtI4: case kVtInt: case kVtError:
+      n->exact = *(const i32*)d; break;
+    case kVtUi4: case kVtUint: n->exact = *(const u32*)d; break;
+    case kVtI8: n->exact = *(const i64*)d; break;
+    case kVtUi8: n->exact = (unsigned __int128)*(const u64*)d; break;
+    case kVtBool:
+      n->exact = *(const i16*)d ? -1 : 0;
+      n->is_bool = true;
+      break;
+    case kVtR4: n->ld = (long double)*(const float*)d; return true;
+    case kVtR8: case kVtDate: n->ld = (long double)*(const double*)d;
+      return true;
+    case kVtCy: {
+      i64 cy;
+      memcpy(&cy, d, 8);
+      n->ld = (long double)cy / 10000.0L;
+      return true;
+    }
+    case kVtDecimal: n->ld = ole_r13_decimal_value(src); return true;
+    default: return false;
+  }
+  n->has_exact = true;
+  n->ld = (long double)n->exact;
+  return true;
+}
+
+// Parse numeric text (BSTR source): optional sign, digits with optional
+// fraction/exponent, &H/&O radix forms, True/False. Trailing junk is a
+// type mismatch; magnitude overflow is reported by the caller via ld.
+static i32 ole_r13_parse_number_text(const char* s, ole_r13_num* n) {
+  while (*s == ' ' || *s == '\t') ++s;
+  char lower[16];
+  u32 li = 0;
+  while (s[li] && li + 1 < sizeof(lower) &&
+         ((s[li] >= 'a' && s[li] <= 'z') || (s[li] >= 'A' && s[li] <= 'Z') ||
+          s[li] == '#')) {
+    lower[li] = (char)tolower((unsigned char)s[li]);
+    ++li;
+  }
+  lower[li] = 0;
+  const char* tail = s + li;
+  while (*tail == ' ' || *tail == '\t') ++tail;
+  if (*tail == 0 &&
+      (strcmp(lower, "true") == 0 || strcmp(lower, "#true#") == 0)) {
+    n->ld = -1; n->exact = -1; n->has_exact = true; n->is_bool = true;
+    return S_OK_;
+  }
+  if (*tail == 0 &&
+      (strcmp(lower, "false") == 0 || strcmp(lower, "#false#") == 0)) {
+    n->ld = 0; n->exact = 0; n->has_exact = true; n->is_bool = true;
+    return S_OK_;
+  }
+  if (s[0] == '&' && (s[1] == 'H' || s[1] == 'h' || s[1] == 'O' ||
+                      s[1] == 'o')) {
+    const int base = (s[1] == 'H' || s[1] == 'h') ? 16 : 8;
+    char* end = nullptr;
+    const long long v = strtoll(s + 2, &end, base);
+    if (end == s + 2) return OLE_DISP_E_TYPEMISMATCH_;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end) return OLE_DISP_E_TYPEMISMATCH_;
+    n->exact = v; n->ld = (long double)v; n->has_exact = true;
+    return S_OK_;
+  }
+  char* end = nullptr;
+  const long double v = strtold(s, &end);
+  if (end == s) return OLE_DISP_E_TYPEMISMATCH_;
+  while (*end == ' ' || *end == '\t') ++end;
+  if (*end) return OLE_DISP_E_TYPEMISMATCH_;
+  n->ld = v;
+  return S_OK_;
+}
+
+// Store `n` as target type vt into a zeroed temp VARIANT image.
+static i32 ole_r13_store_number(const ole_r13_num& n, u16 vt, u8* tmp) {
+  u8* d = tmp + 8;
+  const bool int_target =
+      vt == kVtI1 || vt == kVtUi1 || vt == kVtI2 || vt == kVtUi2 ||
+      vt == kVtI4 || vt == kVtUi4 || vt == kVtI8 || vt == kVtUi8 ||
+      vt == kVtInt || vt == kVtUint || vt == kVtError;
+  if (int_target) {
+    __int128 lo = 0, hi = 0;
+    switch (vt) {
+      case kVtI1: lo = -128; hi = 127; break;
+      case kVtUi1: lo = 0; hi = 255; break;
+      case kVtI2: lo = -32768; hi = 32767; break;
+      case kVtUi2: lo = 0; hi = 65535; break;
+      case kVtI4: case kVtInt: case kVtError:
+        lo = INT32_MIN; hi = INT32_MAX; break;
+      case kVtUi4: case kVtUint: lo = 0; hi = 4294967295LL; break;
+      case kVtI8: lo = (__int128)INT64_MIN; hi = (__int128)INT64_MAX; break;
+      case kVtUi8: lo = 0; hi = (__int128)UINT64_MAX; break;
+      default: break;
+    }
+    __int128 v;
+    if (n.has_exact) {
+      v = n.exact;
+    } else {
+      if (n.ld != n.ld || n.ld > 3.4e38L || n.ld < -3.4e38L)
+        return kDispEOverflow;
+      const long double r = rintl(n.ld);  // bankers rounding
+      if (r < (long double)lo || r > (long double)hi)
+        return kDispEOverflow;
+      v = (__int128)r;
+    }
+    if (v < lo || v > hi) return kDispEOverflow;
+    *(u16*)tmp = vt;
+    switch (vt) {
+      case kVtI1: case kVtUi1: *d = (u8)v; break;
+      case kVtI2: case kVtUi2: *(u16*)d = (u16)v; break;
+      case kVtI4: case kVtUi4: case kVtInt: case kVtUint: case kVtError:
+        *(u32*)d = (u32)v; break;
+      default: *(u64*)d = (u64)v; break;
+    }
+    return S_OK_;
+  }
+  switch (vt) {
+    case kVtR4: {
+      if (n.ld != n.ld) return kDispEOverflow;
+      if (n.ld > 3.4028235e38L || n.ld < -3.4028235e38L)
+        return kDispEOverflow;
+      *(u16*)tmp = vt;
+      *(float*)d = (float)n.ld;
+      return S_OK_;
+    }
+    case kVtR8:
+    case kVtDate: {
+      if (n.ld != n.ld || n.ld > 1.7976931348623157e308L ||
+          n.ld < -1.7976931348623157e308L)
+        return kDispEOverflow;
+      if (vt == kVtDate && (n.ld < -657434.0L || n.ld > 2958465.0L))
+        return kDispEOverflow;
+      *(u16*)tmp = vt;
+      *(double*)d = (double)n.ld;
+      return S_OK_;
+    }
+    case kVtBool:
+      *(u16*)tmp = vt;
+      *(i16*)d = (n.ld != 0.0L) ? -1 : 0;
+      return S_OK_;
+    case kVtCy: {
+      const long double scaled = rintl(n.ld * 10000.0L);
+      if (scaled != scaled || scaled > (long double)INT64_MAX ||
+          scaled < (long double)INT64_MIN)
+        return kDispEOverflow;
+      *(u16*)tmp = vt;
+      const i64 cy = (i64)scaled;
+      memcpy(d, &cy, 8);
+      return S_OK_;
+    }
+    case kVtDecimal:
+      return ole_r13_decimal_from_ld(n.ld, tmp);
+    default:
+      return OLE_DISP_E_TYPEMISMATCH_;
+  }
+}
+
+// Format a scalar source as BSTR text (no BSTR/EMPTY/NULL handling here).
+static i32 ole_r13_format_bstr(const u8* src, u16 svt, char* buf, u32 cap) {
+  const u8* d = src + 8;
+  switch (svt) {
+    case kVtI1: snprintf(buf, cap, "%d", (int)*(const signed char*)d); return S_OK_;
+    case kVtUi1: snprintf(buf, cap, "%u", (unsigned)*(const u8*)d);
+      return S_OK_;
+    case kVtI2: snprintf(buf, cap, "%d", (int)*(const i16*)d); return S_OK_;
+    case kVtUi2: snprintf(buf, cap, "%u", (unsigned)*(const u16*)d);
+      return S_OK_;
+    case kVtI4: case kVtInt:
+      snprintf(buf, cap, "%d", *(const i32*)d); return S_OK_;
+    case kVtUi4: case kVtUint:
+      snprintf(buf, cap, "%u", *(const u32*)d); return S_OK_;
+    case kVtI8:
+      snprintf(buf, cap, "%lld", (long long)*(const i64*)d); return S_OK_;
+    case kVtUi8:
+      snprintf(buf, cap, "%llu", (unsigned long long)*(const u64*)d);
+      return S_OK_;
+    case kVtR4: snprintf(buf, cap, "%.7g", (double)*(const float*)d);
+      return S_OK_;
+    case kVtR8: snprintf(buf, cap, "%.15g", *(const double*)d);
+      return S_OK_;
+    case kVtBool:
+      snprintf(buf, cap, "%s", *(const i16*)d ? "True" : "False");
+      return S_OK_;
+    case kVtDate:
+      return ole_r13_date_to_text(*(const double*)d, buf, cap)
+                 ? S_OK_
+                 : kDispEOverflow;
+    case kVtCy: {
+      i64 cy;
+      memcpy(&cy, d, 8);
+      const bool neg = cy < 0;
+      const u64 mag = neg ? (u64)(-(cy + 1)) + 1 : (u64)cy;
+      char frac[8];
+      snprintf(frac, sizeof(frac), "%04llu",
+               (unsigned long long)(mag % 10000));
+      int fl = 4;
+      while (fl > 0 && frac[fl - 1] == '0') frac[--fl] = 0;
+      if (fl)
+        snprintf(buf, cap, "%s%llu.%s", neg ? "-" : "",
+                 (unsigned long long)(mag / 10000), frac);
+      else
+        snprintf(buf, cap, "%s%llu", neg ? "-" : "",
+                 (unsigned long long)(mag / 10000));
+      return S_OK_;
+    }
+    case kVtDecimal:
+      ole_r13_decimal_to_text(src, buf, cap);
+      return S_OK_;
+    default:
+      return OLE_DISP_E_TYPEMISMATCH_;
+  }
+}
+
+i32 TRT_GUEST_ABI ole_VariantChangeType(void* dst, const void* src, u16 flags,
+                                        u16 vt) {
+  (void)flags;  // NOVALUEPROP/ALPHABOOL: no default-property evaluation
+                // exists to suppress; bool text is already alphabetic.
+  if (!dst || !src) return E_INVALIDARG_;
+  if (!ole_variant_type_valid(vt)) return kDispEBadVartype;
+
+  // Dereference BYREF / VT_VARIANT sources into an owned temp first.
+  u8 owned[24];
+  memset(owned, 0, sizeof(owned));
+  const u8* s = (const u8*)src;
+  u16 svt = *(const u16*)src;
+  bool have_owned = false;
+  if ((svt & kVtByref) || svt == kVtVariant) {
+    const i32 hr = ole_VariantCopyInd(owned, src);
+    if (hr != S_OK_) return hr;
+    have_owned = true;
+    s = owned;
+    svt = *(const u16*)owned;
+  }
+  struct owned_guard {
+    u8* p;
+    bool active;
+    ~owned_guard() { if (active) ole_VariantClear(p); }
+  } guard{owned, have_owned};
+
+  if (svt == vt) return ole_VariantCopy(dst, s);
+
+  u8 tmp[24];
+  memset(tmp, 0, sizeof(tmp));
+  i32 hr = OLE_DISP_E_TYPEMISMATCH_;
+
+  ole_r13_num probe;
+  const bool src_scalar = svt == kVtEmpty || svt == kVtNull ||
+                          svt == kVtBstr || svt == kVtDispatch ||
+                          svt == kVtUnknown ||
+                          ole_r13_source_number(s, svt, &probe);
+  if (!src_scalar || (vt & (kVtByref | kVtArray | kVtVector)) ||
+      vt == kVtRecord || vt == kVtVariant) {
+    char line[96];
+    snprintf(line, sizeof(line),
+             "oleaut32: VariantChangeType vt %u -> %u unsupported "
+             "(DISP_E_TYPEMISMATCH)",
+             (unsigned)svt, (unsigned)vt);
+    trt_core_log(line);
+    return OLE_DISP_E_TYPEMISMATCH_;
+  }
+
+  if (vt == kVtDispatch || vt == kVtUnknown) {
+    if (svt != kVtDispatch && svt != kVtUnknown)
+      return OLE_DISP_E_TYPEMISMATCH_;
+    void* punk = *(void* const*)(s + 8);
+    if (!punk) {
+      *(u16*)tmp = vt;
+      hr = S_OK_;
+    } else {
+      static const u8 kIidDispatch[16] = {0x00,0x02,0x04,0x00,0x00,0x00,
+                                          0x00,0x00,0xC0,0x00,0x00,0x00,
+                                          0x00,0x00,0x00,0x46};
+      static const u8 kIidUnknown[16] = {0,0,0,0,0,0,0,0,
+                                         0xC0,0,0,0,0,0,0,0x46};
+      void* out = nullptr;
+      hr = ole_iunknown_qi(punk,
+                           vt == kVtDispatch ? kIidDispatch : kIidUnknown,
+                           &out);
+      if (hr == S_OK_) {
+        *(u16*)tmp = vt;
+        *(void**)(tmp + 8) = out;  // QI already AddRef'd
+      }
+    }
+  } else if (svt == kVtDispatch || svt == kVtUnknown ||
+             svt == kVtRecord) {
+    // Default-property / record-field extraction would be faking it.
+    char line[96];
+    snprintf(line, sizeof(line),
+             "oleaut32: VariantChangeType vt %u -> %u needs a default "
+             "property/record (DISP_E_TYPEMISMATCH)",
+             (unsigned)svt, (unsigned)vt);
+    trt_core_log(line);
+    return OLE_DISP_E_TYPEMISMATCH_;
+  } else if (vt == kVtBstr) {
+    if (svt == kVtNull) return OLE_DISP_E_TYPEMISMATCH_;
+    char text[128];
+    text[0] = 0;
+    if (svt != kVtEmpty) {
+      hr = ole_r13_format_bstr(s, svt, text, sizeof(text));
+      if (hr != S_OK_) return hr;
+    }
+    u16 wide[128];
+    ole_wide_from_chars(text, wide, 128);
+    u16* b = ole_SysAllocString(wide);
+    if (!b) return kEOutOfMemory;
+    *(u16*)tmp = kVtBstr;
+    *(void**)(tmp + 8) = b;
+    hr = S_OK_;
+  } else if (vt == kVtEmpty || vt == kVtNull) {
+    return OLE_DISP_E_TYPEMISMATCH_;
+  } else {
+    // Numeric / bool / date / cy / decimal target.
+    if (svt == kVtNull) return OLE_DISP_E_TYPEMISMATCH_;
+    ole_r13_num n;
+    if (svt == kVtBstr) {
+      const u16* b = *(const u16* const*)(s + 8);
+      char text[256];
+      if (!b || !ole_bstr_to_ascii(b, text, sizeof(text)))
+        return OLE_DISP_E_TYPEMISMATCH_;
+      if (vt == kVtDate) {
+        double dv = 0;
+        if (!ole_r13_text_to_date(text, &dv))
+          return OLE_DISP_E_TYPEMISMATCH_;
+        n.ld = (long double)dv;
+      } else {
+        hr = ole_r13_parse_number_text(text, &n);
+        if (hr != S_OK_) return hr;
+      }
+    } else if (!ole_r13_source_number(s, svt, &n)) {
+      return OLE_DISP_E_TYPEMISMATCH_;
+    }
+    hr = ole_r13_store_number(n, vt, tmp);
+  }
+  if (hr != S_OK_) {
+    ole_VariantClear(tmp);
+    return hr;
+  }
+  hr = ole_VariantClear(dst);
+  if (hr != S_OK_) {
+    ole_VariantClear(tmp);
+    return hr;
+  }
+  memcpy(dst, tmp, 24);
+  return S_OK_;
+}
+
+// ---- OLEAUT: safe arrays (multi-dim, real SAFEARRAY layout) ----
+// R13: the descriptor now matches the x64 SAFEARRAY layout a guest can
+// legitimately read/write directly (SafeArrayAllocDescriptor + manual
+// rgsabound + SafeArrayAllocData is a real pattern):
+//   cDims u16 @0, fFeatures u16 @2, cbElements u32 @4, cLocks u32 @8,
+//   pvData ptr @16, rgsabound[8] {cElements u32, lLbound i32} @24.
+// Internal fields (vt, total element count) live after the bounds where
+// no guest writes. Bounds are stored leftmost-dimension-first (the
+// descriptor order); SafeArrayCreate's rgsabound argument is in the
+// opposite order (rightmost first, per MSDN) and is reversed on entry.
+// Data is column-major: the leftmost index varies fastest.
+// Locking is real: Destroy/Get/Put/Redim on a locked array fail
+// DISP_E_ARRAYISLOCKED, Unlock below zero fails E_UNEXPECTED.
+struct safearray_bound {
+  u32 elements;
+  i32 lower;
+};
 struct safearray {
-  u32 dims;
-  u32 features;
+  u16 dims;
+  u16 features;
   u32 element_bytes;
   u32 locks;
+  u32 reserved_;
   void* data;
-  u32 elements;
-  u32 lower;
-  u16 vt;  // element vartype (the old GetVartype always answered VT_VARIANT)
+  safearray_bound bounds[8];
+  u16 vt;        // internal: element vartype
+  u32 elements;  // internal: total element count (product of bounds)
 };
+constexpr i32 kDispEArrayIsLocked = (i32)0x8002000Du;
+constexpr u32 kSaMaxDims = 8;
 
 // Wine SAFEARRAY_GetVTSize: byte size of one element of type vt, 0 for a
-// type that cannot be an array element. The old table was wrong in eight
-// places (I4/R4 2->4, BOOL 1->2, UI1 2->1, UI2 4->2, UI4 8->4, BSTR 4->8,
-// and DISPATCH/VARIANT/UNKNOWN/DECIMAL/ERROR/UI8 were missing entirely),
-// so every array of those types read and wrote at the wrong stride.
+// type that cannot be an array element.
 u32 ole_safearray_elem_size(u16 vt) {
   switch (vt) {
     case kVtI1: case kVtUi1: return 1;
@@ -917,24 +1484,71 @@ u32 ole_safearray_elem_size(u16 vt) {
     default: return 0;
   }
 }
-u16* TRT_GUEST_ABI ole_SafeArrayCreateVector(u32 vt, u32 lower, u32 elements) {
-  // VT_RECORD: Wine uses a 32-byte placeholder element size here, but the
-  // real size comes from IRecordInfo, which CreateVector does not take —
-  // returning NULL is the honest answer instead of a wrong stride. Any
-  // vt GetVTSize does not know also returns NULL.
-  const u32 eb = ole_safearray_elem_size((u16)vt);
-  if (!eb) return nullptr;
-  safearray* sa = (safearray*)malloc(sizeof(safearray));
+
+// Total elements from the descriptor bounds; false on overflow or a
+// dimension count this bridge does not model.
+static bool ole_safearray_total(safearray* sa, u32* total) {
+  if (sa->dims == 0 || sa->dims > kSaMaxDims) return false;
+  u64 t = 1;
+  for (u32 i = 0; i < sa->dims; ++i) {
+    t *= sa->bounds[i].elements;
+    if (t > 0x40000000ull) return false;  // 1G elements: refuse, not wrap
+  }
+  *total = (u32)t;
+  return true;
+}
+
+// Flat column-major offset for rgIndices (leftmost first), or -1 when an
+// index is outside its bound.
+static i64 ole_safearray_offset(safearray* sa, const i32* idx) {
+  i64 offset = 0;
+  i64 stride = 1;
+  for (u32 i = 0; i < sa->dims; ++i) {
+    const i64 rel = (i64)idx[i] - (i64)sa->bounds[i].lower;
+    if (rel < 0 || rel >= (i64)sa->bounds[i].elements) return -1;
+    offset += rel * stride;
+    stride *= sa->bounds[i].elements;
+  }
+  return offset;
+}
+
+static safearray* ole_safearray_alloc(u16 vt, u32 dims,
+                                      const safearray_bound* bounds_l2r) {
+  const u32 eb = ole_safearray_elem_size(vt);
+  if (!eb || dims == 0 || dims > kSaMaxDims) return nullptr;
+  safearray* sa = (safearray*)calloc(1, sizeof(safearray));
   if (!sa) return nullptr;
-  sa->dims = 1;
-  sa->features = 0;
+  sa->dims = (u16)dims;
+  sa->features = 0x0080;  // FADF_HAVEVARTYPE
   sa->element_bytes = eb;
-  sa->locks = 0;
-  sa->elements = elements;
-  sa->lower = lower;
-  sa->vt = (u16)vt;
-  sa->data = elements ? calloc(elements, eb) : nullptr;
-  return (u16*)sa;
+  sa->vt = vt;
+  for (u32 i = 0; i < dims; ++i) sa->bounds[i] = bounds_l2r[i];
+  u32 total = 0;
+  if (!ole_safearray_total(sa, &total)) {
+    free(sa);
+    return nullptr;
+  }
+  sa->elements = total;
+  if (total) {
+    if ((u64)total * eb > 0x80000000ull) {  // >2GB of elements: refuse
+      free(sa);
+      return nullptr;
+    }
+    sa->data = calloc(total, eb);
+    if (!sa->data) {
+      free(sa);
+      return nullptr;
+    }
+  }
+  return sa;
+}
+
+u16* TRT_GUEST_ABI ole_SafeArrayCreateVector(u32 vt, u32 lower,
+                                              u32 elements) {
+  // VT_RECORD: the real element size comes from IRecordInfo, which
+  // CreateVector does not take — NULL is the honest answer.
+  const safearray_bound b{elements, (i32)lower};
+  return (u16*)ole_safearray_alloc((u16)vt, 1, &b);
 }
 
 // Free one element's owned data (BSTR / VARIANT contents / interface),
@@ -961,12 +1575,17 @@ void ole_safearray_clear_element(safearray* sa, u32 i) {
 }
 
 // Deep-copy one element from src to dst (dst already cleared): BSTR is
-// re-allocated, VARIANT goes through VariantCopy, interfaces AddRef.
+// re-allocated (NULL stays NULL), VARIANT goes through VariantCopy,
+// interfaces AddRef.
 i32 ole_safearray_copy_element(safearray* sa, u32 i, const void* from) {
   u8* el = (u8*)sa->data + (size_t)i * sa->element_bytes;
   switch (sa->vt) {
     case kVtBstr: {
       const u16* b = *(const u16* const*)from;
+      if (!b) {
+        *(u16**)el = nullptr;
+        return S_OK_;
+      }
       u16* nb = ole_SysAllocStringByteLen((const char*)b,
                                           ole_SysStringByteLen(b));
       if (!nb) return kEOutOfMemory;
@@ -987,26 +1606,29 @@ i32 ole_safearray_copy_element(safearray* sa, u32 i, const void* from) {
       return S_OK_;
   }
 }
-// SafeArrayCreate (oleaut32 ordinal 15): the descriptor form of the call.
-// SAFEARRAYBOUND is { ULONG cElements; LONG lLbound; }. This bridge models one
-// dimension, so a multi-dimensional request fails visibly (NULL) exactly as the
-// real API does when it cannot satisfy the descriptor.
+
+// SafeArrayCreate (oleaut32 ordinal 15). rgsabound[0] describes the
+// RIGHTMOST dimension (MSDN); the descriptor stores leftmost first.
 u16* TRT_GUEST_ABI ole_SafeArrayCreate(u32 vt, u32 dims, const void* bounds) {
-  if (dims != 1 || !bounds) {
-    if (dims > 1)
-      trt_core_log("oleaut32: SafeArrayCreate(dims>1) -> NULL (1-D only)");
+  if (dims == 0 || dims > kSaMaxDims || !bounds) {
+    if (dims > kSaMaxDims)
+      trt_core_log("oleaut32: SafeArrayCreate(dims>8) -> NULL");
     return nullptr;
   }
-  const u32 elements = *(const u32*)bounds;
-  const i32 lower = *(const i32*)((const u8*)bounds + 4);
-  return ole_SafeArrayCreateVector(vt, (u32)lower, elements);
+  safearray_bound l2r[kSaMaxDims];
+  for (u32 i = 0; i < dims; ++i) {
+    const u8* b = (const u8*)bounds + (size_t)(dims - 1 - i) * 8;
+    l2r[i].elements = *(const u32*)b;
+    l2r[i].lower = *(const i32*)(b + 4);
+  }
+  return (u16*)ole_safearray_alloc((u16)vt, dims, l2r);
 }
 
 i32 TRT_GUEST_ABI ole_SafeArrayDestroy(u16* h) {
   safearray* sa = (safearray*)h;
   if (!sa) return S_OK_;
+  if (sa->locks) return kDispEArrayIsLocked;
   if (sa->data) {
-    // The old Destroy leaked every element's BSTR/VARIANT/interface.
     for (u32 i = 0; i < sa->elements; ++i)
       ole_safearray_clear_element(sa, i);
     free(sa->data);
@@ -1016,10 +1638,11 @@ i32 TRT_GUEST_ABI ole_SafeArrayDestroy(u16* h) {
 }
 
 // Wine SafeArrayDestroyData (oleaut32 ordinal 39): destroy the elements
-// and free the data, but keep the descriptor alive (data NULL, 0 elems).
+// and free the data, but keep the descriptor alive.
 i32 TRT_GUEST_ABI ole_SafeArrayDestroyData(u16* h) {
   safearray* sa = (safearray*)h;
   if (!sa) return E_INVALIDARG_;
+  if (sa->locks) return kDispEArrayIsLocked;
   if (sa->data) {
     for (u32 i = 0; i < sa->elements; ++i)
       ole_safearray_clear_element(sa, i);
@@ -1030,62 +1653,78 @@ i32 TRT_GUEST_ABI ole_SafeArrayDestroyData(u16* h) {
   return S_OK_;
 }
 
-// Wine SafeArrayRedim (oleaut32 ordinal 40): change the 1-D bounds.
-// SAFEARRAYBOUND is { ULONG cElements; LONG lLbound; }. Truncated
-// elements are destroyed; new elements are zero-filled.
+// Wine SafeArrayRedim (oleaut32 ordinal 40): change the RIGHTMOST
+// dimension's bound. That dimension is the slowest-varying, so growing
+// appends zeroed slabs and shrinking destroys the tail — no element
+// moves. Truncated elements are destroyed first.
 i32 TRT_GUEST_ABI ole_SafeArrayRedim(u16* h, const void* bound) {
   safearray* sa = (safearray*)h;
   if (!sa || !bound) return E_INVALIDARG_;
-  const u32 new_elems = *(const u32*)bound;
+  if (sa->locks) return kDispEArrayIsLocked;
+  if (sa->dims == 0 || sa->dims > kSaMaxDims) return E_INVALIDARG_;
+  const u32 new_count = *(const u32*)bound;
   const i32 new_lower = *(const i32*)((const u8*)bound + 4);
-  if (new_elems < sa->elements) {
-    for (u32 i = new_elems; i < sa->elements; ++i)
+  u64 slab = 1;  // elements per rightmost slice
+  for (u32 i = 0; i + 1 < sa->dims; ++i) slab *= sa->bounds[i].elements;
+  const u64 new_total64 = slab * new_count;
+  if (new_total64 > 0x40000000ull ||
+      new_total64 * sa->element_bytes > 0x80000000ull)
+    return kEOutOfMemory;
+  const u32 new_total = (u32)new_total64;
+  if (new_total < sa->elements) {
+    for (u32 i = new_total; i < sa->elements; ++i)
       ole_safearray_clear_element(sa, i);
   }
   void* nd = nullptr;
-  if (new_elems) {
-    nd = realloc(sa->data, (size_t)new_elems * sa->element_bytes);
+  if (new_total) {
+    nd = realloc(sa->data, (size_t)new_total * sa->element_bytes);
     if (!nd) return kEOutOfMemory;
-    if (new_elems > sa->elements)
+    if (new_total > sa->elements)
       memset((u8*)nd + (size_t)sa->elements * sa->element_bytes, 0,
-             (size_t)(new_elems - sa->elements) * sa->element_bytes);
+             (size_t)(new_total - sa->elements) * sa->element_bytes);
   } else {
     free(sa->data);
   }
   sa->data = nd;
-  sa->elements = new_elems;
-  sa->lower = (u32)new_lower;
+  sa->elements = new_total;
+  sa->bounds[sa->dims - 1].elements = new_count;
+  sa->bounds[sa->dims - 1].lower = new_lower;
   return S_OK_;
 }
 
-// Wine SafeArrayCopy (oleaut32 ordinal 27): deep copy of the whole array.
+// Wine SafeArrayCopy (oleaut32 ordinal 27): deep copy, bounds included.
 i32 TRT_GUEST_ABI ole_SafeArrayCopy(u16* src, u16** out) {
   if (!out) return E_INVALIDARG_;
   *out = nullptr;
   if (!src) return S_OK_;  // Wine: copying NULL yields NULL, S_OK
   safearray* s = (safearray*)src;
-  u16* n = ole_SafeArrayCreateVector(s->vt, s->lower, s->elements);
-  if (!n) return kEOutOfMemory;
-  safearray* d = (safearray*)n;
+  safearray* d = ole_safearray_alloc(s->vt, s->dims, s->bounds);
+  if (!d) return kEOutOfMemory;
   for (u32 i = 0; i < s->elements; ++i) {
     i32 hr = ole_safearray_copy_element(
         d, i, (const u8*)s->data + (size_t)i * s->element_bytes);
     if (hr != S_OK_) {
-      ole_SafeArrayDestroy(n);
+      ole_SafeArrayDestroy((u16*)d);
       return hr;
     }
   }
-  *out = n;
+  *out = (u16*)d;
   return S_OK_;
 }
 
 // Wine SafeArrayCopyData (oleaut32 ordinal 412): copy data into an
-// existing array of the same type and element count.
+// existing array of the same type, dims and bounds.
 i32 TRT_GUEST_ABI ole_SafeArrayCopyData(u16* src, u16* dst) {
   if (!src || !dst) return E_INVALIDARG_;
   safearray* s = (safearray*)src;
   safearray* d = (safearray*)dst;
-  if (s->vt != d->vt || s->elements != d->elements) return E_INVALIDARG_;
+  if (d->locks) return kDispEArrayIsLocked;
+  if (s->vt != d->vt || s->dims != d->dims || s->elements != d->elements)
+    return E_INVALIDARG_;
+  for (u32 i = 0; i < s->dims; ++i)
+    if (s->bounds[i].elements != d->bounds[i].elements ||
+        s->bounds[i].lower != d->bounds[i].lower)
+      return E_INVALIDARG_;
   for (u32 i = 0; i < s->elements; ++i) {
     ole_safearray_clear_element(d, i);
     i32 hr = ole_safearray_copy_element(
@@ -1103,7 +1742,8 @@ int TRT_GUEST_ABI ole_SafeArrayLock(u16* h) {
 int TRT_GUEST_ABI ole_SafeArrayUnlock(u16* h) {
   safearray* sa = (safearray*)h;
   if (!sa) return E_INVALIDARG_;
-  if (sa->locks) --sa->locks;
+  if (!sa->locks) return (int)0x8000FFFFu;  // E_UNEXPECTED
+  --sa->locks;
   return S_OK_;
 }
 int TRT_GUEST_ABI ole_SafeArrayAccessData(u16* h, void** data) {
@@ -1117,7 +1757,7 @@ int TRT_GUEST_ABI ole_SafeArrayUnaccessData(u16* h) {
   return ole_SafeArrayUnlock(h);
 }
 u32 TRT_GUEST_ABI ole_SafeArrayGetDim(u16* h) {
-  return h ? 1 : 0;
+  return h ? ((safearray*)h)->dims : 0;
 }
 int TRT_GUEST_ABI ole_SafeArrayGetVartype(u16* h, u16* out) {
   safearray* sa = (safearray*)h;
@@ -1127,29 +1767,34 @@ int TRT_GUEST_ABI ole_SafeArrayGetVartype(u16* h, u16* out) {
 }
 int TRT_GUEST_ABI ole_SafeArrayGetUBound(u16* h, u32 dim, i32* out) {
   safearray* sa = (safearray*)h;
-  if (!sa || !out || dim != 1) return E_INVALIDARG_;
-  *out = (i32)(sa->lower + sa->elements - 1);
+  if (!sa || !out || dim < 1 || dim > sa->dims) return E_INVALIDARG_;
+  const safearray_bound& b = sa->bounds[dim - 1];
+  *out = b.lower + (i32)b.elements - 1;
   return S_OK_;
 }
 int TRT_GUEST_ABI ole_SafeArrayGetLBound(u16* h, u32 dim, i32* out) {
   safearray* sa = (safearray*)h;
-  if (!sa || !out || dim != 1) return E_INVALIDARG_;
-  *out = (i32)sa->lower;
+  if (!sa || !out || dim < 1 || dim > sa->dims) return E_INVALIDARG_;
+  *out = sa->bounds[dim - 1].lower;
   return S_OK_;
 }
 int TRT_GUEST_ABI ole_SafeArrayGetElement(u16* h, const i32* idx,
                                           void* out) {
   safearray* sa = (safearray*)h;
   if (!sa || !idx || !out) return E_INVALIDARG_;
-  const u32 i = (u32)(*idx - (i32)sa->lower);
-  if (i >= sa->elements) return E_INVALIDARG_;
-  // A raw memcpy hands the caller a second owner of a BSTR/interface/
-  // VARIANT — the old code did that, so freeing either side corrupted
-  // the other. Deep-copy on the way out instead.
-  const void* from = (const u8*)sa->data + (size_t)i * sa->element_bytes;
+  if (sa->locks) return kDispEArrayIsLocked;
+  const i64 off = ole_safearray_offset(sa, idx);
+  if (off < 0) return E_INVALIDARG_;
+  // Deep-copy on the way out: a raw memcpy would hand the caller a
+  // second owner of a BSTR/interface/VARIANT.
+  const void* from = (const u8*)sa->data + (size_t)off * sa->element_bytes;
   switch (sa->vt) {
     case kVtBstr: {
       const u16* b = *(const u16* const*)from;
+      if (!b) {
+        *(u16**)out = nullptr;
+        return S_OK_;
+      }
       u16* nb = ole_SysAllocStringByteLen((const char*)b,
                                           ole_SysStringByteLen(b));
       if (!nb) return kEOutOfMemory;
@@ -1174,19 +1819,19 @@ int TRT_GUEST_ABI ole_SafeArrayPutElement(u16* h, const i32* idx,
                                           const void* v) {
   safearray* sa = (safearray*)h;
   if (!sa || !idx || !v) return E_INVALIDARG_;
-  const u32 i = (u32)(*idx - (i32)sa->lower);
-  if (i >= sa->elements) return E_INVALIDARG_;
-  // The old code memcpy'd over the slot and leaked whatever it held.
-  ole_safearray_clear_element(sa, i);
-  return ole_safearray_copy_element(sa, i, v);
+  if (sa->locks) return kDispEArrayIsLocked;
+  const i64 off = ole_safearray_offset(sa, idx);
+  if (off < 0) return E_INVALIDARG_;
+  ole_safearray_clear_element(sa, (u32)off);
+  return ole_safearray_copy_element(sa, (u32)off, v);
 }
 int TRT_GUEST_ABI ole_SafeArrayPtrOfIndex(u16* h, const i32* idx,
                                          void** ppvData) {
   safearray* sa = (safearray*)h;
   if (!sa || !idx || !ppvData) return E_INVALIDARG_;
-  const u32 i = (u32)(*idx - (i32)sa->lower);
-  if (i >= sa->elements) return E_INVALIDARG_;
-  *ppvData = (u8*)sa->data + i * sa->element_bytes;
+  const i64 off = ole_safearray_offset(sa, idx);
+  if (off < 0) return E_INVALIDARG_;
+  *ppvData = (u8*)sa->data + (size_t)off * sa->element_bytes;
   return S_OK_;
 }
 
@@ -1336,6 +1981,7 @@ int TRT_GUEST_ABI ole_PropVariantCopy(void* dst, const void* src) {
   switch (base) {
     case kVtBstr: {
       const u16* b = *(const u16* const*)((const u8*)src + 8);
+      if (!b) return S_OK_;  // NULL BSTR copies as NULL, not ""
       u16* nb = ole_SysAllocStringByteLen((const char*)b,
                                           ole_SysStringByteLen(b));
       *(void**)((u8*)dst + 8) = nb;
@@ -2369,16 +3015,33 @@ int TRT_GUEST_ABI ole_CoDecrementMTAUsage(void* cookie) {
   if (!cookie) return E_INVALIDARG_;
   return S_OK_;
 }
-// ---- Real COM IStream backed by HGlobal memory buffer ----
-struct ole_mem_stream {
-  void** vtbl;
-  u32 magic;
+// ---- Real COM IStream / ILockBytes backed by an HGLOBAL (R13) ----
+// The buffer state is shared (refcounted) so IStream::Clone gets its own
+// seek pointer over the SAME data, per COM. The stream owns a malloc'd
+// working buffer; the guest HGLOBAL is a heap-bridge allocation (not
+// malloc memory — realloc/free on it would corrupt the heap pool), so:
+//  - CreateStreamOnHGlobal(h) copies h's GlobalSize bytes in and the
+//    stream size starts at GlobalSize (the old code started at 0, so
+//    pre-filled HGLOBALs read back empty);
+//  - GetHGlobalFromStream writes the current contents back into h when
+//    they still fit (identity preserved), otherwise materializes a new
+//    GlobalAlloc'd handle (what the real realloc of the HGLOBAL does);
+//  - fDeleteOnRelease frees the HGLOBAL with GlobalFree, not free().
+struct ole_stm_shared {
   u32 refs;
   u8* buf;
   size_t size;
   size_t cap;
-  size_t pos;
+  void* hglobal;        // guest handle, or our materialized copy
+  int hglobal_owned;    // we allocated hglobal (vs guest-supplied)
   int delete_on_release;
+};
+struct ole_mem_stream {
+  void** vtbl;
+  u32 magic;
+  u32 refs;
+  size_t pos;
+  ole_stm_shared* sh;
 };
 constexpr u32 kOleStreamMagic = 0x5354524Du;  // "STRM"
 
@@ -2388,33 +3051,33 @@ static const u8 kIidISeqStream[16] = {
     0x30,0xA3,0x73,0x0C, 0x1C,0xE5, 0xCE,0x11, 0xAD,0xE5, 0x00,0xAA,0x00,0x44,0x77,0x3D};
 static const u8 kIidIStream[16] = {
     0x0C,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46};
+static const u8 kIidILockBytes[16] = {
+    0x0A,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46};
 
-static int ole_stm_ensure(ole_mem_stream* s, size_t need) {
+static int ole_stm_ensure(ole_stm_shared* s, size_t need) {
   if (need <= s->cap) return 1;
   size_t ncap = s->cap ? s->cap * 2 : 256;
-  while (ncap < need) ncap *= 2;
+  while (ncap < need) {
+    if (ncap > (size_t)1 << 30) return 0;
+    ncap *= 2;
+  }
   u8* nb = (u8*)realloc(s->buf, ncap);
   if (!nb) return 0;
-  if (ncap > s->cap) memset(nb + s->cap, 0, ncap - s->cap);
+  memset(nb + s->cap, 0, ncap - s->cap);
   s->buf = nb;
   s->cap = ncap;
   return 1;
 }
 
-static int TRT_GUEST_ABI ole_stm_qi(void* self, const void* riid, void** ppv) {
-  if (!ppv) return E_INVALIDARG_;
-  *ppv = nullptr;
-  if (!riid) return E_INVALIDARG_;
-  if (memcmp(riid, kIidIUnknownStm, 16) == 0 ||
-      memcmp(riid, kIidISeqStream, 16) == 0 ||
-      memcmp(riid, kIidIStream, 16) == 0) {
-    auto* s = (ole_mem_stream*)self;
-    ++s->refs;
-    *ppv = s;
-    return S_OK_;
-  }
-  return E_NOINTERFACE_;
+static void ole_stm_shared_release(ole_stm_shared* sh) {
+  if (__atomic_sub_fetch(&sh->refs, 1u, __ATOMIC_ACQ_REL) != 0) return;
+  if (sh->delete_on_release && sh->hglobal)
+    trt_GlobalFree(sh->hglobal);
+  free(sh->buf);
+  free(sh);
 }
+
+static int TRT_GUEST_ABI ole_stm_qi(void* self, const void* riid, void** ppv);
 static u32 TRT_GUEST_ABI ole_stm_addref(void* self) {
   return __atomic_add_fetch(&((ole_mem_stream*)self)->refs, 1u,
                             __ATOMIC_ACQ_REL);
@@ -2423,41 +3086,61 @@ static u32 TRT_GUEST_ABI ole_stm_release(void* self) {
   auto* s = (ole_mem_stream*)self;
   u32 r = __atomic_sub_fetch(&s->refs, 1u, __ATOMIC_ACQ_REL);
   if (r == 0) {
-    if (s->delete_on_release && s->buf) free(s->buf);
+    ole_stm_shared_release(s->sh);
     free(s);
   }
   return r;
 }
-static int TRT_GUEST_ABI ole_stm_read(void* self, void* pv, u32 cb, u32* pcbRead) {
+static int ole_stm_read_at(ole_stm_shared* sh, size_t pos, void* pv, u32 cb,
+                           u32* pcbRead) {
   if (!pv && cb > 0) return E_INVALIDARG_;
-  auto* s = (ole_mem_stream*)self;
-  size_t avail = (s->pos < s->size) ? (s->size - s->pos) : 0;
+  size_t avail = (pos < sh->size) ? (sh->size - pos) : 0;
   u32 got = (cb < avail) ? cb : (u32)avail;
-  if (got > 0 && s->buf) memcpy(pv, s->buf + s->pos, got);
-  s->pos += got;
+  if (got > 0 && sh->buf) memcpy(pv, sh->buf + pos, got);
   if (pcbRead) *pcbRead = got;
   return (got == cb) ? S_OK_ : S_FALSE_;
 }
-static int TRT_GUEST_ABI ole_stm_write(void* self, const void* pv, u32 cb, u32* pcbWritten) {
+static int ole_stm_write_at(ole_stm_shared* sh, size_t pos, const void* pv,
+                            u32 cb, u32* pcbWritten) {
   if (!pv && cb > 0) return E_INVALIDARG_;
-  auto* s = (ole_mem_stream*)self;
   if (cb > 0) {
-    if (!ole_stm_ensure(s, s->pos + cb)) return E_OUTOFMEMORY_;
-    memcpy(s->buf + s->pos, pv, cb);
-    s->pos += cb;
-    if (s->pos > s->size) s->size = s->pos;
+    if (pos > (size_t)256 * 1024 * 1024) return E_OUTOFMEMORY_;
+    if (!ole_stm_ensure(sh, pos + cb)) return E_OUTOFMEMORY_;
+    if (pos > sh->size)  // seek-gap is zero-filled, never stale bytes
+      memset(sh->buf + sh->size, 0, pos - sh->size);
+    memcpy(sh->buf + pos, pv, cb);
+    if (pos + cb > sh->size) sh->size = pos + cb;
   }
   if (pcbWritten) *pcbWritten = cb;
   return S_OK_;
 }
-static int TRT_GUEST_ABI ole_stm_seek(void* self, i64 dlibMove, u32 dwOrigin, u64* plibNewPosition) {
+static int TRT_GUEST_ABI ole_stm_read(void* self, void* pv, u32 cb,
+                                      u32* pcbRead) {
+  auto* s = (ole_mem_stream*)self;
+  u32 got = 0;
+  const int hr = ole_stm_read_at(s->sh, s->pos, pv, cb, &got);
+  s->pos += got;
+  if (pcbRead) *pcbRead = got;
+  return hr;
+}
+static int TRT_GUEST_ABI ole_stm_write(void* self, const void* pv, u32 cb,
+                                       u32* pcbWritten) {
+  auto* s = (ole_mem_stream*)self;
+  const int hr = ole_stm_write_at(s->sh, s->pos, pv, cb, pcbWritten);
+  if (hr == S_OK_) s->pos += cb;
+  return hr;
+}
+static int TRT_GUEST_ABI ole_stm_seek(void* self, i64 dlibMove, u32 dwOrigin,
+                                      u64* plibNewPosition) {
   auto* s = (ole_mem_stream*)self;
   i64 base = 0;
   if (dwOrigin == 0) base = 0;
   else if (dwOrigin == 1) base = (i64)s->pos;
-  else if (dwOrigin == 2) base = (i64)s->size;
+  else if (dwOrigin == 2) base = (i64)s->sh->size;
   else return E_INVALIDARG_;
-  i64 next = base + dlibMove;
+  if (dlibMove > 0 && base > INT64_MAX - dlibMove)
+    return (int)0x80030019u;  // STG_E_SEEKERROR
+  const i64 next = base + dlibMove;
   if (next < 0) return (int)0x80030019u;  // STG_E_SEEKERROR
   s->pos = (size_t)next;
   if (plibNewPosition) *plibNewPosition = (u64)s->pos;
@@ -2466,41 +3149,53 @@ static int TRT_GUEST_ABI ole_stm_seek(void* self, i64 dlibMove, u32 dwOrigin, u6
 static int TRT_GUEST_ABI ole_stm_setsize(void* self, u64 libNewSize) {
   auto* s = (ole_mem_stream*)self;
   if (libNewSize > 256ull * 1024 * 1024) return E_OUTOFMEMORY_;
-  if (!ole_stm_ensure(s, (size_t)libNewSize)) return E_OUTOFMEMORY_;
-  if (libNewSize > s->size) memset(s->buf + s->size, 0, (size_t)libNewSize - s->size);
-  s->size = (size_t)libNewSize;
+  if (!ole_stm_ensure(s->sh, (size_t)libNewSize)) return E_OUTOFMEMORY_;
+  if (libNewSize > s->sh->size)
+    memset(s->sh->buf + s->sh->size, 0, (size_t)libNewSize - s->sh->size);
+  s->sh->size = (size_t)libNewSize;
   return S_OK_;
 }
 static int TRT_GUEST_ABI ole_stm_copyto(void* self, void* pstm, u64 cb,
                                         u64* pcbRead, u64* pcbWritten) {
   if (!pstm) return E_INVALIDARG_;
   auto* s = (ole_mem_stream*)self;
-  size_t avail = (s->pos < s->size) ? (s->size - s->pos) : 0;
-  u64 to_copy = (cb < avail) ? cb : (u64)avail;
-  u32 written = 0;
-  if (to_copy > 0 && s->buf) {
-    void** vtbl = *(void***)pstm;
-    if (vtbl && vtbl[4]) {
-      trt_call_guest(vtbl[4], (u64)(uintptr_t)pstm,
-                     (u64)(uintptr_t)(s->buf + s->pos), (u64)(u32)to_copy,
-                     (u64)(uintptr_t)&written);
+  size_t avail = (s->pos < s->sh->size) ? (s->sh->size - s->pos) : 0;
+  u64 remaining = (cb < avail) ? cb : (u64)avail;
+  u64 total_read = 0, total_written = 0;
+  int hr = S_OK_;
+  void** vtbl = *(void***)pstm;
+  if (!vtbl || !vtbl[4]) return E_INVALIDARG_;
+  while (remaining > 0) {
+    const u32 chunk = remaining > 0x40000000ull ? 0x40000000u
+                                                : (u32)remaining;
+    u32 written = 0;
+    hr = (int)trt_call_guest(vtbl[4], (u64)(uintptr_t)pstm,
+                             (u64)(uintptr_t)(s->sh->buf + s->pos + total_read),
+                             (u64)chunk, (u64)(uintptr_t)&written);
+    total_read += chunk;
+    total_written += written;
+    remaining -= chunk;
+    if (hr != S_OK_ || written != chunk) {
+      if (hr == S_OK_) hr = STG_E_WRITEFAULT_;
+      break;
     }
-    s->pos += (size_t)to_copy;
   }
-  if (pcbRead) *pcbRead = to_copy;
-  if (pcbWritten) *pcbWritten = written;
-  return S_OK_;
+  s->pos += (size_t)total_read;
+  if (pcbRead) *pcbRead = total_read;
+  if (pcbWritten) *pcbWritten = total_written;
+  return hr;
 }
 static int TRT_GUEST_ABI ole_stm_commit(void* /*self*/, u32 /*flags*/) { return S_OK_; }
 static int TRT_GUEST_ABI ole_stm_revert(void* /*self*/) { return S_OK_; }
 static int TRT_GUEST_ABI ole_stm_lock(void* /*self*/, u64, u64, u32) { return S_OK_; }
 static int TRT_GUEST_ABI ole_stm_unlock(void* /*self*/, u64, u64, u32) { return S_OK_; }
-static int TRT_GUEST_ABI ole_stm_stat(void* self, void* pstatstg, u32 /*flags*/) {
+static int TRT_GUEST_ABI ole_stm_stat(void* self, void* pstatstg,
+                                      u32 /*flags*/) {
   if (!pstatstg) return E_INVALIDARG_;
   auto* s = (ole_mem_stream*)self;
   memset(pstatstg, 0, 80);  // sizeof(STATSTG) on x64
   *(u32*)((u8*)pstatstg + 8) = 2;  // STGTY_STREAM
-  *(u64*)((u8*)pstatstg + 16) = (u64)s->size;
+  *(u64*)((u8*)pstatstg + 16) = (u64)s->sh->size;
   return S_OK_;
 }
 static int TRT_GUEST_ABI ole_stm_clone(void* self, void** ppstm);
@@ -2513,42 +3208,106 @@ static void* g_ole_stm_vtbl[14] = {
     (void*)&ole_stm_stat, (void*)&ole_stm_clone,
 };
 
-int TRT_GUEST_ABI ole_CreateStreamOnHGlobal(void* hGlobal, int fDeleteOnRelease,
-                                            void** ppstm) {
+// ILockBytes vtbl: QI/AddRef/Release/ReadAt/WriteAt/Flush/SetSize/
+// LockRegion/UnlockRegion/Stat.
+static int TRT_GUEST_ABI ole_lkb_readat(void* self, u64 offset, void* pv,
+                                        u32 cb, u32* pcbRead) {
+  return ole_stm_read_at(((ole_mem_stream*)self)->sh, (size_t)offset, pv, cb,
+                         pcbRead);
+}
+static int TRT_GUEST_ABI ole_lkb_writeat(void* self, u64 offset,
+                                         const void* pv, u32 cb,
+                                         u32* pcbWritten) {
+  return ole_stm_write_at(((ole_mem_stream*)self)->sh, (size_t)offset, pv, cb,
+                          pcbWritten);
+}
+static int TRT_GUEST_ABI ole_lkb_flush(void* /*self*/) { return S_OK_; }
+static void* g_ole_lkb_vtbl[10] = {
+    (void*)&ole_stm_qi, (void*)&ole_stm_addref, (void*)&ole_stm_release,
+    (void*)&ole_lkb_readat, (void*)&ole_lkb_writeat, (void*)&ole_lkb_flush,
+    (void*)&ole_stm_setsize, (void*)&ole_stm_lock, (void*)&ole_stm_unlock,
+    (void*)&ole_stm_stat,
+};
+
+static int TRT_GUEST_ABI ole_stm_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!riid) return E_INVALIDARG_;
+  auto* s = (ole_mem_stream*)self;
+  const bool is_lkb = s->vtbl == g_ole_lkb_vtbl;
+  if (memcmp(riid, kIidIUnknownStm, 16) == 0 ||
+      (!is_lkb && (memcmp(riid, kIidISeqStream, 16) == 0 ||
+                   memcmp(riid, kIidIStream, 16) == 0)) ||
+      (is_lkb && memcmp(riid, kIidILockBytes, 16) == 0)) {
+    ++s->refs;
+    *ppv = s;
+    return S_OK_;
+  }
+  return E_NOINTERFACE_;
+}
+
+static int ole_stm_create(void* hGlobal, int fDeleteOnRelease, void** ppstm,
+                          bool lock_bytes) {
   if (!ppstm) return E_INVALIDARG_;
   *ppstm = nullptr;
+  auto* sh = (ole_stm_shared*)calloc(1, sizeof(ole_stm_shared));
   auto* s = (ole_mem_stream*)calloc(1, sizeof(ole_mem_stream));
-  if (!s) return E_OUTOFMEMORY_;
-  s->vtbl = g_ole_stm_vtbl;
+  if (!sh || !s) {
+    free(sh);
+    free(s);
+    return E_OUTOFMEMORY_;
+  }
+  sh->refs = 1;
+  sh->delete_on_release = fDeleteOnRelease ? 1 : 0;
+  sh->hglobal = hGlobal;
+  if (hGlobal) {
+    const u64 hsize = trt_GlobalSize(hGlobal);
+    sh->size = (size_t)hsize;
+    sh->cap = sh->size > 256 ? sh->size : 256;
+    sh->buf = (u8*)calloc(1, sh->cap);
+    if (!sh->buf) {
+      free(sh);
+      free(s);
+      return E_OUTOFMEMORY_;
+    }
+    if (sh->size) memcpy(sh->buf, hGlobal, sh->size);
+  } else {
+    sh->cap = 256;
+    sh->buf = (u8*)calloc(1, sh->cap);
+    if (!sh->buf) {
+      free(sh);
+      free(s);
+      return E_OUTOFMEMORY_;
+    }
+  }
+  s->vtbl = lock_bytes ? g_ole_lkb_vtbl : g_ole_stm_vtbl;
   s->magic = kOleStreamMagic;
   s->refs = 1;
-  s->delete_on_release = fDeleteOnRelease ? 1 : 0;
-  if (hGlobal) {
-    s->buf = (u8*)hGlobal;
-    s->size = 0;
-    s->cap = 0;
-  } else {
-    s->buf = (u8*)calloc(1, 256);
-    if (!s->buf) { free(s); return E_OUTOFMEMORY_; }
-    s->cap = 256;
-    s->size = 0;
-  }
+  s->pos = 0;
+  s->sh = sh;
   *ppstm = s;
   return S_OK_;
 }
 
+int TRT_GUEST_ABI ole_CreateStreamOnHGlobal(void* hGlobal,
+                                            int fDeleteOnRelease,
+                                            void** ppstm) {
+  return ole_stm_create(hGlobal, fDeleteOnRelease, ppstm, false);
+}
+
 static int TRT_GUEST_ABI ole_stm_clone(void* self, void** ppstm) {
   if (!ppstm) return E_INVALIDARG_;
+  *ppstm = nullptr;
   auto* s = (ole_mem_stream*)self;
-  int hr = ole_CreateStreamOnHGlobal(nullptr, 1, ppstm);
-  if (hr != S_OK_) return hr;
-  auto* c = (ole_mem_stream*)(*ppstm);
-  if (s->size > 0 && s->buf) {
-    if (!ole_stm_ensure(c, s->size)) { ole_stm_release(c); *ppstm = nullptr; return E_OUTOFMEMORY_; }
-    memcpy(c->buf, s->buf, s->size);
-    c->size = s->size;
-  }
-  c->pos = s->pos;
+  auto* c = (ole_mem_stream*)calloc(1, sizeof(ole_mem_stream));
+  if (!c) return E_OUTOFMEMORY_;
+  c->vtbl = s->vtbl;
+  c->magic = kOleStreamMagic;
+  c->refs = 1;
+  c->pos = s->pos;  // own seek pointer, shared data
+  c->sh = s->sh;
+  __atomic_add_fetch(&c->sh->refs, 1u, __ATOMIC_ACQ_REL);
+  *ppstm = c;
   return S_OK_;
 }
 
@@ -2559,7 +3318,23 @@ int TRT_GUEST_ABI ole_GetHGlobalFromStream(void* pstm, void** phglobal) {
     *phglobal = nullptr;
     return E_INVALIDARG_;
   }
-  *phglobal = s->buf;
+  ole_stm_shared* sh = s->sh;
+  if (sh->hglobal && trt_GlobalSize(sh->hglobal) >= sh->size) {
+    if (sh->size) memcpy(sh->hglobal, sh->buf, sh->size);
+    *phglobal = sh->hglobal;
+    return S_OK_;
+  }
+  void* nh = trt_GlobalAlloc(0x0042 /* GMEM_MOVEABLE|ZEROINIT */,
+                             sh->size ? sh->size : 1);
+  if (!nh) {
+    *phglobal = nullptr;
+    return E_OUTOFMEMORY_;
+  }
+  if (sh->size) memcpy(nh, sh->buf, sh->size);
+  if (sh->hglobal_owned && sh->hglobal) trt_GlobalFree(sh->hglobal);
+  sh->hglobal = nh;
+  sh->hglobal_owned = 1;
+  *phglobal = nh;
   return S_OK_;
 }
 
@@ -3494,8 +4269,9 @@ int TRT_GUEST_ABI ole_CreateAsyncBindCtx(u32 reserved, void* pbsc,
 // ---- ILockBytes backed by HGlobal ----
 int TRT_GUEST_ABI ole_CreateILockBytesOnHGlobal(void* hGlobal, int fDeleteOnRelease,
                                                 void** pplkbyt) {
-  // Shares the same HGlobal memory stream representation for basic storage APIs.
-  return ole_CreateStreamOnHGlobal(hGlobal, fDeleteOnRelease, pplkbyt);
+  // Real ILockBytes vtbl (ReadAt/WriteAt) over the same shared buffer;
+  // the old code handed back an IStream vtbl, so ReadAt landed on Seek.
+  return ole_stm_create(hGlobal, fDeleteOnRelease, pplkbyt, true);
 }
 int TRT_GUEST_ABI ole_GetHGlobalFromILockBytes(void* plkbyt, void** phglobal) {
   return ole_GetHGlobalFromStream(plkbyt, phglobal);
@@ -3513,22 +4289,28 @@ u32 TRT_GUEST_ABI ole_SafeArrayGetElemsize(void* psa) {
 }
 
 i32 TRT_GUEST_ABI ole_SafeArrayAllocDescriptor(u32 cDims, void** ppsaOut) {
-  if (!ppsaOut || cDims == 0 || cDims > 64) return E_INVALIDARG_;
+  if (!ppsaOut) return E_INVALIDARG_;
+  *ppsaOut = nullptr;
+  if (cDims == 0 || cDims > kSaMaxDims) return E_INVALIDARG_;
   auto* sa = (safearray*)calloc(1, sizeof(safearray));
   if (!sa) return E_OUTOFMEMORY_;
-  sa->dims = cDims;
+  sa->dims = (u16)cDims;
   sa->vt = kVtVariant;
   sa->element_bytes = 24;
+  // Bounds start zeroed; the guest fills rgsabound (descriptor order,
+  // leftmost first) and cbElements, then calls SafeArrayAllocData.
   *ppsaOut = sa;
   return S_OK_;
 }
 
 i32 TRT_GUEST_ABI ole_SafeArrayAllocDescriptorEx(u16 vt, u32 cDims, void** ppsaOut) {
+  const u32 eb = ole_safearray_elem_size(vt);
+  if (!eb) return E_INVALIDARG_;
   i32 hr = ole_SafeArrayAllocDescriptor(cDims, ppsaOut);
   if (hr != S_OK_) return hr;
   auto* sa = (safearray*)(*ppsaOut);
   sa->vt = vt;
-  sa->element_bytes = ole_safearray_elem_size(vt);
+  sa->element_bytes = eb;
   sa->features |= 0x0080;  // FADF_HAVEVARTYPE
   return S_OK_;
 }
@@ -3536,9 +4318,21 @@ i32 TRT_GUEST_ABI ole_SafeArrayAllocDescriptorEx(u16 vt, u32 cDims, void** ppsaO
 i32 TRT_GUEST_ABI ole_SafeArrayAllocData(void* psa) {
   if (!psa) return E_INVALIDARG_;
   auto* sa = (safearray*)psa;
-  if (sa->data) { free(sa->data); sa->data = nullptr; }
-  if (sa->elements > 0 && sa->element_bytes > 0) {
-    sa->data = calloc(sa->elements, sa->element_bytes);
+  if (sa->locks) return kDispEArrayIsLocked;
+  if (!sa->element_bytes) return E_INVALIDARG_;
+  u32 total = 0;
+  if (!ole_safearray_total(sa, &total)) return E_INVALIDARG_;
+  if ((u64)total * sa->element_bytes > 0x80000000ull)
+    return kEOutOfMemory;
+  if (sa->data) {  // re-allocating data destroys the old elements
+    for (u32 i = 0; i < sa->elements; ++i)
+      ole_safearray_clear_element(sa, i);
+    free(sa->data);
+    sa->data = nullptr;
+  }
+  sa->elements = total;
+  if (total > 0) {
+    sa->data = calloc(total, sa->element_bytes);
     if (!sa->data) return E_OUTOFMEMORY_;
   }
   return S_OK_;
@@ -3546,17 +4340,24 @@ i32 TRT_GUEST_ABI ole_SafeArrayAllocData(void* psa) {
 
 i32 TRT_GUEST_ABI ole_SafeArrayDestroyDescriptor(void* psa) {
   if (!psa) return S_OK_;
-  free(psa);
+  auto* sa = (safearray*)psa;
+  if (sa->locks) return kDispEArrayIsLocked;
+  free(sa);  // descriptor only; data ownership stays with the caller
   return S_OK_;
 }
 
 u16* TRT_GUEST_ABI ole_SafeArrayCreateEx(u32 vt, u32 cDims, const void* rgsabound,
-                                         void* /*pvExtra*/) {
+                                         void* pvExtra) {
+  // pvExtra is IRecordInfo for VT_RECORD / IID for dispatch arrays;
+  // record arrays stay NULL (named in SafeArrayCreateVector), the rest
+  // do not need it.
+  (void)pvExtra;
   return ole_SafeArrayCreate(vt, cDims, rgsabound);
 }
 
 u16* TRT_GUEST_ABI ole_SafeArrayCreateVectorEx(u32 vt, u32 lLbound, u32 cElements,
-                                               void* /*pvExtra*/) {
+                                               void* pvExtra) {
+  (void)pvExtra;
   return ole_SafeArrayCreateVector(vt, lLbound, cElements);
 }
 
@@ -3596,6 +4397,16 @@ static int ole_var_to_double(const void* v, double* out) {
     case kVtUi8: *out = (double)(*(const u64*)d); return 1;
     case kVtR4: *out = (double)(*(const float*)d); return 1;
     case kVtR8: case 7 /* VT_DATE */: *out = *(const double*)d; return 1;
+    case 6 /* VT_CY */: {
+      i64 cy;
+      memcpy(&cy, d, 8);
+      *out = (double)cy / 10000.0;
+      return 1;
+    }
+    case 14 /* VT_DECIMAL */:
+      *out = (double)ole_r13_decimal_value((const u8*)v);
+      return 1;
+    case 10 /* VT_ERROR */: *out = (double)(*(const i32*)d); return 1;
     case kVtBool: *out = (*(const i16*)d) ? -1.0 : 0.0; return 1;
     default: return 0;
   }
@@ -3612,113 +4423,17 @@ static void ole_var_set_i4(void* dst, i32 val) {
   *(i32*)((u8*)dst + 8) = val;
 }
 
-i32 TRT_GUEST_ABI ole_VarI4FromStr(const u16* strIn, u32 /*lcid*/, u32 /*flags*/, i32* plOut) {
-  if (!strIn || !plOut) return E_INVALIDARG_;
-  char buf[128];
-  size_t i = 0;
-  while (strIn[i] && i + 1 < sizeof(buf)) {
-    if (strIn[i] >= 0x80) return kOleDispETypeMismatch;
-    buf[i] = (char)strIn[i];
-    ++i;
-  }
-  buf[i] = 0;
-  char* end = nullptr;
-  long long v = strtoll(buf, &end, 0);
-  if (end == buf) return kOleDispETypeMismatch;
-  while (*end == ' ' || *end == '	') ++end;
-  if (*end != 0) return kOleDispETypeMismatch;
-  if (v < INT32_MIN || v > INT32_MAX) return (i32)0x8002000Au;  // DISP_E_OVERFLOW
-  *plOut = (i32)v;
-  return S_OK_;
-}
 
-i32 TRT_GUEST_ABI ole_VarR8FromStr(const u16* strIn, u32 /*lcid*/, u32 /*flags*/, double* pdblOut) {
-  if (!strIn || !pdblOut) return E_INVALIDARG_;
-  char buf[128];
-  size_t i = 0;
-  while (strIn[i] && i + 1 < sizeof(buf)) {
-    if (strIn[i] >= 0x80) return kOleDispETypeMismatch;
-    buf[i] = (char)strIn[i];
-    ++i;
-  }
-  buf[i] = 0;
-  char* end = nullptr;
-  double v = strtod(buf, &end);
-  if (end == buf) return kOleDispETypeMismatch;
-  while (*end == ' ' || *end == '	') ++end;
-  if (*end != 0) return kOleDispETypeMismatch;
-  *pdblOut = v;
-  return S_OK_;
-}
 
-i32 TRT_GUEST_ABI ole_VarBoolFromStr(const u16* strIn, u32 lcid, u32 flags, i16* pboolOut) {
-  if (!strIn || !pboolOut) return E_INVALIDARG_;
-  char buf[64];
-  size_t i = 0;
-  while (*strIn == ' ' || *strIn == '	') ++strIn;
-  while (strIn[i] && i + 1 < sizeof(buf)) {
-    buf[i] = (strIn[i] < 0x80) ? (char)tolower((unsigned char)strIn[i]) : '?';
-    ++i;
-  }
-  while (i > 0 && (buf[i - 1] == ' ' || buf[i - 1] == '	')) --i;
-  buf[i] = 0;
-  if (strcmp(buf, "true") == 0 || strcmp(buf, "#true#") == 0) {
-    *pboolOut = -1;
-    return S_OK_;
-  }
-  if (strcmp(buf, "false") == 0 || strcmp(buf, "#false#") == 0) {
-    *pboolOut = 0;
-    return S_OK_;
-  }
-  double dv = 0.0;
-  if (ole_VarR8FromStr(strIn, lcid, flags, &dv) == S_OK_) {
-    *pboolOut = (dv != 0.0) ? -1 : 0;
-    return S_OK_;
-  }
-  return kOleDispETypeMismatch;
-}
 
-i32 TRT_GUEST_ABI ole_VarBstrFromI4(i32 lIn, u32 /*lcid*/, u32 /*flags*/, u16** pbstrOut) {
-  if (!pbstrOut) return E_INVALIDARG_;
-  char buf[32];
-  int n = snprintf(buf, sizeof(buf), "%d", lIn);
-  u16 wbuf[32];
-  for (int i = 0; i <= n; ++i) wbuf[i] = (u16)(u8)buf[i];
-  *pbstrOut = ole_SysAllocString(wbuf);
-  return *pbstrOut ? S_OK_ : E_OUTOFMEMORY_;
-}
 
-i32 TRT_GUEST_ABI ole_VarBstrFromR8(double dblIn, u32 /*lcid*/, u32 /*flags*/, u16** pbstrOut) {
-  if (!pbstrOut) return E_INVALIDARG_;
-  char buf[64];
-  int n = snprintf(buf, sizeof(buf), "%.15g", dblIn);
-  u16 wbuf[64];
-  for (int i = 0; i <= n; ++i) wbuf[i] = (u16)(u8)buf[i];
-  *pbstrOut = ole_SysAllocString(wbuf);
-  return *pbstrOut ? S_OK_ : E_OUTOFMEMORY_;
-}
 
-i32 TRT_GUEST_ABI ole_VarBstrFromBool(i16 boolIn, u32 /*lcid*/, u32 /*flags*/, u16** pbstrOut) {
-  if (!pbstrOut) return E_INVALIDARG_;
-  const u16* s = boolIn ? (const u16*)u"True" : (const u16*)u"False";
-  *pbstrOut = ole_SysAllocString(s);
-  return *pbstrOut ? S_OK_ : E_OUTOFMEMORY_;
-}
 
-i32 TRT_GUEST_ABI ole_VarI4FromR8(double dblIn, i32* plOut) {
-  if (!plOut) return E_INVALIDARG_;
-  double r = rint(dblIn);
-  if (r < (double)INT32_MIN || r > (double)INT32_MAX) return (i32)0x8002000Au;
-  *plOut = (i32)r;
-  return S_OK_;
-}
 
-i32 TRT_GUEST_ABI ole_VarR8FromI4(i32 lIn, double* pdblOut) {
-  if (!pdblOut) return E_INVALIDARG_;
-  *pdblOut = (double)lIn;
-  return S_OK_;
-}
 
+// VarI4FromStr/VarR8FromStr/VarBoolFromStr/VarBstrFrom{I4,R8,Bool}/
+// VarI4FromR8/VarR8FromI4 are generated by the R13 conversion
+// family below (same signatures, ChangeType semantics).
 i32 TRT_GUEST_ABI ole_VarCmp(const void* pleft, const void* pright, u32 /*lcid*/, u32 flags) {
   if (!pleft || !pright) return E_INVALIDARG_;
   const u16 vtL = *(const u16*)pleft;
@@ -3727,8 +4442,8 @@ i32 TRT_GUEST_ABI ole_VarCmp(const void* pleft, const void* pright, u32 /*lcid*/
   if (vtL == kVtBstr && vtR == kVtBstr) {
     const u16* a = *(const u16* const*)((const u8*)pleft + 8);
     const u16* b = *(const u16* const*)((const u8*)pright + 8);
-    u32 la = ole_SysStringLen((u16*)a);
-    u32 lb = ole_SysStringLen((u16*)b);
+    u32 la = ole_SysStringLen(a);
+    u32 lb = ole_SysStringLen(b);
     u32 n = la < lb ? la : lb;
     int nocase = (flags & 1) != 0;  // NORM_IGNORECASE
     for (u32 i = 0; i < n; ++i) {
@@ -3744,8 +4459,23 @@ i32 TRT_GUEST_ABI ole_VarCmp(const void* pleft, const void* pright, u32 /*lcid*/
     if (la > lb) return 2;
     return 1;  // VARCMP_EQ
   }
+  // Numeric comparison, converting a BSTR operand through the same
+  // parser VariantChangeType uses (so "10" vs 2 compares as numbers).
+  u8 tmpL[24] = {0}, tmpR[24] = {0};
+  const void* l = pleft;
+  const void* r = pright;
+  if (vtL == kVtBstr) {
+    if (ole_VariantChangeType(tmpL, pleft, 0, kVtR8) != S_OK_)
+      return kOleDispETypeMismatch;
+    l = tmpL;
+  }
+  if (vtR == kVtBstr) {
+    if (ole_VariantChangeType(tmpR, pright, 0, kVtR8) != S_OK_)
+      return kOleDispETypeMismatch;
+    r = tmpR;
+  }
   double dl = 0, dr = 0;
-  if (ole_var_to_double(pleft, &dl) && ole_var_to_double(pright, &dr)) {
+  if (ole_var_to_double(l, &dl) && ole_var_to_double(r, &dr)) {
     if (dl < dr) return 0;
     if (dl > dr) return 2;
     return 1;
@@ -3755,9 +4485,12 @@ i32 TRT_GUEST_ABI ole_VarCmp(const void* pleft, const void* pright, u32 /*lcid*/
 
 i32 TRT_GUEST_ABI ole_VarCat(const void* pleft, const void* pright, void* pres) {
   if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  // VB & operator: Null and Empty concatenate as the empty string.
   u8 tmpL[24] = {0}, tmpR[24] = {0};
-  if (ole_VariantChangeType(tmpL, pleft, 0, kVtBstr) != S_OK_ ||
-      ole_VariantChangeType(tmpR, pright, 0, kVtBstr) != S_OK_) {
+  const u16 vtL = *(const u16*)pleft;
+  const u16 vtR = *(const u16*)pright;
+  if ((vtL != 1 && ole_VariantChangeType(tmpL, pleft, 0, kVtBstr) != S_OK_) ||
+      (vtR != 1 && ole_VariantChangeType(tmpR, pright, 0, kVtBstr) != S_OK_)) {
     ole_VariantClear(tmpL);
     ole_VariantClear(tmpR);
     return kOleDispETypeMismatch;
@@ -3779,93 +4512,508 @@ i32 TRT_GUEST_ABI ole_VarCat(const void* pleft, const void* pright, void* pres) 
   return S_OK_;
 }
 
+// ---- R13 Var* arithmetic depth ----
+// Result typing: integer operands stay integer (promoted to I4, or I8/UI8
+// when a 64-bit operand is present; I4 overflow promotes to R8 rather
+// than erroring, matching the pre-R13 behaviour guests may rely on),
+// DATE +/- number stays DATE, CY +/- CY stays CY, everything else with
+// a float operand is R8. BSTR operands parse as numbers (both-BSTR
+// VarAdd concatenates, per VB). NULL is DISP_E_TYPEMISMATCH here; the
+// VB runtime propagates Null before calling these.
+static bool ole_var_is_int_vt(u16 vt) {
+  return vt == kVtI1 || vt == kVtUi1 || vt == kVtI2 || vt == kVtUi2 ||
+         vt == kVtI4 || vt == kVtUi4 || vt == kVtI8 || vt == kVtUi8 ||
+         vt == kVtInt || vt == kVtUint;
+}
+static bool ole_var_is_64_vt(u16 vt) { return vt == kVtI8 || vt == kVtUi8; }
+
+// Numeric operands as long double + exact integer when both are ints.
+// BSTR operands are converted through VariantChangeType(R8) into temps.
+struct ole_var_operands {
+  long double a = 0, b = 0;
+  __int128 ia = 0, ib = 0;
+  bool both_int = false;
+  bool any_64 = false;
+  bool any_unsigned64 = false;
+  u16 vt_a = 0, vt_b = 0;
+};
+static i32 ole_var_load_operands(const void* pleft, const void* pright,
+                                 ole_var_operands* o, u8* tmp_a, u8* tmp_b) {
+  if (!pleft || !pright) return E_INVALIDARG_;
+  o->vt_a = *(const u16*)pleft;
+  o->vt_b = *(const u16*)pright;
+  if (o->vt_a == 1 || o->vt_b == 1) return kOleDispETypeMismatch;
+  const void* l = pleft;
+  const void* r = pright;
+  memset(tmp_a, 0, 24);
+  memset(tmp_b, 0, 24);
+  if (o->vt_a == kVtBstr) {
+    const i32 hr = ole_VariantChangeType(tmp_a, pleft, 0, kVtR8);
+    if (hr != S_OK_) return hr;
+    l = tmp_a;
+  }
+  if (o->vt_b == kVtBstr) {
+    const i32 hr = ole_VariantChangeType(tmp_b, pright, 0, kVtR8);
+    if (hr != S_OK_) return hr;
+    r = tmp_b;
+  }
+  double da = 0, db = 0;
+  if (!ole_var_to_double(l, &da) || !ole_var_to_double(r, &db))
+    return kOleDispETypeMismatch;
+  o->a = (long double)da;
+  o->b = (long double)db;
+  // Exact integer path (ole_var_to_double loses bits past 2^53).
+  auto exact = [](const void* v, u16 vt, __int128* out) -> bool {
+    const u8* d = (const u8*)v + 8;
+    switch (vt) {
+      case kVtEmpty: *out = 0; return true;
+      case kVtI1: *out = (int)*(const signed char*)d; return true;
+      case kVtUi1: *out = *(const u8*)d; return true;
+      case kVtI2: *out = *(const i16*)d; return true;
+      case kVtUi2: *out = *(const u16*)d; return true;
+      case kVtI4: case kVtInt: *out = *(const i32*)d; return true;
+      case kVtUi4: case kVtUint: *out = *(const u32*)d; return true;
+      case kVtI8: *out = *(const i64*)d; return true;
+      case kVtUi8: *out = (unsigned __int128)*(const u64*)d; return true;
+      case kVtBool: *out = *(const i16*)d ? -1 : 0; return true;
+      default: return false;
+    }
+  };
+  o->both_int = exact(l, *(const u16*)l, &o->ia) &&
+                exact(r, *(const u16*)r, &o->ib);
+  if (o->both_int) {
+    o->a = (long double)o->ia;
+    o->b = (long double)o->ib;
+  }
+  o->any_64 = ole_var_is_64_vt(o->vt_a) || ole_var_is_64_vt(o->vt_b);
+  o->any_unsigned64 = o->vt_a == kVtUi8 || o->vt_b == kVtUi8;
+  return S_OK_;
+}
+static void ole_var_set_typed(void* dst, u16 vt, u64 bits) {
+  ole_VariantClear(dst);
+  *(u16*)dst = vt;
+  memcpy((u8*)dst + 8, &bits, 8);
+}
+// Store an integer result with the promotion rules above.
+static i32 ole_var_store_int_result(void* pres, const ole_var_operands& o,
+                                    __int128 v) {
+  if (o.any_unsigned64 && v >= 0 && v <= (__int128)UINT64_MAX) {
+    ole_var_set_typed(pres, kVtUi8, (u64)v);
+    return S_OK_;
+  }
+  if (o.any_64) {
+    if (v < (__int128)INT64_MIN || v > (__int128)INT64_MAX)
+      return (i32)0x8002000Au;  // DISP_E_OVERFLOW
+    ole_var_set_typed(pres, kVtI8, (u64)(i64)v);
+    return S_OK_;
+  }
+  if (v >= INT32_MIN && v <= INT32_MAX) {
+    ole_var_set_i4(pres, (i32)v);
+    return S_OK_;
+  }
+  ole_var_set_r8(pres, (double)v);  // I4 overflow promotes, as before
+  return S_OK_;
+}
+
 i32 TRT_GUEST_ABI ole_VarAdd(const void* pleft, const void* pright, void* pres) {
   if (!pleft || !pright || !pres) return E_INVALIDARG_;
   if (*(const u16*)pleft == kVtBstr && *(const u16*)pright == kVtBstr)
     return ole_VarCat(pleft, pright, pres);
-  double a = 0, b = 0;
-  if (!ole_var_to_double(pleft, &a) || !ole_var_to_double(pright, &b))
-    return kOleDispETypeMismatch;
-  if (*(const u16*)pleft == kVtI4 && *(const u16*)pright == kVtI4) {
-    i64 sum = (i64)(*(const i32*)((const u8*)pleft + 8)) +
-              (i64)(*(const i32*)((const u8*)pright + 8));
-    if (sum >= INT32_MIN && sum <= INT32_MAX) { ole_var_set_i4(pres, (i32)sum); return S_OK_; }
+  u8 ta[24], tb[24];
+  ole_var_operands o;
+  const i32 hr = ole_var_load_operands(pleft, pright, &o, ta, tb);
+  if (hr != S_OK_) return hr;
+  if (o.both_int && ole_var_is_int_vt(o.vt_a) && ole_var_is_int_vt(o.vt_b))
+    return ole_var_store_int_result(pres, o, o.ia + o.ib);
+  const long double sum = o.a + o.b;
+  if (o.vt_a == 7 || o.vt_b == 7) {  // DATE + number -> DATE
+    ole_var_set_typed(pres, 7, 0);
+    *(double*)((u8*)pres + 8) = (double)sum;
+    return S_OK_;
   }
-  ole_var_set_r8(pres, a + b);
+  if (o.vt_a == 6 && o.vt_b == 6) {  // CY + CY -> CY (exact i64)
+    i64 ca, cb;
+    memcpy(&ca, (const u8*)pleft + 8, 8);
+    memcpy(&cb, (const u8*)pright + 8, 8);
+    const __int128 s = (__int128)ca + cb;
+    if (s < INT64_MIN || s > INT64_MAX) return (i32)0x8002000Au;
+    ole_var_set_typed(pres, 6, (u64)(i64)s);
+    return S_OK_;
+  }
+  ole_var_set_r8(pres, (double)sum);
   return S_OK_;
 }
-
 i32 TRT_GUEST_ABI ole_VarSub(const void* pleft, const void* pright, void* pres) {
   if (!pleft || !pright || !pres) return E_INVALIDARG_;
-  double a = 0, b = 0;
-  if (!ole_var_to_double(pleft, &a) || !ole_var_to_double(pright, &b))
-    return kOleDispETypeMismatch;
-  if (*(const u16*)pleft == kVtI4 && *(const u16*)pright == kVtI4) {
-    i64 diff = (i64)(*(const i32*)((const u8*)pleft + 8)) -
-               (i64)(*(const i32*)((const u8*)pright + 8));
-    if (diff >= INT32_MIN && diff <= INT32_MAX) { ole_var_set_i4(pres, (i32)diff); return S_OK_; }
+  u8 ta[24], tb[24];
+  ole_var_operands o;
+  const i32 hr = ole_var_load_operands(pleft, pright, &o, ta, tb);
+  if (hr != S_OK_) return hr;
+  if (o.both_int && ole_var_is_int_vt(o.vt_a) && ole_var_is_int_vt(o.vt_b))
+    return ole_var_store_int_result(pres, o, o.ia - o.ib);
+  const long double diff = o.a - o.b;
+  if (o.vt_a == 7 && o.vt_b != 7) {  // DATE - number -> DATE
+    ole_var_set_typed(pres, 7, 0);
+    *(double*)((u8*)pres + 8) = (double)diff;
+    return S_OK_;
   }
-  ole_var_set_r8(pres, a - b);
+  if (o.vt_a == 6 && o.vt_b == 6) {
+    i64 ca, cb;
+    memcpy(&ca, (const u8*)pleft + 8, 8);
+    memcpy(&cb, (const u8*)pright + 8, 8);
+    const __int128 s = (__int128)ca - cb;
+    if (s < INT64_MIN || s > INT64_MAX) return (i32)0x8002000Au;
+    ole_var_set_typed(pres, 6, (u64)(i64)s);
+    return S_OK_;
+  }
+  ole_var_set_r8(pres, (double)diff);  // DATE-DATE is R8 days
   return S_OK_;
 }
-
 i32 TRT_GUEST_ABI ole_VarMul(const void* pleft, const void* pright, void* pres) {
   if (!pleft || !pright || !pres) return E_INVALIDARG_;
-  double a = 0, b = 0;
-  if (!ole_var_to_double(pleft, &a) || !ole_var_to_double(pright, &b))
-    return kOleDispETypeMismatch;
-  ole_var_set_r8(pres, a * b);
+  u8 ta[24], tb[24];
+  ole_var_operands o;
+  const i32 hr = ole_var_load_operands(pleft, pright, &o, ta, tb);
+  if (hr != S_OK_) return hr;
+  if (o.both_int && ole_var_is_int_vt(o.vt_a) && ole_var_is_int_vt(o.vt_b))
+    return ole_var_store_int_result(pres, o, o.ia * o.ib);
+  ole_var_set_r8(pres, (double)(o.a * o.b));
   return S_OK_;
 }
-
 i32 TRT_GUEST_ABI ole_VarDiv(const void* pleft, const void* pright, void* pres) {
   if (!pleft || !pright || !pres) return E_INVALIDARG_;
-  double a = 0, b = 0;
-  if (!ole_var_to_double(pleft, &a) || !ole_var_to_double(pright, &b))
-    return kOleDispETypeMismatch;
-  if (b == 0.0) return (i32)0x80020012u;  // DISP_E_DIVBYZERO
-  ole_var_set_r8(pres, a / b);
+  u8 ta[24], tb[24];
+  ole_var_operands o;
+  const i32 hr = ole_var_load_operands(pleft, pright, &o, ta, tb);
+  if (hr != S_OK_) return hr;
+  if (o.b == 0.0L) return (i32)0x80020012u;  // DISP_E_DIVBYZERO
+  ole_var_set_r8(pres, (double)(o.a / o.b));
   return S_OK_;
 }
-
+// VarIDiv / VarMod: operands rounded (bankers) to integers, division
+// truncates toward zero, Mod takes the dividend's sign (VB rules).
+static i32 ole_var_idiv_mod(const void* pleft, const void* pright, void* pres,
+                            bool is_mod) {
+  if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  u8 ta[24], tb[24];
+  ole_var_operands o;
+  const i32 hr = ole_var_load_operands(pleft, pright, &o, ta, tb);
+  if (hr != S_OK_) return hr;
+  __int128 ia, ib;
+  if (o.both_int) {
+    ia = o.ia;
+    ib = o.ib;
+  } else {
+    if (fabsl(o.a) > 9.0e18L || fabsl(o.b) > 9.0e18L)
+      return (i32)0x8002000Au;
+    ia = (__int128)rintl(o.a);
+    ib = (__int128)rintl(o.b);
+  }
+  if (ib == 0) return (i32)0x80020012u;  // DISP_E_DIVBYZERO
+  return ole_var_store_int_result(pres, o, is_mod ? ia % ib : ia / ib);
+}
+i32 TRT_GUEST_ABI ole_VarIDiv(const void* pleft, const void* pright, void* pres) {
+  return ole_var_idiv_mod(pleft, pright, pres, false);
+}
+i32 TRT_GUEST_ABI ole_VarMod(const void* pleft, const void* pright, void* pres) {
+  return ole_var_idiv_mod(pleft, pright, pres, true);
+}
+i32 TRT_GUEST_ABI ole_VarPow(const void* pleft, const void* pright, void* pres) {
+  if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  u8 ta[24], tb[24];
+  ole_var_operands o;
+  const i32 hr = ole_var_load_operands(pleft, pright, &o, ta, tb);
+  if (hr != S_OK_) return hr;
+  const long double v = powl(o.a, o.b);
+  if (v != v || v > 1.7976931348623157e308L || v < -1.7976931348623157e308L)
+    return (i32)0x8002000Au;  // DISP_E_OVERFLOW (incl. (-x)^fraction)
+  ole_var_set_r8(pres, (double)v);
+  return S_OK_;
+}
+// Bitwise/logical: BOOL op BOOL stays BOOL, else integer bitwise.
+static i32 ole_var_bitwise(const void* pleft, const void* pright, void* pres,
+                           int op) {  // 0 And 1 Or 2 Xor 3 Eqv 4 Imp
+  if (!pleft || !pright || !pres) return E_INVALIDARG_;
+  u8 ta[24], tb[24];
+  ole_var_operands o;
+  const i32 hr = ole_var_load_operands(pleft, pright, &o, ta, tb);
+  if (hr != S_OK_) return hr;
+  __int128 ia, ib;
+  if (o.both_int) {
+    ia = o.ia;
+    ib = o.ib;
+  } else {
+    if (fabsl(o.a) > 9.0e18L || fabsl(o.b) > 9.0e18L)
+      return (i32)0x8002000Au;
+    ia = (__int128)rintl(o.a);
+    ib = (__int128)rintl(o.b);
+  }
+  __int128 v = 0;
+  switch (op) {
+    case 0: v = ia & ib; break;
+    case 1: v = ia | ib; break;
+    case 2: v = ia ^ ib; break;
+    case 3: v = ~(ia ^ ib); break;
+    default: v = (~ia) | ib; break;
+  }
+  if (o.vt_a == kVtBool && o.vt_b == kVtBool) {
+    ole_var_set_typed(pres, kVtBool, (u64)(u16)(v ? -1 : 0));
+    return S_OK_;
+  }
+  if (!o.any_64) v = (i32)v;  // 32-bit bitwise, sign-extended
+  return ole_var_store_int_result(pres, o, v);
+}
+i32 TRT_GUEST_ABI ole_VarAnd(const void* l, const void* r, void* p) {
+  return ole_var_bitwise(l, r, p, 0);
+}
+i32 TRT_GUEST_ABI ole_VarOr(const void* l, const void* r, void* p) {
+  return ole_var_bitwise(l, r, p, 1);
+}
+i32 TRT_GUEST_ABI ole_VarXor(const void* l, const void* r, void* p) {
+  return ole_var_bitwise(l, r, p, 2);
+}
+i32 TRT_GUEST_ABI ole_VarEqv(const void* l, const void* r, void* p) {
+  return ole_var_bitwise(l, r, p, 3);
+}
+i32 TRT_GUEST_ABI ole_VarImp(const void* l, const void* r, void* p) {
+  return ole_var_bitwise(l, r, p, 4);
+}
 i32 TRT_GUEST_ABI ole_VarNeg(const void* pvar, void* pres) {
   if (!pvar || !pres) return E_INVALIDARG_;
   double a = 0;
   if (!ole_var_to_double(pvar, &a)) return kOleDispETypeMismatch;
-  if (*(const u16*)pvar == kVtI4) {
-    i32 v = *(const i32*)((const u8*)pvar + 8);
-    if (v != INT32_MIN) { ole_var_set_i4(pres, -v); return S_OK_; }
+  const u16 vt = *(const u16*)pvar;
+  if (ole_var_is_int_vt(vt)) {
+    u8 ta[24], tb[24];
+    ole_var_operands o;
+    if (ole_var_load_operands(pvar, pvar, &o, ta, tb) == S_OK_)
+      return ole_var_store_int_result(pres, o, -o.ia);
+  }
+  if (vt == 6) {  // CY negates exactly
+    i64 cy;
+    memcpy(&cy, (const u8*)pvar + 8, 8);
+    if (cy == INT64_MIN) return (i32)0x8002000Au;
+    ole_var_set_typed(pres, 6, (u64)(-cy));
+    return S_OK_;
   }
   ole_var_set_r8(pres, -a);
   return S_OK_;
 }
-
 i32 TRT_GUEST_ABI ole_VarNot(const void* pvar, void* pres) {
   if (!pvar || !pres) return E_INVALIDARG_;
   if (*(const u16*)pvar == kVtBool) {
     i16 b = *(const i16*)((const u8*)pvar + 8);
-    ole_VariantClear(pres);
-    *(u16*)pres = kVtBool;
-    *(i16*)((u8*)pres + 8) = (i16)(~b);
+    ole_var_set_typed(pres, kVtBool, (u64)(u16)(~b));
     return S_OK_;
   }
   double a = 0;
   if (!ole_var_to_double(pvar, &a)) return kOleDispETypeMismatch;
-  ole_var_set_i4(pres, ~((i32)a));
+  ole_var_set_i4(pres, ~((i32)rint(a)));
   return S_OK_;
 }
-
 i32 TRT_GUEST_ABI ole_VarAbs(const void* pvar, void* pres) {
   if (!pvar || !pres) return E_INVALIDARG_;
   double a = 0;
   if (!ole_var_to_double(pvar, &a)) return kOleDispETypeMismatch;
-  if (*(const u16*)pvar == kVtI4) {
-    i32 v = *(const i32*)((const u8*)pvar + 8);
-    if (v != INT32_MIN) { ole_var_set_i4(pres, v < 0 ? -v : v); return S_OK_; }
+  const u16 vt = *(const u16*)pvar;
+  if (ole_var_is_int_vt(vt)) {
+    u8 ta[24], tb[24];
+    ole_var_operands o;
+    if (ole_var_load_operands(pvar, pvar, &o, ta, tb) == S_OK_)
+      return ole_var_store_int_result(pres, o, o.ia < 0 ? -o.ia : o.ia);
+  }
+  if (vt == 6) {
+    i64 cy;
+    memcpy(&cy, (const u8*)pvar + 8, 8);
+    if (cy == INT64_MIN) return (i32)0x8002000Au;
+    ole_var_set_typed(pres, 6, (u64)(cy < 0 ? -cy : cy));
+    return S_OK_;
   }
   ole_var_set_r8(pres, fabs(a));
   return S_OK_;
 }
+// VarInt = floor, VarFix = truncate toward zero; DATE keeps its type
+// (strips the time), integers pass through, floats stay R8.
+static i32 ole_var_int_fix(const void* pvar, void* pres, bool is_int) {
+  if (!pvar || !pres) return E_INVALIDARG_;
+  const u16 vt = *(const u16*)pvar;
+  double a = 0;
+  if (!ole_var_to_double(pvar, &a)) return kOleDispETypeMismatch;
+  const double v = is_int ? floor(a) : trunc(a);
+  if (vt == 7) {
+    ole_var_set_typed(pres, 7, 0);
+    *(double*)((u8*)pres + 8) = v;
+    return S_OK_;
+  }
+  if (ole_var_is_int_vt(vt) || vt == kVtBool)
+    return ole_VariantCopy(pres, pvar);
+  ole_var_set_r8(pres, v);
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI ole_VarInt(const void* pvar, void* pres) {
+  return ole_var_int_fix(pvar, pres, true);
+}
+i32 TRT_GUEST_ABI ole_VarFix(const void* pvar, void* pres) {
+  return ole_var_int_fix(pvar, pres, false);
+}
+// VarRound(x, decimals): bankers rounding at the given decimal place.
+i32 TRT_GUEST_ABI ole_VarRound(const void* pvar, i32 decimals, void* pres) {
+  if (!pvar || !pres) return E_INVALIDARG_;
+  double a = 0;
+  if (!ole_var_to_double(pvar, &a)) return kOleDispETypeMismatch;
+  if (decimals < 0) decimals = 0;
+  if (decimals > 15) decimals = 15;
+  long double scale = 1.0L;
+  for (i32 i = 0; i < decimals; ++i) scale *= 10.0L;
+  const long double v = rintl((long double)a * scale) / scale;
+  ole_var_set_r8(pres, (double)v);
+  return S_OK_;
+}
+
+// ---- R13 Var<X>From<Y> conversion family ----
+// Every pair routes through the VariantChangeType matrix above, so
+// rounding/overflow/string rules are identical across the family.
+// DECIMAL values pass by pointer (the Win64 by-reference form for a
+// 16-byte struct). Identity pairs (VarI4FromI4) do not exist in
+// oleaut32 and are not registered.
+static i32 ole_var_convert_field(const u8* src_var, u16 vt, void* out,
+                                 u32 field_bytes) {
+  u8 tmp[24] = {0};
+  const i32 hr = ole_VariantChangeType(tmp, src_var, 0, vt);
+  if (hr != S_OK_) return hr;
+  if (vt == 14 /* VT_DECIMAL */)
+    memcpy(out, tmp, 16);
+  else
+    memcpy(out, tmp + 8, field_bytes);
+  // A BSTR result transfers ownership to the caller; clearing tmp
+  // would free the string just handed out.
+  if (vt != kVtBstr) ole_VariantClear(tmp);
+  return S_OK_;
+}
+#define OLE_VAR_SRC_IMAGE(vt_, ctype_, val_)        \
+  u8 src_var[24] = {0};                             \
+  *(u16*)src_var = (vt_);                           \
+  {                                                 \
+    ctype_ v_ = (val_);                             \
+    memcpy(src_var + 8, &v_, sizeof(v_));           \
+  }
+// DECIMAL source: by-reference pointer to the 16-byte struct, which
+// overlays the VARIANT header.
+#define OLE_VAR_FROM_DEC(dn, dvt, dct, db)                             \
+  i32 TRT_GUEST_ABI ole_Var##dn##FromDec(const void* in, dct* out) {   \
+    if (!in || !out) return E_INVALIDARG_;                             \
+    u8 src_var[24] = {0};                                              \
+    memcpy(src_var, in, 16);                                           \
+    *(u16*)src_var = 14;                                               \
+    return ole_var_convert_field(src_var, dvt, out, db);               \
+  }
+#define OLE_VAR_FROM(dst_name, dst_vt, dst_ctype, dst_bytes, src_name, \
+                     src_vt, src_ctype)                                \
+  i32 TRT_GUEST_ABI ole_Var##dst_name##From##src_name(src_ctype in,    \
+                                                     dst_ctype* out) { \
+    if (!out) return E_INVALIDARG_;                                    \
+    OLE_VAR_SRC_IMAGE(src_vt, src_ctype, in)                           \
+    return ole_var_convert_field(src_var, dst_vt, out, dst_bytes);     \
+  }
+#define OLE_VAR_FROM_STR(dst_name, dst_vt, dst_ctype, dst_bytes)       \
+  i32 TRT_GUEST_ABI ole_Var##dst_name##FromStr(const u16* in, u32,     \
+                                               u32, dst_ctype* out) {  \
+    if (!in || !out) return E_INVALIDARG_;                             \
+    u8 src_var[24] = {0};                                              \
+    *(u16*)src_var = kVtBstr;                                          \
+    *(const u16**)(src_var + 8) = in;                                  \
+    return ole_var_convert_field(src_var, dst_vt, out, dst_bytes);     \
+  }
+#define OLE_VAR_BSTR_FROM(src_name, src_vt, src_ctype)                 \
+  i32 TRT_GUEST_ABI ole_VarBstrFrom##src_name(src_ctype in, u32, u32,  \
+                                              u16** out) {             \
+    if (!out) return E_INVALIDARG_;                                    \
+    OLE_VAR_SRC_IMAGE(src_vt, src_ctype, in)                           \
+    return ole_var_convert_field(src_var, kVtBstr, out, 8);            \
+  }
+// Destination/source type table: name, vt, C type, field bytes.
+// (DECIMAL's C type is the by-reference pointer form; see above.)
+#define OLE_VAR_TYPES(X)        \
+  X(I1, 16, signed char, 1)     \
+  X(UI1, 17, u8, 1)             \
+  X(I2, 2, i16, 2)              \
+  X(UI2, 18, u16, 2)            \
+  X(I4, 3, i32, 4)              \
+  X(UI4, 19, u32, 4)            \
+  X(I8, 20, i64, 8)             \
+  X(UI8, 21, u64, 8)            \
+  X(Int, 22, i32, 4)            \
+  X(Uint, 23, u32, 4)           \
+  X(R4, 4, float, 4)            \
+  X(R8, 5, double, 8)           \
+  X(Cy, 6, i64, 8)              \
+  X(Date, 7, double, 8)         \
+  X(Dec, 14, const void*, 16)   \
+  X(Bool, 11, i16, 2)
+// Generate all ordered pairs. The identity pair for each type is
+// generated too but never registered (oleaut32 has no VarI4FromI4);
+// generating it keeps the macro table simple and it is dead-stripped
+// if unreferenced... it is referenced by nothing, so the linker drops
+// it from the archive member only if sections are split; harmless.
+#define OLE_VAR_PAIR_DST(dn, dvt, dct, db)                              \
+  OLE_VAR_TYPES(OLE_VAR_PAIR_SRC)                                       \
+  OLE_VAR_FROM_STR(dn, dvt, dct, db)
+#define OLE_VAR_PAIR_SRC(sn, svt, sct, sb) \
+  OLE_VAR_FROM(OLE_CUR_DST_NAME, OLE_CUR_DST_VT, OLE_CUR_DST_CTYPE,     \
+               OLE_CUR_DST_BYTES, sn, svt, sct)
+// The nested-table trick above needs the destination bound first, so
+// expand destinations explicitly instead:
+#undef OLE_VAR_PAIR_DST
+#undef OLE_VAR_PAIR_SRC
+#define OLE_VAR_ALL_FROM(dn, dvt, dct, db)                             \
+  OLE_VAR_FROM(dn, dvt, dct, db, I1, 16, signed char)                  \
+  OLE_VAR_FROM(dn, dvt, dct, db, UI1, 17, u8)                          \
+  OLE_VAR_FROM(dn, dvt, dct, db, I2, 2, i16)                           \
+  OLE_VAR_FROM(dn, dvt, dct, db, UI2, 18, u16)                         \
+  OLE_VAR_FROM(dn, dvt, dct, db, I4, 3, i32)                           \
+  OLE_VAR_FROM(dn, dvt, dct, db, UI4, 19, u32)                         \
+  OLE_VAR_FROM(dn, dvt, dct, db, I8, 20, i64)                          \
+  OLE_VAR_FROM(dn, dvt, dct, db, UI8, 21, u64)                         \
+  OLE_VAR_FROM(dn, dvt, dct, db, Int, 22, i32)                         \
+  OLE_VAR_FROM(dn, dvt, dct, db, Uint, 23, u32)                        \
+  OLE_VAR_FROM(dn, dvt, dct, db, R4, 4, float)                         \
+  OLE_VAR_FROM(dn, dvt, dct, db, R8, 5, double)                        \
+  OLE_VAR_FROM(dn, dvt, dct, db, Cy, 6, i64)                           \
+  OLE_VAR_FROM(dn, dvt, dct, db, Date, 7, double)                      \
+  OLE_VAR_FROM_DEC(dn, dvt, dct, db)                                   \
+  OLE_VAR_FROM(dn, dvt, dct, db, Bool, 11, i16)                        \
+  OLE_VAR_FROM_STR(dn, dvt, dct, db)
+OLE_VAR_TYPES(OLE_VAR_ALL_FROM)
+#define OLE_VAR_BSTR_ONE(sn, svt, sct, sb) OLE_VAR_BSTR_FROM(sn, svt, sct)
+OLE_VAR_BSTR_ONE(I1, 16, signed char, 1)
+OLE_VAR_BSTR_ONE(UI1, 17, u8, 1)
+OLE_VAR_BSTR_ONE(I2, 2, i16, 2)
+OLE_VAR_BSTR_ONE(UI2, 18, u16, 2)
+OLE_VAR_BSTR_ONE(I4, 3, i32, 4)
+OLE_VAR_BSTR_ONE(UI4, 19, u32, 4)
+OLE_VAR_BSTR_ONE(I8, 20, i64, 8)
+OLE_VAR_BSTR_ONE(UI8, 21, u64, 8)
+OLE_VAR_BSTR_ONE(Int, 22, i32, 4)
+OLE_VAR_BSTR_ONE(Uint, 23, u32, 4)
+OLE_VAR_BSTR_ONE(R4, 4, float, 4)
+OLE_VAR_BSTR_ONE(R8, 5, double, 8)
+OLE_VAR_BSTR_ONE(Cy, 6, i64, 8)
+OLE_VAR_BSTR_ONE(Bool, 11, i16, 2)
+i32 TRT_GUEST_ABI ole_VarBstrFromDec(const void* in, u32, u32, u16** out) {
+  if (!in || !out) return E_INVALIDARG_;
+  u8 src_var[24] = {0};
+  memcpy(src_var, in, 16);
+  *(u16*)src_var = 14;
+  return ole_var_convert_field(src_var, kVtBstr, out, 8);
+}
+#undef OLE_VAR_BSTR_ONE
+#undef OLE_VAR_ALL_FROM
+#undef OLE_VAR_TYPES
+#undef OLE_VAR_BSTR_FROM
+#undef OLE_VAR_FROM_STR
+#undef OLE_VAR_FROM
+#undef OLE_VAR_SRC_IMAGE
+#undef OLE_VAR_FROM_DEC
 
 u32 TRT_GUEST_ABI ole_LHashValOfNameSysA(u32 /*syskind*/, u32 /*lcid*/, const char* szName) {
   if (!szName) return 0;
@@ -4313,6 +5461,283 @@ int trt_bridge_register_ole(void) {
       {"#421", (void*)&ole_OleTranslateColor},
       {"CreateErrorInfo", (void*)&ole_CreateErrorInfo},
       {"#202", (void*)&ole_CreateErrorInfo},
+      // R13 oleaut32 depth: Var arithmetic (And/Or/Xor/Eqv/Imp/Mod/
+      // IDiv/Pow/Int/Fix/Round) + the Var<X>From<Y> conversion family.
+      // Named only: ordinal aliases are not guessed.
+      {"VarI1FromUI1", (void*)&ole_VarI1FromUI1},
+      {"VarI1FromI2", (void*)&ole_VarI1FromI2},
+      {"VarI1FromUI2", (void*)&ole_VarI1FromUI2},
+      {"VarI1FromI4", (void*)&ole_VarI1FromI4},
+      {"VarI1FromUI4", (void*)&ole_VarI1FromUI4},
+      {"VarI1FromI8", (void*)&ole_VarI1FromI8},
+      {"VarI1FromUI8", (void*)&ole_VarI1FromUI8},
+      {"VarI1FromInt", (void*)&ole_VarI1FromInt},
+      {"VarI1FromUint", (void*)&ole_VarI1FromUint},
+      {"VarI1FromR4", (void*)&ole_VarI1FromR4},
+      {"VarI1FromR8", (void*)&ole_VarI1FromR8},
+      {"VarI1FromCy", (void*)&ole_VarI1FromCy},
+      {"VarI1FromDate", (void*)&ole_VarI1FromDate},
+      {"VarI1FromDec", (void*)&ole_VarI1FromDec},
+      {"VarI1FromBool", (void*)&ole_VarI1FromBool},
+      {"VarI1FromStr", (void*)&ole_VarI1FromStr},
+      {"VarUI1FromI1", (void*)&ole_VarUI1FromI1},
+      {"VarUI1FromI2", (void*)&ole_VarUI1FromI2},
+      {"VarUI1FromUI2", (void*)&ole_VarUI1FromUI2},
+      {"VarUI1FromI4", (void*)&ole_VarUI1FromI4},
+      {"VarUI1FromUI4", (void*)&ole_VarUI1FromUI4},
+      {"VarUI1FromI8", (void*)&ole_VarUI1FromI8},
+      {"VarUI1FromUI8", (void*)&ole_VarUI1FromUI8},
+      {"VarUI1FromInt", (void*)&ole_VarUI1FromInt},
+      {"VarUI1FromUint", (void*)&ole_VarUI1FromUint},
+      {"VarUI1FromR4", (void*)&ole_VarUI1FromR4},
+      {"VarUI1FromR8", (void*)&ole_VarUI1FromR8},
+      {"VarUI1FromCy", (void*)&ole_VarUI1FromCy},
+      {"VarUI1FromDate", (void*)&ole_VarUI1FromDate},
+      {"VarUI1FromDec", (void*)&ole_VarUI1FromDec},
+      {"VarUI1FromBool", (void*)&ole_VarUI1FromBool},
+      {"VarUI1FromStr", (void*)&ole_VarUI1FromStr},
+      {"VarI2FromI1", (void*)&ole_VarI2FromI1},
+      {"VarI2FromUI1", (void*)&ole_VarI2FromUI1},
+      {"VarI2FromUI2", (void*)&ole_VarI2FromUI2},
+      {"VarI2FromI4", (void*)&ole_VarI2FromI4},
+      {"VarI2FromUI4", (void*)&ole_VarI2FromUI4},
+      {"VarI2FromI8", (void*)&ole_VarI2FromI8},
+      {"VarI2FromUI8", (void*)&ole_VarI2FromUI8},
+      {"VarI2FromInt", (void*)&ole_VarI2FromInt},
+      {"VarI2FromUint", (void*)&ole_VarI2FromUint},
+      {"VarI2FromR4", (void*)&ole_VarI2FromR4},
+      {"VarI2FromR8", (void*)&ole_VarI2FromR8},
+      {"VarI2FromCy", (void*)&ole_VarI2FromCy},
+      {"VarI2FromDate", (void*)&ole_VarI2FromDate},
+      {"VarI2FromDec", (void*)&ole_VarI2FromDec},
+      {"VarI2FromBool", (void*)&ole_VarI2FromBool},
+      {"VarI2FromStr", (void*)&ole_VarI2FromStr},
+      {"VarUI2FromI1", (void*)&ole_VarUI2FromI1},
+      {"VarUI2FromUI1", (void*)&ole_VarUI2FromUI1},
+      {"VarUI2FromI2", (void*)&ole_VarUI2FromI2},
+      {"VarUI2FromI4", (void*)&ole_VarUI2FromI4},
+      {"VarUI2FromUI4", (void*)&ole_VarUI2FromUI4},
+      {"VarUI2FromI8", (void*)&ole_VarUI2FromI8},
+      {"VarUI2FromUI8", (void*)&ole_VarUI2FromUI8},
+      {"VarUI2FromInt", (void*)&ole_VarUI2FromInt},
+      {"VarUI2FromUint", (void*)&ole_VarUI2FromUint},
+      {"VarUI2FromR4", (void*)&ole_VarUI2FromR4},
+      {"VarUI2FromR8", (void*)&ole_VarUI2FromR8},
+      {"VarUI2FromCy", (void*)&ole_VarUI2FromCy},
+      {"VarUI2FromDate", (void*)&ole_VarUI2FromDate},
+      {"VarUI2FromDec", (void*)&ole_VarUI2FromDec},
+      {"VarUI2FromBool", (void*)&ole_VarUI2FromBool},
+      {"VarUI2FromStr", (void*)&ole_VarUI2FromStr},
+      {"VarI4FromI1", (void*)&ole_VarI4FromI1},
+      {"VarI4FromUI1", (void*)&ole_VarI4FromUI1},
+      {"VarI4FromI2", (void*)&ole_VarI4FromI2},
+      {"VarI4FromUI2", (void*)&ole_VarI4FromUI2},
+      {"VarI4FromUI4", (void*)&ole_VarI4FromUI4},
+      {"VarI4FromI8", (void*)&ole_VarI4FromI8},
+      {"VarI4FromUI8", (void*)&ole_VarI4FromUI8},
+      {"VarI4FromInt", (void*)&ole_VarI4FromInt},
+      {"VarI4FromUint", (void*)&ole_VarI4FromUint},
+      {"VarI4FromR4", (void*)&ole_VarI4FromR4},
+      {"VarI4FromCy", (void*)&ole_VarI4FromCy},
+      {"VarI4FromDate", (void*)&ole_VarI4FromDate},
+      {"VarI4FromDec", (void*)&ole_VarI4FromDec},
+      {"VarI4FromBool", (void*)&ole_VarI4FromBool},
+      {"VarUI4FromI1", (void*)&ole_VarUI4FromI1},
+      {"VarUI4FromUI1", (void*)&ole_VarUI4FromUI1},
+      {"VarUI4FromI2", (void*)&ole_VarUI4FromI2},
+      {"VarUI4FromUI2", (void*)&ole_VarUI4FromUI2},
+      {"VarUI4FromI4", (void*)&ole_VarUI4FromI4},
+      {"VarUI4FromI8", (void*)&ole_VarUI4FromI8},
+      {"VarUI4FromUI8", (void*)&ole_VarUI4FromUI8},
+      {"VarUI4FromInt", (void*)&ole_VarUI4FromInt},
+      {"VarUI4FromUint", (void*)&ole_VarUI4FromUint},
+      {"VarUI4FromR4", (void*)&ole_VarUI4FromR4},
+      {"VarUI4FromR8", (void*)&ole_VarUI4FromR8},
+      {"VarUI4FromCy", (void*)&ole_VarUI4FromCy},
+      {"VarUI4FromDate", (void*)&ole_VarUI4FromDate},
+      {"VarUI4FromDec", (void*)&ole_VarUI4FromDec},
+      {"VarUI4FromBool", (void*)&ole_VarUI4FromBool},
+      {"VarUI4FromStr", (void*)&ole_VarUI4FromStr},
+      {"VarI8FromI1", (void*)&ole_VarI8FromI1},
+      {"VarI8FromUI1", (void*)&ole_VarI8FromUI1},
+      {"VarI8FromI2", (void*)&ole_VarI8FromI2},
+      {"VarI8FromUI2", (void*)&ole_VarI8FromUI2},
+      {"VarI8FromI4", (void*)&ole_VarI8FromI4},
+      {"VarI8FromUI4", (void*)&ole_VarI8FromUI4},
+      {"VarI8FromUI8", (void*)&ole_VarI8FromUI8},
+      {"VarI8FromInt", (void*)&ole_VarI8FromInt},
+      {"VarI8FromUint", (void*)&ole_VarI8FromUint},
+      {"VarI8FromR4", (void*)&ole_VarI8FromR4},
+      {"VarI8FromR8", (void*)&ole_VarI8FromR8},
+      {"VarI8FromCy", (void*)&ole_VarI8FromCy},
+      {"VarI8FromDate", (void*)&ole_VarI8FromDate},
+      {"VarI8FromDec", (void*)&ole_VarI8FromDec},
+      {"VarI8FromBool", (void*)&ole_VarI8FromBool},
+      {"VarI8FromStr", (void*)&ole_VarI8FromStr},
+      {"VarUI8FromI1", (void*)&ole_VarUI8FromI1},
+      {"VarUI8FromUI1", (void*)&ole_VarUI8FromUI1},
+      {"VarUI8FromI2", (void*)&ole_VarUI8FromI2},
+      {"VarUI8FromUI2", (void*)&ole_VarUI8FromUI2},
+      {"VarUI8FromI4", (void*)&ole_VarUI8FromI4},
+      {"VarUI8FromUI4", (void*)&ole_VarUI8FromUI4},
+      {"VarUI8FromI8", (void*)&ole_VarUI8FromI8},
+      {"VarUI8FromInt", (void*)&ole_VarUI8FromInt},
+      {"VarUI8FromUint", (void*)&ole_VarUI8FromUint},
+      {"VarUI8FromR4", (void*)&ole_VarUI8FromR4},
+      {"VarUI8FromR8", (void*)&ole_VarUI8FromR8},
+      {"VarUI8FromCy", (void*)&ole_VarUI8FromCy},
+      {"VarUI8FromDate", (void*)&ole_VarUI8FromDate},
+      {"VarUI8FromDec", (void*)&ole_VarUI8FromDec},
+      {"VarUI8FromBool", (void*)&ole_VarUI8FromBool},
+      {"VarUI8FromStr", (void*)&ole_VarUI8FromStr},
+      {"VarIntFromI1", (void*)&ole_VarIntFromI1},
+      {"VarIntFromUI1", (void*)&ole_VarIntFromUI1},
+      {"VarIntFromI2", (void*)&ole_VarIntFromI2},
+      {"VarIntFromUI2", (void*)&ole_VarIntFromUI2},
+      {"VarIntFromI4", (void*)&ole_VarIntFromI4},
+      {"VarIntFromUI4", (void*)&ole_VarIntFromUI4},
+      {"VarIntFromI8", (void*)&ole_VarIntFromI8},
+      {"VarIntFromUI8", (void*)&ole_VarIntFromUI8},
+      {"VarIntFromUint", (void*)&ole_VarIntFromUint},
+      {"VarIntFromR4", (void*)&ole_VarIntFromR4},
+      {"VarIntFromR8", (void*)&ole_VarIntFromR8},
+      {"VarIntFromCy", (void*)&ole_VarIntFromCy},
+      {"VarIntFromDate", (void*)&ole_VarIntFromDate},
+      {"VarIntFromDec", (void*)&ole_VarIntFromDec},
+      {"VarIntFromBool", (void*)&ole_VarIntFromBool},
+      {"VarIntFromStr", (void*)&ole_VarIntFromStr},
+      {"VarUintFromI1", (void*)&ole_VarUintFromI1},
+      {"VarUintFromUI1", (void*)&ole_VarUintFromUI1},
+      {"VarUintFromI2", (void*)&ole_VarUintFromI2},
+      {"VarUintFromUI2", (void*)&ole_VarUintFromUI2},
+      {"VarUintFromI4", (void*)&ole_VarUintFromI4},
+      {"VarUintFromUI4", (void*)&ole_VarUintFromUI4},
+      {"VarUintFromI8", (void*)&ole_VarUintFromI8},
+      {"VarUintFromUI8", (void*)&ole_VarUintFromUI8},
+      {"VarUintFromInt", (void*)&ole_VarUintFromInt},
+      {"VarUintFromR4", (void*)&ole_VarUintFromR4},
+      {"VarUintFromR8", (void*)&ole_VarUintFromR8},
+      {"VarUintFromCy", (void*)&ole_VarUintFromCy},
+      {"VarUintFromDate", (void*)&ole_VarUintFromDate},
+      {"VarUintFromDec", (void*)&ole_VarUintFromDec},
+      {"VarUintFromBool", (void*)&ole_VarUintFromBool},
+      {"VarUintFromStr", (void*)&ole_VarUintFromStr},
+      {"VarR4FromI1", (void*)&ole_VarR4FromI1},
+      {"VarR4FromUI1", (void*)&ole_VarR4FromUI1},
+      {"VarR4FromI2", (void*)&ole_VarR4FromI2},
+      {"VarR4FromUI2", (void*)&ole_VarR4FromUI2},
+      {"VarR4FromI4", (void*)&ole_VarR4FromI4},
+      {"VarR4FromUI4", (void*)&ole_VarR4FromUI4},
+      {"VarR4FromI8", (void*)&ole_VarR4FromI8},
+      {"VarR4FromUI8", (void*)&ole_VarR4FromUI8},
+      {"VarR4FromInt", (void*)&ole_VarR4FromInt},
+      {"VarR4FromUint", (void*)&ole_VarR4FromUint},
+      {"VarR4FromR8", (void*)&ole_VarR4FromR8},
+      {"VarR4FromCy", (void*)&ole_VarR4FromCy},
+      {"VarR4FromDate", (void*)&ole_VarR4FromDate},
+      {"VarR4FromDec", (void*)&ole_VarR4FromDec},
+      {"VarR4FromBool", (void*)&ole_VarR4FromBool},
+      {"VarR4FromStr", (void*)&ole_VarR4FromStr},
+      {"VarR8FromI1", (void*)&ole_VarR8FromI1},
+      {"VarR8FromUI1", (void*)&ole_VarR8FromUI1},
+      {"VarR8FromI2", (void*)&ole_VarR8FromI2},
+      {"VarR8FromUI2", (void*)&ole_VarR8FromUI2},
+      {"VarR8FromUI4", (void*)&ole_VarR8FromUI4},
+      {"VarR8FromI8", (void*)&ole_VarR8FromI8},
+      {"VarR8FromUI8", (void*)&ole_VarR8FromUI8},
+      {"VarR8FromInt", (void*)&ole_VarR8FromInt},
+      {"VarR8FromUint", (void*)&ole_VarR8FromUint},
+      {"VarR8FromR4", (void*)&ole_VarR8FromR4},
+      {"VarR8FromCy", (void*)&ole_VarR8FromCy},
+      {"VarR8FromDate", (void*)&ole_VarR8FromDate},
+      {"VarR8FromDec", (void*)&ole_VarR8FromDec},
+      {"VarR8FromBool", (void*)&ole_VarR8FromBool},
+      {"VarCyFromI1", (void*)&ole_VarCyFromI1},
+      {"VarCyFromUI1", (void*)&ole_VarCyFromUI1},
+      {"VarCyFromI2", (void*)&ole_VarCyFromI2},
+      {"VarCyFromUI2", (void*)&ole_VarCyFromUI2},
+      {"VarCyFromI4", (void*)&ole_VarCyFromI4},
+      {"VarCyFromUI4", (void*)&ole_VarCyFromUI4},
+      {"VarCyFromI8", (void*)&ole_VarCyFromI8},
+      {"VarCyFromUI8", (void*)&ole_VarCyFromUI8},
+      {"VarCyFromInt", (void*)&ole_VarCyFromInt},
+      {"VarCyFromUint", (void*)&ole_VarCyFromUint},
+      {"VarCyFromR4", (void*)&ole_VarCyFromR4},
+      {"VarCyFromR8", (void*)&ole_VarCyFromR8},
+      {"VarCyFromDate", (void*)&ole_VarCyFromDate},
+      {"VarCyFromDec", (void*)&ole_VarCyFromDec},
+      {"VarCyFromBool", (void*)&ole_VarCyFromBool},
+      {"VarCyFromStr", (void*)&ole_VarCyFromStr},
+      {"VarDateFromI1", (void*)&ole_VarDateFromI1},
+      {"VarDateFromUI1", (void*)&ole_VarDateFromUI1},
+      {"VarDateFromI2", (void*)&ole_VarDateFromI2},
+      {"VarDateFromUI2", (void*)&ole_VarDateFromUI2},
+      {"VarDateFromI4", (void*)&ole_VarDateFromI4},
+      {"VarDateFromUI4", (void*)&ole_VarDateFromUI4},
+      {"VarDateFromI8", (void*)&ole_VarDateFromI8},
+      {"VarDateFromUI8", (void*)&ole_VarDateFromUI8},
+      {"VarDateFromInt", (void*)&ole_VarDateFromInt},
+      {"VarDateFromUint", (void*)&ole_VarDateFromUint},
+      {"VarDateFromR4", (void*)&ole_VarDateFromR4},
+      {"VarDateFromR8", (void*)&ole_VarDateFromR8},
+      {"VarDateFromCy", (void*)&ole_VarDateFromCy},
+      {"VarDateFromDec", (void*)&ole_VarDateFromDec},
+      {"VarDateFromBool", (void*)&ole_VarDateFromBool},
+      {"VarDateFromStr", (void*)&ole_VarDateFromStr},
+      {"VarDecFromI1", (void*)&ole_VarDecFromI1},
+      {"VarDecFromUI1", (void*)&ole_VarDecFromUI1},
+      {"VarDecFromI2", (void*)&ole_VarDecFromI2},
+      {"VarDecFromUI2", (void*)&ole_VarDecFromUI2},
+      {"VarDecFromI4", (void*)&ole_VarDecFromI4},
+      {"VarDecFromUI4", (void*)&ole_VarDecFromUI4},
+      {"VarDecFromI8", (void*)&ole_VarDecFromI8},
+      {"VarDecFromUI8", (void*)&ole_VarDecFromUI8},
+      {"VarDecFromInt", (void*)&ole_VarDecFromInt},
+      {"VarDecFromUint", (void*)&ole_VarDecFromUint},
+      {"VarDecFromR4", (void*)&ole_VarDecFromR4},
+      {"VarDecFromR8", (void*)&ole_VarDecFromR8},
+      {"VarDecFromCy", (void*)&ole_VarDecFromCy},
+      {"VarDecFromDate", (void*)&ole_VarDecFromDate},
+      {"VarDecFromBool", (void*)&ole_VarDecFromBool},
+      {"VarDecFromStr", (void*)&ole_VarDecFromStr},
+      {"VarBoolFromI1", (void*)&ole_VarBoolFromI1},
+      {"VarBoolFromUI1", (void*)&ole_VarBoolFromUI1},
+      {"VarBoolFromI2", (void*)&ole_VarBoolFromI2},
+      {"VarBoolFromUI2", (void*)&ole_VarBoolFromUI2},
+      {"VarBoolFromI4", (void*)&ole_VarBoolFromI4},
+      {"VarBoolFromUI4", (void*)&ole_VarBoolFromUI4},
+      {"VarBoolFromI8", (void*)&ole_VarBoolFromI8},
+      {"VarBoolFromUI8", (void*)&ole_VarBoolFromUI8},
+      {"VarBoolFromInt", (void*)&ole_VarBoolFromInt},
+      {"VarBoolFromUint", (void*)&ole_VarBoolFromUint},
+      {"VarBoolFromR4", (void*)&ole_VarBoolFromR4},
+      {"VarBoolFromR8", (void*)&ole_VarBoolFromR8},
+      {"VarBoolFromCy", (void*)&ole_VarBoolFromCy},
+      {"VarBoolFromDate", (void*)&ole_VarBoolFromDate},
+      {"VarBoolFromDec", (void*)&ole_VarBoolFromDec},
+      {"VarBstrFromI1", (void*)&ole_VarBstrFromI1},
+      {"VarBstrFromUI1", (void*)&ole_VarBstrFromUI1},
+      {"VarBstrFromI2", (void*)&ole_VarBstrFromI2},
+      {"VarBstrFromUI2", (void*)&ole_VarBstrFromUI2},
+      {"VarBstrFromUI4", (void*)&ole_VarBstrFromUI4},
+      {"VarBstrFromI8", (void*)&ole_VarBstrFromI8},
+      {"VarBstrFromUI8", (void*)&ole_VarBstrFromUI8},
+      {"VarBstrFromInt", (void*)&ole_VarBstrFromInt},
+      {"VarBstrFromUint", (void*)&ole_VarBstrFromUint},
+      {"VarBstrFromR4", (void*)&ole_VarBstrFromR4},
+      {"VarBstrFromCy", (void*)&ole_VarBstrFromCy},
+      {"VarBstrFromDec", (void*)&ole_VarBstrFromDec},
+      {"VarAnd", (void*)&ole_VarAnd},
+      {"VarOr", (void*)&ole_VarOr},
+      {"VarXor", (void*)&ole_VarXor},
+      {"VarEqv", (void*)&ole_VarEqv},
+      {"VarImp", (void*)&ole_VarImp},
+      {"VarMod", (void*)&ole_VarMod},
+      {"VarIDiv", (void*)&ole_VarIDiv},
+      {"VarPow", (void*)&ole_VarPow},
+      {"VarInt", (void*)&ole_VarInt},
+      {"VarFix", (void*)&ole_VarFix},
+      {"VarRound", (void*)&ole_VarRound},
   };
   trt_module_register("ole32.dll", TRT_ROUTE_BUILTIN, k_ole_classic,
                       (int)(sizeof(k_ole_classic) /
