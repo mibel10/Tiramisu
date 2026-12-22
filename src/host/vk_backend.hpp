@@ -1857,7 +1857,7 @@ inline void hk_copy_buf_to_img(u64 src_buf, u64 dst_img, u64 buf_off, u32 w,
   }
 }
 
-inline void hk_present(u64, u32, void*) {
+inline u32 hk_present(u64, u32, void*) {
   if (g_vkrt.swap) {
     longan::draw_guest_pointer();
     ++g_d3d11c.pres_c;  // .244 DIAG: D3D11 call/ret pair (a returned Present = the D3D12 queue drained at least this far)
@@ -1872,7 +1872,9 @@ inline void hk_present(u64, u32, void*) {
       g_vkrt.ctx->OMSetRenderTargets(1, &g_vkrt.main_rtv, g_vkrt.main_dsv);
       ++g_d3d11c.state_r;
     }
+    return pres_hr == 0 ? 1u : 0u;
   }
+  return 0u;  // no host swapchain: nothing was presented
 }
 
 // .245 DIAG: Flush the immediate context (called per vkQueueSubmit

@@ -266,6 +266,8 @@ u32 guest_vulkan_main(void) {
   scci.sType = 1000001000u; scci.surface = surf; scci.minImageCount = 2;
   scci.imageFormat = 44u; scci.imageExtent.width = 1280; scci.imageExtent.height = 720;
   scci.imageArrayLayers = 1; scci.imageUsage = 0x10u;
+  scci.presentMode = 2u; /* FIFO, the only advertised mode */
+  scci.preTransform = 1u; scci.compositeAlpha = 1u;
   u64 sc = 0; u64 sc_imgs[4] = {0, 0, 0, 0}; u32 sc_cnt = 4; u32 img_idx = 99;
   if (vkCreateSwapchainKHR(dev, &scci, 0, &sc) == 0 && sc &&
       vkGetSwapchainImagesKHR(dev, sc, &sc_cnt, sc_imgs) == 0 && sc_cnt >= 2 &&
