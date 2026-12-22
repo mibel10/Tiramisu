@@ -11,6 +11,7 @@
 #include "../src/trt/gdi_font8x16.h"
 #include "../src/trt/gdi_raster.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1955,8 +1956,10 @@ int main(int argc, char** argv) {
       auto rectrgn = (fn_rectrgn)resolve_gdi("CreateRectRgn");
       void* dst_rgn = rectrgn(0, 0, 0, 0);
       void* other = rectrgn(10, 10, 20, 20);
-      CHECK(combine(dst_rgn, ell, other, 3) == 0,
-            "CombineRgn RGN_XOR complex result -> ERROR (named, not faked)");
+      CHECK(combine(dst_rgn, ell, other, 3) == 3 &&
+                ptin(dst_rgn, 740, 140) == 1 && ptin(dst_rgn, 15, 15) == 1 &&
+                ptin(dst_rgn, 702, 102) == 0,
+            "CombineRgn RGN_XOR ellipse+rect is exact (COMPLEX)");
       CHECK(combine(dst_rgn, ell, nullptr, 5) == 3 &&
                 ptin(dst_rgn, 702, 102) == 0 && ptin(dst_rgn, 740, 140) == 1,
             "CombineRgn RGN_COPY carries the ellipse shape");
@@ -2016,8 +2019,17 @@ int main(int argc, char** argv) {
       using fn_emf = void*(TRT_GUEST_ABI*)(void*, const void*, const void*,
                                            const void*);
       auto create_emf = (fn_emf)resolve_gdi("CreateEnhMetaFileW");
-      CHECK(create_emf(dc, nullptr, nullptr, nullptr) == nullptr,
-            "CreateEnhMetaFileW -> NULL (no metafile recording, named)");
+      void* emf_dc = create_emf(dc, nullptr, nullptr, nullptr);
+      CHECK(emf_dc != nullptr,
+            "CreateEnhMetaFileW returns a recording DC (real metafiles)");
+      if (emf_dc) {
+        using fn_close1 = void*(TRT_GUEST_ABI*)(void*);
+        auto close_emf0 = (fn_close1)resolve_gdi("CloseEnhMetaFile");
+        auto delete_emf0 = (fn_i1)resolve_gdi("DeleteEnhMetaFile");
+        void* hemf0 = close_emf0(emf_dc);
+        CHECK(hemf0 != nullptr && delete_emf0(hemf0) == 1,
+              "empty EMF closes and deletes cleanly");
+      }
       using fn_doc = int(TRT_GUEST_ABI*)(void*, const void*);
       auto startdoc = (fn_doc)resolve_gdi("StartDocW");
       auto startpage = (fn_i1)resolve_gdi("StartPage");
@@ -2054,6 +2066,319 @@ int main(int argc, char** argv) {
         for (int x = 300; x < 360 && !text_ink; ++x)
           if (getpix(dc, x, y) != kWhite) text_ink = true;
       CHECK(text_ink, "PolyTextOutA left glyph pixels on the surface");
+
+      // ---- region algebra: exact rectilinear boolean ops ------------------
+      {
+        using fn_i2 = int(TRT_GUEST_ABI*)(void*, void*);
+        using fn_offrgn = int(TRT_GUEST_ABI*)(void*, int, int);
+        using fn_setrect = int(TRT_GUEST_ABI*)(void*, int, int, int, int);
+        using fn_rrgn = void*(TRT_GUEST_ABI*)(int, int, int, int, int, int);
+        using fn_polypoly = void*(TRT_GUEST_ABI*)(const void*, const int*, int, int);
+        using fn_rgndata = u32(TRT_GUEST_ABI*)(void*, u32, void*);
+        using fn_extrgn = void*(TRT_GUEST_ABI*)(const void*, u32, const void*);
+        using fn_extclip = int(TRT_GUEST_ABI*)(void*, void*, int);
+        using fn_getclip = int(TRT_GUEST_ABI*)(void*, void*);
+        using fn_offclip = int(TRT_GUEST_ABI*)(void*, int, int);
+        using fn_framergn = int(TRT_GUEST_ABI*)(void*, void*, void*, int, int);
+        auto delobj2 = (fn_i1)resolve_gdi("DeleteObject");
+        auto equalrgn = (fn_i2)resolve_gdi("EqualRgn");
+        auto offsetrgn = (fn_offrgn)resolve_gdi("OffsetRgn");
+        auto setrectrgn = (fn_setrect)resolve_gdi("SetRectRgn");
+        auto roundrgn = (fn_rrgn)resolve_gdi("CreateRoundRectRgn");
+        auto polypolyrgn = (fn_polypoly)resolve_gdi("CreatePolyPolygonRgn");
+        auto getrgndata = (fn_rgndata)resolve_gdi("GetRegionData");
+        auto extcreatergn = (fn_extrgn)resolve_gdi("ExtCreateRegion");
+        auto extselclip = (fn_extclip)resolve_gdi("ExtSelectClipRgn");
+        auto getcliprgn = (fn_getclip)resolve_gdi("GetClipRgn");
+        auto offsetcliprgn = (fn_offclip)resolve_gdi("OffsetClipRgn");
+        auto framergn = (fn_framergn)resolve_gdi("FrameRgn");
+        auto invertrgn = (fn_fillrgn)resolve_gdi("InvertRgn");
+        auto paintrgn = (fn_i2)resolve_gdi("PaintRgn");
+
+        void* ra = rectrgn(0, 0, 100, 100);
+        void* rb = rectrgn(50, 50, 150, 150);
+        void* rd = rectrgn(0, 0, 0, 0);
+        CHECK(combine(rd, ra, rb, 1) == 2 && ptin(rd, 75, 75) == 1 &&
+                  ptin(rd, 25, 25) == 0 && ptin(rd, 125, 125) == 0,
+              "CombineRgn AND is the exact intersection (SIMPLE)");
+        CHECK(combine(rd, ra, rb, 2) == 3 && ptin(rd, 25, 25) == 1 &&
+                  ptin(rd, 125, 125) == 1 && ptin(rd, 125, 25) == 0,
+              "CombineRgn OR is the exact union, not the bounding box");
+        CHECK(combine(rd, ra, rb, 3) == 3 && ptin(rd, 75, 75) == 0 &&
+                  ptin(rd, 25, 25) == 1 && ptin(rd, 125, 125) == 1,
+              "CombineRgn XOR excludes the overlap");
+        CHECK(combine(rd, ra, rb, 4) == 3 && ptin(rd, 75, 75) == 0 &&
+                  ptin(rd, 25, 25) == 1 && ptin(rd, 125, 125) == 0,
+              "CombineRgn DIFF subtracts the overlap");
+        i32 dbox[4] = {};
+        CHECK(rgnbox(rd, dbox) == 3 && dbox[0] == 0 && dbox[2] == 100 &&
+                  dbox[3] == 100,
+              "GetRgnBox DIFF bounds stay with the minuend");
+        CHECK(combine(rd, ra, rb, 99) == 0 && ptin(rd, 25, 25) == 1,
+              "CombineRgn invalid mode -> ERROR, destination unchanged");
+        CHECK(combine(rd, ra, ra, 4) == 1,
+              "CombineRgn A-A -> NULLREGION (truthful type)");
+        void* ra2 = rectrgn(0, 0, 100, 100);
+        CHECK(equalrgn(ra, ra2) == 1 && equalrgn(ra, rb) == 0,
+              "EqualRgn compares pixel sets");
+        CHECK(offsetrgn(ra2, 500, 300) == 2 && ptin(ra2, 550, 350) == 1 &&
+                  ptin(ra2, 50, 50) == 0,
+              "OffsetRgn moves the region");
+        CHECK(setrectrgn(ra2, 0, 0, 10, 10) == 1 && ptin(ra2, 5, 5) == 1 &&
+                  ptin(ra2, 50, 50) == 0,
+              "SetRectRgn replaces the region");
+        void* rr = roundrgn(0, 0, 100, 100, 40, 40);
+        CHECK(rr && ptin(rr, 50, 50) == 1 && ptin(rr, 2, 2) == 0 &&
+                  ptin(rr, 50, 2) == 1,
+              "CreateRoundRectRgn rounds the corners");
+        i32 pp_pts[16] = {0, 0, 40, 0, 40, 40, 0, 40,
+                          100, 0, 140, 0, 140, 40, 100, 40};
+        i32 pp_counts[2] = {4, 4};
+        void* pp = polypolyrgn(pp_pts, pp_counts, 2, 1);
+        CHECK(pp && ptin(pp, 20, 20) == 1 && ptin(pp, 120, 20) == 1 &&
+                  ptin(pp, 70, 20) == 0 && rgnbox(pp, dbox) == 3,
+              "CreatePolyPolygonRgn keeps both squares and the gap");
+        // >128-point polygon (old cap) now works.
+        static i32 big_pts[400];
+        for (int i = 0; i < 200; ++i) {
+          const double a = i * 6.283185307179586 / 200.0;
+          big_pts[i * 2] = 500 + (int)(100.0 * cos(a));
+          big_pts[i * 2 + 1] = 500 + (int)(100.0 * sin(a));
+        }
+        void* big = polyrgn(big_pts, 200, 1);
+        CHECK(big && ptin(big, 500, 500) == 1 && ptin(big, 405, 405) == 0,
+              "CreatePolygonRgn accepts 200 points (no 128 cap)");
+        // GetRegionData <-> ExtCreateRegion round-trip.
+        void* two = rectrgn(0, 0, 0, 0);
+        void* sq1 = rectrgn(0, 0, 40, 40);
+        void* sq2 = rectrgn(100, 0, 140, 40);
+        combine(two, sq1, sq2, 2);
+        u8 rdata[32 + 8 * 16] = {};
+        const u32 need = getrgndata(two, 0, nullptr);
+        CHECK(need == 32 + 2 * 16 &&
+                  getrgndata(two, sizeof(rdata), rdata) == need &&
+                  *(u32*)(rdata + 8) == 2,
+              "GetRegionData reports both rects of a complex region");
+        void* two2 = extcreatergn(nullptr, need, rdata);
+        CHECK(two2 && equalrgn(two, two2) == 1,
+              "ExtCreateRegion rebuilds the exact region");
+
+        // Clip truthfulness against the raster.
+        void* dc2 = ccdc(nullptr);
+        sel(dc2, mkbrush(kWhite));
+        patblt(dc2, 0, 0, 800, 600, 0x00F00021u);
+        void* csq1 = rectrgn(200, 200, 260, 260);
+        void* csq2 = rectrgn(320, 200, 380, 260);
+        void* cor = rectrgn(0, 0, 0, 0);
+        combine(cor, csq1, csq2, 2);
+        CHECK(selclip(dc2, cor) == 3, "SelectClipRgn complex -> COMPLEX");
+        sel(dc2, mkbrush(kBlack));
+        patblt(dc2, 200, 200, 180, 60, 0x00F00021u);
+        CHECK(getpix(dc2, 230, 230) == kBlack &&
+                  getpix(dc2, 350, 230) == kBlack &&
+                  getpix(dc2, 290, 230) == kWhite,
+              "complex clip paints both squares, not the gap");
+        void* clipback = rectrgn(0, 0, 0, 0);
+        CHECK(getcliprgn(dc2, clipback) == 1 && equalrgn(clipback, cor) == 1,
+              "GetClipRgn returns the exact complex clip");
+        CHECK(offsetcliprgn(dc2, 0, 100) == 3, "OffsetClipRgn keeps COMPLEX");
+        sel(dc2, mkbrush(kRed));
+        patblt(dc2, 200, 300, 180, 60, 0x00F00021u);
+        CHECK(getpix(dc2, 230, 330) == kRed &&
+                  getpix(dc2, 290, 330) == kWhite,
+              "OffsetClipRgn shifted the shaped mask");
+        // SelectObject(region) is SelectClipRgn.
+        void* osq = rectrgn(500, 200, 560, 260);
+        CHECK(sel(dc2, osq) == (void*)(uintptr_t)2,
+              "SelectObject(region) returns SIMPLEREGION");
+        sel(dc2, mkbrush(kBlue));
+        patblt(dc2, 480, 180, 120, 100, 0x00F00021u);
+        CHECK(getpix(dc2, 530, 230) == kBlue &&
+                  getpix(dc2, 490, 190) == kWhite,
+              "SelectObject(region) clipped the paint");
+        // ExtSelectClipRgn XOR with a shaped operand.
+        void* xsq = rectrgn(530, 200, 590, 260);
+        CHECK(extselclip(dc2, xsq, 3) == 3, "ExtSelectClipRgn XOR -> COMPLEX");
+        sel(dc2, mkbrush(kGreen));
+        patblt(dc2, 500, 200, 90, 60, 0x00F00021u);
+        CHECK(getpix(dc2, 515, 230) == kGreen &&
+                  getpix(dc2, 545, 230) == kBlue &&
+                  getpix(dc2, 575, 230) == kGreen,
+              "ExtSelectClipRgn XOR cut the overlap out of the clip");
+        selclip(dc2, nullptr);
+        // FrameRgn / InvertRgn / PaintRgn pixels.
+        void* fr = rectrgn(100, 400, 200, 500);
+        void* red_brush = mkbrush(kRed);
+        CHECK(framergn(dc2, fr, red_brush, 5, 5) == 1 &&
+                  getpix(dc2, 102, 450) == kRed &&
+                  getpix(dc2, 150, 450) == kWhite,
+              "FrameRgn paints the border, not the interior");
+        CHECK(invertrgn(dc2, fr, nullptr) == 1 &&
+                  getpix(dc2, 150, 450) == kBlack,
+              "InvertRgn inverts the interior");
+        invertrgn(dc2, fr, nullptr);
+        CHECK(getpix(dc2, 150, 450) == kWhite,
+              "InvertRgn twice restores the pixels");
+        sel(dc2, mkbrush(kGreen));
+        CHECK(paintrgn(dc2, fr) == 1 && getpix(dc2, 150, 450) == kGreen,
+              "PaintRgn fills with the selected brush");
+        deldc(dc2);
+        void* rgns[] = {ra, rb, rd, ra2, rr, pp, big, two, sq1, sq2, two2,
+                        csq1, csq2, cor, clipback, osq, xsq, fr};
+        for (void* h : rgns) delobj2(h);
+      }
+
+      // ---- metafiles: EMF record/playback round-trip ---------------------
+      {
+        using fn_emf_create = void*(TRT_GUEST_ABI*)(void*, const void*,
+                                                     const void*, const void*);
+        using fn_close = void*(TRT_GUEST_ABI*)(void*);
+        using fn_play_emf = int(TRT_GUEST_ABI*)(void*, void*, const void*);
+        using fn_bits = u32(TRT_GUEST_ABI*)(void*, u32, void*);
+        using fn_setbits = void*(TRT_GUEST_ABI*)(u32, const void*);
+        using fn_desc = u32(TRT_GUEST_ABI*)(void*, u32, void*);
+        using fn_enum_emf = int(TRT_GUEST_ABI*)(void*, void*, void*, void*,
+                                                const void*);
+        auto create_emf2 = (fn_emf_create)resolve_gdi("CreateEnhMetaFileW");
+        auto close_emf = (fn_close)resolve_gdi("CloseEnhMetaFile");
+        auto delete_emf = (fn_i1)resolve_gdi("DeleteEnhMetaFile");
+        auto play_emf = (fn_play_emf)resolve_gdi("PlayEnhMetaFile");
+        auto get_bits = (fn_bits)resolve_gdi("GetEnhMetaFileBits");
+        auto set_bits = (fn_setbits)resolve_gdi("SetEnhMetaFileBits");
+        auto get_hdr = (fn_bits)resolve_gdi("GetEnhMetaFileHeader");
+        auto get_desc = (fn_desc)resolve_gdi("GetEnhMetaFileDescriptionW");
+        auto enum_emf = (fn_enum_emf)resolve_gdi("EnumEnhMetaFile");
+        auto ellipse_fn = (fn_rect)resolve_gdi("Ellipse");
+        using fn_textw = int(TRT_GUEST_ABI*)(void*, int, int, const u16*, int);
+        auto textoutw = (fn_textw)resolve_gdi("TextOutW");
+
+        const u16 desc[12] = {'T', 'e', 's', 't', 0, 'P', 'i', 'c', 0, 0, 0, 0};
+        void* mdc = create_emf2(nullptr, nullptr, nullptr, desc);
+        CHECK(mdc != nullptr, "CreateEnhMetaFileW returns a recording DC");
+        sel(mdc, mkbrush(kRed));
+        sel(mdc, mkpen(0, 1, kBlack));
+        rect(mdc, 10, 10, 60, 60);
+        sel(mdc, mkbrush(kGreen));
+        ellipse_fn(mdc, 70, 10, 120, 60);
+        const u16 hi[2] = {'H', 'i'};
+        textoutw(mdc, 10, 70, hi, 2);
+        void* hemf = close_emf(mdc);
+        CHECK(hemf != nullptr, "CloseEnhMetaFile returns a handle");
+        u8 hdr[128] = {};
+        const u32 hdr_size = get_hdr(hemf, sizeof(hdr), hdr);
+        CHECK(hdr_size >= 88 && *(u32*)(hdr + 40) == 0x464D4520u &&
+                  *(u32*)(hdr + 52) >= 5,
+              "GetEnhMetaFileHeader: EMF signature + record count");
+        u16 desc_out[16] = {};
+        CHECK(get_desc(hemf, 16, desc_out) == 10 && desc_out[0] == 'T' &&
+                  desc_out[5] == 'P',
+              "GetEnhMetaFileDescriptionW round-trips app/title");
+        const u32 emf_size = get_bits(hemf, 0, nullptr);
+        u8* emf_bytes = (u8*)malloc(emf_size);
+        CHECK(emf_size > 88 && get_bits(hemf, emf_size, emf_bytes) == emf_size,
+              "GetEnhMetaFileBits returns the stream");
+        void* hemf2 = set_bits(emf_size, emf_bytes);
+        CHECK(hemf2 != nullptr, "SetEnhMetaFileBits re-imports the stream");
+        CHECK(set_bits(4, "junk") == nullptr,
+              "SetEnhMetaFileBits garbage -> NULL (named)");
+
+        void* dc3 = ccdc(nullptr);
+        sel(dc3, mkbrush(kWhite));
+        patblt(dc3, 0, 0, 400, 300, 0x00F00021u);
+        i32 play_rect[4] = {10, 10, 120, 90};
+        CHECK(play_emf(dc3, hemf2, play_rect) == 1,
+              "PlayEnhMetaFile replays the recording");
+        CHECK(getpix(dc3, 35, 35) == kRed && getpix(dc3, 95, 35) == kGreen &&
+                  getpix(dc3, 72, 12) == kWhite,
+              "EMF playback pixels: red rect, green ellipse, clean corner");
+        bool emf_text = false;
+        for (int y = 68; y < 92 && !emf_text; ++y)
+          for (int x = 8; x < 40 && !emf_text; ++x)
+            if (getpix(dc3, x, y) != kWhite) emf_text = true;
+        CHECK(emf_text, "EMF playback drew the recorded text");
+        CHECK(enum_emf(dc3, hemf, (void*)1, nullptr, play_rect) == 0,
+              "EnumEnhMetaFile -> FALSE (5-arg callback, named)");
+        // PlayEnhMetaFileRecord with a hand-built EMR_RECTANGLE.
+        using fn_play_rec = int(TRT_GUEST_ABI*)(void*, void*, const void*, u32);
+        auto play_emf_rec = (fn_play_rec)resolve_gdi("PlayEnhMetaFileRecord");
+        CHECK(play_emf_rec != nullptr, "PlayEnhMetaFileRecord resolves");
+        u32 emr_rect[6] = {43, 24, 200, 200, 239, 239};
+        void* table[1] = {nullptr};
+        sel(dc3, mkbrush(kBlue));
+        CHECK(play_emf_rec(dc3, table, emr_rect, 1) == 1 &&
+                  getpix(dc3, 220, 220) == kBlue,
+              "PlayEnhMetaFileRecord plays one record");
+        deldc(dc3);
+        free(emf_bytes);
+        CHECK(delete_emf(hemf) == 1 && delete_emf(hemf2) == 1 &&
+                  delete_emf(hemf) == 0,
+              "DeleteEnhMetaFile frees once, then FALSE");
+      }
+
+      // ---- metafiles: WMF record/playback round-trip ---------------------
+      {
+        using fn_mf_create = void*(TRT_GUEST_ABI*)(const void*);
+        using fn_close = void*(TRT_GUEST_ABI*)(void*);
+        using fn_play = int(TRT_GUEST_ABI*)(void*, void*);
+        using fn_bits = u32(TRT_GUEST_ABI*)(void*, u32, void*);
+        using fn_setbits = void*(TRT_GUEST_ABI*)(u32, const void*);
+        using fn_copy = void*(TRT_GUEST_ABI*)(void*, const void*);
+        auto create_mf = (fn_mf_create)resolve_gdi("CreateMetaFileW");
+        auto close_mf = (fn_close)resolve_gdi("CloseMetaFile");
+        auto delete_mf = (fn_i1)resolve_gdi("DeleteMetaFile");
+        auto play_mf = (fn_play)resolve_gdi("PlayMetaFile");
+        auto get_mbits = (fn_bits)resolve_gdi("GetMetaFileBitsEx");
+        auto set_mbits = (fn_setbits)resolve_gdi("SetMetaFileBitsEx");
+        auto copy_mf = (fn_copy)resolve_gdi("CopyMetaFileW");
+        auto delete_emf2 = (fn_i1)resolve_gdi("DeleteEnhMetaFile");
+
+        void* mdc = create_mf(nullptr);
+        CHECK(mdc != nullptr, "CreateMetaFileW returns a recording DC");
+        sel(mdc, mkbrush(kBlue));
+        sel(mdc, mkpen(0, 1, kBlack));
+        rect(mdc, 10, 10, 60, 60);
+        void* fill_rgn = rectrgn(70, 10, 120, 60);
+        fillrgn(mdc, fill_rgn, mkbrush(kRed));
+        void* hmf = close_mf(mdc);
+        CHECK(hmf != nullptr, "CloseMetaFile returns a handle");
+        const u32 mf_size = get_mbits(hmf, 0, nullptr);
+        u8* mf_bytes = (u8*)malloc(mf_size);
+        CHECK(mf_size > 18 && get_mbits(hmf, mf_size, mf_bytes) == mf_size,
+              "GetMetaFileBitsEx returns the stream");
+        void* hmf2 = set_mbits(mf_size, mf_bytes);
+        void* hmf3 = copy_mf(hmf, nullptr);
+        CHECK(hmf2 && hmf3, "SetMetaFileBitsEx + CopyMetaFileW duplicate it");
+        void* dc4 = ccdc(nullptr);
+        sel(dc4, mkbrush(kWhite));
+        patblt(dc4, 0, 0, 400, 300, 0x00F00021u);
+        CHECK(play_mf(dc4, hmf2) == 1 && getpix(dc4, 35, 35) == kBlue &&
+                  getpix(dc4, 95, 35) == kRed,
+              "PlayMetaFile pixels: blue rect, red FillRgn");
+        CHECK(delete_emf2(hmf) == 0,
+              "DeleteEnhMetaFile on a WMF handle -> FALSE (type checked)");
+        // File round-trip through a relative guest path.
+        const u16 fname[16] = {'t','i','r','a','m','i','s','u','_','t','e','s','t','.','w','m'};
+        u16 fname_z[17] = {};
+        for (int i = 0; i < 16; ++i) fname_z[i] = fname[i];
+        void* fdc = create_mf(fname_z);
+        sel(fdc, mkbrush(kGreen));
+        rect(fdc, 5, 5, 45, 45);
+        void* fmf = close_mf(fdc);
+        auto get_mf = (fn_mf_create)resolve_gdi("GetMetaFileW");
+        void* gmf = get_mf(fname_z);
+        CHECK(fmf && gmf, "metafile file written and re-opened");
+        sel(dc4, mkbrush(kWhite));
+        patblt(dc4, 0, 0, 200, 200, 0x00F00021u);
+        CHECK(play_mf(dc4, gmf) == 1 && getpix(dc4, 25, 25) == kGreen,
+              "file metafile plays back green");
+        remove("tiramisu_test.wm");
+        deldc(dc4);
+        free(mf_bytes);
+        CHECK(delete_mf(hmf) == 1 && delete_mf(hmf2) == 1 &&
+                  delete_mf(hmf3) == 1 && delete_mf(fmf) == 1 &&
+                  delete_mf(gmf) == 1,
+              "DeleteMetaFile frees every WMF handle");
+      }
 
       deldc(dc);
     }
