@@ -19,7 +19,7 @@ int trt_bridge_register_comctl(void);
 namespace {
 
 // ---- log capture: the flags line is the host-side proof ----
-char g_log[128][256];
+char g_log[512][256];
 int g_log_count = 0;
 bool log_contains(const char* needle) {
   for (int i = 0; i < g_log_count; ++i)
@@ -77,7 +77,7 @@ void linux_release(void* base, size_t) {
 }
 void linux_log(const char* line) {
   printf("  [trt] %s\n", line);
-  if (g_log_count < 128)
+  if (g_log_count < 512)
     snprintf(g_log[g_log_count++], sizeof(g_log[0]), "%s", line);
 }
 
@@ -113,6 +113,10 @@ u64 win64_call(void* fn, u64 a, u64 b, u64 c) {
 }
 
 int failures = 0;
+int g_sub_order[8];
+int g_sub_order_n = 0;
+u64 g_sub_last_id = 0;
+u64 g_sub_last_ref = 0;
 #define CHECK(cond, msg)                                             \
   do {                                                               \
     if (cond) printf("  PASS %s\n", msg);                            \
@@ -178,8 +182,8 @@ int main(int argc, char** argv) {
         "log names dwICC=0x4 as Bar");
   CHECK(log_contains("dwICC=0x4100 (Date+Standard)"),
         "log names multi-flag request as Standard+Date");
-  CHECK(log_contains("InitCommonControls (all classes accepted)"),
-        "log names the no-arg call");
+  CHECK(log_contains("InitCommonControls (supported classes registered"),
+        "log names the no-arg call and its supported set");
 
 
   // Lane 6: Wine POSIX-to-MSIX comctl32 export completion tests (38 exports)
@@ -305,6 +309,328 @@ int main(int argc, char** argv) {
     dsa_dst(dsa);
     set_mui(0x0411u);
     CHECK(get_mui() == 0x0411u, "InitMUILanguage/GetMUILanguage round-trip");
+  }
+
+
+  // ---- R9 slice 4a: control classes + subclass dispatch ------------------
+  {
+    typedef void* (TRT_GUEST_ABI * fn_create)(u32, const u16*, const u16*, u32,
+                                              int, int, int, int, void*, void*,
+                                              void*, void*);
+    typedef i64 (TRT_GUEST_ABI * fn_send)(void*, u32, u64, i64);
+    typedef int (TRT_GUEST_ABI * fn_destroy)(void*);
+    typedef u16 (TRT_GUEST_ABI * fn_regclass)(const void*);
+    auto create_w = (fn_create)trt_resolve_module(nullptr, "user32.dll", "CreateWindowExW", 0);
+    auto send_w = (fn_send)trt_resolve_module(nullptr, "user32.dll", "SendMessageW", 0);
+    auto destroy_w = (fn_destroy)trt_resolve_module(nullptr, "user32.dll", "DestroyWindow", 0);
+    auto regclass_w = (fn_regclass)trt_resolve_module(nullptr, "user32.dll", "RegisterClassExW", 0);
+    CHECK(create_w && send_w && destroy_w && regclass_w,
+          "user32 window surface resolves for control tests");
+    auto u16str = [](const char* s, u16* buf) {
+      int i = 0;
+      for (; s[i] && i < 63; ++i) buf[i] = (u16)s[i];
+      buf[i] = 0;
+      return buf;
+    };
+    // parent window with a recording base proc
+    struct parent_helper {
+      static i64 TRT_GUEST_ABI proc(void*, u32 msg, u64, i64) {
+        if (msg == 0x0400 + 99) {  // WM_USER+99 subclass probe
+          if (g_sub_order_n < 8) g_sub_order[g_sub_order_n++] = 1;
+          return 100;
+        }
+        if (msg == 0x0081) return 1;  // WM_NCCREATE
+        return 0;
+      }
+      static i64 TRT_GUEST_ABI sub_old(void* hwnd, u32 msg, u64 wp, i64 lp,
+                                       u64 id, u64 ref) {
+        if (msg == 0x0400 + 99) {
+          if (g_sub_order_n < 8) g_sub_order[g_sub_order_n++] = 2;
+          g_sub_last_id = id; g_sub_last_ref = ref;
+        }
+        typedef i64 (TRT_GUEST_ABI * fn_def)(void*, u32, u64, i64);
+        auto def = (fn_def)trt_resolve_module(nullptr, "comctl32.dll", "DefSubclassProc", 0);
+        return def(hwnd, msg, wp, lp) + 10;
+      }
+      static i64 TRT_GUEST_ABI sub_new(void* hwnd, u32 msg, u64 wp, i64 lp,
+                                       u64 id, u64 ref) {
+        if (msg == 0x0400 + 99) {
+          if (g_sub_order_n < 8) g_sub_order[g_sub_order_n++] = 3;
+          g_sub_last_id = id; g_sub_last_ref = ref;
+        }
+        typedef i64 (TRT_GUEST_ABI * fn_def)(void*, u32, u64, i64);
+        auto def = (fn_def)trt_resolve_module(nullptr, "comctl32.dll", "DefSubclassProc", 0);
+        return def(hwnd, msg, wp, lp) + 1;
+      }
+    };
+    g_sub_order_n = 0;
+    g_sub_last_id = 0;
+    g_sub_last_ref = 0;
+    struct wcx { u32 cb; u32 style; void* proc; i32 a; i32 b; void* inst;
+                 void* icon; void* cursor; void* brush; const u16* menu;
+                 const u16* name; void* icon_sm; };
+    u16 parent_cls[64], buf[64], buf2[64];
+    wcx wc = {};
+    wc.cb = sizeof(wc);
+    wc.proc = (void*)&parent_helper::proc;
+    wc.name = u16str("ComctlTestParent", parent_cls);
+    CHECK(regclass_w(&wc) != 0, "parent class registers");
+    void* parent = create_w(0, parent_cls, u16str("parent", buf), 0x10000000u,
+                            0, 0, 400, 300, nullptr, nullptr, nullptr, nullptr);
+    CHECK(parent != nullptr, "parent window created");
+    const u32 kChild = 0x40000000u | 0x10000000u;  // WS_CHILD|WS_VISIBLE
+    auto make = [&](const char* cls, int id) {
+      u16 c[64];
+      return create_w(0, u16str(cls, c), nullptr, kChild, 0, 0, 100, 20,
+                      parent, (void*)(uintptr_t)id, nullptr, nullptr);
+    };
+
+    // progress: range/pos/step/clamp
+    void* prog = make("msctls_progress32", 101);
+    CHECK(prog != nullptr, "msctls_progress32 creates");
+    send_w(prog, 0x0406, 0, 50);                    // PBM_SETRANGE32 0..50
+    CHECK(send_w(prog, 0x0402, 30, 0) == 0 &&       // PBM_SETPOS prev 0
+          send_w(prog, 0x0408, 0, 0) == 30, "PBM_SETPOS/GETPOS round-trip");
+    send_w(prog, 0x0402, 999, 0);
+    CHECK(send_w(prog, 0x0408, 0, 0) == 50, "PBM_SETPOS clamps to range hi");
+    send_w(prog, 0x0404, 5, 0);                     // PBM_SETSTEP
+    send_w(prog, 0x0402, 10, 0);
+    send_w(prog, 0x0405, 0, 0);                     // PBM_STEPIT
+    CHECK(send_w(prog, 0x0408, 0, 0) == 15, "PBM_STEPIT advances by step");
+    i32 prange[2] = {-1, -1};
+    send_w(prog, 0x0407, 1, (i64)(uintptr_t)prange);
+    CHECK(prange[0] == 0 && prange[1] == 50, "PBM_GETRANGE fills PBRANGE");
+
+    // trackbar
+    void* track = make("msctls_trackbar32", 102);
+    send_w(track, 0x0406, 0, (i64)(u32)(0 | (200 << 16)));  // TBM_SETRANGE
+    send_w(track, 0x0405, 1, 77);                            // TBM_SETPOS
+    CHECK(track && send_w(track, 0x0400, 0, 0) == 77 &&
+          send_w(track, 0x0401, 0, 0) == 0 &&
+          send_w(track, 0x0402, 0, 0) == 200,
+          "TBM_SETRANGE/SETPOS/GETPOS round-trip");
+    send_w(track, 0x0415, 0, 25);                            // TBM_SETPAGESIZE
+    CHECK(send_w(track, 0x0416, 0, 0) == 25, "TBM page size round-trip");
+
+    // updown + buddy text
+    void* buddy = make("Edit", 103);
+    void* updown = make("msctls_updown32", 104);
+    send_w(updown, 0x0469, (u64)(uintptr_t)buddy, 0);        // UDM_SETBUDDY
+    send_w(updown, 0x046F, 5, 15);                           // UDM_SETRANGE32
+    send_w(updown, 0x0471, 0, 12);                           // UDM_SETPOS32
+    CHECK(updown && send_w(updown, 0x0472, 0, 0) == 12 &&
+          send_w(updown, 0x046A, 0, 0) == (i64)(uintptr_t)buddy,
+          "UDM range/pos/buddy round-trip");
+    u16 buddy_text[64] = {};
+    typedef int (TRT_GUEST_ABI * fn_gwt)(u64, u16*, int);
+    auto gwt = (fn_gwt)trt_resolve_module(nullptr, "user32.dll", "GetWindowTextW", 0);
+    gwt((u64)(uintptr_t)buddy, buddy_text, 64);
+    CHECK(buddy_text[0] == '1' && buddy_text[1] == '2' && buddy_text[2] == 0,
+          "UDM_SETPOS writes buddy text");
+
+    // status bar parts/text
+    void* status = make("msctls_statusbar32", 105);
+    i32 parts[2] = {80, -1};
+    send_w(status, 0x0404, 2, (i64)(uintptr_t)parts);        // SB_SETPARTS
+    send_w(status, 0x040B, 1, (i64)(uintptr_t)u16str("Ready", buf));  // SB_SETTEXTW
+    u16 stext[64] = {};
+    const i64 slen = send_w(status, 0x040C, 1, (i64)(uintptr_t)stext);
+    i32 got_parts[2] = {0, 0};
+    CHECK(status && slen == 5 && stext[0] == 'R' &&
+          send_w(status, 0x0406, 2, (i64)(uintptr_t)got_parts) == 2 &&
+          got_parts[0] == 80 && got_parts[1] == -1,
+          "SB_SETPARTS/SETTEXTW/GETTEXTW round-trip");
+
+    // tab control items/selection
+    void* tab = make("SysTabControl32", 106);
+    struct tcitem { u32 mask; u32 state; u32 smask; u32 pad; const u16* text;
+                    i32 cch; i32 image; i64 lparam; };
+    tcitem ti = {};
+    ti.mask = 0x1 | 0x8;  // TCIF_TEXT|TCIF_PARAM
+    ti.text = u16str("General", buf);
+    ti.lparam = 4242;
+    const i64 tab0 = send_w(tab, 0x133E, 0, (i64)(uintptr_t)&ti);  // TCM_INSERTITEMW
+    ti.text = u16str("Advanced", buf2);
+    ti.lparam = 777;
+    const i64 tab1 = send_w(tab, 0x133E, 1, (i64)(uintptr_t)&ti);
+    CHECK(tab && tab0 == 0 && tab1 == 1 &&
+          send_w(tab, 0x1304, 0, 0) == 2 &&
+          send_w(tab, 0x130B, 0, 0) == 0,
+          "TCM_INSERTITEMW/count/cursel");
+    send_w(tab, 0x130C, 1, 0);                               // TCM_SETCURSEL
+    u16 tab_text[64] = {};
+    tcitem tg = {};
+    tg.mask = 0x1 | 0x8;
+    tg.text = tab_text;
+    tg.cch = 64;
+    CHECK(send_w(tab, 0x130B, 0, 0) == 1 &&
+          send_w(tab, 0x133C, 1, (i64)(uintptr_t)&tg) == 1 &&
+          tg.lparam == 777 && tab_text[0] == 'A',
+          "TCM_SETCURSEL/GETITEMW round-trip");
+    send_w(tab, 0x1308, 0, 0);                               // TCM_DELETEITEM
+    CHECK(send_w(tab, 0x1304, 0, 0) == 1 &&
+          send_w(tab, 0x130B, 0, 0) == 0,
+          "TCM_DELETEITEM shifts selection");
+
+    // header items
+    void* header = make("SysHeader32", 107);
+    struct hditem { u32 mask; i32 cxy; const u16* text; void* hbm; i32 cch;
+                    u32 fmt; i64 lparam; i32 image; i32 order; };
+    hditem hi = {};
+    hi.mask = 0x1 | 0x2;  // HDI_WIDTH|HDI_TEXT
+    hi.cxy = 120;
+    hi.text = u16str("Name", buf);
+    CHECK(header && send_w(header, 0x120A, 0, (i64)(uintptr_t)&hi) == 0 &&
+          send_w(header, 0x1200, 0, 0) == 1,
+          "HDM_INSERTITEMW/count");
+
+    // tooltip tools (stored, never shown)
+    void* tip = make("tooltips_class32", 108);
+    struct toolinfo { u32 cb; u32 flags; void* hwnd; u64 uid; i32 rect[4];
+                      void* inst; const u16* text; i64 lparam; void* res; };
+    toolinfo tinfo = {};
+    tinfo.cb = sizeof(tinfo);
+    tinfo.hwnd = parent;
+    tinfo.uid = 55;
+    tinfo.text = u16str("hint", buf);
+    CHECK(tip && send_w(tip, 0x0432, 0, (i64)(uintptr_t)&tinfo) == 1 &&
+          send_w(tip, 0x040D, 0, 0) == 1 &&
+          send_w(tip, 0x0432, 0, (i64)(uintptr_t)&tinfo) == 0,
+          "TTM_ADDTOOLW stores, duplicate rejected, count real");
+    send_w(tip, 0x0433, 0, (i64)(uintptr_t)&tinfo);          // TTM_DELTOOLW
+    CHECK(send_w(tip, 0x040D, 0, 0) == 0, "TTM_DELTOOLW removes");
+
+    // toolbar buttons
+    void* toolbar = make("ToolbarWindow32", 109);
+    struct tbbutton { i32 bitmap; i32 id; u8 state; u8 style; u8 res[6];
+                      i64 data; i64 str; };
+    tbbutton btns[2] = {};
+    btns[0].id = 2001; btns[0].state = 0x04;  // TBSTATE_ENABLED
+    btns[1].id = 2002; btns[1].state = 0x04;
+    send_w(toolbar, 0x0414, 2, (i64)(uintptr_t)btns);        // TB_ADDBUTTONS
+    send_w(toolbar, 0x0401, 2002, 0);                        // TB_ENABLEBUTTON off
+    tbbutton got_btn = {};
+    CHECK(toolbar && send_w(toolbar, 0x0418, 0, 0) == 2 &&
+          send_w(toolbar, 0x0409, 2001, 0) == 1 &&
+          send_w(toolbar, 0x0409, 2002, 0) == 0 &&
+          send_w(toolbar, 0x0417, 1, (i64)(uintptr_t)&got_btn) == 1 &&
+          got_btn.id == 2002,
+          "TB_ADDBUTTONS/count/enable/getbutton");
+
+    // datetime / monthcal / hotkey / syslink state
+    void* dt = make("SysDateTimePick32", 110);
+    u16 systime[8] = {2026, 12, 2, 22, 7, 30, 0, 0};
+    send_w(dt, 0x1002, 0, (i64)(uintptr_t)systime);          // DTM_SETSYSTEMTIME
+    u16 systime_out[8] = {};
+    CHECK(dt && send_w(dt, 0x1001, 0, (i64)(uintptr_t)systime_out) == 0 &&
+          systime_out[0] == 2026 && systime_out[3] == 22,
+          "DTM_SET/GETSYSTEMTIME round-trip");
+    void* mc = make("SysMonthCal32", 111);
+    send_w(mc, 0x1002, 0, (i64)(uintptr_t)systime);          // MCM_SETCURSEL
+    memset(systime_out, 0, sizeof(systime_out));
+    send_w(mc, 0x1001, 0, (i64)(uintptr_t)systime_out);      // MCM_GETCURSEL
+    CHECK(mc && systime_out[0] == 2026, "MCM_SET/GETCURSEL round-trip");
+    void* hot = make("msctls_hotkey32", 112);
+    send_w(hot, 0x0401, (u64)(0x41 | (2 << 8)), 0);          // HKM_SETHOTKEY Ctrl+A
+    CHECK(hot && send_w(hot, 0x0402, 0, 0) == (0x41 | (2 << 8)),
+          "HKM_SET/GETHOTKEY round-trip");
+    void* link = make("SysLink", 113);
+    static u8 litem[528];
+    memset(litem, 0, sizeof(litem));
+    *(u32*)litem = 0x1 | 0x4;  // LIF_ITEMID|LIF_URL
+    u16str("id1", (u16*)(litem + 16));
+    u16str("https://example.invalid/", (u16*)(litem + 112));
+    send_w(link, 0x0702, 0, (i64)(uintptr_t)litem);          // LM_SETITEM
+    memset(litem + 16, 0, 96);
+    memset(litem + 112, 0, 256);
+    CHECK(link && send_w(link, 0x0703, 0, (i64)(uintptr_t)litem) == 1 &&
+          ((u16*)(litem + 112))[0] == 'h' &&
+          send_w(link, 0x0700, 0, 0) == 0,
+          "LM_SET/GETITEM round-trip, LM_HITTEST honest FALSE");
+
+    // WM_SETTEXT/GETTEXT on a control via the title record
+    send_w(prog, 0x000C, 0, (i64)(uintptr_t)u16str("Loading", buf));
+    u16 ptext[64] = {};
+    CHECK(send_w(prog, 0x000D, 64, (i64)(uintptr_t)ptext) == 7 &&
+          ptext[0] == 'L', "control WM_SETTEXT/GETTEXT");
+
+    // unimplemented classes fail honestly (slice 4b)
+    void* lv = make("SysListView32", 114);
+    CHECK(lv == nullptr, "SysListView32 CreateWindow fails (not faked)");
+    typedef int (TRT_GUEST_ABI * fn_iccx)(const void*);
+    auto iccx_fn = (fn_iccx)trt_resolve_module(nullptr, "comctl32.dll",
+                                               "InitCommonControlsEx", 0);
+    struct iccx_s { u32 size; u32 icc; };
+    iccx_s good = {8, 0x20 | 0x08 | 0x8000};        // PROGRESS|TAB|LINK
+    iccx_s bad = {8, 0x01};                          // LISTVIEW
+    iccx_s unknown = {8, 0x80000000u};
+    CHECK(iccx_fn(&good) == 1 && iccx_fn(&bad) == 0 &&
+          iccx_fn(&unknown) == 0,
+          "InitCommonControlsEx truth table (supported TRUE, listview/unknown FALSE)");
+
+    // subclass chain: newest first, DefSubclassProc advances, refdata/id
+    typedef int (TRT_GUEST_ABI * fn_setsub2)(void*, void*, u64, u64);
+    typedef int (TRT_GUEST_ABI * fn_remsub2)(void*, void*, u64);
+    auto setsub2 = (fn_setsub2)trt_resolve_module(nullptr, "comctl32.dll", "SetWindowSubclass", 0);
+    auto remsub2 = (fn_remsub2)trt_resolve_module(nullptr, "comctl32.dll", "RemoveWindowSubclass", 0);
+    setsub2(parent, (void*)&parent_helper::sub_old, 1, 111);
+    setsub2(parent, (void*)&parent_helper::sub_new, 2, 222);
+    g_sub_order_n = 0;
+    const i64 chain_rc = send_w(parent, 0x0400 + 99, 0, 0);
+    CHECK(chain_rc == 111 && g_sub_order_n == 3 &&
+          g_sub_order[0] == 3 && g_sub_order[1] == 2 &&
+          g_sub_order[2] == 1 &&
+          g_sub_last_id == 1 && g_sub_last_ref == 111,
+          "subclass chain newest-first, DefSubclassProc advances to base");
+    remsub2(parent, (void*)&parent_helper::sub_new, 2);
+    g_sub_order_n = 0;
+    CHECK(send_w(parent, 0x0400 + 99, 0, 0) == 110 &&
+          g_sub_order_n == 2 && g_sub_order[0] == 2,
+          "RemoveWindowSubclass drops proc from dispatch");
+    remsub2(parent, (void*)&parent_helper::sub_old, 1);
+
+    // subclass on a control: chain tail reaches the control state proc
+    setsub2(prog, (void*)&parent_helper::sub_old, 9, 999);
+    g_sub_order_n = 0;
+    const i64 prog_pos = send_w(prog, 0x0408, 0, 0);  // PBM_GETPOS via chain
+    CHECK(prog_pos == 15 + 10, "subclassed control: DefSubclassProc reaches state proc");
+    remsub2(prog, (void*)&parent_helper::sub_old, 9);
+
+    // Create* helpers + DllGetVersion
+    typedef void* (TRT_GUEST_ABI * fn_csw)(u32, const u16*, void*, u32);
+    typedef void* (TRT_GUEST_ABI * fn_cud)(u32, int, int, int, int, void*, int,
+                                           void*, void*, int, int, int);
+    typedef void* (TRT_GUEST_ABI * fn_ctb)(void*, u32, u32, int, void*, u64,
+                                           const void*, int, int, int, int,
+                                           int, u32);
+    typedef i32 (TRT_GUEST_ABI * fn_ver)(void*);
+    auto csw = (fn_csw)trt_resolve_module(nullptr, "comctl32.dll", "CreateStatusWindowW", 0);
+    auto cud = (fn_cud)trt_resolve_module(nullptr, "comctl32.dll", "CreateUpDownControl", 0);
+    auto ctb = (fn_ctb)trt_resolve_module(nullptr, "comctl32.dll", "CreateToolbarEx", 0);
+    auto dver = (fn_ver)trt_resolve_module(nullptr, "comctl32.dll", "DllGetVersion", 0);
+    CHECK(csw && cud && ctb && dver, "Create* helpers + DllGetVersion resolve");
+    void* sw = csw(kChild, u16str("helper", buf), parent, 201);
+    u16 sw_text[64] = {};
+    CHECK(sw && send_w(sw, 0x040C, 0, (i64)(uintptr_t)sw_text) == 6,
+          "CreateStatusWindowW sets part 0 text");
+    void* ud2 = cud(kChild, 0, 0, 20, 20, parent, 202, nullptr, buddy, 9, 1, 4);
+    CHECK(ud2 && send_w(ud2, 0x0472, 0, 0) == 4,
+          "CreateUpDownControl range/pos applied");
+    void* tb2 = ctb(parent, kChild, 203, 2, nullptr, 0, btns, 2, 16, 16, 16, 16, 32);
+    CHECK(tb2 && send_w(tb2, 0x0418, 0, 0) == 2,
+          "CreateToolbarEx buttons applied");
+    u32 ver[5] = {20, 0, 0, 0, 0};
+    CHECK(dver(ver) == 0 && ver[1] == 6 && ver[4] == 2,
+          "DllGetVersion reports 6.0 NT");
+    u32 ver_bad[5] = {4, 0, 0, 0, 0};
+    CHECK(dver(ver_bad) != 0, "DllGetVersion rejects bad cbSize");
+
+    // destroy frees control state; a fresh control starts at defaults
+    destroy_w(prog);
+    void* prog2 = make("msctls_progress32", 115);
+    CHECK(prog2 && send_w(prog2, 0x0408, 0, 0) == 0,
+          "destroyed control state forgotten, fresh defaults");
+    destroy_w(parent);
   }
 
   trt_unmap(&be, img);

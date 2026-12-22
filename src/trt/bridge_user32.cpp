@@ -141,11 +141,33 @@ extern "C" u32 TRT_STDCALL trt_GetCurrentThreadId(void);
 extern "C" i64 TRT_STDCALL trt_SetWindowLongPtrW(u64 hwnd, int idx, i64 value);
 extern "C" i64 TRT_STDCALL trt_GetWindowLongPtrW(u64 hwnd, int idx);
 
+// comctl32 hook (bridge_comctl.cpp, weak so user32-only test binaries
+// still link): subclass-chain + common-control state dispatch. Returns 1
+// when comctl owned the message.
+extern "C" int trt_comctl_dispatch(u64 hwnd, const u16* class_name, u32 msg,
+                                   u64 wp, i64 lp, i64 base_proc, i64* out)
+    __attribute__((weak));
+extern "C" int trt_comctl_is_control_class(const u16* cls)
+    __attribute__((weak));
+extern "C" i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd, u32 msg,
+                                                      u64 wp, i64 lp)
+    __attribute__((weak));
+
 i64 dispatch(u64 hwnd, u32 msg, u64 wp, i64 lp) {
   i64 proc = 0;
+  u16 class_name[64] = {};
   {
     std::lock_guard<std::mutex> lk(g_win_mu);
-    if (const guest_window* w = find_win_locked(hwnd)) proc = w->proc;
+    if (const guest_window* w = find_win_locked(hwnd)) {
+      proc = w->proc;
+      for (int i = 0; i < 63 && w->class_name[i]; ++i)
+        class_name[i] = w->class_name[i];
+    }
+  }
+  if (trt_comctl_dispatch) {
+    i64 out = 0;
+    if (trt_comctl_dispatch(hwnd, class_name, msg, wp, lp, proc, &out))
+      return out;
   }
   if (proc) {
     return (i64)trt_call_guest((void*)(uintptr_t)proc, hwnd, msg, wp, (u64)lp);
@@ -239,7 +261,14 @@ static bool is_builtin_class(const u16* cls) {
   static const char* const kBuiltin[] = {
       "button", "combobox", "combolbox", "ddemlevent", "edit", "listbox",
       "mdiclient", "message", "scrollbar", "static", "#32768", "#32769",
-      "#32770", "#32771", "#32772"};
+      "#32770", "#32771", "#32772",
+      // comctl32 slice 4a state classes (bridge_comctl.cpp). ListView/
+      // TreeView/ComboBoxEx/ReBar/IPAddress/Pager/NativeFont deliberately
+      // absent: CreateWindow for them fails 1407 until slice 4b.
+      "msctls_progress32", "msctls_trackbar32", "msctls_updown32",
+      "msctls_statusbar32", "systabcontrol32", "sysheader32",
+      "tooltips_class32", "syslink", "toolbarwindow32",
+      "sysdatetimepick32", "sysmonthcal32", "msctls_hotkey32"};
   for (const char* b : kBuiltin)
     if (strcmp(name, b) == 0) return true;
   return false;
@@ -300,8 +329,11 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
         return nullptr;
       }
       // No class specified (NULL class name): keep the historical fallback
-      // to any registered class (CreateDialogParamW relies on it).
-      for (size_t i = g_wins.size(); i > 0; --i) {
+      // to any registered class (CreateDialogParamW relies on it). A named
+      // builtin class (button/edit/comctl state classes) must NOT inherit
+      // an unrelated registered proc: its proc is the builtin's own (or
+      // none), and messages route accordingly.
+      for (size_t i = target_atom == 0 ? g_wins.size() : 0; i > 0; --i) {
         const guest_window& gw = g_wins[i - 1];
         if (gw.handle == 0 && gw.proc) {
           found_proc = gw.proc;
@@ -309,6 +341,16 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
           break;
         }
       }
+    }
+
+    if (!found_proc && trt_comctl_is_control_class &&
+        trt_comctl_is_control_class(cls) && trt_comctl_control_proc) {
+      // A common-control window's proc is the comctl state proc: guests
+      // subclassing via GWL_WNDPROC get a real previous proc to forward
+      // to, and WM_NCCREATE/WM_CREATE dispatch synchronously like any
+      // registered class.
+      found_proc = (i64)(uintptr_t)&trt_comctl_control_proc;
+      exact_class = true;
     }
 
     guest_window rec = {};

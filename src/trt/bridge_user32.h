@@ -12,6 +12,15 @@ extern "C" {
 // Register user32.dll as BUILTIN.
 int trt_bridge_register_user32(void);
 
+// comctl32 dispatch hook (bridge_comctl.cpp): user32 dispatch() routes
+// every window message through trt_comctl_dispatch when linked; it runs
+// the SetWindowSubclass chain and the common-control state procs.
+// trt_comctl_control_proc is the GWL_WNDPROC value control windows are
+// created with. Declared weak at the user32 call site.
+int trt_comctl_dispatch(u64 hwnd, const u16* class_name, u32 msg, u64 wp,
+                        i64 lp, i64 base_proc, i64* out);
+int trt_comctl_is_control_class(const u16* cls);
+
 // Window records remain private to bridge_user32. Return a copy of mutable
 // data to adapters, with the lookup and access under the same lock.
 i64 trt_user32_window_proc(u64 hwnd, const i64* replacement);
