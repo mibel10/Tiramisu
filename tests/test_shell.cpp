@@ -1064,6 +1064,516 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- shellitem-pidl: IShellItem / PIDL depth ---------------------------
+  {
+    typedef int (TRT_GUEST_ABI * fn_create_parsing)(const u16*, void*,
+                                                    const void*, void**);
+    typedef int (TRT_GUEST_ABI * fn_create_idlist)(const void*, const void*,
+                                                   void**);
+    typedef int (TRT_GUEST_ABI * fn_create_known)(const u8*, u32, const u16*,
+                                                  const void*, void**);
+    typedef int (TRT_GUEST_ABI * fn_create_rel)(void*, const u16*, void*,
+                                                const void*, void**);
+    typedef int (TRT_GUEST_ABI * fn_create_shell_item)(const void*, void*,
+                                                       const void*,
+                                                       const void*, void**);
+    typedef int (TRT_GUEST_ABI * fn_idlist_from_obj)(void*, void**);
+    typedef int (TRT_GUEST_ABI * fn_parse_name)(const u16*, void*, void**,
+                                                u32, u32*);
+    typedef int (TRT_GUEST_ABI * fn_name_from_idlist)(const void*, u32,
+                                                      u16**);
+    typedef int (TRT_GUEST_ABI * fn_bind_parent)(const void*, const void*,
+                                                 void**, const void**);
+    typedef void* (TRT_GUEST_ABI * fn_il_append)(void*, const void*, int);
+    typedef void* (TRT_GUEST_ABI * fn_il_create_a)(const char*);
+    typedef void* (TRT_GUEST_ABI * fn_il_create_w)(const u16*);
+    typedef void (TRT_GUEST_ABI * fn_il_free)(void*);
+    typedef int (TRT_GUEST_ABI * fn_path_w)(const void*, u16*);
+    typedef int (TRT_GUEST_ABI * fn_desktop)(void**);
+
+    auto create_parsing = (fn_create_parsing)trt_resolve_module(
+        nullptr, "shell32.dll", "SHCreateItemFromParsingName", 0);
+    auto create_idlist = (fn_create_idlist)trt_resolve_module(
+        nullptr, "shell32.dll", "SHCreateItemFromIDList", 0);
+    auto create_known = (fn_create_known)trt_resolve_module(
+        nullptr, "shell32.dll", "SHCreateItemInKnownFolder", 0);
+    auto create_rel = (fn_create_rel)trt_resolve_module(
+        nullptr, "shell32.dll", "SHCreateItemFromRelativeName", 0);
+    auto create_shell_item = (fn_create_shell_item)trt_resolve_module(
+        nullptr, "shell32.dll", "SHCreateShellItem", 0);
+    auto idlist_from_obj = (fn_idlist_from_obj)trt_resolve_module(
+        nullptr, "shell32.dll", "SHGetIDListFromObject", 0);
+    auto parse_name = (fn_parse_name)trt_resolve_module(
+        nullptr, "shell32.dll", "SHParseDisplayName", 0);
+    auto name_from_idlist = (fn_name_from_idlist)trt_resolve_module(
+        nullptr, "shell32.dll", "SHGetNameFromIDList", 0);
+    auto bind_parent = (fn_bind_parent)trt_resolve_module(
+        nullptr, "shell32.dll", "SHBindToParent", 0);
+    auto il_append = (fn_il_append)trt_resolve_module(
+        nullptr, "shell32.dll", "ILAppendID", 0);
+    auto il_create_a = (fn_il_create_a)trt_resolve_module(
+        nullptr, "shell32.dll", "ILCreateFromPathA", 0);
+    auto il_create_w = (fn_il_create_w)trt_resolve_module(
+        nullptr, "shell32.dll", "ILCreateFromPathW", 0);
+    auto il_free2 = (fn_il_free)trt_resolve_module(nullptr, "shell32.dll",
+                                                   "ILFree", 0);
+    auto path_w = (fn_path_w)trt_resolve_module(
+        nullptr, "shell32.dll", "SHGetPathFromIDListW", 0);
+    auto get_desktop = (fn_desktop)trt_resolve_module(
+        nullptr, "shell32.dll", "SHGetDesktopFolder", 0);
+    CHECK(create_parsing && create_idlist && create_known && create_rel &&
+              create_shell_item && idlist_from_obj && parse_name &&
+              name_from_idlist && bind_parent && il_append && il_create_a &&
+              il_create_w && il_free2 && path_w && get_desktop,
+          "shellitem: all IShellItem/PIDL exports resolve");
+
+    auto W = [](const char* s) {
+      std::vector<u16> w;
+      for (; *s; ++s) w.push_back((u16)(u8)*s);
+      w.push_back(0);
+      return w;
+    };
+    auto w2s = [](const u16* w) {
+      std::string out;
+      if (w) for (; *w; ++w) out.push_back((char)*w);
+      return out;
+    };
+    // IID_IShellItem {43826D1E-E718-42EE-BC55-A1E261C37BFE}
+    static const u8 iid_item[16] = {0x1E, 0x6D, 0x82, 0x43, 0x18, 0xE7,
+                                    0xEE, 0x42, 0xBC, 0x55, 0xA1, 0xE2,
+                                    0x61, 0xC3, 0x7B, 0xFE};
+    // IID_IShellFolder {000214E6-0000-0000-C000-000000000046}
+    static const u8 iid_folder[16] = {0xE6, 0x14, 0x02, 0x00, 0, 0, 0, 0,
+                                      0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+    // IID_IEnumShellItems {70629033-E363-4A28-A567-0DB78006E6D7}
+    static const u8 iid_enum_items[16] = {0x33, 0x90, 0x62, 0x70, 0x63, 0xE3,
+                                          0x28, 0x4A, 0xA5, 0x67, 0x0D, 0xB7,
+                                          0x80, 0x06, 0xE6, 0xD7};
+    // BHID_SFObject / BHID_EnumItems
+    static const u8 bhid_sf[16] = {0x25, 0xE2, 0x81, 0x39, 0x59, 0xF5,
+                                   0xD3, 0x11, 0x8E, 0x3A, 0x00, 0xC0,
+                                   0x4F, 0x68, 0x37, 0xD5};
+    static const u8 bhid_enum[16] = {0x19, 0x05, 0xF6, 0x94, 0x50, 0x28,
+                                     0x24, 0x49, 0xAA, 0x5A, 0xD1, 0x5E,
+                                     0x84, 0x86, 0x80, 0x39};
+    typedef u32 (TRT_GUEST_ABI * fn_qi)(void*, const void*, void**);
+    typedef u32 (TRT_GUEST_ABI * fn_ref)(void*);
+    typedef int (TRT_GUEST_ABI * fn_bind_handler)(void*, void*, const void*,
+                                                   const void*, void**);
+    typedef int (TRT_GUEST_ABI * fn_get_parent)(void*, void**);
+    typedef int (TRT_GUEST_ABI * fn_get_name)(void*, u32, u16**);
+    typedef int (TRT_GUEST_ABI * fn_get_attrs)(void*, u32, u32*);
+    typedef int (TRT_GUEST_ABI * fn_compare)(void*, void*, u32, int*);
+    auto item_name = [&](void* item, u32 sigdn) {
+      void** vt = *(void***)item;
+      u16* wide = nullptr;
+      const int hr = ((fn_get_name)vt[5])(item, sigdn, &wide);
+      std::string out = hr == 0 ? w2s(wide) : std::string("<hr>");
+      free(wide);
+      return out;
+    };
+    auto release_obj = [](void* obj) {
+      if (!obj) return (u32)0;
+      void** vt = *(void***)obj;
+      return ((fn_ref)vt[2])(obj);
+    };
+
+    // host-side scratch: Saves dir with two files + a subdir
+    const std::string saves_host =
+        std::string(drive) + "/users/player/Documents/MyGame/Saves";
+    {
+      std::string cur = saves_host;
+      for (size_t i = 1; i < cur.size(); ++i)
+        if (cur[i] == '/') { cur[i] = 0; mkdir(cur.c_str(), 0755); cur[i] = '/'; }
+      mkdir(cur.c_str(), 0755);
+      mkdir((saves_host + "/slot1").c_str(), 0755);
+      const char* files[] = {"a.txt", "b.txt", "rename_me.txt"};
+      for (const char* f : files) {
+        FILE* fp = fopen((saves_host + "/" + f).c_str(), "wb");
+        if (fp) { fputs("x", fp); fclose(fp); }
+      }
+      // non-ASCII name (UTF-8 on host): cafe + U+00E9
+      FILE* fp = fopen((saves_host + "/caf\xC3\xA9.txt").c_str(), "wb");
+      if (fp) { fputs("x", fp); fclose(fp); }
+    }
+
+    const std::string saves_guest =
+        "C:\\users\\player\\Documents\\MyGame\\Saves";
+    void* saves = nullptr;
+    {
+      auto wpath = W(saves_guest.c_str());
+      CHECK(create_parsing(wpath.data(), nullptr, iid_item, &saves) == 0 &&
+                saves != nullptr,
+            "shellitem: SHCreateItemFromParsingName(existing dir) S_OK");
+    }
+    if (saves) {
+      void** vt = *(void***)saves;
+      void* again = nullptr;
+      CHECK(((fn_qi)vt[0])(saves, iid_item, &again) == 0 && again == saves,
+            "shellitem: QI(IShellItem) same object");
+      release_obj(again);
+      static const u8 iid_bogus[16] = {1, 2, 3, 4};
+      void* nope = (void*)(uintptr_t)1;
+      CHECK(((fn_qi)vt[0])(saves, iid_bogus, &nope) ==
+                    (u32)0x80004002u &&
+                nope == nullptr,
+            "shellitem: QI(unknown) E_NOINTERFACE, out cleared");
+      CHECK(item_name(saves, 0x80058000u) == saves_guest,
+            "shellitem: GetDisplayName(FILESYSPATH) round-trips");
+      CHECK(item_name(saves, 0) == "Saves",
+            "shellitem: GetDisplayName(NORMALDISPLAY) is basename");
+      CHECK(item_name(saves, 0x80018001u) == "Saves",
+            "shellitem: GetDisplayName(PARENTRELATIVEPARSING) is basename");
+      CHECK(item_name(saves, 0x80068000u) ==
+                "file:///C:/users/player/Documents/MyGame/Saves",
+            "shellitem: GetDisplayName(URL)");
+      u16* bad_name = (u16*)(uintptr_t)1;
+      CHECK(((fn_get_name)vt[5])(saves, 0x12345678u, &bad_name) ==
+                    (int)0x80070057 &&
+                bad_name == nullptr,
+            "shellitem: GetDisplayName(bad SIGDN) E_INVALIDARG");
+      u32 attrs = 0;
+      CHECK(((fn_get_attrs)vt[6])(saves, 0xFFFFFFFFu, &attrs) == 0 &&
+                (attrs & 0x20000000u) && (attrs & 0x40000000u) &&
+                !(attrs & 0x00400000u),
+            "shellitem: GetAttributes dir = FOLDER|FILESYSTEM, no STREAM");
+      void* parent = nullptr;
+      CHECK(((fn_get_parent)vt[4])(saves, &parent) == 0 && parent &&
+                item_name(parent, 0) == "MyGame",
+            "shellitem: GetParent -> MyGame");
+      int order = 99;
+      CHECK(((fn_compare)vt[7])(saves, saves, 0, &order) == 0 && order == 0,
+            "shellitem: Compare(self) S_OK order 0");
+      order = 99;
+      CHECK(parent &&
+                ((fn_compare)vt[7])(saves, parent, 0, &order) == 1 &&
+                order != 0,
+            "shellitem: Compare(parent) S_FALSE order != 0");
+
+      // BindToHandler(BHID_EnumItems): a.txt b.txt caf*.txt rename_me.txt
+      // slot1 (folder first)
+      void* en = nullptr;
+      CHECK(((fn_bind_handler)vt[3])(saves, nullptr, bhid_enum,
+                                     iid_enum_items, &en) == 0 &&
+                en != nullptr,
+            "shellitem: BindToHandler(BHID_EnumItems) S_OK");
+      if (en) {
+        void** evt = *(void***)en;
+        typedef int (TRT_GUEST_ABI * fn_next)(void*, u32, void**, u32*);
+        std::vector<std::string> names;
+        for (;;) {
+          void* child = nullptr;
+          u32 fetched = 0;
+          const int hr = ((fn_next)evt[3])(en, 1, &child, &fetched);
+          if (hr != 0 || fetched != 1) {
+            CHECK(hr == 1 && fetched == 0,
+                  "shellitem: IEnumShellItems ends with S_FALSE");
+            break;
+          }
+          names.push_back(item_name(child, 0));
+          release_obj(child);
+        }
+        CHECK(names.size() == 5 && names[0] == "slot1",
+              "shellitem: enum lists 5 children, folder first");
+        release_obj(en);
+      }
+      // BindToHandler(BHID_SFObject) -> IShellFolder; EnumObjects +
+      // GetAttributesOf + SetNameOf(rename) through it.
+      void* folder = nullptr;
+      CHECK(((fn_bind_handler)vt[3])(saves, nullptr, bhid_sf, iid_folder,
+                                     &folder) == 0 &&
+                folder != nullptr,
+            "shellitem: BindToHandler(BHID_SFObject) IShellFolder");
+      if (folder) {
+        void** fvt = *(void***)folder;
+        typedef int (TRT_GUEST_ABI * fn_enum_obj)(void*, void*, u32, void**);
+        typedef int (TRT_GUEST_ABI * fn_attrs_of)(void*, u32, const void**,
+                                                   u32*);
+        typedef int (TRT_GUEST_ABI * fn_set_name)(void*, void*, const void*,
+                                                   const u16*, u32, void**);
+        void* idenum = nullptr;
+        CHECK(((fn_enum_obj)fvt[4])(folder, nullptr, 0x60, &idenum) == 0 &&
+                  idenum != nullptr,
+              "shellitem: IShellFolder::EnumObjects S_OK");
+        if (idenum) {
+          void** ivt = *(void***)idenum;
+          typedef int (TRT_GUEST_ABI * fn_next_id)(void*, u32, void**, u32*);
+          int count = 0;
+          for (;;) {
+            void* pidl = nullptr;
+            u32 fetched = 0;
+            if (((fn_next_id)ivt[3])(idenum, 1, &pidl, &fetched) != 0)
+              break;
+            ++count;
+            il_free2(pidl);
+          }
+          CHECK(count == 5, "shellitem: IEnumIDList yields 5 child PIDLs");
+          release_obj(idenum);
+        }
+        void* child_pidl = il_create_a("a.txt");
+        const void* apidl[1] = {child_pidl};
+        u32 fattrs = 0xFFFFFFFFu;
+        CHECK(((fn_attrs_of)fvt[9])(folder, 1, apidl, &fattrs) == 0 &&
+                  (fattrs & 0x40000000u) && (fattrs & 0x00400000u) &&
+                  !(fattrs & 0x20000000u),
+              "shellitem: GetAttributesOf(file) FILESYSTEM|STREAM");
+        il_free2(child_pidl);
+        void* rename_pidl = il_create_a("rename_me.txt");
+        auto wnew = W("renamed.txt");
+        void* new_pidl = nullptr;
+        CHECK(((fn_set_name)fvt[12])(folder, nullptr, rename_pidl,
+                                     wnew.data(), 0, &new_pidl) == 0 &&
+                  new_pidl != nullptr,
+              "shellitem: SetNameOf renames for real");
+        struct stat st;
+        CHECK(stat((saves_host + "/renamed.txt").c_str(), &st) == 0 &&
+                  stat((saves_host + "/rename_me.txt").c_str(), &st) != 0,
+              "shellitem: rename visible on host VFS");
+        il_free2(rename_pidl);
+        il_free2(new_pidl);
+        release_obj(folder);
+      }
+      static const u8 bhid_bogus[16] = {9, 9, 9, 9};
+      void* no_handler = (void*)(uintptr_t)1;
+      CHECK(((fn_bind_handler)vt[3])(saves, nullptr, bhid_bogus, iid_item,
+                                     &no_handler) == (int)0x80004002 &&
+                no_handler == nullptr,
+            "shellitem: BindToHandler(unknown BHID) E_NOINTERFACE");
+      release_obj(parent);
+    }
+
+    // Honest failures from the parsing-name creator.
+    {
+      void* out = (void*)(uintptr_t)1;
+      auto missing = W("C:\\users\\player\\Documents\\no_such_dir_xyz");
+      CHECK(create_parsing(missing.data(), nullptr, iid_item, &out) ==
+                    (int)0x80070002 &&
+                out == nullptr,
+            "shellitem: missing path -> ERROR_FILE_NOT_FOUND");
+      auto rel = W("Documents\\MyGame");
+      CHECK(create_parsing(rel.data(), nullptr, iid_item, &out) ==
+                (int)0x80070057,
+            "shellitem: relative parsing name -> E_INVALIDARG (named)");
+      auto unc = W("\\\\server\\share\\file.txt");
+      CHECK(create_parsing(unc.data(), nullptr, iid_item, &out) ==
+                (int)0x80004001,
+            "shellitem: UNC parsing name -> E_NOTIMPL (named)");
+      auto clsid = W("::{12345678-1234-1234-1234-1234567890AB}");
+      CHECK(create_parsing(clsid.data(), nullptr, iid_item, &out) ==
+                (int)0x80004001,
+            "shellitem: unknown CLSID namespace -> E_NOTIMPL (named)");
+    }
+
+    // Virtual folder item: This PC -> parent Desktop -> no parent.
+    {
+      void* pc = nullptr;
+      auto wpc = W("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+      CHECK(create_parsing(wpc.data(), nullptr, iid_item, &pc) == 0 && pc &&
+                item_name(pc, 0) == "This PC",
+            "shellitem: ::{ThisPC} item, NORMALDISPLAY");
+      if (pc) {
+        void** vt = *(void***)pc;
+        u16* wide = (u16*)(uintptr_t)1;
+        CHECK(((fn_get_name)vt[5])(pc, 0x80058000u, &wide) ==
+                      (int)0x80004005 &&
+                  wide == nullptr,
+              "shellitem: virtual FILESYSPATH -> E_FAIL (honest)");
+        void* desk = nullptr;
+        CHECK(((fn_get_parent)vt[4])(pc, &desk) == 0 && desk &&
+                  item_name(desk, 0) == "Desktop",
+              "shellitem: This PC parent is Desktop");
+        if (desk) {
+          void** dvt = *(void***)desk;
+          void* none = (void*)(uintptr_t)1;
+          CHECK(((fn_get_parent)dvt[4])(desk, &none) == (int)0x80004005 &&
+                    none == nullptr,
+                "shellitem: Desktop has no parent (E_FAIL)");
+          release_obj(desk);
+        }
+        release_obj(pc);
+      }
+    }
+
+    // shell: URI + environment expansion.
+    {
+      void* docs = nullptr;
+      auto wdocs = W("shell:Documents\\MyGame");
+      CHECK(create_parsing(wdocs.data(), nullptr, iid_item, &docs) == 0 &&
+                docs &&
+                item_name(docs, 0x80058000u) ==
+                    "C:\\users\\player\\Documents\\MyGame",
+            "shellitem: shell:Documents\\MyGame resolves");
+      release_obj(docs);
+      void* local = nullptr;
+      auto wlocal = W("%LOCALAPPDATA%");
+      CHECK(create_parsing(wlocal.data(), nullptr, iid_item, &local) == 0 &&
+                local &&
+                item_name(local, 0x80058000u) ==
+                    "C:\\users\\player\\AppData\\Local",
+            "shellitem: %LOCALAPPDATA% expands");
+      release_obj(local);
+    }
+
+    // Known-folder / relative / shell-item creators.
+    {
+      const u8 k_docs_guid[16] = {0xD0, 0x9A, 0xD3, 0xFD, 0x8F, 0x23,
+                                  0xAF, 0x46, 0xAD, 0xB4, 0x6C, 0x85,
+                                  0x48, 0x03, 0x69, 0xC7};
+      void* mygame = nullptr;
+      auto wmy = W("MyGame");
+      CHECK(create_known(k_docs_guid, 0, wmy.data(), iid_item, &mygame) ==
+                    0 &&
+                mygame && item_name(mygame, 0) == "MyGame",
+            "shellitem: SHCreateItemInKnownFolder(Documents, MyGame)");
+      void* rel_saves = nullptr;
+      auto wsaves = W("Saves");
+      CHECK(mygame &&
+                create_rel(mygame, wsaves.data(), nullptr, iid_item,
+                           &rel_saves) == 0 &&
+                rel_saves && item_name(rel_saves, 0x80058000u) == saves_guest,
+            "shellitem: SHCreateItemFromRelativeName(parent, Saves)");
+      void* rel_missing = (void*)(uintptr_t)1;
+      auto wmissing = W("no_such_child_xyz");
+      CHECK(mygame &&
+                create_rel(mygame, wmissing.data(), nullptr, iid_item,
+                           &rel_missing) == (int)0x80070002 &&
+                rel_missing == nullptr,
+            "shellitem: relative missing child -> ERROR_FILE_NOT_FOUND");
+      release_obj(rel_saves);
+      release_obj(mygame);
+    }
+
+    // PIDL round-trips: item -> PIDL -> item; SHParseDisplayName;
+    // SHGetNameFromIDList; SHBindToParent; SHCreateShellItem.
+    if (saves) {
+      void* pidl = nullptr;
+      CHECK(idlist_from_obj(saves, &pidl) == 0 && pidl != nullptr,
+            "shellitem: SHGetIDListFromObject(item)");
+      void* back = nullptr;
+      CHECK(pidl && create_idlist(pidl, iid_item, &back) == 0 && back &&
+                item_name(back, 0x80058000u) == saves_guest,
+            "shellitem: SHCreateItemFromIDList round-trips path");
+      release_obj(back);
+      u16* nm = nullptr;
+      CHECK(pidl && name_from_idlist(pidl, 0, &nm) == 0 && w2s(nm) == "Saves",
+            "shellitem: SHGetNameFromIDList(NORMALDISPLAY)");
+      free(nm);
+      void* parent_folder = nullptr;
+      const void* last = nullptr;
+      CHECK(pidl &&
+                bind_parent(pidl, iid_folder, &parent_folder, &last) == 0 &&
+                parent_folder && last,
+            "shellitem: SHBindToParent S_OK");
+      if (last) {
+        u16 buf[260] = {};
+        CHECK(path_w(last, buf) == 1 && w2s(buf) == "Saves",
+              "shellitem: SHBindToParent last PIDL is basename");
+        il_free2((void*)last);
+      }
+      release_obj(parent_folder);
+      il_free2(pidl);
+
+      void* parsed = nullptr;
+      u32 sfgao = 0;
+      auto wpath = W(saves_guest.c_str());
+      CHECK(parse_name(wpath.data(), nullptr, &parsed, 0xFFFFFFFFu,
+                       &sfgao) == 0 &&
+                parsed && (sfgao & 0x20000000u),
+            "shellitem: SHParseDisplayName + SFGAO_FOLDER");
+      il_free2(parsed);
+      void* parsed_missing = (void*)(uintptr_t)1;
+      auto wmissing = W("C:\\users\\player\\Documents\\no_such_dir_xyz");
+      CHECK(parse_name(wmissing.data(), nullptr, &parsed_missing,
+                       0xFFFFFFFFu, &sfgao) == (int)0x80070002 &&
+                parsed_missing == nullptr,
+            "shellitem: SHParseDisplayName missing -> FILE_NOT_FOUND");
+
+      void* parent_pidl =
+          il_create_a("C:\\users\\player\\Documents\\MyGame");
+      void* child_pidl = il_create_a("Saves");
+      void* shell_item = nullptr;
+      CHECK(parent_pidl && child_pidl &&
+                create_shell_item(parent_pidl, nullptr, child_pidl, iid_item,
+                                  &shell_item) == 0 &&
+                shell_item &&
+                item_name(shell_item, 0x80058000u) == saves_guest,
+            "shellitem: SHCreateShellItem(parent+child PIDLs) joins");
+      release_obj(shell_item);
+      il_free2(parent_pidl);
+      il_free2(child_pidl);
+    }
+
+    // ILAppendID + multi-item PIDL decode (ILCombine path join).
+    {
+      void* base = il_create_a("C:\\users\\player");
+      void* child = il_create_a("Documents");
+      void* appended = il_append(base, child, 1);  // consumes base
+      u16 buf[260] = {};
+      CHECK(appended && path_w(appended, buf) == 1 &&
+                w2s(buf) == "C:\\users\\player\\Documents",
+            "shellitem: ILAppendID + multi-item SHGetPathFromIDListW joins");
+      il_free2(appended);
+      il_free2(child);
+    }
+
+    // Non-ASCII round-trip through parsing name and PIDL.
+    {
+      std::vector<u16> wpath = W((saves_guest + "\\caf").c_str());
+      wpath.pop_back();
+      wpath.push_back(0x00E9);  // e-acute
+      const char* tail = ".txt";
+      for (; *tail; ++tail) wpath.push_back((u16)(u8)*tail);
+      wpath.push_back(0);
+      void* cafe = nullptr;
+      CHECK(create_parsing(wpath.data(), nullptr, iid_item, &cafe) == 0 &&
+                cafe != nullptr,
+            "shellitem: non-ASCII parsing name creates item");
+      if (cafe) {
+        void** vt = *(void***)cafe;
+        u16* wide = nullptr;
+        const int hr = ((fn_get_name)vt[5])(cafe, 0, &wide);
+        CHECK(hr == 0 && wide && wide[3] == 0x00E9,
+              "shellitem: non-ASCII display name preserved");
+        free(wide);
+        release_obj(cafe);
+      }
+      void* pidl = il_create_w(wpath.data());
+      u16 buf[260] = {};
+      bool has_e9 = false;
+      if (pidl && path_w(pidl, buf) == 1)
+        for (int i = 0; buf[i]; ++i) has_e9 = has_e9 || buf[i] == 0x00E9;
+      CHECK(has_e9, "shellitem: non-ASCII PIDL round-trips");
+      il_free2(pidl);
+    }
+
+    // Desktop folder: EnumObjects + GetAttributesOf through the wrappers.
+    {
+      void* desktop = nullptr;
+      CHECK(get_desktop(&desktop) == 0 && desktop != nullptr,
+            "shellitem: SHGetDesktopFolder");
+      if (desktop) {
+        void** vt = *(void***)desktop;
+        typedef int (TRT_GUEST_ABI * fn_enum_obj)(void*, void*, u32, void**);
+        typedef int (TRT_GUEST_ABI * fn_attrs_of)(void*, u32, const void**,
+                                                   u32*);
+        void* idenum = nullptr;
+        CHECK(((fn_enum_obj)vt[4])(desktop, nullptr, 0x60, &idenum) == 0 &&
+                  idenum != nullptr,
+              "shellitem: desktop EnumObjects S_OK (real listing)");
+        release_obj(idenum);
+        void* pidl = il_create_a(saves_guest.c_str());
+        const void* apidl[1] = {pidl};
+        u32 fattrs = 0xFFFFFFFFu;
+        CHECK(((fn_attrs_of)vt[9])(desktop, 1, apidl, &fattrs) == 0 &&
+                  (fattrs & 0x20000000u) && (fattrs & 0x40000000u),
+              "shellitem: desktop GetAttributesOf(dir) FOLDER|FILESYSTEM");
+        il_free2(pidl);
+        release_obj(desktop);
+      }
+    }
+    release_obj(saves);
+  }
+
   free(file);
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);
