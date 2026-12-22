@@ -14,6 +14,7 @@
 #include "images.h"
 #include "pe_exports.h"
 #include "dynamic_api.h"
+#include "delay_load.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1565,6 +1566,21 @@ void trt_modules_register_defaults(void) {
   };
   trt_module_register("mscoree.dll", TRT_ROUTE_BUILTIN, k_mscoree_fns,
                       (int)(sizeof(k_mscoree_fns) / sizeof(k_mscoree_fns[0])));
+
+  // delayimp.dll: the delay-load helper + hook variables (delay_load.h).
+  // Guests that import the helper (instead of statically linking
+  // delayimp.lib) bind here; the hook entries are DATA exports -- the
+  // guest IAT slot receives the variable address and writes its hook
+  // pointer through it, and the lazy trampolines honor it.
+  static const trt_named_fn k_delayimp_fns[] = {
+      {"__delayLoadHelper2", (void*)&trt_delay_load_helper2},
+      {"__FUnloadDelayLoadedDLL2", (void*)&trt_f_unload_delay_loaded_dll2},
+      {"__HrLoadAllImportsForDll", (void*)&trt_hr_load_all_imports_for_dll},
+      {"__pfnDliNotifyHook2", (void*)&trt_pfn_dli_notify_hook2},
+      {"__pfnDliFailureHook2", (void*)&trt_pfn_dli_failure_hook2},
+  };
+  trt_module_register("delayimp.dll", TRT_ROUTE_BUILTIN, k_delayimp_fns,
+                      (int)(sizeof(k_delayimp_fns) / sizeof(k_delayimp_fns[0])));
 }
 
 } // extern "C"

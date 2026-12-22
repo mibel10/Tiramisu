@@ -17,6 +17,7 @@
 // Console runs the identical loader through the UWP backend.
 #include "../src/trt/trt.h"
 #include "../src/trt/thunk.h"
+#include "../src/trt/delay_load.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -134,6 +135,55 @@ u64 win64_call(void* fn, u64 a, u64 b, u64 c) {
     : "rcx", "rdx", "r8", "r9", "r10", "r11",
       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
   return ret;
+}
+
+
+// ---- delay-load test fakes (section 13) ----
+static int g_delay_resolve_calls = 0;
+static bool g_delay_become_present = false;
+extern "C" u64 TRT_STDCALL delay_fake_add(u64 a, u64 b, u64 c, u64 d, u64 e,
+                                          u64 f) {
+  return a + b + c + d + e + f + 100;
+}
+extern "C" u64 TRT_STDCALL delay_fake_ordinal(u64, u64, u64, u64, u64, u64) {
+  return 0x0D;
+}
+static void* delay_test_resolve(void*, const char* module, const char* symbol,
+                                u16 ordinal) {
+  ++g_delay_resolve_calls;
+  if (strcmp(module, "present.dll") == 0 ||
+      strcmp(module, "present2.dll") == 0) {
+    if (symbol && strcmp(symbol, "DelayAdd") == 0)
+      return (void*)&delay_fake_add;
+    if (!symbol && ordinal == 7) return (void*)&delay_fake_ordinal;
+  }
+  if (g_delay_become_present && strcmp(module, "missing.dll") == 0 &&
+      symbol && strcmp(symbol, "LaterFn") == 0)
+    return (void*)&delay_fake_add;
+  return nullptr;
+}
+static int g_notify_seq[16];
+static int g_notify_n = 0;
+static void* g_notify_override = nullptr;
+extern "C" void* TRT_STDCALL delay_notify_hook(u32 notify,
+                                               trt_delay_load_info*) {
+  if (g_notify_n < 16) g_notify_seq[g_notify_n++] = (int)notify;
+  if (notify == TRT_DLI_NOTE_PRE_GET_PROC_ADDRESS) return g_notify_override;
+  return nullptr;
+}
+static int g_fail_kind_seen = -1;
+static void* g_fail_return = nullptr;
+static char g_fail_dll[64] = {};
+static u32 g_fail_err = 0;
+extern "C" void* TRT_STDCALL delay_failure_hook(u32 notify,
+                                                trt_delay_load_info* info) {
+  g_fail_kind_seen = (int)notify;
+  if (info) {
+    snprintf(g_fail_dll, sizeof(g_fail_dll), "%s",
+             info->sz_dll ? info->sz_dll : "");
+    g_fail_err = info->dw_last_error;
+  }
+  return g_fail_return;
 }
 
 int failures = 0;
@@ -685,6 +735,233 @@ int main(int argc, char** argv) {
               "trt_thunk_copy_module_for_pc resolves owning module");
       }
     }
+  }
+
+
+  // ---- 13. delay-load laziness: arm at load, bind at first call ----
+  printf("\n[13] delay-load lazy binding + helper/hooks/unload\n");
+  {
+    trt_backend be = {&linux_alloc, &linux_protect, &linux_release,
+                      &capture_log, nullptr};
+    trt_modules_register_defaults();
+    static const trt_named_fn present_fns[] = {
+        {"DelayAdd", (void*)&delay_fake_add}};
+    trt_module_register("present.dll", TRT_ROUTE_BUILTIN, present_fns, 1);
+    trt_delayload_set_raise_for_test(0);  // assert failure path, no SEH death
+    trt_pfn_dli_notify_hook2 = (void*)&delay_notify_hook;
+    trt_pfn_dli_failure_hook2 = (void*)&delay_failure_hook;
+
+    auto build_delay_pe = [](const char* module, const char* symbol,
+                             u16 ordinal) -> std::vector<u8> {
+      std::vector<u8> pe(0x3000, 0);
+      pe[0] = 'M'; pe[1] = 'Z';
+      const u32 lfanew = 0x80u;
+      memcpy(pe.data() + 0x3C, &lfanew, 4);
+      memcpy(pe.data() + 0x80, "PE\0\0", 4);
+      const u16 machine = 0x8664u, nsec = 1u, opt_sz = 240u, fchars = 0x0022u;
+      memcpy(pe.data() + 0x84, &machine, 2);
+      memcpy(pe.data() + 0x86, &nsec, 2);
+      memcpy(pe.data() + 0x94, &opt_sz, 2);
+      memcpy(pe.data() + 0x96, &fchars, 2);
+      const u16 magic = 0x020bu, dll_ch = 0x0040u;
+      const u64 img_base = 0x140000000ULL;
+      const u32 sec_align = 0x1000u, file_align = 0x200u, sz_img = 0x4000u,
+                sz_hdr = 0x400u, n_rva = 16u;
+      memcpy(pe.data() + 0x98, &magic, 2);
+      memcpy(pe.data() + 0x98 + 24, &img_base, 8);
+      memcpy(pe.data() + 0x98 + 32, &sec_align, 4);
+      memcpy(pe.data() + 0x98 + 36, &file_align, 4);
+      memcpy(pe.data() + 0x98 + 56, &sz_img, 4);
+      memcpy(pe.data() + 0x98 + 60, &sz_hdr, 4);
+      memcpy(pe.data() + 0x98 + 70, &dll_ch, 2);
+      memcpy(pe.data() + 0x98 + 108, &n_rva, 4);
+      const size_t sh_off = 0x98 + 240;
+      memcpy(pe.data() + sh_off, ".data\0\0", 8);
+      const u32 vsize = 0x2000u, vaddr = 0x1000u, rsize = 0x2000u,
+                roff = 0x400u, sch = 0xC0000040u;
+      memcpy(pe.data() + sh_off + 8, &vsize, 4);
+      memcpy(pe.data() + sh_off + 12, &vaddr, 4);
+      memcpy(pe.data() + sh_off + 16, &rsize, 4);
+      memcpy(pe.data() + sh_off + 20, &roff, 4);
+      memcpy(pe.data() + sh_off + 36, &sch, 4);
+      auto off = [](u32 rva) { return (size_t)(rva - 0x1000u + 0x400u); };
+      // delay directory at RVA 0x2000, 64 bytes (descriptor + terminator)
+      const u32 dd_va = 0x2000u, dd_sz = 64u;
+      memcpy(pe.data() + 0x98 + 112 + 13 * 8, &dd_va, 4);
+      memcpy(pe.data() + 0x98 + 112 + 13 * 8 + 4, &dd_sz, 4);
+      const u32 desc[8] = {1u, 0x20A0u, 0x2080u, 0x2060u,
+                           0x2040u, 0u, 0u, 0u};
+      memcpy(pe.data() + off(0x2000u), desc, sizeof(desc));
+      const u64 thunk = ordinal ? (0x8000000000000000ULL | ordinal) : 0x20E0u;
+      memcpy(pe.data() + off(0x2040u), &thunk, 8);       // INT
+      const u64 guest_thunk = 0x1111111111111111ULL;
+      memcpy(pe.data() + off(0x2060u), &guest_thunk, 8);  // IAT initial
+      const u64 dead = 0xDEADULL;
+      memcpy(pe.data() + off(0x2080u), &dead, 8);         // module slot
+      memcpy(pe.data() + off(0x20A0u), module, strlen(module) + 1);
+      if (symbol) memcpy(pe.data() + off(0x20E0u) + 2, symbol,
+                         strlen(symbol) + 1);
+      return pe;
+    };
+    typedef u64 (TRT_STDCALL* delay_add_fn)(u64, u64, u64, u64, u64, u64);
+    auto iat_fn = [](trt_image* img) -> void* {
+      void* fn = nullptr;
+      memcpy(&fn, img->base + 0x2060u, 8);
+      return fn;
+    };
+    auto mod_handle = [](trt_image* img) -> void* {
+      void* h = nullptr;
+      memcpy(&h, img->base + 0x2080u, 8);
+      return h;
+    };
+    trt_resolver delay_rs = {nullptr, &delay_test_resolve};
+
+    // 13a: lazy arm -> first call binds (args incl. stack args intact),
+    // notify sequence, second call direct, unload resets + reloads.
+    {
+      g_delay_resolve_calls = 0;
+      g_notify_n = 0;
+      auto pe = build_delay_pe("present.dll", "DelayAdd", 0);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &delay_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_OK && img != nullptr, "delay PE maps");
+      CHECK(g_delay_resolve_calls == 0,
+            "resolver NOT called at load for delay import");
+      CHECK(img && mod_handle(img) == nullptr,
+            "module-handle slot NULL at load (no fake handle)");
+      CHECK(img && iat_fn(img) != (void*)&delay_fake_add &&
+                iat_fn(img) != (void*)(uintptr_t)0x1111111111111111ULL,
+            "IAT slot armed with lazy trampoline at load");
+      u64 result = img ? ((delay_add_fn)iat_fn(img))(1, 2, 3, 4, 5, 6) : 0;
+      CHECK(result == 121, "first delay call returns real fn result (stack args intact)");
+      CHECK(g_delay_resolve_calls == 1, "resolver called once at first call");
+      CHECK(img && iat_fn(img) == (void*)&delay_fake_add,
+            "IAT slot patched to real fn after first call");
+      CHECK(img && mod_handle(img) != nullptr &&
+                mod_handle(img) != (void*)(uintptr_t)0x1000,
+            "module-handle slot set to real/synthetic handle after bind");
+      CHECK(g_notify_n == 4 && g_notify_seq[0] == TRT_DLI_START_PROCESSING &&
+                g_notify_seq[1] == TRT_DLI_NOTE_PRE_LOAD_LIBRARY &&
+                g_notify_seq[2] == TRT_DLI_NOTE_PRE_GET_PROC_ADDRESS &&
+                g_notify_seq[3] == TRT_DLI_NOTE_END_PROCESSING,
+            "notify hook sequence Start/PreLoad/PreGetProc/End");
+      result = img ? ((delay_add_fn)iat_fn(img))(10, 0, 0, 0, 0, 0) : 0;
+      CHECK(result == 110 && g_delay_resolve_calls == 1,
+            "second delay call direct, no re-resolve");
+      CHECK(trt_f_unload_delay_loaded_dll2("present.dll") == 1,
+            "unload of synthetic delay module returns TRUE");
+      CHECK(img && iat_fn(img) != (void*)&delay_fake_add &&
+                mod_handle(img) == nullptr,
+            "unload resets IAT slot and clears module handle");
+      result = img ? ((delay_add_fn)iat_fn(img))(1, 1, 1, 1, 1, 1) : 0;
+      CHECK(result == 106 && g_delay_resolve_calls == 2,
+            "call after unload re-resolves and works");
+      CHECK(trt_f_unload_delay_loaded_dll2("never-loaded.dll") == 0,
+            "unload of never delay-loaded module returns FALSE");
+      if (img) trt_unmap(&be, img);
+    }
+
+    // 13b: missing DLL: load succeeds, call fails named via failure hook,
+    // slot retryable once the DLL becomes present.
+    {
+      g_delay_resolve_calls = 0;
+      g_delay_become_present = false;
+      g_fail_kind_seen = -1;
+      g_fail_return = nullptr;
+      auto pe = build_delay_pe("missing.dll", "LaterFn", 0);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &delay_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_OK && img != nullptr,
+            "missing delay DLL does not fail the load");
+      CHECK(g_delay_resolve_calls == 0, "missing delay DLL not probed at load");
+      const u64 result =
+          img ? ((delay_add_fn)iat_fn(img))(1, 2, 3, 4, 5, 6) : 999;
+      CHECK(result == 0, "missing delay DLL call honest-fails (raise off in test)");
+      CHECK(g_fail_kind_seen == TRT_DLI_FAIL_LOAD_LIB &&
+                strcmp(g_fail_dll, "missing.dll") == 0 && g_fail_err == 126,
+            "failure hook dliFailLoadLib with DelayLoadInfo filled");
+      CHECK(img && iat_fn(img) != (void*)&delay_fake_add,
+            "failed delay slot stays armed (retryable, not stub-patched)");
+      g_delay_become_present = true;
+      trt_module_register("missing.dll", TRT_ROUTE_BUILTIN, present_fns, 1);
+      const u64 retry =
+          img ? ((delay_add_fn)iat_fn(img))(1, 2, 3, 4, 5, 6) : 0;
+      CHECK(retry == 121, "delay slot retries and binds once DLL present");
+      if (img) trt_unmap(&be, img);
+    }
+
+    // 13c: missing proc in present DLL: dliFailGetProc, hook-supplied
+    // proc is used and patched.
+    {
+      g_fail_kind_seen = -1;
+      g_fail_return = (void*)&delay_fake_add;
+      auto pe = build_delay_pe("present.dll", "NoSuchFn", 0);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &delay_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_OK && img != nullptr, "missing-proc delay PE maps");
+      const u64 result =
+          img ? ((delay_add_fn)iat_fn(img))(1, 2, 3, 4, 5, 6) : 0;
+      CHECK(g_fail_kind_seen == TRT_DLI_FAIL_GET_PROC && g_fail_err == 127,
+            "failure hook dliFailGetProc with ERROR_PROC_NOT_FOUND");
+      CHECK(result == 121 && img && iat_fn(img) == (void*)&delay_fake_add,
+            "failure-hook proc used and patched into IAT slot");
+      g_fail_return = nullptr;
+      if (img) trt_unmap(&be, img);
+    }
+
+    // 13d: __delayLoadHelper2 direct, by ordinal, idempotent.
+    {
+      g_delay_resolve_calls = 0;
+      auto pe = build_delay_pe("present.dll", nullptr, 7);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &delay_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_OK && img != nullptr, "ordinal delay PE maps");
+      void* fn = img ? trt_delay_load_helper2(img->base + 0x2000u,
+                                              (void**)(img->base + 0x2060u))
+                     : nullptr;
+      CHECK(fn == (void*)&delay_fake_ordinal &&
+                img && iat_fn(img) == (void*)&delay_fake_ordinal,
+            "__delayLoadHelper2 binds by ordinal and patches slot");
+      const int calls = g_delay_resolve_calls;
+      void* fn2 = img ? trt_delay_load_helper2(img->base + 0x2000u,
+                                               (void**)(img->base + 0x2060u))
+                      : nullptr;
+      CHECK(fn2 == fn && g_delay_resolve_calls == calls,
+            "__delayLoadHelper2 idempotent when already bound");
+      if (img) trt_unmap(&be, img);
+    }
+
+    // 13e: PreGetProcAddress notify override wins; HrLoadAllImportsForDll.
+    {
+      trt_f_unload_delay_loaded_dll2("present.dll");
+      g_notify_override = (void*)&delay_fake_ordinal;
+      auto pe = build_delay_pe("present.dll", "DelayAdd", 0);
+      trt_image* img = nullptr;
+      const int rc = trt_map_pe(&be, &delay_rs, pe.data(), pe.size(), &img);
+      CHECK(rc == TRT_OK && img != nullptr, "override delay PE maps");
+      const u64 result =
+          img ? ((delay_add_fn)iat_fn(img))(1, 2, 3, 4, 5, 6) : 0;
+      CHECK(result == 0x0D, "dliNotePreGetProcAddress override honored");
+      g_notify_override = nullptr;
+      if (img) trt_unmap(&be, img);
+
+      trt_module_register("present2.dll", TRT_ROUTE_BUILTIN, present_fns, 1);
+      auto pe2 = build_delay_pe("present2.dll", "DelayAdd", 0);
+      trt_image* img2 = nullptr;
+      const int rc2 = trt_map_pe(&be, &delay_rs, pe2.data(), pe2.size(), &img2);
+      CHECK(rc2 == TRT_OK && img2 != nullptr, "HrLoadAll delay PE maps");
+      CHECK(trt_hr_load_all_imports_for_dll("present2.dll") == 0 &&
+                img2 && iat_fn(img2) == (void*)&delay_fake_add,
+            "__HrLoadAllImportsForDll binds all slots, S_OK");
+      CHECK(trt_hr_load_all_imports_for_dll("no-such-delay.dll") ==
+                (int)0x8007007Eu,
+            "__HrLoadAllImportsForDll unknown module honest HRESULT");
+      if (img2) trt_unmap(&be, img2);
+    }
+
+    trt_pfn_dli_notify_hook2 = nullptr;
+    trt_pfn_dli_failure_hook2 = nullptr;
+    trt_delayload_set_raise_for_test(1);
   }
 
   free(file3);

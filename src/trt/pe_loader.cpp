@@ -16,6 +16,7 @@
 #include "pe32_vc10_exception.h"
 #include "dynamic_api.h"
 #include "images.h"
+#include "delay_load.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@
 #  include <pthread.h>
 #endif
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <vector>
 #include <string>
@@ -517,7 +519,9 @@ struct pe32_trap_binding {
   u16 ordinal;       // 0 when by name
   u32 trap_va;
   void* host_fn;     // the 64-bit bridge address (Phase 2 dispatcher input)
-  int is_delay;      // 1 = delay-import binding (fail-visible at load)
+  int is_delay;      // 1 = delay-import binding (armed unresolved at load,
+                     // resolved on first dispatch; see delay_load.h)
+  trt_resolver rs;   // resolver captured at arm time (delay traps only)
 };
 // Import display name for logs and error details: the symbol name, or
 // "#<ordinal>" for ordinal imports. Telemetry harvests these strings
@@ -614,6 +618,40 @@ static int pe32_trap_alloc(const char* module, const char* symbol, u16 ordinal,
   t.trap_va = TRT_PE32_TRAP_BASE + 4u * (u32)g_pe32_traps.size();
   t.host_fn = host_fn;
   t.is_delay = is_delay;
+  t.rs = {nullptr, nullptr};
+  *out_trap = t.trap_va;
+  g_pe32_traps.push_back(t);
+  return 0;
+}
+
+// Arm a PE32 delay-import trap: unresolved at load (host_fn NULL), the
+// resolver is captured for first-dispatch resolution. Reuses an existing
+// trap for the same symbol; a host_fn bound by an earlier static import
+// stays (that DLL is already loaded, laziness is moot for it).
+static int pe32_trap_alloc_delay(const char* module, const char* symbol,
+                                 u16 ordinal, const trt_resolver* rs,
+                                 u32* out_trap) {
+  std::lock_guard<std::mutex> lk(g_pe32_mu);
+  for (auto& t : g_pe32_traps) {
+    if (!pe32_mod_ieq(t.module, module)) continue;
+    const bool match = symbol ? (t.symbol[0] && strcmp(t.symbol, symbol) == 0)
+                              : (!t.symbol[0] && t.ordinal == ordinal);
+    if (!match) continue;
+    t.is_delay = 1;
+    if (rs) t.rs = *rs;
+    *out_trap = t.trap_va;
+    return 0;
+  }
+  if (g_pe32_traps.size() >= TRT_PE32_TRAP_MAX) return -1;
+  pe32_trap_binding t;
+  memset(&t, 0, sizeof(t));
+  snprintf(t.module, sizeof(t.module), "%s", module);
+  if (symbol) snprintf(t.symbol, sizeof(t.symbol), "%s", symbol);
+  t.ordinal = ordinal;
+  t.trap_va = TRT_PE32_TRAP_BASE + 4u * (u32)g_pe32_traps.size();
+  t.host_fn = nullptr;
+  t.is_delay = 1;
+  t.rs = rs ? *rs : trt_resolver{nullptr, nullptr};
   *out_trap = t.trap_va;
   g_pe32_traps.push_back(t);
   return 0;
@@ -683,6 +721,803 @@ extern "C" void* trt_pe32_trap_host_fn(int index) {
   if (index < 0 || (size_t)index >= g_pe32_traps.size()) return nullptr;
   return g_pe32_traps[(size_t)index].host_fn;
 }
+
+// ---------------------------------------------------------------------------
+// Delay-load laziness (core audit fix 8). See delay_load.h for the contract.
+//
+// Design notes:
+// - One registry slot per armed PE64 delay IAT entry. The IAT slot starts
+//   pointing at a per-slot trampoline; the descriptor module-handle slot
+//   starts NULL. Nothing is resolved, loaded, or synthesized at map time,
+//   and a missing delay DLL/proc (strict mode and engine entrypoints
+//   included) can never fail the load -- failure moves to first call.
+// - Resolution reuses the resolver captured at arm time, i.e. the exact
+//   static-import path: sibling guest DLLs load (DllMain runs then, at
+//   first call, as on Windows), API-set contracts redirect, forwarded
+//   exports chase. No parallel loader, no dynamic-blanket synthesis.
+// - A single recursive mutex serializes first-call resolution: concurrent
+//   first calls resolve once, and a DllMain (or hook) that re-enters a
+//   delay import on the same thread cannot self-deadlock. A DllMain that
+//   spawns a thread, has it call a delay import, and blocks waiting for
+//   that thread would deadlock -- the same shape as the Windows loader
+//   lock; documented, not hidden.
+// - The SEH raise happens AFTER the mutex is released: an SEH unwind
+//   through host frames does not run C++ destructors, so raising under
+//   the lock would leak it and deadlock every later delay call.
+// - Bound-IAT / unload-IAT descriptor fields are not honored: bound
+//   addresses are only an optimization (lazy resolution is always
+//   correct), and unload resets slots to our trampolines, which is the
+//   unload-IAT contract. The module handle is never faked: it stays NULL
+//   until a real guest image or a known bridge/system module backs it.
+// ---------------------------------------------------------------------------
+extern "C" void TRT_STDCALL trt_RaiseException(u32 code, u32 flags,
+                                               u32 count, u64* args);
+
+namespace {
+
+struct delay_slot {
+  std::string module;
+  std::string symbol;  // empty when by ordinal
+  u16 ordinal = 0;
+  void** iat_slot = nullptr;
+  void** mod_slot = nullptr;  // descriptor module-handle slot (may be null)
+  const trt_delayload_descriptor* desc = nullptr;
+  u8* image_base = nullptr;
+  u64 image_size = 0;
+  u64 preferred = 0;
+  trt_resolver rs{nullptr, nullptr};
+  void* trampoline = nullptr;
+  void* bound_fn = nullptr;
+  void* fail_thunk = nullptr;
+  int bound = 0;
+  // 0 = not loaded, 1 = bridge/system (synthetic handle), 2 = guest image,
+  // 3 = hook-supplied proc only. Drives honest unload return.
+  int loaded_kind = 0;
+};
+
+std::deque<delay_slot> g_delay_slots;
+std::recursive_mutex g_delay_mu;
+std::vector<unsigned char*> g_delay_pages;
+int g_delay_raise = 1;
+
+constexpr size_t k_delay_stride = 128;
+constexpr size_t k_delay_per_page = 4096 / k_delay_stride;  // 32
+
+bool delay_ieq(const char* a, const char* b) {
+  if (!a || !b) return a == b;
+  while (*a && *b) {
+    char ca = *a, cb = *b;
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+    ++a;
+    ++b;
+  }
+  return *a == *b;
+}
+
+// Module-name match tolerant of a missing ".dll" on either side.
+bool delay_mod_match(const char* a, const char* b) {
+  if (delay_ieq(a, b)) return true;
+  char buf[160];
+  if (snprintf(buf, sizeof(buf), "%s.dll", a) < (int)sizeof(buf) &&
+      delay_ieq(buf, b))
+    return true;
+  if (snprintf(buf, sizeof(buf), "%s.dll", b) < (int)sizeof(buf) &&
+      delay_ieq(a, buf))
+    return true;
+  return false;
+}
+
+std::string delay_sym_display(const delay_slot& s) {
+  if (!s.symbol.empty()) return s.symbol;
+  char buf[16];
+  snprintf(buf, sizeof(buf), "#%u", (unsigned)s.ordinal);
+  return buf;
+}
+
+void delay_put_u64(unsigned char* p, u64 v) {
+  for (int i = 0; i < 8; ++i) p[i] = (unsigned char)((v >> (i * 8)) & 0xFF);
+}
+
+// Lazy trampoline: preserve every Win64 argument register (rcx/rdx/r8/r9,
+// xmm0-3, rax for variadic AL), call the resolver handler with the slot
+// index, restore, and TAIL-JUMP to the resolved function with the guest
+// stack (shadow space, stack args, return address) exactly as entered.
+// Nonvolatiles are untouched except rbp, saved/restored by push/leave.
+void delay_write_trampoline(unsigned char* code, u64 index, u64 handler) {
+  unsigned char* p = code;
+  auto emit = [&](const unsigned char* b, size_t n) {
+    memcpy(p, b, n);
+    p += n;
+  };
+  static const unsigned char k_head[] = {
+      0x55,                          // push rbp
+      0x48, 0x89, 0xE5,              // mov rbp, rsp
+      0x48, 0x81, 0xEC, 0xA0, 0, 0, 0,  // sub rsp, 0xA0
+      0x48, 0x89, 0x45, 0xF8,        // mov [rbp-0x08], rax
+      0x48, 0x89, 0x4D, 0xF0,        // mov [rbp-0x10], rcx
+      0x48, 0x89, 0x55, 0xE8,        // mov [rbp-0x18], rdx
+      0x4C, 0x89, 0x45, 0xE0,        // mov [rbp-0x20], r8
+      0x4C, 0x89, 0x4D, 0xD8,        // mov [rbp-0x28], r9
+      0x0F, 0x29, 0x45, 0xC0,        // movaps [rbp-0x40], xmm0
+      0x0F, 0x29, 0x4D, 0xB0,        // movaps [rbp-0x50], xmm1
+      0x0F, 0x29, 0x55, 0xA0,        // movaps [rbp-0x60], xmm2
+      0x0F, 0x29, 0x5D, 0x90,        // movaps [rbp-0x70], xmm3
+  };
+  emit(k_head, sizeof(k_head));
+#if defined(_WIN32)
+  static const unsigned char k_arg_mov[] = {0x48, 0xB9};  // mov rcx, imm64
+#else
+  static const unsigned char k_arg_mov[] = {0x48, 0xBF};  // mov rdi, imm64
+#endif
+  emit(k_arg_mov, sizeof(k_arg_mov));
+  delay_put_u64(p, index);
+  p += 8;
+  static const unsigned char k_call[] = {
+      0x49, 0xBB,              // mov r11, imm64 (handler follows)
+  };
+  emit(k_call, sizeof(k_call));
+  delay_put_u64(p, handler);
+  p += 8;
+  static const unsigned char k_tail[] = {
+      0x41, 0xFF, 0xD3,        // call r11
+      0x48, 0x89, 0x45, 0x88,  // mov [rbp-0x78], rax
+      0x0F, 0x28, 0x45, 0xC0,  // movaps xmm0, [rbp-0x40]
+      0x0F, 0x28, 0x4D, 0xB0,  // movaps xmm1, [rbp-0x50]
+      0x0F, 0x28, 0x55, 0xA0,  // movaps xmm2, [rbp-0x60]
+      0x0F, 0x28, 0x5D, 0x90,  // movaps xmm3, [rbp-0x70]
+      0x48, 0x8B, 0x4D, 0xF0,  // mov rcx, [rbp-0x10]
+      0x48, 0x8B, 0x55, 0xE8,  // mov rdx, [rbp-0x18]
+      0x4C, 0x8B, 0x45, 0xE0,  // mov r8, [rbp-0x20]
+      0x4C, 0x8B, 0x4D, 0xD8,  // mov r9, [rbp-0x28]
+      0x48, 0x8B, 0x45, 0xF8,  // mov rax, [rbp-0x08]
+      0x4C, 0x8B, 0x5D, 0x88,  // mov r11, [rbp-0x78]
+      0xC9,                    // leave
+      0x41, 0xFF, 0xE3,        // jmp r11
+  };
+  emit(k_tail, sizeof(k_tail));
+}
+
+extern "C" void* trt_delayload_dispatch(u64 index);
+
+// Allocate the trampoline for slot `index`, pre-populating a fresh page
+// RW and flipping it RX once (same W^X discipline as thunk.cpp).
+void* delay_trampoline_for(const trt_backend* be, size_t index) {
+  const size_t page_idx = index / k_delay_per_page;
+  const size_t slot_idx = index % k_delay_per_page;
+  if (page_idx >= g_delay_pages.size()) {
+    if (!be || !be->alloc || !be->protect) return nullptr;
+    unsigned char* page = (unsigned char*)be->alloc(4096, 0);
+    if (!page) return nullptr;
+    memset(page, 0xCC, 4096);  // INT3 padding: wild jumps trap cleanly
+    const u64 base_idx = (u64)page_idx * k_delay_per_page;
+    const u64 handler = (u64)(uintptr_t)&trt_delayload_dispatch;
+    for (size_t s = 0; s < k_delay_per_page; ++s)
+      delay_write_trampoline(page + s * k_delay_stride, base_idx + s, handler);
+    if (be->protect(page, 4096, TRT_PROT_R | TRT_PROT_X) != 0) {
+      if (be->release) be->release(page, 4096);
+      return nullptr;
+    }
+    g_delay_pages.push_back(page);
+  }
+  return g_delay_pages[page_idx] + slot_idx * k_delay_stride;
+}
+
+// Is there a module behind this name at all (guest image, bridge/system
+// route, API-set contract target, or a sibling file the resolver would
+// load)? Decides dliFailLoadLib vs dliFailGetProc and the SEH code.
+bool delay_module_known(const char* module) {
+  if (trt_images_find(module)) return true;
+  if (const char* target = trt_apiset_target(module)) {
+    if (trt_images_find(target)) return true;
+    if (trt_module_route(target) != TRT_ROUTE_MISSING) return true;
+  }
+  if (trt_module_route(module) != TRT_ROUTE_MISSING) return true;
+  char host[1024];
+  return trt_runtime_find_dll(module, host, sizeof(host)) == 0;
+}
+
+// Real handle for a resolved module, or NULL when nothing backs it.
+// Never a sentinel: a fake handle is what made GetProcAddress(handle)
+// probes undiagnosable in telemetry.
+void* delay_module_handle(const char* module, int* out_kind) {
+  if (trt_image* img = trt_images_find(module)) {
+    if (void* h = trt_images_handle(img)) {
+      *out_kind = 2;
+      return h;
+    }
+  }
+  const char* target = trt_apiset_target(module);
+  const char* resolved = target ? target : module;
+  if (trt_image* img = trt_images_find(resolved)) {
+    if (void* h = trt_images_handle(img)) {
+      *out_kind = 2;
+      return h;
+    }
+  }
+  if (trt_module_route(resolved) != TRT_ROUTE_MISSING) {
+    if (void* h = trt_images_synthetic_handle(resolved)) {
+      *out_kind = 1;
+      return h;
+    }
+  }
+  *out_kind = 0;
+  return nullptr;
+}
+
+typedef void* (TRT_STDCALL* delay_hook_fn)(u32 notify,
+                                           trt_delay_load_info* info);
+
+void* delay_call_hook(void* hook, u32 notify, trt_delay_load_info* info) {
+  if (!hook) return nullptr;
+  return ((delay_hook_fn)hook)(notify, info);
+}
+
+struct delay_outcome {
+  void* fn = nullptr;
+  int fail_kind = 0;  // 0 ok, 1 load-lib, 2 get-proc
+  trt_delay_load_info info{};
+  std::string dll;
+  std::string sym;
+};
+
+void delay_fill_info(delay_slot& s, delay_outcome& out) {
+  out.dll = s.module;
+  out.sym = s.symbol;
+  out.info = {};
+  out.info.cb = (u32)sizeof(out.info);
+  out.info.pidd = s.desc;
+  out.info.ppfn = s.iat_slot;
+  out.info.sz_dll = out.dll.c_str();
+  out.info.dlp.f_import_by_name = s.symbol.empty() ? 0 : 1;
+  if (s.symbol.empty())
+    out.info.dlp.dw_ordinal = s.ordinal;
+  else
+    out.info.dlp.sz_import_name = out.sym.c_str();
+  out.info.hmod_cur = nullptr;
+  out.info.pfn_cur = nullptr;
+  out.info.dw_last_error = 0;
+}
+
+void delay_bind(delay_slot& s, void* fn, void* handle, int loaded_kind) {
+  s.bound_fn = fn;
+  s.bound = 1;
+  s.loaded_kind = loaded_kind;
+  if (s.iat_slot)
+    __atomic_store_n(s.iat_slot, fn, __ATOMIC_RELEASE);
+  if (s.mod_slot && handle)
+    __atomic_store_n(s.mod_slot, handle, __ATOMIC_RELEASE);
+}
+
+// Resolve one slot. Caller holds g_delay_mu. Hooks fire in MSVC order
+// (Start, PreLoad, PreGetProc, End / FailLoadLib, FailGetProc); one
+// honest deviation: our resolver combines load+get-proc, so PreGetProc
+// fires after the internal lookup but its override still wins the
+// binding, and it can rescue a failed lookup.
+void delay_resolve_locked(delay_slot& s, delay_outcome& out) {
+  delay_fill_info(s, out);
+  if (s.bound) {
+    out.fn = s.bound_fn;
+    int kind = s.loaded_kind;
+    out.info.hmod_cur = delay_module_handle(s.module.c_str(), &kind);
+    out.info.pfn_cur = s.bound_fn;
+    // Re-patch: the slot may have been re-armed into a remapped image at
+    // the same address, whose IAT entry holds the trampoline again.
+    if (s.iat_slot)
+      __atomic_store_n(s.iat_slot, s.bound_fn, __ATOMIC_RELEASE);
+    if (s.mod_slot && out.info.hmod_cur)
+      __atomic_store_n(s.mod_slot, out.info.hmod_cur, __ATOMIC_RELEASE);
+    return;
+  }
+  delay_call_hook(trt_pfn_dli_notify_hook2, TRT_DLI_START_PROCESSING,
+                  &out.info);
+  void* override_handle = delay_call_hook(
+      trt_pfn_dli_notify_hook2, TRT_DLI_NOTE_PRE_LOAD_LIBRARY, &out.info);
+
+  void* fn = nullptr;
+  int loaded_kind = 0;
+  void* handle = nullptr;
+  bool load_failed = false;
+
+  auto resolve_from_module = [&](const char* mod) -> void* {
+    if (!s.rs.resolve) return nullptr;
+    return s.rs.resolve(s.rs.user, mod,
+                        s.symbol.empty() ? nullptr : s.symbol.c_str(),
+                        s.ordinal);
+  };
+  auto module_name_for_handle = [&](void* h) -> const char* {
+    if (!h) return nullptr;
+    if (const char* n = trt_images_synth_name(h)) return n;
+    return trt_images_name(h);
+  };
+
+  if (override_handle) {
+    // Notification hook supplied the module: get the proc from it.
+    const char* mod = module_name_for_handle(override_handle);
+    if (mod) fn = resolve_from_module(mod);
+    if (fn) {
+      handle = override_handle;
+      loaded_kind = trt_images_find(mod) ? 2 : 1;
+    } else {
+      load_failed = !mod;
+    }
+  } else {
+    fn = resolve_from_module(s.module.c_str());
+    if (fn) {
+      handle = delay_module_handle(s.module.c_str(), &loaded_kind);
+      if (!handle) {
+        // Real proc, unknown backing module (custom resolver): bind the
+        // proc, leave the handle NULL, say so. Never invent a handle.
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "trt: DELAY %s!%s bound with no module handle "
+                 "(resolver supplied a proc for an unknown module)",
+                 s.module.c_str(), delay_sym_display(s).c_str());
+        trt_core_log(line);
+        loaded_kind = 3;
+      }
+    } else {
+      load_failed = !delay_module_known(s.module.c_str());
+    }
+  }
+  out.info.hmod_cur = handle;
+  out.info.pfn_cur = fn;
+
+  void* pre_get_override = delay_call_hook(
+      trt_pfn_dli_notify_hook2, TRT_DLI_NOTE_PRE_GET_PROC_ADDRESS, &out.info);
+  if (pre_get_override) {
+    fn = pre_get_override;
+    if (!handle) loaded_kind = 3;
+    out.info.pfn_cur = fn;
+  }
+
+  if (!fn && load_failed) {
+    out.info.dw_last_error = 126;  // ERROR_MOD_NOT_FOUND
+    void* fail_handle = delay_call_hook(trt_pfn_dli_failure_hook2,
+                                        TRT_DLI_FAIL_LOAD_LIB, &out.info);
+    if (fail_handle) {
+      // MSVC semantics: a dliFailLoadLib return is a substitute HMODULE,
+      // not a proc. Get the proc from it; failure falls through to
+      // dliFailGetProc below.
+      const char* mod = module_name_for_handle(fail_handle);
+      if (mod) fn = resolve_from_module(mod);
+      if (fn) {
+        handle = fail_handle;
+        loaded_kind = trt_images_find(mod) ? 2 : 1;
+        out.info.hmod_cur = handle;
+        out.info.pfn_cur = fn;
+      } else {
+        load_failed = false;  // module supplied, proc missing
+      }
+    }
+  }
+  if (!fn && !load_failed) {
+    out.info.dw_last_error = 127;  // ERROR_PROC_NOT_FOUND
+    void* fail_proc = delay_call_hook(trt_pfn_dli_failure_hook2,
+                                      TRT_DLI_FAIL_GET_PROC, &out.info);
+    if (fail_proc) {
+      fn = fail_proc;
+      if (!handle) loaded_kind = 3;
+      out.info.pfn_cur = fn;
+    }
+  }
+
+  if (fn) {
+    delay_bind(s, fn, handle, loaded_kind);
+    delay_call_hook(trt_pfn_dli_notify_hook2, TRT_DLI_NOTE_END_PROCESSING,
+                    &out.info);
+    char line[256];
+    snprintf(line, sizeof(line), "trt: DELAY %s!%s bound at first call (lazy)",
+             s.module.c_str(), delay_sym_display(s).c_str());
+    trt_core_log(line);
+    out.fn = fn;
+    return;
+  }
+
+  out.fail_kind = load_failed ? 1 : 2;
+  out.info.dw_last_error = load_failed ? 126 : 127;
+  char line[320];
+  snprintf(line, sizeof(line),
+           "trt: DELAY %s!%s -> fail-visible thunk (delay-load failed at "
+           "call time: %s, retryable)",
+           s.module.c_str(), delay_sym_display(s).c_str(),
+           load_failed ? "DLL not found" : "proc not found");
+  trt_core_log(line);
+  char entry[192];
+  snprintf(entry, sizeof(entry), "delay:%.64s!%.96s", s.module.c_str(),
+           delay_sym_display(s).c_str());
+  trt_failed_gpa_record(entry);
+}
+
+// Raise the MSVC delay-load exception. Caller must NOT hold g_delay_mu.
+// Returns only if a VEH continued execution or raising is disabled.
+void delay_raise(delay_outcome& out) {
+  if (!g_delay_raise) return;
+  // DelayLoadInfo + strings must outlive the raise: thread_local copies.
+  thread_local trt_delay_load_info tls_info;
+  thread_local char tls_dll[160];
+  thread_local char tls_sym[160];
+  snprintf(tls_dll, sizeof(tls_dll), "%s", out.dll.c_str());
+  snprintf(tls_sym, sizeof(tls_sym), "%s", out.sym.c_str());
+  tls_info = out.info;
+  tls_info.sz_dll = tls_dll;
+  if (tls_info.dlp.f_import_by_name)
+    tls_info.dlp.sz_import_name = tls_sym;
+  u64 arg = (u64)(uintptr_t)&tls_info;
+  const u32 code = out.fail_kind == 1 ? 0xC06D007Eu : 0xC06D007Fu;
+  trt_RaiseException(code, 0, 1, &arg);
+}
+
+void* delay_fail_thunk(delay_slot& s) {
+  if (!s.fail_thunk) {
+    s.fail_thunk = trt_thunk_make_ext(
+        nullptr, "DELAY", s.module.c_str(), delay_sym_display(s).c_str(),
+        trt_dynamic_honest_fail_return(
+            s.module.c_str(), s.symbol.empty() ? nullptr : s.symbol.c_str()));
+  }
+  return s.fail_thunk ? s.fail_thunk : (void*)&trt_stub_thunk;
+}
+
+}  // namespace
+
+extern "C" {
+
+void* trt_pfn_dli_notify_hook2 = nullptr;
+void* trt_pfn_dli_failure_hook2 = nullptr;
+
+void trt_delayload_set_raise_for_test(int enable) {
+  g_delay_raise = enable ? 1 : 0;
+}
+
+// Trampoline handler: resolve, or fail named. The returned address is
+// tail-jumped to by the trampoline with guest arguments intact.
+void* trt_delayload_dispatch(u64 index) {
+  delay_outcome out;
+  void* fail = nullptr;
+  {
+    std::lock_guard<std::recursive_mutex> lk(g_delay_mu);
+    if (index >= g_delay_slots.size()) {
+      trt_core_log("trt: DELAY trampoline called with a bad index");
+      return (void*)&trt_stub_thunk;
+    }
+    delay_slot& s = g_delay_slots[(size_t)index];
+    delay_resolve_locked(s, out);
+    if (!out.fn) fail = delay_fail_thunk(s);
+  }
+  if (out.fn) return out.fn;
+  delay_raise(out);
+  return fail;
+}
+
+}  // extern "C"
+
+namespace {
+
+// Arm one PE64 delay slot. Returns the trampoline to write into the IAT,
+// or nullptr when no trampoline page could be allocated (caller leaves
+// the guest's own delay thunk untouched and logs; never fails the load).
+void* delay_arm(const trt_backend* be, const trt_resolver* rs, u8* base,
+                u64 image_size, u64 preferred,
+                const trt_delayload_descriptor* desc, const char* module,
+                const char* symbol, u16 ordinal, void** iat_slot,
+                void** mod_slot) {
+  std::lock_guard<std::recursive_mutex> lk(g_delay_mu);
+  if (be) trt_core_set_backend(be);
+  for (auto& s : g_delay_slots) {
+    if (s.iat_slot == iat_slot && s.image_base == base) {
+      // Re-arm of the same slot (image remapped at the same base):
+      // refresh resolver/module, keep the trampoline. A different
+      // module/symbol at this address is a different import: unbind.
+      const std::string sym = symbol ? symbol : "";
+      if (s.module != module || s.symbol != sym || s.ordinal != ordinal) {
+        s.bound = 0;
+        s.bound_fn = nullptr;
+        s.loaded_kind = 0;
+        s.fail_thunk = nullptr;
+      }
+      s.rs = *rs;
+      s.module = module;
+      s.symbol = sym;
+      s.ordinal = ordinal;
+      s.desc = desc;
+      s.mod_slot = mod_slot;
+      return s.trampoline;
+    }
+  }
+  delay_slot s;
+  s.module = module;
+  s.symbol = symbol ? symbol : "";
+  s.ordinal = ordinal;
+  s.iat_slot = iat_slot;
+  s.mod_slot = mod_slot;
+  s.desc = desc;
+  s.image_base = base;
+  s.image_size = image_size;
+  s.preferred = preferred;
+  s.rs = *rs;
+  const size_t index = g_delay_slots.size();
+  s.trampoline = delay_trampoline_for(be, index);
+  if (!s.trampoline) return nullptr;
+  g_delay_slots.push_back(std::move(s));
+  return g_delay_slots.back().trampoline;
+}
+
+delay_slot* delay_find_slot(const void* desc, void** addr) {
+  for (auto& s : g_delay_slots) {
+    if (addr && s.iat_slot == addr) return &s;
+    if (!addr && desc && s.desc == desc) return &s;
+  }
+  if (desc && addr) {
+    for (auto& s : g_delay_slots)
+      if (s.desc == desc && s.iat_slot == addr) return &s;
+  }
+  return nullptr;
+}
+
+// Build a slot for a descriptor the loader did not arm (structurally
+// skipped at map time, or a guest helper called for an image mapped
+// before arming existed). Parses the descriptor in its containing image
+// with the same RVA/legacy-VA discipline as the loader. Caller holds
+// g_delay_mu. Returns nullptr when the descriptor cannot be parsed.
+delay_slot* delay_slot_from_descriptor(const void* desc_v, void** addr) {
+  const trt_delayload_descriptor* desc =
+      (const trt_delayload_descriptor*)desc_v;
+  if (!desc || !addr) return nullptr;
+  // Find the containing registered image.
+  trt_image* owner = nullptr;
+  for (int i = 0; i < trt_images_count(); ++i) {
+    trt_image* img = trt_images_nth(i);
+    if (!img || !img->base || img->is_pe32) continue;
+    const uintptr_t b = (uintptr_t)img->base;
+    const uintptr_t d = (uintptr_t)desc;
+    const uintptr_t a = (uintptr_t)addr;
+    if (d >= b && d < b + img->size_of_image && a >= b &&
+        a < b + img->size_of_image) {
+      owner = img;
+      break;
+    }
+  }
+  if (!owner) return nullptr;
+  u8* base = owner->base;
+  const u64 size_of_image = owner->size_of_image;
+  const u64 preferred = owner->preferred_base;
+  const int rva_based = (desc->attributes & 1u) != 0;
+  auto to_rva = [&](u32 field) -> u64 {
+    if (rva_based) return field;
+    const u64 rg = (u64)field - (u64)(uintptr_t)base;
+    if (rg < size_of_image) return rg;
+    const u64 rp = (u64)field - preferred;
+    if (rp < size_of_image) return rp;
+    if (field < size_of_image && (u64)field < preferred) return field;
+    return rp;
+  };
+  const u64 name_rva = to_rva(desc->name_rva);
+  const u64 iat_rva = to_rva(desc->iat_rva);
+  const u64 int_rva = to_rva(desc->int_rva);
+  const u64 mod_rva =
+      desc->module_handle_rva ? to_rva(desc->module_handle_rva) : 0;
+  if (!name_rva || !iat_rva || !int_rva || name_rva >= size_of_image ||
+      iat_rva >= size_of_image || int_rva >= size_of_image)
+    return nullptr;
+  const char* mod_name = (const char*)(base + name_rva);
+  const u64 name_room =
+      size_of_image - name_rva < 256 ? size_of_image - name_rva : 256;
+  if (memchr(mod_name, 0, (size_t)name_room) == nullptr) return nullptr;
+  const u64 addr_rva = (u64)((uintptr_t)addr - (uintptr_t)base);
+  if (addr_rva < iat_rva || ((addr_rva - iat_rva) & 7u) != 0) return nullptr;
+  const u64 t = addr_rva - iat_rva;
+  if (int_rva + t + 8 > size_of_image) return nullptr;
+  const u64 thunk = rd64(base + int_rva + t);
+  if (!thunk) return nullptr;
+  const char* sym_name = nullptr;
+  u16 ordinal = 0;
+  if (thunk >> 63) {
+    ordinal = (u16)(thunk & 0xFFFF);
+  } else {
+    if (thunk + 2 >= size_of_image) return nullptr;
+    if (!pe_cstr_in_image(base, thunk + 2, size_of_image, 256)) return nullptr;
+    sym_name = (const char*)(base + thunk + 2);
+  }
+  void** mod_slot = nullptr;
+  if (mod_rva && mod_rva + 8 <= size_of_image)
+    mod_slot = (void**)(base + mod_rva);
+  trt_resolver rs{nullptr, &trt_resolve_full};
+  if (trt_resolver* runtime = trt_runtime_resolver()) rs = *runtime;
+  void* tramp = delay_arm(trt_core_backend(), &rs, base, size_of_image,
+                          preferred, desc, mod_name, sym_name, ordinal, addr,
+                          mod_slot);
+  if (!tramp) {
+    // No trampoline page (no backend yet): still bind through a slot
+    // without one. Unload then cannot reset the IAT entry to a
+    // trampoline; it clears the bound state and the next helper call
+    // re-resolves. Named in the unload log path, never faked.
+    delay_slot s;
+    s.module = mod_name;
+    s.symbol = sym_name ? sym_name : "";
+    s.ordinal = ordinal;
+    s.iat_slot = addr;
+    s.mod_slot = mod_slot;
+    s.desc = desc;
+    s.image_base = base;
+    s.image_size = size_of_image;
+    s.preferred = preferred;
+    s.rs = rs;
+    g_delay_slots.push_back(std::move(s));
+  }
+  return delay_find_slot(desc, addr);
+}
+
+}  // namespace
+
+extern "C" {
+
+void* TRT_STDCALL trt_delay_load_helper2(const void* desc, void** addr) {
+  if (!desc || !addr) {
+    trt_core_log("trt: DELAY __delayLoadHelper2 called with a null "
+                 "descriptor or IAT slot");
+    return nullptr;
+  }
+  delay_outcome out;
+  {
+    std::lock_guard<std::recursive_mutex> lk(g_delay_mu);
+    delay_slot* s = delay_find_slot(desc, addr);
+    if (!s) s = delay_slot_from_descriptor(desc, addr);
+    if (!s) {
+      char line[224];
+      snprintf(line, sizeof(line),
+               "trt: DELAY __delayLoadHelper2 descriptor %p slot %p is not "
+               "in a known image; cannot bind",
+               desc, (void*)addr);
+      trt_core_log(line);
+      out.fail_kind = 1;
+      out.info.cb = (u32)sizeof(out.info);
+      out.info.pidd = desc;
+      out.info.ppfn = addr;
+      out.info.sz_dll = "";
+      out.info.dw_last_error = 126;
+    } else {
+      delay_resolve_locked(*s, out);
+    }
+  }
+  if (out.fn) return out.fn;
+  delay_raise(out);
+  return nullptr;
+}
+
+int TRT_STDCALL trt_f_unload_delay_loaded_dll2(const char* dll) {
+  if (!dll || !dll[0]) return 0;
+  std::lock_guard<std::recursive_mutex> lk(g_delay_mu);
+  int found = 0, was_bound = 0, guest_image = 0;
+  for (auto& s : g_delay_slots) {
+    if (!delay_mod_match(s.module.c_str(), dll)) continue;
+    ++found;
+    if (!s.bound) continue;
+    ++was_bound;
+    if (s.loaded_kind == 2) guest_image = 1;
+    s.bound = 0;
+    s.bound_fn = nullptr;
+    s.loaded_kind = 0;
+    if (s.iat_slot && s.trampoline)
+      __atomic_store_n(s.iat_slot, s.trampoline, __ATOMIC_RELEASE);
+    if (s.mod_slot)
+      __atomic_store_n(s.mod_slot, (void*)nullptr, __ATOMIC_RELEASE);
+  }
+  if (!found || !was_bound) {
+    char line[224];
+    snprintf(line, sizeof(line),
+             "trt: DELAY __FUnloadDelayLoadedDLL2(%s) -> FALSE (%s)", dll,
+             found ? "not delay-loaded" : "no delay descriptor");
+    trt_core_log(line);
+    return 0;
+  }
+  if (guest_image) {
+    // Slots reset (next call re-resolves), but the guest DLL itself stays
+    // mapped for the process lifetime and its DllMain detach never runs.
+    // Claiming TRUE would fake the unload.
+    char line[256];
+    snprintf(line, sizeof(line),
+             "trt: DELAY __FUnloadDelayLoadedDLL2(%s) slots reset, module "
+             "stays mapped (process-lifetime images) -> FALSE",
+             dll);
+    trt_core_log(line);
+    return 0;
+  }
+  char line[192];
+  snprintf(line, sizeof(line),
+           "trt: DELAY __FUnloadDelayLoadedDLL2(%s) -> TRUE (slots reset)",
+           dll);
+  trt_core_log(line);
+  return 1;
+}
+
+int TRT_STDCALL trt_hr_load_all_imports_for_dll(const char* dll) {
+  if (!dll || !dll[0]) return (int)0x80070057u;  // E_INVALIDARG
+  std::lock_guard<std::recursive_mutex> lk(g_delay_mu);
+  int found = 0;
+  int first_fail = 0;
+  for (auto& s : g_delay_slots) {
+    if (!delay_mod_match(s.module.c_str(), dll)) continue;
+    ++found;
+    delay_outcome out;
+    delay_resolve_locked(s, out);
+    if (!out.fn && !first_fail) first_fail = out.fail_kind;
+  }
+  if (!found) {
+    char line[224];
+    snprintf(line, sizeof(line),
+             "trt: DELAY __HrLoadAllImportsForDll(%s) -> no delay "
+             "descriptor (ERROR_MOD_NOT_FOUND)",
+             dll);
+    trt_core_log(line);
+    return (int)0x8007007Eu;  // HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)
+  }
+  if (first_fail == 1) return (int)0x8007007Eu;
+  if (first_fail == 2) return (int)0x8007007Fu;  // ERROR_PROC_NOT_FOUND
+  return 0;                                       // S_OK
+}
+
+int trt_pe32_trap_is_delay(int index) {
+  std::lock_guard<std::mutex> lk(g_pe32_mu);
+  if (index < 0 || (size_t)index >= g_pe32_traps.size()) return 0;
+  return g_pe32_traps[(size_t)index].is_delay;
+}
+
+int trt_pe32_guest_va_for_host(void* host_fn, u32* out_va) {
+  if (!host_fn || !out_va) return 0;
+  return pe32_guest_va_for_host(host_fn, out_va);
+}
+
+// PE32 first-dispatch resolution. The trap registry lock is dropped
+// around the resolver call (loading a sibling DLL re-enters the loader,
+// which takes g_pe32_mu for its own traps).
+void* trt_pe32_delay_resolve(int index) {
+  char module[64], symbol[128];
+  u16 ordinal = 0;
+  trt_resolver rs{nullptr, nullptr};
+  {
+    std::lock_guard<std::mutex> lk(g_pe32_mu);
+    if (index < 0 || (size_t)index >= g_pe32_traps.size()) return nullptr;
+    const pe32_trap_binding& t = g_pe32_traps[(size_t)index];
+    if (t.host_fn) return t.host_fn;
+    snprintf(module, sizeof(module), "%s", t.module);
+    snprintf(symbol, sizeof(symbol), "%s", t.symbol);
+    ordinal = t.ordinal;
+    rs = t.rs;
+  }
+  void* fn = nullptr;
+  if (rs.resolve)
+    fn = rs.resolve(rs.user, module, symbol[0] ? symbol : nullptr, ordinal);
+  if (!fn && symbol[0]) fn = trt_pe32_crt_intrinsic(module, symbol);
+  char symbuf[16];
+  const char* sym_disp = pe_sym_display(symbol[0] ? symbol : nullptr, ordinal,
+                                        symbuf, sizeof(symbuf));
+  if (!fn) {
+    char line[320];
+    snprintf(line, sizeof(line),
+             "trt: PE32 DELAY import %s!%s is a NAMED GAP (delay-load "
+             "failed at call time, retryable)",
+             module, sym_disp);
+    trt_core_log(line);
+    char entry[192];
+    snprintf(entry, sizeof(entry), "delay:%.64s!%.96s", module, sym_disp);
+    trt_failed_gpa_record(entry);
+    return nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_pe32_mu);
+    if (index >= 0 && (size_t)index < g_pe32_traps.size() &&
+        !g_pe32_traps[(size_t)index].host_fn)
+      g_pe32_traps[(size_t)index].host_fn = fn;
+  }
+  char line[256];
+  snprintf(line, sizeof(line), "trt: PE32 DELAY %s!%s bound at first call (lazy)",
+           module, sym_disp);
+  trt_core_log(line);
+  return fn;
+}
+
+}  // extern "C"
 
 bool release_image_mapping(const trt_backend* be, trt_image* img) {
   if (img->unwind_registered && be->unregister_unwind &&
@@ -1241,14 +2076,16 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
 
   // ---- 8. delay imports (delay-load directory) ----
   // Games delay-load optional DLLs (d3dcompiler_47, xaudio2_9, ...) and
-  // expect LoadLibrary to fail gracefully when they are absent. We bind
-  // them EAGERLY: resolvable symbols get the real address, unresolvable
-  // ones get a fail-visible thunk so the game still boots and the log
-  // names the gap instead of the load dying.
+  // expect absence to fail at first call, not at load. Each slot is
+  // armed LAZY: the IAT entry points at a per-slot trampoline, the
+  // module-handle slot starts NULL, and nothing is resolved, loaded, or
+  // synthesized here -- the delay DLL's DllMain runs at first call, as
+  // on Windows (see delay_load.h). A missing delay DLL/proc, strict
+  // mode and engine entrypoints included, never fails this load.
   if (dirs[TRT_PE_DIR_DELAY_IMPORT].virtual_address) {
     const u64 dd_va = dirs[TRT_PE_DIR_DELAY_IMPORT].virtual_address;
     const u64 dd_sz = dirs[TRT_PE_DIR_DELAY_IMPORT].size;
-    u32 n_delay_mods = 0, n_delay_bound = 0, n_delay_stub = 0, n_delay_skipped = 0;
+    u32 n_delay_mods = 0, n_delay_armed = 0, n_delay_skipped = 0;
     for (u64 d = 0; d + sizeof(trt_delayload_descriptor) <= (dd_sz ? dd_sz : 4096);
          d += sizeof(trt_delayload_descriptor)) {
       if (dd_va + d + sizeof(trt_delayload_descriptor) > size_of_image) break;
@@ -1307,6 +2144,13 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
         ++n_delay_skipped;
         continue;
       }
+      void** mod_slot = nullptr;
+      if (mod_rva && mod_rva + 8 <= size_of_image) {
+        mod_slot = (void**)(img.base + mod_rva);
+        const u64 zero = 0;  // NULL until the delay DLL actually loads;
+        memcpy(mod_slot, &zero, 8);  // never a fake/sentinel handle
+      }
+      u32 n_armed_mod = 0;
       for (u64 t = 0;; t += 8) {
         if (int_rva + t + 8 > size_of_image || iat_rva + t + 8 > size_of_image)
           break;
@@ -1321,58 +2165,40 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
           if (!pe_cstr_in_image(img.base, thunk + 2, size_of_image, 256)) break;
           sym_name = (const char*)(img.base + thunk + 2);
         }
-        void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
-        if (!fn && !strict) {
-          // R1: bind an honest-fail thunk (named failure at call time)
-          fn = trt_dynamic_synthesize_api(mod_name, sym_name, ordinal);
-        }
-        if (fn) {
-          memcpy(img.base + iat_rva + t, &fn, 8);
-          ++n_delay_bound;
+        void** iat_slot = (void**)(img.base + iat_rva + t);
+        void* tramp = delay_arm(be, rs, img.base, size_of_image, preferred,
+                                dd, mod_name, sym_name, ordinal, iat_slot,
+                                mod_slot);
+        if (tramp) {
+          memcpy(iat_slot, &tramp, 8);
+          ++n_armed_mod;
+          ++n_delay_armed;
         } else {
-          char sym[128];
-          if (sym_name) snprintf(sym, sizeof(sym), "%s", sym_name);
-          else snprintf(sym, sizeof(sym), "#%u", (unsigned)ordinal);
-          if (strict || trt_dynamic_is_engine_entrypoint(mod_name, sym_name)) {
-            char det[224];
-            snprintf(det, sizeof(det), "%s!%s", mod_name, sym);
-            return fail(&img, be, TRT_ERR_IMPORT, det);
-          }
-          void* stub = trt_thunk_make(be, "DELAY", mod_name, sym);
-          if (!stub) stub = (void*)&trt_stub_thunk;
-          memcpy(img.base + iat_rva + t, &stub, 8);
-          ++n_delay_stub;
+          // No trampoline page: leave the guest's own delay thunk in the
+          // slot (its helper may still bind via LoadLibrary/GetProcAddress)
+          // and name it. The load still succeeds.
+          char symbuf[16];
+          char bad[256];
+          snprintf(bad, sizeof(bad),
+                   "trt: DELAY %s!%s could not arm lazy trampoline "
+                   "(allocation failed); left to the guest's delay helper",
+                   mod_name,
+                   pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)));
+          logf_be(be, bad);
+          ++n_delay_skipped;
         }
-      }
-      // the guest may ask for the module handle: bind the loaded or synthetic
-      // handle when known, falling back to a non-null sentinel only when absent
-      if (mod_rva && mod_rva + 8 <= size_of_image) {
-        u64 handle_val = 0x1000;
-        if (trt_image* dimg = trt_images_find(mod_name)) {
-          if (void* dh = trt_images_handle(dimg)) {
-            handle_val = (u64)(uintptr_t)dh;
-          }
-        } else {
-          const char* target = trt_apiset_target(mod_name);
-          const char* resolved_mod = target ? target : mod_name;
-          if (trt_module_route(resolved_mod) != TRT_ROUTE_MISSING) {
-            if (void* sh = trt_images_synthetic_handle(resolved_mod)) {
-              handle_val = (u64)(uintptr_t)sh;
-            }
-          }
-        }
-        memcpy(img.base + mod_rva, &handle_val, 8);
       }
       char line[160];
-      snprintf(line, sizeof(line), "trt: DELAY import %s bound=%u stub=%u",
-               mod_name, n_delay_bound, n_delay_stub);
+      snprintf(line, sizeof(line),
+               "trt: DELAY import %s armed=%u (lazy, binds at first call)",
+               mod_name, n_armed_mod);
       logf_be(be, line);
       ++n_delay_mods;
     }
     char line[128];
     snprintf(line, sizeof(line),
-             "trt: delay imports modules=%u bound=%u stub=%u skipped=%u",
-             n_delay_mods, n_delay_bound, n_delay_stub, n_delay_skipped);
+             "trt: delay imports modules=%u armed=%u skipped=%u (lazy)",
+             n_delay_mods, n_delay_armed, n_delay_skipped);
     logf_be(be, line);
   }
 
@@ -1796,15 +2622,16 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
     logf_be(be, line);
   }
 
-  // ---- 8. delay imports (4-byte thunks; unresolvable -> trap, not fatal) ----
-  // Same eager-bind discipline as the 64-bit path: resolvable symbols get
-  // their guest VA / trap, unresolvable ones get a trap address recorded
-  // with a NULL host fn — the Phase 2 dispatcher logs the call
-  // fail-visible instead of calling. A delay import never fails the load.
+  // ---- 8. delay imports (4-byte thunks; lazy trap, never fatal) ----
+  // Same lazy discipline as the 64-bit path: the trap arms unresolved
+  // (host_fn NULL, resolver captured) and the x86 dispatcher resolves on
+  // first call, patching the trap. The module-handle slot starts 0 --
+  // the old 0x1000 sentinel made GetProcAddress(handle) probes lie.
+  // A delay import never fails the load.
   if (dirs[TRT_PE_DIR_DELAY_IMPORT].virtual_address) {
     const u64 dd_va = dirs[TRT_PE_DIR_DELAY_IMPORT].virtual_address;
     const u64 dd_sz = dirs[TRT_PE_DIR_DELAY_IMPORT].size;
-    u32 n_delay_mods = 0, n_delay_bound = 0, n_delay_stub = 0, n_delay_skipped = 0;
+    u32 n_delay_mods = 0, n_delay_armed = 0, n_delay_skipped = 0;
     for (u64 d = 0; d + sizeof(trt_delayload_descriptor) <= (dd_sz ? dd_sz : 4096);
          d += sizeof(trt_delayload_descriptor)) {
       if (dd_va + d + sizeof(trt_delayload_descriptor) > size_of_image) break;
@@ -1867,6 +2694,7 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
         ++n_delay_skipped;
         continue;
       }
+      u32 n_armed_mod = 0;
       for (u64 t = 0;; t += 4) {
         if (int_rva + t + 4 > size_of_image || iat_rva + t + 4 > size_of_image)
           break;
@@ -1881,60 +2709,44 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
           if (!pe_cstr_in_image(img.base, thunk + 2, size_of_image, 256)) break;
           sym_name = (const char*)(img.base + thunk + 2);
         }
-        void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
-        if (!fn && !ordinal) fn = trt_pe32_crt_intrinsic(mod_name, sym_name);
-        if (!fn) {
-          // R1: bind an honest-fail thunk (named failure at call time)
-          fn = trt_dynamic_synthesize_api(mod_name, sym_name, ordinal);
-        }
         u32 slot = 0;
-        int is_trap = 0;
-        if (fn) {
-          if (pe32_bind_value(fn, mod_name, sym_name, ordinal, 1, &slot,
-                              &is_trap) != 0)
-            return fail_out(TRT_ERR_DELAY_IMPORT, "PE32 trap table full");
-          memcpy(img.base + iat_rva + t, &slot, 4);
-          if (is_trap) ++img.pe32_trap_count; else ++img.pe32_guestva_count;
-          ++n_delay_bound;
-        } else {
-          if (pe32_trap_alloc(mod_name, sym_name, ordinal, nullptr, 1,
-                              &slot) != 0)
-            return fail_out(TRT_ERR_DELAY_IMPORT, "PE32 trap table full");
-          {
-            char gline[256];
-            char symbuf[16];
-            snprintf(gline, sizeof(gline),
-                     "trt: PE32 DELAY import %s!%s is a NAMED GAP (stubbed)",
-                     mod_name,
-                     pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)));
-            logf_be(be, gline);
-          }
-          memcpy(img.base + iat_rva + t, &slot, 4);
-          ++img.pe32_trap_count;
-          ++n_delay_stub;
+        if (pe32_trap_alloc_delay(mod_name, sym_name, ordinal, rs, &slot) != 0) {
+          // Trap table full: name it and keep loading -- a delay import
+          // must never be what kills the load. The slot keeps the guest's
+          // own delay thunk value.
+          char symbuf[16];
+          char bad[256];
+          snprintf(bad, sizeof(bad),
+                   "trt: PE32 DELAY %s!%s could not arm lazy trap "
+                   "(trap table full); left to the guest's delay helper",
+                   mod_name,
+                   pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)));
+          logf_be(be, bad);
+          ++n_delay_skipped;
+          continue;
         }
+        memcpy(img.base + iat_rva + t, &slot, 4);
+        ++img.pe32_trap_count;
+        ++n_armed_mod;
+        ++n_delay_armed;
       }
-      // the guest may ask for the module handle: bind a mapped PE32 image's
-      // guest base when already loaded, else keep a non-null 32-bit sentinel
+      // Module-handle slot starts 0 (NULL): set only when the delay DLL
+      // actually loads. Never a sentinel.
       if (mod_rva && mod_rva + 4 <= size_of_image) {
-        u32 handle_val = 0x1000;
-        if (trt_image* dimg = trt_images_find(mod_name)) {
-          if (dimg->is_pe32 && dimg->guest_base) {
-            handle_val = (u32)dimg->guest_base;
-          }
-        }
-        memcpy(img.base + mod_rva, &handle_val, 4);
+        const u32 zero = 0;
+        memcpy(img.base + mod_rva, &zero, 4);
       }
       char line[160];
-      snprintf(line, sizeof(line), "trt: PE32 DELAY import %s bound=%u stub=%u",
-               mod_name, n_delay_bound, n_delay_stub);
+      snprintf(line, sizeof(line),
+               "trt: PE32 DELAY import %s armed=%u (lazy, binds at first call)",
+               mod_name, n_armed_mod);
       logf_be(be, line);
       ++n_delay_mods;
     }
     char line[128];
     snprintf(line, sizeof(line),
-             "trt: PE32 delay imports modules=%u bound=%u stub=%u skipped=%u",
-             n_delay_mods, n_delay_bound, n_delay_stub, n_delay_skipped);
+             "trt: PE32 delay imports modules=%u armed=%u skipped=%u (lazy)",
+             n_delay_mods, n_delay_armed, n_delay_skipped);
     logf_be(be, line);
   }
 

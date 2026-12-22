@@ -3637,6 +3637,11 @@ static int lookup_arg_count(const char* module, const char* symbol) {
 
     // R12 crypt slice 1: bcrypt asymmetric + ncrypt notify (hand entries
     // until gen_abi regen).
+    ARGENTRY("delayimp", "__delayLoadHelper2", 2)
+    ARGENTRY("delayimp", "__FUnloadDelayLoadedDLL2", 1)
+    ARGENTRY("delayimp", "__HrLoadAllImportsForDll", 1)
+    ARGENTRY("delayimp", "__pfnDliNotifyHook2", 0)
+    ARGENTRY("delayimp", "__pfnDliFailureHook2", 0)
     ARGENTRY("bcrypt", "BCryptImportKeyPair", 7)
     ARGENTRY("bcrypt", "BCryptVerifySignature", 7)
     ARGENTRY("bcrypt", "BCryptSignHash", 8)
@@ -9390,6 +9395,15 @@ static int special_import(x86_context* ctx, const char* module, const char* symb
 
 extern "C" void* trt_pe32_trap_host_fn(int index);
 extern "C" char trt_pe32_missing_import_marker;
+extern "C" int trt_pe32_trap_is_delay(int index);
+extern "C" void* trt_pe32_delay_resolve(int index);
+extern "C" int trt_pe32_guest_va_for_host(void* host_fn, uint32_t* out_va);
+extern "C" int trt_pe32_trap_is_delay(int index);
+extern "C" void* trt_pe32_delay_resolve(int index);
+extern "C" int trt_pe32_guest_va_for_host(void* host_fn, uint32_t* out_va);
+extern "C" int trt_pe32_trap_is_delay(int index);
+extern "C" void* trt_pe32_delay_resolve(int index);
+extern "C" int trt_pe32_guest_va_for_host(void* host_fn, uint32_t* out_va);
 
 // Test/introspection hook: is this import __cdecl (caller cleans)?
 extern "C" int x86_is_cdecl(const char* module, const char* symbol) {
@@ -9444,6 +9458,23 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
         *out_nargs = nargs;
         *out_cdecl = cdecl_call;
         return result;
+    }
+
+    // Delay-load trap: armed unresolved at load, resolve on first
+    // dispatch (patches the trap; failure stays retryable and falls
+    // through to the named honest-fail return below). A resolved
+    // sibling-DLL export is guest code: redirect EIP to its guest VA
+    // with the return address still on the stack, exactly as a static
+    // guest-VA IAT binding would have entered it.
+    if (!fn && trap_index >= 0 && trt_pe32_trap_is_delay(trap_index)) {
+        fn = trt_pe32_delay_resolve(trap_index);
+        uint32_t guest_va = 0;
+        if (fn && trt_pe32_guest_va_for_host(fn, &guest_va)) {
+            ctx->regs.eip = guest_va;
+            *out_nargs = 0;
+            *out_cdecl = 0;
+            return 0;
+        }
     }
 
     if (!fn && symbol && symbol[0]) fn = trt_resolve_symbol(module, symbol);
