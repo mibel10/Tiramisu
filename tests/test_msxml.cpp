@@ -1,8 +1,10 @@
 // tiramisu/tests/test_msxml.cpp
 // The MSXML bridge, proven offline: a real XML parser + IXMLDOMDocument
 // surface driven through the actual vtables (slot order is part of the ABI
-// under test), honest failures for malformed XML / unsupported XPath / XSLT,
-// and CoCreateInstance routing for CLSID_DOMDocument60.
+// under test), honest failures for malformed XML / unsupported XPath /
+// unsupported XSLT constructs, exact-output XSLT fixtures
+// (transformNode/transformNodeToObject/IXSLTemplate+IXSLProcessor), and
+// CoCreateInstance routing for the DOMDocument/XSLTemplate CLSIDs.
 #include "../src/trt/trt.h"
 #include "../src/trt/bridge_ole.h"
 #include "../src/trt/bridge_msxml.h"
@@ -12,6 +14,11 @@
 #include <string.h>
 #include <string>
 #include <vector>
+#include <unistd.h>
+
+extern "C" int TRT_STDCALL trt_DeleteFileW(const u16* path);
+extern "C" void trt_vfs_mount(const char* drive_prefix,
+                              const char* host_path);
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -103,6 +110,7 @@ enum {
   S_REMOVE_CHILD = 20, S_APPEND_CHILD = 21, S_HAS_CHILDREN = 22,
   S_CLONE = 24, S_TEXT = 26, S_PUT_TEXT = 27, S_XML = 34,
   S_TRANSFORM = 35, S_SELECT_NODES = 36, S_SELECT_SINGLE = 37,
+  S_TRANSFORM_OBJ = 42,
   // element
   S_TAG_NAME = 43, S_GET_ATTR = 44, S_SET_ATTR = 45,
   S_GET_ELEMENTS = 50,
@@ -129,7 +137,7 @@ static const u8 k_iid_bogus[16] = {0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0,
 static const u8 k_clsid_dom60[16] = {0x05, 0x6A, 0xD9, 0x88, 0x92, 0xF1,
                                      0xD4, 0x11, 0xA6, 0x5F, 0x00, 0x40,
                                      0x96, 0x32, 0x51, 0xE5};
-static const u8 k_clsid_xmlhttp[16] = {0x39, 0x8F, 0x07, 0xF5, 0x51, 0xC5,
+static const u8 k_clsid_xmlhttp[16] = {0x35, 0x8F, 0x07, 0xF5, 0x51, 0xC5,
                                        0xD3, 0x11, 0x89, 0xB9, 0x00, 0x00,
                                        0xF8, 0x1F, 0xE2, 0x21};
 
@@ -346,12 +354,15 @@ int main(int argc, char** argv) {
   release(root);
 
   // --- honest failures ---
-  u16* bxsl = make_bstr("");
-  u16* xout = nullptr;
-  typedef int(TRT_GUEST_ABI* FnTransform)(void*, void*, u16**);
-  hr = slot<FnTransform>(doc, S_TRANSFORM)(doc, doc, &xout);
-  bstr_free(bxsl);
-  CHECK(hr == (int)0x80004001, "transformNode E_NOTIMPL");
+  // transformNode with a non-stylesheet (the source doc itself) fails
+  // named; real XSLT fixtures are at the end of main().
+  {
+    u16* xout = nullptr;
+    typedef int(TRT_GUEST_ABI* FnTransform)(void*, void*, u16**);
+    hr = slot<FnTransform>(doc, S_TRANSFORM)(doc, doc, &xout);
+    CHECK(hr == (int)0x80004005 && xout == nullptr,
+          "transformNode non-stylesheet E_FAIL");
+  }
   u16* bprop = make_bstr("SelectionLanguage");
   Variant pv = var_bstr("XSLPattern");
   hr = slot<FnSetProp>(doc, S_SET_PROPERTY)(doc, bprop, pv);
@@ -427,6 +438,428 @@ int main(int argc, char** argv) {
   CHECK(reason.find("cannot open") != std::string::npos,
         "load missing file reason named");
   release(perr);
+
+
+  // --- XSLT: transformNode / transformNodeToObject / IXSLTemplate ---
+  {
+    auto make_doc = [&](const char* xml_text) -> void* {
+      void* d = nullptr;
+      ole_CoCreateInstance(k_clsid_dom60, nullptr, 1, k_iid_document, &d);
+      if (!d) return nullptr;
+      u16* bx = make_bstr(xml_text);
+      i16 load_ok = 0;
+      slot<FnLoadXml>(d, S_LOAD_XML)(d, bx, &load_ok);
+      bstr_free(bx);
+      if (load_ok != -1) {
+        printf("FAIL: fixture loadXML: %s\n", xml_text);
+        ++g_failures;
+      }
+      ++g_checks;
+      return d;
+    };
+    typedef int(TRT_GUEST_ABI* FnTransform2)(void*, void*, u16**);
+    auto transform_str = [&](void* src, void* sheet, int* hr_out) {
+      u16* out = nullptr;
+      int thr = slot<FnTransform2>(src, S_TRANSFORM)(src, sheet, &out);
+      if (hr_out) *hr_out = thr;
+      std::string r = out ? bstr_ascii(out) : std::string("<null>");
+      bstr_free(out);
+      return r;
+    };
+    auto check_eq = [&](const std::string& got, const char* want,
+                        const char* msg) {
+      ++g_checks;
+      if (got != want) {
+        ++g_failures;
+        printf("FAIL: %s\n  got:  %s\n  want: %s\n", msg, got.c_str(), want);
+      }
+    };
+    const char* kCatalog =
+        "<root><item id=\"2\" price=\"30\">banana</item>"
+        "<item id=\"1\" price=\"10\">apple</item>"
+        "<item id=\"3\" price=\"20\">cherry</item></root>";
+    const char* kSheetHead =
+        "<xsl:stylesheet version=\"1.0\" "
+        "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" "
+        "xmlns:msxsl=\"urn:schemas-microsoft-com:xslt\">"
+        "<xsl:output method=\"xml\" omit-xml-declaration=\"yes\"/>";
+    void* src = make_doc(kCatalog);
+
+    // templates + apply-templates + sort + position/last
+    void* sheet = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:template match=\"/\"><out><xsl:apply-templates "
+         "select=\"root/item\"><xsl:sort select=\"@price\" "
+         "data-type=\"number\"/></xsl:apply-templates></out></xsl:template>"
+         "<xsl:template match=\"item\"><i id=\"{@id}\">"
+         "<xsl:value-of select=\".\"/>:<xsl:value-of select=\"position()\"/>/"
+         "<xsl:value-of select=\"last()\"/></i></xsl:template>"
+         "</xsl:stylesheet>")
+            .c_str());
+    int thr = 0;
+    check_eq(transform_str(src, sheet, &thr),
+             "<out><i id=\"1\">apple:1/3</i><i id=\"3\">cherry:2/3</i>"
+             "<i id=\"2\">banana:3/3</i></out>",
+             "xslt apply-templates+sort exact");
+    CHECK(thr == 0, "xslt sort hr S_OK");
+    release(sheet);
+
+    // choose/for-each/call-template/with-param/global param default
+    sheet = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:param name=\"greeting\" select=\"'hi'\"/>"
+         "<xsl:template match=\"/\"><out>"
+         "<xsl:call-template name=\"row\">"
+         "<xsl:with-param name=\"who\" select=\"'bob'\"/>"
+         "</xsl:call-template>"
+         "<xsl:for-each select=\"root/item[@price &gt; 15]\">"
+         "<xsl:choose><xsl:when test=\"@price &gt; 25\">big</xsl:when>"
+         "<xsl:otherwise>mid</xsl:otherwise></xsl:choose>"
+         "<xsl:text>;</xsl:text></xsl:for-each>"
+         "<xsl:value-of select=\"$greeting\"/></out></xsl:template>"
+         "<xsl:template name=\"row\"><xsl:param name=\"who\"/>"
+         "<r><xsl:value-of select=\"$who\"/></r></xsl:template>"
+         "</xsl:stylesheet>")
+            .c_str());
+    check_eq(transform_str(src, sheet, &thr),
+             "<out><r>bob</r>big;mid;hi</out>",
+             "xslt choose/for-each/call-template exact");
+    void* param_sheet = sheet;  // kept for IXSLProcessor parameter test
+
+    // copy/copy-of/element/attribute/comment/PI constructors
+    sheet = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:template match=\"/root\"><out>"
+         "<xsl:copy-of select=\"item[1]\"/>"
+         "<xsl:element name=\"made\">"
+         "<xsl:attribute name=\"a\"><xsl:value-of select=\"item[2]/@id\"/>"
+         "</xsl:attribute><xsl:comment>note</xsl:comment>"
+         "<xsl:processing-instruction name=\"go\">data"
+         "</xsl:processing-instruction></xsl:element>"
+         "<xsl:for-each select=\"item[3]\"><xsl:copy>"
+         "<xsl:copy-of select=\"@*|node()\"/></xsl:copy></xsl:for-each>"
+         "</out></xsl:template></xsl:stylesheet>")
+            .c_str());
+    check_eq(transform_str(src, sheet, &thr),
+             "<out><item id=\"2\" price=\"30\">banana</item>"
+             "<made a=\"1\"><!--note--><?go data?></made>"
+             "<item id=\"3\" price=\"20\">cherry</item></out>",
+             "xslt copy/constructors exact");
+    release(sheet);
+
+    // output method text + count/sum
+    sheet = make_doc(
+        "<xsl:stylesheet version=\"1.0\" "
+        "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+        "<xsl:output method=\"text\"/>"
+        "<xsl:template match=\"/\">"
+        "<xsl:value-of select=\"root/item[2]\"/><xsl:text>-</xsl:text>"
+        "<xsl:value-of select=\"count(//item)\"/><xsl:text>-</xsl:text>"
+        "<xsl:value-of select=\"sum(//item/@price)\"/>"
+        "</xsl:template></xsl:stylesheet>");
+    check_eq(transform_str(src, sheet, &thr), "apple-3-60",
+             "xslt output text exact");
+    release(sheet);
+
+    // output method html: void elements get no end tag
+    sheet = make_doc(
+        "<xsl:stylesheet version=\"1.0\" "
+        "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+        "<xsl:output method=\"html\"/>"
+        "<xsl:template match=\"/\">"
+        "<html><body><br/><p>hi</p></body></html>"
+        "</xsl:template></xsl:stylesheet>");
+    check_eq(transform_str(src, sheet, &thr),
+             "<html><body><br><p>hi</p></body></html>",
+             "xslt output html exact");
+    release(sheet);
+
+    // output indent + declaration
+    sheet = make_doc(
+        "<xsl:stylesheet version=\"1.0\" "
+        "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+        "<xsl:output method=\"xml\" indent=\"yes\"/>"
+        "<xsl:template match=\"/\">"
+        "<out><a>1</a><b><c>2</c></b></out>"
+        "</xsl:template></xsl:stylesheet>");
+    check_eq(transform_str(src, sheet, &thr),
+             "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
+             "<out>\n  <a>1</a>\n  <b>\n    <c>2</c>\n  </b>\n</out>\n",
+             "xslt output indent exact");
+    release(sheet);
+
+    // key / format-number / xsl:number / generate-id stability
+    sheet = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:key name=\"by-id\" match=\"item\" use=\"@id\"/>"
+         "<xsl:template match=\"/\"><out>"
+         "<xsl:value-of select=\"key('by-id','3')\"/><xsl:text>|</xsl:text>"
+         "<xsl:value-of select=\"format-number(1234.5,'#,##0.00')\"/>"
+         "<xsl:text>|</xsl:text>"
+         "<xsl:for-each select=\"root/item\">"
+         "<xsl:number level=\"single\" format=\"01\"/><xsl:text>;</xsl:text>"
+         "</xsl:for-each>"
+         "<xsl:value-of select=\"generate-id(root/item[1])="
+         "generate-id(root/item[1])\"/>"
+         "</out></xsl:template></xsl:stylesheet>")
+            .c_str());
+    check_eq(transform_str(src, sheet, &thr),
+             "<out>cherry|1,234.50|01;02;03;true</out>",
+             "xslt key/format-number/number exact");
+    release(sheet);
+
+    // RTF variable + msxsl:node-set + string functions
+    sheet = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:template match=\"/\"><out>"
+         "<xsl:variable name=\"frag\"><x>5</x><x>7</x></xsl:variable>"
+         "<xsl:value-of select=\"sum(msxsl:node-set($frag)/x)\"/>"
+         "<xsl:text>|</xsl:text>"
+         "<xsl:value-of select=\"concat(substring('hello',2,3),'-',"
+         "normalize-space(' a  b '))\"/>"
+         "</out></xsl:template></xsl:stylesheet>")
+            .c_str());
+    check_eq(transform_str(src, sheet, &thr), "<out>12|ell-a b</out>",
+             "xslt RTF node-set exact");
+    release(sheet);
+
+    // simplified stylesheet (literal result element)
+    sheet = make_doc(
+        "<out xsl:version=\"1.0\" "
+        "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+        "<xsl:value-of select=\"root/item[1]\"/></out>");
+    check_eq(transform_str(src, sheet, &thr),
+             "<?xml version=\"1.0\" encoding=\"UTF-16\"?>"
+             "<out>banana</out>",
+             "xslt simplified stylesheet exact");
+    release(sheet);
+
+    // honest failures: never partial output as success
+    struct {
+      const char* sheet_xml;
+      const char* msg;
+    } kBad[] = {
+        {"<xsl:stylesheet version=\"1.0\" "
+         "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+         "<xsl:template match=\"/\">"
+         "<xsl:for-each-group select=\"root/item\" group-by=\"@id\"/>"
+         "</xsl:template></xsl:stylesheet>",
+         "xslt unknown instruction E_FAIL"},
+        {"<xsl:stylesheet version=\"1.0\" "
+         "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" "
+         "xmlns:msxsl=\"urn:schemas-microsoft-com:xslt\">"
+         "<msxsl:script language=\"JScript\">x</msxsl:script>"
+         "<xsl:template match=\"/\"/></xsl:stylesheet>",
+         "xslt msxsl:script E_FAIL"},
+        {"<xsl:stylesheet version=\"1.0\" "
+         "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+         "<xsl:template match=\"/\">"
+         "<xsl:value-of select=\"document('http://example.com/x.xml')\"/>"
+         "</xsl:template></xsl:stylesheet>",
+         "xslt document(http) E_FAIL no network"},
+        {"<xsl:stylesheet version=\"1.0\" "
+         "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+         "<xsl:template match=\"/\">"
+         "<xsl:value-of select=\"nosuchfn(1)\"/>"
+         "</xsl:template></xsl:stylesheet>",
+         "xslt unknown function E_FAIL"},
+        {"<notasheet><a/></notasheet>", "xslt non-stylesheet E_FAIL"},
+        {"<xsl:stylesheet version=\"2.0\" "
+         "xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+         "<xsl:template match=\"/\"/></xsl:stylesheet>",
+         "xslt version 2.0 E_FAIL"},
+    };
+    for (auto& bad : kBad) {
+      void* bad_sheet = make_doc(bad.sheet_xml);
+      std::string out = transform_str(src, bad_sheet, &thr);
+      CHECK(thr == (int)0x80004005 && out == "<null>", bad.msg);
+      release(bad_sheet);
+    }
+    {
+      u16* out = (u16*)1;
+      thr = slot<FnTransform2>(src, S_TRANSFORM)(src, nullptr, &out);
+      CHECK(thr == (int)0x80070057 && out == nullptr,
+            "xslt transformNode NULL stylesheet E_INVALIDARG");
+    }
+
+    // transformNodeToObject into a DOMDocument
+    sheet = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:template match=\"/\"><out>"
+         "<xsl:value-of select=\"root/item[2]\"/></out></xsl:template>"
+         "</xsl:stylesheet>")
+            .c_str());
+    void* dest = make_doc("<placeholder/>");
+    typedef int(TRT_GUEST_ABI* FnTransformObj)(void*, void*, Variant);
+    Variant dest_var;
+    memset(&dest_var, 0, sizeof(dest_var));
+    dest_var.vt = 13;  // VT_UNKNOWN
+    dest_var.ptr = dest;
+    thr = slot<FnTransformObj>(src, S_TRANSFORM_OBJ)(src, sheet, dest_var);
+    CHECK(thr == 0, "transformNodeToObject S_OK");
+    void* dest_root = nullptr;
+    slot<FnNodeOut>(dest, S_DOC_ELEMENT)(dest, &dest_root);
+    CHECK(dest_root && get_bstr(dest_root, S_TAG_NAME) == "out",
+          "transformNodeToObject documentElement");
+    CHECK(get_bstr(dest, S_XML).find("<out>apple</out>") !=
+              std::string::npos,
+          "transformNodeToObject xml content");
+    release(dest_root);
+    release(dest);
+    release(sheet);
+
+    // document() + xsl:include from the VFS only (c: mounted to a
+    // temp dir, the way other VFS tests set up)
+    char xslt_tmpdir[] = "/tmp/tiramisu_msxml_xslt_XXXXXX";
+    CHECK(mkdtemp(xslt_tmpdir) != nullptr, "xslt temp VFS dir");
+    trt_vfs_mount("c:", xslt_tmpdir);
+    void* aux = make_doc("<aux><v>from-file</v></aux>");
+    Variant save_var = var_bstr("C:\\msxml-xslt-aux.xml");
+    typedef int(TRT_GUEST_ABI* FnSave)(void*, Variant);
+    thr = slot<FnSave>(aux, S_SAVE)(aux, save_var);
+    var_free(&save_var);
+    CHECK(thr == 0, "xslt aux save for document()");
+    release(aux);
+    sheet = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:template match=\"/\"><out>"
+         "<xsl:value-of select=\"document('C:/msxml-xslt-aux.xml')"
+         "/aux/v\"/></out></xsl:template></xsl:stylesheet>")
+            .c_str());
+    check_eq(transform_str(src, sheet, &thr), "<out>from-file</out>",
+             "xslt document() VFS exact");
+    release(sheet);
+    void* inc_sheet_doc = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:template match=\"item\"><inc>"
+         "<xsl:value-of select=\".\"/></inc></xsl:template>"
+         "</xsl:stylesheet>")
+            .c_str());
+    save_var = var_bstr("C:\\msxml-xslt-inc.xsl");
+    thr = slot<FnSave>(inc_sheet_doc, S_SAVE)(inc_sheet_doc, save_var);
+    var_free(&save_var);
+    CHECK(thr == 0, "xslt include sheet save");
+    release(inc_sheet_doc);
+    sheet = make_doc(
+        (std::string(kSheetHead) +
+         "<xsl:include href=\"C:/msxml-xslt-inc.xsl\"/>"
+         "<xsl:template match=\"/\">"
+         "<xsl:apply-templates select=\"root/item[1]\"/>"
+         "</xsl:template></xsl:stylesheet>")
+            .c_str());
+    check_eq(transform_str(src, sheet, &thr), "<inc>banana</inc>",
+             "xslt xsl:include VFS exact");
+    release(sheet);
+    {
+      auto del = [&](const char* path) {
+        u16* w = make_bstr(path);
+        trt_DeleteFileW(w);
+        bstr_free(w);
+      };
+      del("C:\\msxml-xslt-aux.xml");
+      del("C:\\msxml-xslt-inc.xsl");
+      rmdir(xslt_tmpdir);
+    }
+
+    // CLSID truth: FreeThreaded60 / XSLTemplate60 / DOMDocument40 real,
+    // bogus pre-fix GUIDs unregistered
+    {
+      static const u8 k_clsid_ft60[16] = {0x06, 0x6A, 0xD9, 0x88, 0x92, 0xF1,
+                                          0xD4, 0x11, 0xA6, 0x5F, 0x00, 0x40,
+                                          0x96, 0x32, 0x51, 0xE5};
+      void* ft = nullptr;
+      thr = ole_CoCreateInstance(k_clsid_ft60, nullptr, 1, k_iid_document,
+                                 &ft);
+      CHECK(thr == 0 && ft != nullptr, "CoCreate FreeThreadedDOMDocument60");
+      release(ft);
+      static const u8 k_clsid_dom40[16] = {0xC0, 0x69, 0xD9, 0x88, 0x92,
+                                           0xF1, 0xD4, 0x11, 0xA6, 0x5F,
+                                           0x00, 0x40, 0x96, 0x32, 0x51,
+                                           0xE5};
+      void* d40 = nullptr;
+      thr = ole_CoCreateInstance(k_clsid_dom40, nullptr, 1, k_iid_document,
+                                 &d40);
+      CHECK(thr == 0 && d40 != nullptr, "CoCreate DOMDocument40 real CLSID");
+      release(d40);
+      static const u8 k_clsid_bogus[16] = {0x31, 0x8F, 0x07, 0xF5, 0x51,
+                                           0xC5, 0xD3, 0x11, 0x89, 0xB9,
+                                           0x00, 0x00, 0xF8, 0x1F, 0xE2,
+                                           0x21};
+      void* bogus_obj = nullptr;
+      thr = ole_CoCreateInstance(k_clsid_bogus, nullptr, 1, k_iid_document,
+                                 &bogus_obj);
+      CHECK(thr == (int)0x80040154 && bogus_obj == nullptr,
+            "bogus F5078F31 CLSID REGDB_E_CLASSNOTREG");
+    }
+
+    // IXSLTemplate / IXSLProcessor with addParameter
+    {
+      static const u8 k_clsid_xslt60[16] = {0x08, 0x6A, 0xD9, 0x88, 0x92,
+                                            0xF1, 0xD4, 0x11, 0xA6, 0x5F,
+                                            0x00, 0x40, 0x96, 0x32, 0x51,
+                                            0xE5};
+      static const u8 k_iid_xsltmpl[16] = {0x93, 0xBF, 0x33, 0x29, 0x36,
+                                           0x7B, 0xD2, 0x11, 0xB2, 0x0E,
+                                           0x00, 0xC0, 0x4F, 0x98, 0x3E,
+                                           0x60};
+      enum {
+        T_PUTREF_SHEET = 7, T_GET_SHEET = 8, T_CREATE_PROC = 9,
+        P_PUT_INPUT = 7, P_GET_INPUT = 8, P_OWNER = 9, P_SET_MODE = 10,
+        P_PUT_OUTPUT = 13, P_GET_OUTPUT = 14, P_TRANSFORM = 15,
+        P_RESET = 16, P_READY = 17, P_ADD_PARAM = 18, P_ADD_OBJECT = 19,
+        P_GET_SHEET = 20,
+      };
+      void* tmpl = nullptr;
+      thr = ole_CoCreateInstance(k_clsid_xslt60, nullptr, 1, k_iid_xsltmpl,
+                                 &tmpl);
+      CHECK(thr == 0 && tmpl != nullptr, "CoCreate XSLTemplate60");
+      typedef int(TRT_GUEST_ABI* FnPutRef)(void*, void*);
+      thr = slot<FnPutRef>(tmpl, T_PUTREF_SHEET)(tmpl, param_sheet);
+      CHECK(thr == 0, "IXSLTemplate putref_stylesheet");
+      void* proc = nullptr;
+      thr = slot<FnNodeOut>(tmpl, T_CREATE_PROC)(tmpl, &proc);
+      CHECK(thr == 0 && proc != nullptr, "IXSLTemplate createProcessor");
+      typedef int(TRT_GUEST_ABI* FnPutVar)(void*, Variant);
+      Variant in_var;
+      memset(&in_var, 0, sizeof(in_var));
+      in_var.vt = 13;
+      in_var.ptr = src;
+      thr = slot<FnPutVar>(proc, P_PUT_INPUT)(proc, in_var);
+      CHECK(thr == 0, "IXSLProcessor put_input");
+      typedef int(TRT_GUEST_ABI* FnAddParam)(void*, u16*, Variant, u16*);
+      u16* bpname = make_bstr("greeting");
+      Variant pval = var_bstr("yo");
+      thr = slot<FnAddParam>(proc, P_ADD_PARAM)(proc, bpname, pval, nullptr);
+      bstr_free(bpname);
+      var_free(&pval);
+      CHECK(thr == 0, "IXSLProcessor addParameter");
+      typedef int(TRT_GUEST_ABI* FnProcTransform)(void*, i16*);
+      i16 done = 0;
+      thr = slot<FnProcTransform>(proc, P_TRANSFORM)(proc, &done);
+      CHECK(thr == 0 && done == -1, "IXSLProcessor transform done");
+      Variant out_var;
+      thr = slot<FnVarOut>(proc, P_GET_OUTPUT)(proc, &out_var);
+      CHECK(thr == 0 && out_var.vt == 8 &&
+                bstr_ascii(out_var.bstrVal) ==
+                    "<out><r>bob</r>big;mid;yo</out>",
+            "IXSLProcessor output BSTR exact with parameter");
+      var_free(&out_var);
+      i32 ready = -1;
+      slot<FnLongOut>(proc, P_READY)(proc, &ready);
+      CHECK(ready == 4, "IXSLProcessor readyState 4 after transform");
+      typedef int(TRT_GUEST_ABI* FnAddObject)(void*, void*, u16*);
+      thr = slot<FnAddObject>(proc, P_ADD_OBJECT)(proc, proc, nullptr);
+      CHECK(thr == (int)0x80004001, "IXSLProcessor addObject E_NOTIMPL");
+      typedef int(TRT_GUEST_ABI* FnReset)(void*);
+      thr = slot<FnReset>(proc, P_RESET)(proc);
+      slot<FnLongOut>(proc, P_READY)(proc, &ready);
+      CHECK(thr == 0 && ready == 0, "IXSLProcessor reset readyState 0");
+      release(proc);
+      release(tmpl);
+    }
+    release(param_sheet);
+    release(src);
+  }
 
   release(doc);
   printf("test_msxml: %d checks, %d failures\n", g_checks, g_failures);

@@ -19,7 +19,12 @@
 // XPath subset (absolute/relative paths, // descendant, *, node(), @attr,
 // text(), [n], [@a], [@a='v'], [child], [child='text'], | union).
 //
-// What is NOT (named failure, never fake success): XSLT (transformNode),
+// XSLT 1.0 core (bridge_msxml_xslt.inc): transformNode /
+// transformNodeToObject + IXSLTemplate/IXSLProcessor with a real
+// template/XPath engine; unsupported constructs fail the transform
+// named, never partial output. See the .inc header for the exact subset.
+//
+// What is NOT (named failure, never fake success):
 // XSD/DTD validation (validate, putref_schemas), IDispatch late binding
 // (Invoke/GetIDsOfNames/GetTypeInfo), IXMLDOMImplementation, document
 // fragments, entity references, nodeFromID, event sinks
@@ -36,14 +41,23 @@
 //  - parseError errorCode values are Tiramisu-local negative codes; the
 //    reason string + line/column carry the real information.
 //  - load() is always synchronous; get_async reports the stored flag.
+//  - XSLT source whitespace: the DOM strips whitespace-only text unless
+//    preserveWhiteSpace=true was set before load, so exact XSLT source
+//    whitespace needs preserveWhiteSpace on the source document (the
+//    stylesheet side always applies XSLT whitespace stripping itself).
 //  - A failed load clears the previous tree (that part matches MSXML).
 #include "bridge_msxml.h"
 #include "bridge_ole.h"
 #include "thunk.h"
 #include "trt.h"
 
+#include <algorithm>
 #include <atomic>
+#include <climits>
+#include <cmath>
+#include <map>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -155,25 +169,56 @@ constexpr u8 k_iid_parseerror[16] =
 constexpr u8 k_iid_document2[16] =
     GUID_BYTES(0x2933BF91, 0x7B36, 0x11D2, 0xB2, 0x0E, 0x00, 0xC0, 0x4F, 0x98,
                0x3E, 0x60);
+constexpr u8 k_iid_xslprocessor[16] =
+    GUID_BYTES(0x2933BF92, 0x7B36, 0x11D2, 0xB2, 0x0E, 0x00, 0xC0, 0x4F, 0x98,
+               0x3E, 0x60);
+constexpr u8 k_iid_xsltemplate[16] =
+    GUID_BYTES(0x2933BF93, 0x7B36, 0x11D2, 0xB2, 0x0E, 0x00, 0xC0, 0x4F, 0x98,
+               0x3E, 0x60);
 constexpr u8 k_iid_classfactory[16] =
     GUID_BYTES(0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
                0x00, 0x46);
 
-constexpr u8 k_clsid_domdocument[16] =
+// CLSIDs verified against Microsoft's MSXML GUID/ProgID tables
+// (3.0/4.0/6.0). The pre-XSLT lane had DOMDocument30/40 wrong
+// (F5078F31 / 88D96A04 are not MSXML classes) and FreeThreaded60 /
+// XSLTemplate* missing; those bogus GUIDs are no longer registered.
+constexpr u8 k_clsid_domdocument[16] =  // version-independent (3.0)
+    GUID_BYTES(0xF6D90F11, 0x9C73, 0x11D3, 0xB3, 0x2E, 0x00, 0xC0, 0x4F, 0x99,
+               0x0B, 0xB4);
+constexpr u8 k_clsid_domdocument30[16] =
     GUID_BYTES(0xF5078F32, 0xC551, 0x11D3, 0x89, 0xB9, 0x00, 0x00, 0xF8, 0x1F,
                0xE2, 0x21);
-constexpr u8 k_clsid_domdocument30[16] =
-    GUID_BYTES(0xF5078F31, 0xC551, 0x11D3, 0x89, 0xB9, 0x00, 0x00, 0xF8, 0x1F,
-               0xE2, 0x21);
 constexpr u8 k_clsid_domdocument40[16] =
-    GUID_BYTES(0x88D96A04, 0xF192, 0x11D4, 0xA6, 0x5F, 0x00, 0x40, 0x96, 0x32,
+    GUID_BYTES(0x88D969C0, 0xF192, 0x11D4, 0xA6, 0x5F, 0x00, 0x40, 0x96, 0x32,
                0x51, 0xE5);
 constexpr u8 k_clsid_domdocument60[16] =
     GUID_BYTES(0x88D96A05, 0xF192, 0x11D4, 0xA6, 0x5F, 0x00, 0x40, 0x96, 0x32,
                0x51, 0xE5);
-constexpr u8 k_clsid_freethreaded[16] =
+constexpr u8 k_clsid_freethreaded[16] =  // version-independent (3.0)
+    GUID_BYTES(0xF6D90F12, 0x9C73, 0x11D3, 0xB3, 0x2E, 0x00, 0xC0, 0x4F, 0x99,
+               0x0B, 0xB4);
+constexpr u8 k_clsid_freethreaded30[16] =
     GUID_BYTES(0xF5078F33, 0xC551, 0x11D3, 0x89, 0xB9, 0x00, 0x00, 0xF8, 0x1F,
                0xE2, 0x21);
+constexpr u8 k_clsid_freethreaded40[16] =
+    GUID_BYTES(0x88D969C1, 0xF192, 0x11D4, 0xA6, 0x5F, 0x00, 0x40, 0x96, 0x32,
+               0x51, 0xE5);
+constexpr u8 k_clsid_freethreaded60[16] =
+    GUID_BYTES(0x88D96A06, 0xF192, 0x11D4, 0xA6, 0x5F, 0x00, 0x40, 0x96, 0x32,
+               0x51, 0xE5);
+constexpr u8 k_clsid_xsltemplate[16] =  // version-independent (3.0)
+    GUID_BYTES(0x2933BF94, 0x7B36, 0x11D2, 0xB2, 0x0E, 0x00, 0xC0, 0x4F, 0x98,
+               0x3E, 0x60);
+constexpr u8 k_clsid_xsltemplate30[16] =
+    GUID_BYTES(0xF5078F36, 0xC551, 0x11D3, 0x89, 0xB9, 0x00, 0x00, 0xF8, 0x1F,
+               0xE2, 0x21);
+constexpr u8 k_clsid_xsltemplate40[16] =
+    GUID_BYTES(0x88D969C3, 0xF192, 0x11D4, 0xA6, 0x5F, 0x00, 0x40, 0x96, 0x32,
+               0x51, 0xE5);
+constexpr u8 k_clsid_xsltemplate60[16] =
+    GUID_BYTES(0x88D96A08, 0xF192, 0x11D4, 0xA6, 0x5F, 0x00, 0x40, 0x96, 0x32,
+               0x51, 0xE5);
 
 bool guid_eq(const void* a, const u8* b) {
   return a && memcmp(a, b, 16) == 0;
@@ -343,6 +388,7 @@ struct XmlNode {
   std::vector<std::shared_ptr<XmlNode>> children;
   std::weak_ptr<XmlNode> parent;
   std::shared_ptr<DocState> doc;
+  bool raw_text = false;  // XSLT disable-output-escaping text
 };
 
 struct ParseErrorInfo {
@@ -408,6 +454,7 @@ bool is_ancestor(const std::shared_ptr<XmlNode>& maybe_anc,
 std::shared_ptr<XmlNode> clone_tree(const std::shared_ptr<XmlNode>& n, bool deep) {
   auto c = make_node(n->type, n->name, n->value, n->doc);
   c->attrs = n->attrs;
+  c->raw_text = n->raw_text;
   if (deep) {
     for (auto& ch : n->children) {
       auto cc = clone_tree(ch, true);
@@ -923,7 +970,10 @@ void serialize_node(const XmlNode& n, std::string* out) {
       }
       break;
     }
-    case NODE_TEXT: escape_text(n.value, out); break;
+    case NODE_TEXT:
+      if (n.raw_text) *out += n.value;
+      else escape_text(n.value, out);
+      break;
     case NODE_CDATA:
       *out += "<![CDATA[";
       *out += n.value;
@@ -1299,14 +1349,19 @@ bool xpath_select(const NodeRef& context, const std::string& expr_in,
   return true;
 }
 
+#include "bridge_msxml_xslt.inc"
+
 // ---- COM wrapper objects ----
 // One wrapper kind per vtable. Node-kind vtables are prefix extensions of
 // IXMLDOMNode, so QueryInterface for any supported IID returns the same
 // object (slot order is identical for the shared prefix).
 enum class Kind {
   Node, Element, Document, Attribute, Text, Comment, CData, Pi,
-  NodeList, NamedNodeMap, ParseError, ClassFactory
+  NodeList, NamedNodeMap, ParseError, ClassFactory, XslTemplate,
+  XslProcessor
 };
+struct ComObj;
+u32 TRT_GUEST_ABI com_release(ComObj* self);
 
 struct ComObj {
   const void* const* vtbl;
@@ -1316,6 +1371,33 @@ struct ComObj {
   std::vector<NodeRef> items;   // NodeList snapshot
   size_t iter = 0;              // NodeList/NamedNodeMap iterator
   std::shared_ptr<DocState> doc;  // ParseError / Document
+  // XSLTemplate / XSLProcessor state
+  std::shared_ptr<XStylesheet> xsl_sheet;
+  NodeRef xsl_stylesheet_ref;
+  bool xsl_has_stylesheet = false;
+  NodeRef xsl_input;
+  bool xsl_has_input = false;
+  ComObj* xsl_owner = nullptr;       // processor -> template (AddRef'd)
+  ComObj* xsl_output_obj = nullptr;  // processor output DOM/stream
+  bool xsl_output_is_stream = false;
+  std::string xsl_output_text;
+  bool xsl_has_output_text = false;
+  std::map<std::string, XsltValue> xsl_params;
+  std::string xsl_start_mode;
+  long xsl_ready_state = 0;
+  int factory_class = 0;  // ClassFactory: 0 = DOMDocument, 1 = XSLTemplate
+  ~ComObj() {
+    if (xsl_owner) com_release(xsl_owner);
+    if (xsl_output_obj) {
+      if (xsl_output_is_stream) {
+        typedef u32(TRT_GUEST_ABI* FnRelease)(void*);
+        void** vtbl = *(void***)xsl_output_obj;
+        ((FnRelease)vtbl[2])(xsl_output_obj);
+      } else {
+        com_release(xsl_output_obj);
+      }
+    }
+  }
 };
 
 extern const void* const k_node_vtbl[];
@@ -1329,6 +1411,8 @@ extern const void* const k_nodelist_vtbl[];
 extern const void* const k_namednodemap_vtbl[];
 extern const void* const k_parseerror_vtbl[];
 extern const void* const k_classfactory_vtbl[];
+extern const void* const k_xsltemplate_vtbl[];
+extern const void* const k_xslprocessor_vtbl[];
 
 ComObj* new_obj(Kind kind, const void* const* vtbl) {
   ComObj* o = new ComObj();
@@ -1415,6 +1499,10 @@ bool iid_supported(Kind kind, const void* iid) {
       return guid_eq(iid, k_iid_parseerror);
     case Kind::ClassFactory:
       return guid_eq(iid, k_iid_classfactory);
+    case Kind::XslTemplate:
+      return guid_eq(iid, k_iid_xsltemplate);
+    case Kind::XslProcessor:
+      return guid_eq(iid, k_iid_xslprocessor);
   }
   return false;
 }
@@ -1783,10 +1871,494 @@ int TRT_GUEST_ABI node_get_xml(ComObj* self, u16** out) {
   }
   return out_bstr(s, out);
 }
-int TRT_GUEST_ABI node_transform_node(ComObj*, ComObj*, u16** out) {
-  if (out) *out = nullptr;
-  return notimpl("transformNode (no XSLT engine)");
+// ---- XSLT COM entry points (transformNode / transformNodeToObject /
+// IXSLTemplate / IXSLProcessor) ----
+// A guest pointer is only trusted as one of our DOM objects when its
+// vtable is one of ours; anything else is a named E_INVALIDARG, never a
+// blind cast. IStream output is the one foreign object we call, through
+// its real ISequentialStream vtable after QueryInterface.
+bool msxml_is_ours(const void* obj) {
+  if (!obj) return false;
+  const void* const* vtbl = *(const void* const* const*)obj;
+  return vtbl == k_node_vtbl || vtbl == k_element_vtbl ||
+         vtbl == k_document_vtbl || vtbl == k_attribute_vtbl ||
+         vtbl == k_text_vtbl || vtbl == k_chardata_vtbl ||
+         vtbl == k_pi_vtbl || vtbl == k_nodelist_vtbl ||
+         vtbl == k_namednodemap_vtbl || vtbl == k_parseerror_vtbl ||
+         vtbl == k_xsltemplate_vtbl || vtbl == k_xslprocessor_vtbl;
 }
+bool msxml_is_dom_node(ComObj* o) {
+  if (!o || !msxml_is_ours(o)) return false;
+  switch (o->kind) {
+    case Kind::Node:
+    case Kind::Element:
+    case Kind::Document:
+    case Kind::Attribute:
+    case Kind::Text:
+    case Kind::Comment:
+    case Kind::CData:
+    case Kind::Pi:
+      return true;
+    default:
+      return false;
+  }
+}
+void xslt_record_error(ComObj* source, ComObj* stylesheet,
+                       const std::string& msg) {
+  log_line("msxml xslt: transform failed: " + msg);
+  for (ComObj* o : {stylesheet, source}) {
+    if (!o) continue;
+    auto doc = o->doc ? o->doc : ref_doc(o->r);
+    if (doc) {
+      doc->err = ParseErrorInfo();
+      doc->err.code = -2001;
+      doc->err.reason = "XSLT transform failed: " + msg;
+    }
+  }
+}
+// Compile (or reuse) + run. On failure err is set and false returned.
+bool xslt_do_transform(ComObj* source, ComObj* stylesheet,
+                       const std::shared_ptr<XStylesheet>& precompiled,
+                       const std::map<std::string, XsltValue>& params,
+                       const std::string& start_mode,
+                       XTransformResult* result, std::string* err) {
+  std::shared_ptr<XStylesheet> sheet = precompiled;
+  if (!sheet) {
+    if (!msxml_is_dom_node(stylesheet)) {
+      *err = "stylesheet is not an MSXML DOM node from this bridge";
+      return false;
+    }
+    sheet = xslt_compile(stylesheet->r, err);
+    if (!sheet) return false;
+  }
+  if (!source || !msxml_is_dom_node(source)) {
+    *err = "transform source is not an MSXML DOM node from this bridge";
+    return false;
+  }
+  return xslt_run(sheet, source->r, params, start_mode, result, err);
+}
+int TRT_GUEST_ABI node_transform_node(ComObj* self, ComObj* stylesheet,
+                                      u16** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  if (!stylesheet) {
+    log_line("msxml: transformNode with NULL stylesheet -> E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  XTransformResult result;
+  std::string err;
+  if (!xslt_do_transform(self, stylesheet, nullptr, {}, "", &result,
+                         &err)) {
+    xslt_record_error(self, stylesheet, err);
+    return E_FAIL_;
+  }
+  return out_bstr(result.text, out);
+}
+// Fill an existing DOMDocument object with the transform result tree.
+int xslt_fill_document(ComObj* dest, XTransformResult& result) {
+  auto doc = dest->doc ? dest->doc : ref_doc(dest->r);
+  if (!doc || !doc->document) return E_FAIL_;
+  for (auto& c : doc->document->children) c->parent.reset();
+  doc->document->children.clear();
+  for (auto& c : result.doc_node->children) {
+    c->parent = doc->document;
+    set_doc_recursive(c, doc);
+    doc->document->children.push_back(c);
+  }
+  result.doc_node->children.clear();
+  std::string method = xslt_output_method(result.output, doc->document);
+  if (method == "xml" && !result.output.omit_decl) {
+    doc->decl = "<?xml version=\"" +
+                (result.output.version.empty() ? std::string("1.0")
+                                               : result.output.version) +
+                "\" encoding=\"" +
+                (result.output.encoding.empty() ? std::string("UTF-16")
+                                                : result.output.encoding) +
+                "\"?>";
+  } else {
+    doc->decl.clear();
+  }
+  doc->err = ParseErrorInfo();
+  return S_OK_;
+}
+// Write result bytes to a foreign ISequentialStream (QI first).
+int xslt_write_stream(void* stream_obj, const std::string& bytes,
+                      std::string* err) {
+  static const u8 k_iid_seqstream[16] = {
+      0x30, 0x3A, 0x73, 0x0C, 0x1C, 0x2A, 0xCE, 0x11,
+      0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D};
+  typedef int(TRT_GUEST_ABI* FnQI)(void*, const void*, void**);
+  typedef u32(TRT_GUEST_ABI* FnRelease)(void*);
+  typedef int(TRT_GUEST_ABI* FnWrite)(void*, const void*, u32, u32*);
+  void** vtbl = *(void***)stream_obj;
+  void* seq = nullptr;
+  int hr = ((FnQI)vtbl[0])(stream_obj, k_iid_seqstream, &seq);
+  if (hr != 0 || !seq) {
+    *err = "output object does not implement ISequentialStream";
+    return E_NOINTERFACE_;
+  }
+  void** svtbl = *(void***)seq;
+  u32 written = 0;
+  hr = ((FnWrite)svtbl[4])(seq, bytes.data(), (u32)bytes.size(), &written);
+  ((FnRelease)svtbl[2])(seq);
+  if (hr != 0 || written != bytes.size()) {
+    *err = "ISequentialStream::Write failed for transform output";
+    return E_FAIL_;
+  }
+  return S_OK_;
+}
+int xslt_deliver_result(ComObj* source, ComObj* stylesheet,
+                        XTransformResult& result, Variant dest) {
+  if (dest.vt != VT_UNKNOWN_ && dest.vt != 9 /*VT_DISPATCH*/) {
+    log_line("msxml: transformNodeToObject destination VARIANT type " +
+             std::to_string(dest.vt) +
+             " unsupported (DOMDocument or IStream) -> E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  if (!dest.ptr) return E_INVALIDARG_;
+  if (msxml_is_ours(dest.ptr)) {
+    ComObj* dest_obj = (ComObj*)dest.ptr;
+    if (dest_obj->kind != Kind::Document) {
+      log_line("msxml: transformNodeToObject destination is not a "
+               "DOMDocument -> E_INVALIDARG");
+      return E_INVALIDARG_;
+    }
+    return xslt_fill_document(dest_obj, result);
+  }
+  std::string err;
+  std::string bytes = xslt_encode_output(
+      xslt_serialize_result(result.doc_node, result.output, false),
+      result.output.encoding);
+  int hr = xslt_write_stream(dest.ptr, bytes, &err);
+  if (hr != S_OK_) xslt_record_error(source, stylesheet, err);
+  return hr;
+}
+int TRT_GUEST_ABI node_transform_node_to_object(ComObj* self,
+                                                ComObj* stylesheet,
+                                                Variant dest) {
+  if (!stylesheet) {
+    log_line("msxml: transformNodeToObject with NULL stylesheet -> "
+             "E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  XTransformResult result;
+  std::string err;
+  if (!xslt_do_transform(self, stylesheet, nullptr, {}, "", &result,
+                         &err)) {
+    xslt_record_error(self, stylesheet, err);
+    return E_FAIL_;
+  }
+  return xslt_deliver_result(self, stylesheet, result, dest);
+}
+
+// ---- IXSLTemplate ----
+int TRT_GUEST_ABI xsltmpl_putref_stylesheet(ComObj* self, ComObj* node) {
+  if (!node) {
+    self->xsl_sheet.reset();
+    self->xsl_has_stylesheet = false;
+    return S_OK_;
+  }
+  if (!msxml_is_dom_node(node)) {
+    log_line("msxml: IXSLTemplate stylesheet is not an MSXML DOM node "
+             "-> E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  std::string err;
+  auto sheet = xslt_compile(node->r, &err);
+  if (!sheet) {
+    xslt_record_error(nullptr, node, err);
+    return E_FAIL_;
+  }
+  self->xsl_sheet = sheet;
+  self->xsl_stylesheet_ref = node->r;
+  self->xsl_has_stylesheet = true;
+  return S_OK_;
+}
+int TRT_GUEST_ABI xsltmpl_get_stylesheet(ComObj* self, void** out) {
+  if (!out) return E_INVALIDARG_;
+  if (!self->xsl_has_stylesheet) {
+    *out = nullptr;
+    return S_OK_;
+  }
+  return out_node(self->xsl_stylesheet_ref, out);
+}
+int TRT_GUEST_ABI xsltmpl_create_processor(ComObj* self, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  if (!self->xsl_has_stylesheet) {
+    log_line("msxml: IXSLTemplate::createProcessor with no stylesheet "
+             "-> E_FAIL");
+    return E_FAIL_;
+  }
+  ComObj* o = new_obj(Kind::XslProcessor, k_xslprocessor_vtbl);
+  o->xsl_sheet = self->xsl_sheet;
+  o->xsl_stylesheet_ref = self->xsl_stylesheet_ref;
+  o->xsl_has_stylesheet = true;
+  self->ref.fetch_add(1);
+  o->xsl_owner = self;
+  *out = o;
+  return S_OK_;
+}
+
+// ---- IXSLProcessor ----
+// Slot order (IDispatch prefix 0..6): put_input, get_input,
+// get_ownerTemplate, setStartMode, get_startMode, get_startModeURI,
+// put_output, get_output, transform, reset, get_readyState,
+// addParameter, addObject, get_stylesheet.
+bool xslt_variant_to_value(Variant v, XsltValue* out, std::string* err) {
+  switch (v.vt) {
+    case VT_BSTR_:
+      *out = XsltValue::make_string(utf8_from_bstr(v.bstrVal));
+      return true;
+    case VT_I4_:
+      *out = XsltValue::make_number(v.lVal);
+      return true;
+    case 5: {  // VT_R8
+      double d;
+      memcpy(&d, &v.raw, sizeof(d));
+      *out = XsltValue::make_number(d);
+      return true;
+    }
+    case 4: {  // VT_R4
+      float f;
+      u32 bits = (u32)v.raw;
+      memcpy(&f, &bits, sizeof(f));
+      *out = XsltValue::make_number(f);
+      return true;
+    }
+    case VT_BOOL_:
+      *out = XsltValue::make_bool(v.boolVal != VARIANT_FALSE_);
+      return true;
+    case VT_UNKNOWN_:
+    case 9: {  // VT_DISPATCH
+      if (!v.ptr || !msxml_is_ours(v.ptr)) {
+        *err = "parameter object is not an MSXML DOM node from this bridge";
+        return false;
+      }
+      ComObj* o = (ComObj*)v.ptr;
+      if (o->kind == Kind::NodeList) {
+        *out = XsltValue::make_nodes(o->items);
+        return true;
+      }
+      if (msxml_is_dom_node(o)) {
+        *out = XsltValue::make_nodes({o->r});
+        return true;
+      }
+      *err = "parameter object is not a DOM node/node-list";
+      return false;
+    }
+    default:
+      *err = "unsupported parameter VARIANT type " + std::to_string(v.vt);
+      return false;
+  }
+}
+int TRT_GUEST_ABI xslproc_put_input(ComObj* self, Variant input) {
+  if (input.vt != VT_UNKNOWN_ && input.vt != 9) {
+    log_line("msxml: IXSLProcessor input VARIANT type unsupported -> "
+             "E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  if (!input.ptr || !msxml_is_dom_node((ComObj*)input.ptr)) {
+    log_line("msxml: IXSLProcessor input is not an MSXML DOM node -> "
+             "E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  self->xsl_input = ((ComObj*)input.ptr)->r;
+  self->xsl_has_input = true;
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_get_input(ComObj* self, Variant* out) {
+  if (!out) return E_INVALIDARG_;
+  memset(out, 0, sizeof(*out));
+  if (!self->xsl_has_input) {
+    out->vt = VT_EMPTY_;
+    return S_OK_;
+  }
+  void* node = nullptr;
+  int hr = out_node(self->xsl_input, &node);
+  if (hr != S_OK_) return hr;
+  out->vt = VT_UNKNOWN_;
+  out->ptr = node;
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_get_owner_template(ComObj* self, void** out) {
+  if (!out) return E_INVALIDARG_;
+  if (!self->xsl_owner) {
+    *out = nullptr;
+    return S_OK_;
+  }
+  self->xsl_owner->ref.fetch_add(1);
+  *out = self->xsl_owner;
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_set_start_mode(ComObj* self, u16* mode, u16* uri) {
+  if (uri && !utf8_from_bstr(uri).empty()) {
+    log_line("msxml: IXSLProcessor setStartMode with namespace URI -> "
+             "E_FAIL (namespaces are not resolved)");
+    return E_FAIL_;
+  }
+  self->xsl_start_mode = utf8_from_bstr(mode);
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_get_start_mode(ComObj* self, u16** out) {
+  return out_bstr(self->xsl_start_mode, out);
+}
+int TRT_GUEST_ABI xslproc_get_start_mode_uri(ComObj*, u16** out) {
+  return out_bstr("", out);
+}
+void xslproc_release_output(ComObj* self) {
+  if (!self->xsl_output_obj) return;
+  if (self->xsl_output_is_stream) {
+    typedef u32(TRT_GUEST_ABI* FnRelease)(void*);
+    void** vtbl = *(void***)self->xsl_output_obj;
+    ((FnRelease)vtbl[2])(self->xsl_output_obj);
+  } else {
+    com_release(self->xsl_output_obj);
+  }
+  self->xsl_output_obj = nullptr;
+  self->xsl_output_is_stream = false;
+}
+int TRT_GUEST_ABI xslproc_put_output(ComObj* self, Variant output) {
+  if (output.vt == VT_EMPTY_ || output.vt == VT_NULL_) {
+    if (self->xsl_output_obj) {
+      xslproc_release_output(self);
+    }
+    self->xsl_output_is_stream = false;
+    return S_OK_;
+  }
+  if (output.vt != VT_UNKNOWN_ && output.vt != 9) {
+    log_line("msxml: IXSLProcessor output VARIANT type unsupported "
+             "(DOMDocument or IStream) -> E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  if (!output.ptr) return E_INVALIDARG_;
+  if (msxml_is_ours(output.ptr) &&
+      ((ComObj*)output.ptr)->kind != Kind::Document) {
+    log_line("msxml: IXSLProcessor output is not a DOMDocument -> "
+             "E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  if (self->xsl_output_obj) xslproc_release_output(self);
+  self->xsl_output_obj = (ComObj*)output.ptr;
+  self->xsl_output_is_stream = !msxml_is_ours(output.ptr);
+  if (self->xsl_output_is_stream) {
+    typedef u32(TRT_GUEST_ABI* FnAddRef)(void*);
+    void** vtbl = *(void***)output.ptr;
+    ((FnAddRef)vtbl[1])(output.ptr);
+  } else {
+    self->xsl_output_obj->ref.fetch_add(1);
+  }
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_get_output(ComObj* self, Variant* out) {
+  if (!out) return E_INVALIDARG_;
+  memset(out, 0, sizeof(*out));
+  if (self->xsl_output_obj) {
+    if (self->xsl_output_is_stream) {
+      typedef u32(TRT_GUEST_ABI* FnAddRef)(void*);
+      void** vtbl = *(void***)self->xsl_output_obj;
+      ((FnAddRef)vtbl[1])(self->xsl_output_obj);
+    } else {
+      self->xsl_output_obj->ref.fetch_add(1);
+    }
+    out->vt = VT_UNKNOWN_;
+    out->ptr = self->xsl_output_obj;
+    return S_OK_;
+  }
+  if (self->xsl_has_output_text) {
+    var_set_bstr(out, self->xsl_output_text);
+    return S_OK_;
+  }
+  out->vt = VT_EMPTY_;
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_transform(ComObj* self, i16* done) {
+  if (done) *done = VARIANT_FALSE_;
+  if (!self->xsl_has_stylesheet) {
+    log_line("msxml: IXSLProcessor transform with no stylesheet -> E_FAIL");
+    return E_FAIL_;
+  }
+  if (!self->xsl_has_input) {
+    log_line("msxml: IXSLProcessor transform with no input -> E_FAIL");
+    return E_FAIL_;
+  }
+  // Wrap the input reference in a temporary ComObj for the shared path.
+  ComObj* source = wrap_ref(self->xsl_input);
+  XTransformResult result;
+  std::string err;
+  bool ok = xslt_do_transform(source, nullptr, self->xsl_sheet,
+                              self->xsl_params, self->xsl_start_mode,
+                              &result, &err);
+  if (!ok) {
+    xslt_record_error(source, nullptr, err);
+    com_release(source);
+    self->xsl_ready_state = 4;
+    return E_FAIL_;
+  }
+  int hr = S_OK_;
+  if (self->xsl_output_obj) {
+    Variant dest;
+    memset(&dest, 0, sizeof(dest));
+    dest.vt = VT_UNKNOWN_;
+    dest.ptr = self->xsl_output_obj;
+    hr = xslt_deliver_result(source, nullptr, result, dest);
+  } else {
+    self->xsl_output_text = result.text;
+    self->xsl_has_output_text = true;
+  }
+  com_release(source);
+  self->xsl_ready_state = 4;
+  if (hr == S_OK_ && done) *done = VARIANT_TRUE_;
+  return hr;
+}
+int TRT_GUEST_ABI xslproc_reset(ComObj* self) {
+  // Per MSXML docs: back to pre-transform state; input/parameters kept.
+  self->xsl_output_text.clear();
+  self->xsl_has_output_text = false;
+  self->xsl_ready_state = 0;
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_get_ready_state(ComObj* self, i32* out) {
+  if (!out) return E_INVALIDARG_;
+  *out = (i32)self->xsl_ready_state;
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_add_parameter(ComObj* self, u16* name,
+                                        Variant value, u16* uri) {
+  if (!name) return E_INVALIDARG_;
+  if (uri && !utf8_from_bstr(uri).empty()) {
+    log_line("msxml: IXSLProcessor addParameter with namespace URI -> "
+             "E_FAIL (namespaces are not resolved)");
+    return E_FAIL_;
+  }
+  std::string pname = utf8_from_bstr(name);
+  if (value.vt == VT_EMPTY_ || value.vt == VT_NULL_) {
+    self->xsl_params.erase(pname);  // documented removal signal
+    return S_OK_;
+  }
+  XsltValue v;
+  std::string err;
+  if (!xslt_variant_to_value(value, &v, &err)) {
+    log_line("msxml: IXSLProcessor addParameter '" + pname + "': " + err +
+             " -> E_INVALIDARG");
+    return E_INVALIDARG_;
+  }
+  self->xsl_params[pname] = v;
+  return S_OK_;
+}
+int TRT_GUEST_ABI xslproc_add_object(ComObj*, void*, u16*) {
+  return notimpl("IXSLProcessor::addObject (extension/script objects "
+                 "are not implemented)");
+}
+int TRT_GUEST_ABI xslproc_get_stylesheet(ComObj* self, void** out) {
+  if (!out) return E_INVALIDARG_;
+  if (!self->xsl_has_stylesheet) {
+    *out = nullptr;
+    return S_OK_;
+  }
+  return out_node(self->xsl_stylesheet_ref, out);
+}
+
 int select_common(ComObj* self, u16* query, std::vector<NodeRef>* results) {
   if (!query) return E_INVALIDARG_;
   std::string q = utf8_from_bstr(query);
@@ -1843,9 +2415,7 @@ int TRT_GUEST_ABI node_get_base_name(ComObj* self, u16** out) {
     name = name.substr(colon + 1);
   return out_bstr(name, out);
 }
-int TRT_GUEST_ABI node_transform_node_to_object(ComObj*, ComObj*, Variant) {
-  return notimpl("transformNodeToObject (no XSLT engine)");
-}
+// node_transform_node_to_object is defined with the XSLT COM block above.
 
 // ---- IXMLDOMElement ----
 int TRT_GUEST_ABI elem_get_tag_name(ComObj* self, u16** out) {
@@ -2560,7 +3130,8 @@ int TRT_GUEST_ABI doc_put_ondataavailable(ComObj*, Variant) {
   return notimpl("put_ondataavailable (no event sink)");
 }
 int TRT_GUEST_ABI doc_put_ontransformnode(ComObj*, Variant) {
-  return notimpl("put_ontransformnode (no event sink)");
+  return notimpl("put_ontransformnode (no event sink; transformNode "
+                 "itself is implemented)");
 }
 
 // ---- IXMLDOMDocument2 ----
@@ -2756,6 +3327,24 @@ const void* const k_parseerror_vtbl[] = {
     (const void*)&perr_get_src_text, (const void*)&perr_get_line,
     (const void*)&perr_get_linepos, (const void*)&perr_get_filepos};
 
+const void* const k_xsltemplate_vtbl[] = {
+    DISPATCH_SLOTS, (const void*)&xsltmpl_putref_stylesheet,
+    (const void*)&xsltmpl_get_stylesheet,
+    (const void*)&xsltmpl_create_processor};
+const void* const k_xslprocessor_vtbl[] = {
+    DISPATCH_SLOTS, (const void*)&xslproc_put_input,
+    (const void*)&xslproc_get_input,
+    (const void*)&xslproc_get_owner_template,
+    (const void*)&xslproc_set_start_mode,
+    (const void*)&xslproc_get_start_mode,
+    (const void*)&xslproc_get_start_mode_uri,
+    (const void*)&xslproc_put_output, (const void*)&xslproc_get_output,
+    (const void*)&xslproc_transform, (const void*)&xslproc_reset,
+    (const void*)&xslproc_get_ready_state,
+    (const void*)&xslproc_add_parameter,
+    (const void*)&xslproc_add_object,
+    (const void*)&xslproc_get_stylesheet};
+
 ComObj* make_document() {
   auto doc = std::make_shared<DocState>();
   doc->document = make_node(NODE_DOCUMENT, "", "", doc);
@@ -2776,11 +3365,22 @@ int create_document_for_iid(const void* iid, void** out) {
 int dom_factory(const void* iid, void** out, void*) {
   return create_document_for_iid(iid, out);
 }
+int create_xsltemplate_for_iid(const void* iid, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  if (!iid_supported(Kind::XslTemplate, iid)) return E_NOINTERFACE_;
+  *out = new_obj(Kind::XslTemplate, k_xsltemplate_vtbl);
+  return S_OK_;
+}
+int xsltemplate_factory(const void* iid, void** out, void*) {
+  return create_xsltemplate_for_iid(iid, out);
+}
 
 // ---- IClassFactory (DllGetClassObject) ----
-int TRT_GUEST_ABI factory_create_instance(ComObj*, void* outer,
+int TRT_GUEST_ABI factory_create_instance(ComObj* self, void* outer,
                                           const void* iid, void** out) {
   if (outer) return CLASS_E_NOAGGREGATION_;
+  if (self->factory_class == 1) return create_xsltemplate_for_iid(iid, out);
   return create_document_for_iid(iid, out);
 }
 int TRT_GUEST_ABI factory_lock_server(ComObj*, i32) {
@@ -2796,20 +3396,33 @@ bool is_dom_clsid(const void* clsid) {
          guid_eq(clsid, k_clsid_domdocument30) ||
          guid_eq(clsid, k_clsid_domdocument40) ||
          guid_eq(clsid, k_clsid_domdocument60) ||
-         guid_eq(clsid, k_clsid_freethreaded);
+         guid_eq(clsid, k_clsid_freethreaded) ||
+         guid_eq(clsid, k_clsid_freethreaded30) ||
+         guid_eq(clsid, k_clsid_freethreaded40) ||
+         guid_eq(clsid, k_clsid_freethreaded60);
+}
+bool is_xsltemplate_clsid(const void* clsid) {
+  return guid_eq(clsid, k_clsid_xsltemplate) ||
+         guid_eq(clsid, k_clsid_xsltemplate30) ||
+         guid_eq(clsid, k_clsid_xsltemplate40) ||
+         guid_eq(clsid, k_clsid_xsltemplate60);
 }
 
 int TRT_GUEST_ABI msxml_dll_get_class_object(const void* clsid,
                                              const void* iid, void** out) {
   if (!out) return E_INVALIDARG_;
   *out = nullptr;
-  if (!is_dom_clsid(clsid)) {
+  bool is_dom = is_dom_clsid(clsid);
+  bool is_xsl = is_xsltemplate_clsid(clsid);
+  if (!is_dom && !is_xsl) {
     log_line("msxml: DllGetClassObject unknown CLSID -> REGDB_E_CLASSNOTREG");
     return REGDB_E_CLASSNOTREG_;
   }
   if (!guid_eq(iid, k_iid_iunknown) && !guid_eq(iid, k_iid_classfactory))
     return E_NOINTERFACE_;
-  *out = new_obj(Kind::ClassFactory, k_classfactory_vtbl);
+  ComObj* factory = new_obj(Kind::ClassFactory, k_classfactory_vtbl);
+  factory->factory_class = is_xsl ? 1 : 0;
+  *out = factory;
   return S_OK_;
 }
 int TRT_GUEST_ABI msxml_dll_can_unload_now(void) {
@@ -2836,6 +3449,16 @@ int trt_bridge_register_msxml(void) {
   trt_ole_register_class(k_clsid_domdocument40, &dom_factory, nullptr);
   trt_ole_register_class(k_clsid_domdocument60, &dom_factory, nullptr);
   trt_ole_register_class(k_clsid_freethreaded, &dom_factory, nullptr);
+  trt_ole_register_class(k_clsid_freethreaded30, &dom_factory, nullptr);
+  trt_ole_register_class(k_clsid_freethreaded40, &dom_factory, nullptr);
+  trt_ole_register_class(k_clsid_freethreaded60, &dom_factory, nullptr);
+  trt_ole_register_class(k_clsid_xsltemplate, &xsltemplate_factory, nullptr);
+  trt_ole_register_class(k_clsid_xsltemplate30, &xsltemplate_factory,
+                         nullptr);
+  trt_ole_register_class(k_clsid_xsltemplate40, &xsltemplate_factory,
+                         nullptr);
+  trt_ole_register_class(k_clsid_xsltemplate60, &xsltemplate_factory,
+                         nullptr);
   static const trt_named_fn k_fns[] = {
       {"DllGetClassObject", (void*)&msxml_dll_get_class_object},
       {"DllCanUnloadNow", (void*)&msxml_dll_can_unload_now},
