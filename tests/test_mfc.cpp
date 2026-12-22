@@ -9,6 +9,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <time.h>
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -331,6 +333,462 @@ int main() {
   auto dll_reg = resolve<FnDllReg>("mfc140.dll", "DllRegisterServer");
   CHECK(dll_reg != nullptr && dll_reg() == (int)0x80004001,
         "mfc140 DllRegisterServer E_NOTIMPL");
+
+
+  // ---- MFC remainder slice: CString remainder ----
+  {
+    typedef StrObj(TRT_GUEST_ABI* FnTokenize)(const StrObj*, const char*,
+                                              int*);
+    typedef StrObj(TRT_GUEST_ABI* FnSpan)(const StrObj*, const char*);
+    typedef int(TRT_GUEST_ABI* FnCollate)(const StrObj*, const char*);
+    typedef int(TRT_GUEST_ABI* FnReverseFind)(const StrObj*, int);
+    typedef void(TRT_GUEST_ABI* FnTrimChar)(StrObj*, int);
+    typedef void(TRT_GUEST_ABI* FnTrimSet)(StrObj*, const char*);
+    const char* kCStrA =
+        "@?$CStringT@DU?$StrTraitMFC_DLL@DU?$ChTraitsCRT@D@ATL@@@ATL@@@"
+        "ATL@@";
+    char sym[512];
+    snprintf(sym, sizeof(sym), "?Tokenize%sQEBA?AV12@PEBDAEAH@Z", kCStrA);
+    auto tokenize = resolve<FnTokenize>("mfc140.dll", sym);
+    snprintf(sym, sizeof(sym), "?SpanIncluding%sQEBA?AV12@PEBD@Z", kCStrA);
+    auto span_inc = resolve<FnSpan>("mfc140.dll", sym);
+    snprintf(sym, sizeof(sym), "?Collate%sQEBAHPEBD@Z", kCStrA);
+    auto collate = resolve<FnCollate>("mfc140.dll", sym);
+    snprintf(sym, sizeof(sym), "?ReverseFind%sQEBAHD@Z", kCStrA);
+    auto reverse_find = resolve<FnReverseFind>("mfc140.dll", sym);
+    snprintf(sym, sizeof(sym), "?Trim%sQEAAXD@Z", kCStrA);
+    auto trim_char = resolve<FnTrimChar>("mfc140.dll", sym);
+    snprintf(sym, sizeof(sym), "?Trim%sQEAAXPEBD@Z", kCStrA);
+    auto trim_set = resolve<FnTrimSet>("mfc140.dll", sym);
+    CHECK(tokenize && span_inc && collate && reverse_find && trim_char &&
+              trim_set,
+          "CString remainder symbols resolve");
+    StrObj csv{nullptr};
+    ctor_a(&csv, "alpha,beta,,gamma");
+    int start = 0;
+    StrObj tok = tokenize(&csv, ",", &start);
+    CHECK(strcmp(get_string(&tok), "alpha") == 0 && start == 6,
+          "Tokenize first");
+    dtor(&tok);
+    tok = tokenize(&csv, ",", &start);
+    CHECK(strcmp(get_string(&tok), "beta") == 0, "Tokenize second");
+    dtor(&tok);
+    tok = tokenize(&csv, ",", &start);
+    CHECK(strcmp(get_string(&tok), "gamma") == 0 && start == -1,
+          "Tokenize skips empty, ends -1");
+    dtor(&tok);
+    dtor(&csv);
+    StrObj digits{nullptr};
+    ctor_a(&digits, "123abc");
+    StrObj span = span_inc(&digits, "0123456789");
+    CHECK(strcmp(get_string(&span), "123") == 0, "SpanIncluding digits");
+    dtor(&span);
+    CHECK(collate(&digits, "123abc") == 0, "Collate equal");
+    CHECK(reverse_find(&digits, 'b') == 4, "ReverseFind");
+    CHECK(reverse_find(&digits, 'z') == -1, "ReverseFind missing");
+    dtor(&digits);
+    StrObj padded{nullptr};
+    ctor_a(&padded, "xxhixx");
+    trim_char(&padded, 'x');
+    CHECK(strcmp(get_string(&padded), "hi") == 0, "Trim(char)");
+    assign(&padded, "ababa");
+    trim_set(&padded, "ab");
+    CHECK(get_length(&padded) == 0, "Trim(set) all");
+    dtor(&padded);
+  }
+
+  // ---- geometry ----
+  {
+    struct Pt {
+      int x, y;
+    };
+    struct Rc {
+      int left, top, right, bottom;
+    };
+    typedef int(TRT_GUEST_ABI* FnPtInRect)(const Rc*, Pt);
+    typedef int(TRT_GUEST_ABI* FnIntersect)(Rc*, const Rc*, const Rc*);
+    typedef void(TRT_GUEST_ABI* FnNormalize)(Rc*);
+    auto pt_in = resolve<FnPtInRect>("mfc140.dll",
+                                     "?PtInRect@CRect@@QEBAHUtagPOINT@@@Z");
+    auto intersect = resolve<FnIntersect>(
+        "mfc140.dll", "?IntersectRect@CRect@@QEAAHPEBUtagRECT@@0@Z");
+    auto normalize =
+        resolve<FnNormalize>("mfc140.dll", "?NormalizeRect@CRect@@QEAAXXZ");
+    CHECK(pt_in && intersect && normalize, "CRect symbols resolve");
+    Rc r{0, 0, 10, 10};
+    CHECK(pt_in(&r, Pt{5, 5}) == 1, "PtInRect inside");
+    CHECK(pt_in(&r, Pt{10, 5}) == 0, "PtInRect right edge excluded");
+    Rc a{0, 0, 10, 10}, b{5, 5, 20, 20}, out{0, 0, 0, 0};
+    CHECK(intersect(&out, &a, &b) == 1 && out.left == 5 && out.top == 5 &&
+              out.right == 10 && out.bottom == 10,
+          "IntersectRect");
+    Rc flipped{10, 10, 0, 0};
+    normalize(&flipped);
+    CHECK(flipped.left == 0 && flipped.right == 10, "NormalizeRect");
+  }
+
+  // ---- CTime / CTimeSpan ----
+  {
+    setenv("TZ", "UTC0", 1);
+    tzset();
+    typedef void*(TRT_GUEST_ABI* FnTimeCtor)(void*, int, int, int, int, int,
+                                             int, int);
+    typedef int(TRT_GUEST_ABI* FnTimeField)(const void*);
+    typedef StrObj(TRT_GUEST_ABI* FnTimeFormat)(const void*, const char*);
+    typedef void*(TRT_GUEST_ABI* FnSpanCtor)(void*, int, int, int, int);
+    typedef long long(TRT_GUEST_ABI* FnSpanDays)(const void*);
+    auto time_ctor = resolve<FnTimeCtor>(
+        "mfc140.dll", "??0CTime@@QEAA@HHHHHHH@Z");
+    auto get_year =
+        resolve<FnTimeField>("mfc140.dll", "?GetYear@CTime@@QEBAHXZ");
+    auto get_month =
+        resolve<FnTimeField>("mfc140.dll", "?GetMonth@CTime@@QEBAHXZ");
+    auto get_day =
+        resolve<FnTimeField>("mfc140.dll", "?GetDay@CTime@@QEBAHXZ");
+    char sym[512];
+    snprintf(sym, sizeof(sym),
+             "?Format@CTime@@QEBA?AV?$CStringT@DU?$StrTraitMFC_DLL@DU?"
+             "$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@PEBD@Z");
+    auto time_format = resolve<FnTimeFormat>("mfc140.dll", sym);
+    auto span_ctor = resolve<FnSpanCtor>(
+        "mfc140.dll", "??0CTimeSpan@@QEAA@JHHH@Z");
+    auto span_days =
+        resolve<FnSpanDays>("mfc140.dll", "?GetDays@CTimeSpan@@QEBA_JXZ");
+    CHECK(time_ctor && get_year && get_month && get_day && time_format &&
+              span_ctor && span_days,
+          "CTime symbols resolve");
+    long long t = 0;
+    time_ctor(&t, 2026, 12, 22, 11, 46, 55, -1);
+    CHECK(get_year(&t) == 2026 && get_month(&t) == 12 && get_day(&t) == 22,
+          "CTime fields round-trip (UTC)");
+    StrObj fmt = time_format(&t, "%Y-%m-%d %H:%M");
+    CHECK(strcmp(get_string(&fmt), "2026-12-22 11:46") == 0,
+          "CTime::Format");
+    dtor(&fmt);
+    long long span = 0;
+    span_ctor(&span, 2, 3, 4, 5);
+    CHECK(span_days(&span) == 2, "CTimeSpan GetDays");
+  }
+
+  // ---- containers ----
+  {
+    typedef void*(TRT_GUEST_ABI* FnCtorObj)(void*);
+    typedef void*(TRT_GUEST_ABI* FnCtorBlock)(void*, long long);
+    typedef void(TRT_GUEST_ABI* FnDtorObj)(void*);
+    typedef long long(TRT_GUEST_ABI* FnAddByte)(void*, int);
+    typedef int(TRT_GUEST_ABI* FnGetAtByte)(const void*, long long);
+    typedef long long(TRT_GUEST_ABI* FnAddStr)(void*, const StrObj*);
+    typedef const StrObj*(TRT_GUEST_ABI* FnGetAtStr)(const void*,
+                                                     long long);
+    typedef void*(TRT_GUEST_ABI* FnAddTail)(void*, const StrObj*);
+    typedef const StrObj*(TRT_GUEST_ABI* FnGetNext)(const void*, void**);
+    typedef void(TRT_GUEST_ABI* FnMapSetAt)(void*, const StrObj*,
+                                            const StrObj*);
+    typedef int(TRT_GUEST_ABI* FnMapLookup)(const void*, const StrObj*,
+                                            StrObj*);
+    auto byte_ctor =
+        resolve<FnCtorObj>("mfc140.dll", "??0CByteArray@@QEAA@XZ");
+    auto byte_dtor =
+        resolve<FnDtorObj>("mfc140.dll", "??1CByteArray@@UEAA@XZ");
+    auto byte_add =
+        resolve<FnAddByte>("mfc140.dll", "?Add@CByteArray@@QEAA_JE@Z");
+    auto byte_getat =
+        resolve<FnGetAtByte>("mfc140.dll", "?GetAt@CByteArray@@QEBAE_J@Z");
+    CHECK(byte_ctor && byte_dtor && byte_add && byte_getat,
+          "CByteArray symbols resolve");
+    unsigned char byte_arr[64] = {};
+    byte_ctor(byte_arr);
+    CHECK(byte_add(byte_arr, 7) == 0 && byte_add(byte_arr, 9) == 1,
+          "CByteArray::Add indices");
+    CHECK(byte_getat(byte_arr, 0) == 7 && byte_getat(byte_arr, 1) == 9,
+          "CByteArray::GetAt");
+    // Guest inline view: m_nSize at offset 16.
+    CHECK(*(long long*)(byte_arr + 16) == 2, "CByteArray m_nSize layout");
+    byte_dtor(byte_arr);
+
+    char sym[512];
+    auto strarr_ctor =
+        resolve<FnCtorObj>("mfc140.dll", "??0CStringArray@@QEAA@XZ");
+    auto strarr_dtor =
+        resolve<FnDtorObj>("mfc140.dll", "??1CStringArray@@UEAA@XZ");
+    snprintf(sym, sizeof(sym), "?Add@CStringArray@@QEAA_JAEBV?$CStringT@DU?$StrTraitMFC_DLL@DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@@Z");
+    auto strarr_add = resolve<FnAddStr>("mfc140.dll", sym);
+    snprintf(sym, sizeof(sym),
+             "?GetAt@CStringArray@@QEBAAEBV?$CStringT@DU?$StrTraitMFC_DLL@DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@_J@Z");
+    auto strarr_getat = resolve<FnGetAtStr>("mfc140.dll", sym);
+    CHECK(strarr_ctor && strarr_dtor && strarr_add && strarr_getat,
+          "CStringArray symbols resolve");
+    unsigned char str_arr[64] = {};
+    strarr_ctor(str_arr);
+    StrObj one{nullptr}, two{nullptr};
+    ctor_a(&one, "one");
+    ctor_a(&two, "two");
+    strarr_add(str_arr, &one);
+    strarr_add(str_arr, &two);
+    CHECK(strcmp(get_string(strarr_getat(str_arr, 1)), "two") == 0,
+          "CStringArray::GetAt");
+    dtor(&one);
+    dtor(&two);
+    CHECK(strcmp(get_string(strarr_getat(str_arr, 0)), "one") == 0,
+          "CStringArray owns copies");
+    strarr_dtor(str_arr);
+
+    auto list_ctor =
+        resolve<FnCtorBlock>("mfc140.dll", "??0CStringList@@QEAA@_J@Z");
+    auto list_dtor =
+        resolve<FnDtorObj>("mfc140.dll", "??1CStringList@@UEAA@XZ");
+    snprintf(sym, sizeof(sym),
+             "?AddTail@CStringList@@QEAAPEAU__POSITION@@AEBV?$CStringT@DU?$StrTraitMFC_DLL@DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@@Z");
+    auto list_add_tail = resolve<FnAddTail>("mfc140.dll", sym);
+    snprintf(sym, sizeof(sym),
+             "?GetNext@CStringList@@QEBAAEBV?$CStringT@DU?$StrTraitMFC_DLL@DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@AEAPEAU__POSITION@@@Z");
+    auto list_get_next = resolve<FnGetNext>("mfc140.dll", sym);
+    CHECK(list_ctor && list_dtor && list_add_tail && list_get_next,
+          "CStringList symbols resolve");
+    unsigned char list_obj[96] = {};
+    list_ctor(list_obj, 10);
+    StrObj first{nullptr}, second{nullptr};
+    ctor_a(&first, "first");
+    ctor_a(&second, "second");
+    void* pos = list_add_tail(list_obj, &first);
+    list_add_tail(list_obj, &second);
+    CHECK(pos != nullptr, "CStringList::AddTail POSITION");
+    CHECK(*(long long*)(list_obj + 24) == 2, "CStringList m_nCount layout");
+    const StrObj* v = list_get_next(list_obj, &pos);
+    CHECK(v && strcmp(get_string(v), "first") == 0 && pos != nullptr,
+          "CStringList::GetNext first");
+    v = list_get_next(list_obj, &pos);
+    CHECK(v && strcmp(get_string(v), "second") == 0 && pos == nullptr,
+          "CStringList::GetNext second, ends NULL");
+    dtor(&first);
+    dtor(&second);
+    list_dtor(list_obj);
+
+    auto map_ctor = resolve<FnCtorBlock>(
+        "mfc140.dll", "??0CMapStringToString@@QEAA@_J@Z");
+    auto map_dtor =
+        resolve<FnDtorObj>("mfc140.dll", "??1CMapStringToString@@UEAA@XZ");
+    snprintf(sym, sizeof(sym),
+             "?SetAt@CMapStringToString@@QEAAXAEBV?$CStringT@DU?$StrTraitMFC_DLL@DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@0@Z");
+    auto map_set_at = resolve<FnMapSetAt>("mfc140.dll", sym);
+    snprintf(sym, sizeof(sym),
+             "?Lookup@CMapStringToString@@QEBAHAEBV?$CStringT@DU?$StrTraitMFC_DLL@DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@AEAV23@@Z");
+    auto map_lookup = resolve<FnMapLookup>("mfc140.dll", sym);
+    CHECK(map_ctor && map_dtor && map_set_at && map_lookup,
+          "CMapStringToString symbols resolve");
+    unsigned char map_obj[96] = {};
+    map_ctor(map_obj, 10);
+    StrObj key{nullptr}, val{nullptr}, out{nullptr};
+    ctor_a(&key, "answer");
+    ctor_a(&val, "42");
+    ctor_empty(&out);
+    map_set_at(map_obj, &key, &val);
+    CHECK(*(long long*)(map_obj + 24) == 1, "CMap m_nCount layout");
+    CHECK(map_lookup(map_obj, &key, &out) == 1 &&
+              strcmp(get_string(&out), "42") == 0,
+          "CMapStringToString Lookup hit");
+    assign(&key, "missing");
+    CHECK(map_lookup(map_obj, &key, &out) == 0,
+          "CMapStringToString Lookup miss FALSE");
+    dtor(&key);
+    dtor(&val);
+    dtor(&out);
+    map_dtor(map_obj);
+  }
+
+  // ---- CFile / CStdioFile / CArchive over the VFS ----
+  {
+    char dir_template[] = "/tmp/mfc2_test_XXXXXX";
+    char* dir = mkdtemp(dir_template);
+    CHECK(dir != nullptr, "mkdtemp for VFS");
+    if (dir) trt_vfs_mount("z:", dir);
+    typedef void*(TRT_GUEST_ABI* FnCtorObj)(void*);
+    typedef void(TRT_GUEST_ABI* FnDtorObj)(void*);
+    typedef int(TRT_GUEST_ABI* FnFileOpen)(void*, const char*,
+                                           unsigned int, void*);
+    typedef void(TRT_GUEST_ABI* FnFileWrite)(void*, const void*,
+                                             unsigned int);
+    typedef unsigned int(TRT_GUEST_ABI* FnFileRead)(void*, void*,
+                                                    unsigned int);
+    typedef unsigned long long(TRT_GUEST_ABI* FnFileSeek)(void*, long long,
+                                                          unsigned int);
+    typedef unsigned long long(TRT_GUEST_ABI* FnFileLen)(const void*);
+    typedef void(TRT_GUEST_ABI* FnFileClose)(void*);
+    auto file_ctor = resolve<FnCtorObj>("mfc140.dll", "??0CFile@@QEAA@XZ");
+    auto file_dtor =
+        resolve<FnDtorObj>("mfc140.dll", "??1CFile@@UEAA@XZ");
+    auto file_open = resolve<FnFileOpen>(
+        "mfc140.dll", "?Open@CFile@@UEAAHPEBDIPEAVCFileException@@@Z");
+    auto file_write =
+        resolve<FnFileWrite>("mfc140.dll", "?Write@CFile@@UEAAXPEBXI@Z");
+    auto file_read =
+        resolve<FnFileRead>("mfc140.dll", "?Read@CFile@@UEAAIPEAXI@Z");
+    auto file_seek =
+        resolve<FnFileSeek>("mfc140.dll", "?Seek@CFile@@UEAA_K_JI@Z");
+    auto file_len =
+        resolve<FnFileLen>("mfc140.dll", "?GetLength@CFile@@UEBA_KXZ");
+    auto file_close =
+        resolve<FnFileClose>("mfc140.dll", "?Close@CFile@@UEAAXXZ");
+    CHECK(file_ctor && file_dtor && file_open && file_write && file_read &&
+              file_seek && file_len && file_close,
+          "CFile symbols resolve");
+    unsigned char file_obj[128] = {};
+    file_ctor(file_obj);
+    // modeCreate | modeReadWrite
+    CHECK(file_open(file_obj, "z:\\mfc2test.bin", 0x1000 | 2, nullptr) ==
+              1,
+          "CFile::Open create in VFS");
+    file_write(file_obj, "hello file", 10);
+    CHECK(file_len(file_obj) == 10, "CFile::GetLength");
+    CHECK(file_seek(file_obj, 0, 0) == 0, "CFile::Seek begin");
+    char rbuf[16] = {};
+    CHECK(file_read(file_obj, rbuf, 10) == 10 &&
+              strcmp(rbuf, "hello file") == 0,
+          "CFile write/read round-trip");
+    file_close(file_obj);
+    // Missing file: FALSE + real exception cause, never fake success.
+    unsigned char exc_obj[64] = {};
+    CHECK(file_open(file_obj, "z:\\does-not-exist.bin", 0, exc_obj) == 0,
+          "CFile::Open missing FALSE");
+    CHECK(*(int*)(exc_obj + 16) == 2,
+          "CFileException cause fileNotFound filled");
+    file_dtor(file_obj);
+
+    // CArchive serialization round-trip.
+    typedef void*(TRT_GUEST_ABI* FnArcCtor)(void*, void*, unsigned int,
+                                            unsigned int, void*);
+    typedef void*(TRT_GUEST_ABI* FnArcOutInt)(void*, int);
+    typedef void*(TRT_GUEST_ABI* FnArcOutStr)(void*, const StrObj*);
+    typedef void*(TRT_GUEST_ABI* FnArcInInt)(void*, int*);
+    typedef void*(TRT_GUEST_ABI* FnArcInStr)(void*, StrObj*);
+    typedef void(TRT_GUEST_ABI* FnArcClose)(void*);
+    auto arc_ctor = resolve<FnArcCtor>(
+        "mfc140.dll", "??0CArchive@@QEAA@PEAVCFile@@IIPEAX@Z");
+    auto arc_out_int =
+        resolve<FnArcOutInt>("mfc140.dll", "??6CArchive@@QEAAAEAV0@H@Z");
+    char sym[512];
+    snprintf(sym, sizeof(sym),
+             "??6CArchive@@QEAAAEAV0@AEBV?$CStringT@DU?$StrTraitMFC_DLL@"
+             "DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@@Z");
+    auto arc_out_str = resolve<FnArcOutStr>("mfc140.dll", sym);
+    auto arc_in_int =
+        resolve<FnArcInInt>("mfc140.dll", "??5CArchive@@QEAAAEAV0@AEAH@Z");
+    snprintf(sym, sizeof(sym),
+             "??5CArchive@@QEAAAEAV0@AEAV?$CStringT@DU?$StrTraitMFC_DLL@"
+             "DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@@Z");
+    auto arc_in_str = resolve<FnArcInStr>("mfc140.dll", sym);
+    auto arc_close =
+        resolve<FnArcClose>("mfc140.dll", "?Close@CArchive@@QEAAXXZ");
+    CHECK(arc_ctor && arc_out_int && arc_out_str && arc_in_int &&
+              arc_in_str && arc_close,
+          "CArchive symbols resolve");
+    unsigned char file2[128] = {};
+    file_ctor(file2);
+    CHECK(file_open(file2, "z:\\mfc2arc.bin", 0x1000 | 2, nullptr) == 1,
+          "CArchive backing file open (store)");
+    unsigned char arc_obj[128] = {};
+    arc_ctor(arc_obj, file2, 0, 4096, nullptr);  // store
+    StrObj payload{nullptr};
+    ctor_a(&payload, "serialized!");
+    arc_out_int(arc_obj, 12345);
+    arc_out_str(arc_obj, &payload);
+    arc_close(arc_obj);
+    file_close(file2);
+    CHECK(file_open(file2, "z:\\mfc2arc.bin", 0, nullptr) == 1,
+          "CArchive backing file open (load)");
+    unsigned char arc2[128] = {};
+    arc_ctor(arc2, file2, 1, 4096, nullptr);  // load
+    int loaded_int = 0;
+    StrObj loaded_str{nullptr};
+    ctor_empty(&loaded_str);
+    arc_in_int(arc2, &loaded_int);
+    arc_in_str(arc2, &loaded_str);
+    CHECK(loaded_int == 12345, "CArchive int round-trip");
+    CHECK(strcmp(get_string(&loaded_str), "serialized!") == 0,
+          "CArchive CString round-trip");
+    arc_close(arc2);
+    file_close(file2);
+    file_dtor(file2);
+    dtor(&payload);
+    dtor(&loaded_str);
+
+    // CStdioFile text round-trip.
+    typedef void(TRT_GUEST_ABI* FnWriteString)(void*, const char*);
+    typedef int(TRT_GUEST_ABI* FnReadString)(void*, StrObj*);
+    auto stdio_ctor =
+        resolve<FnCtorObj>("mfc140.dll", "??0CStdioFile@@QEAA@XZ");
+    auto stdio_open = resolve<FnFileOpen>(
+        "mfc140.dll",
+        "?Open@CStdioFile@@UEAAHPEBDIPEAVCFileException@@@Z");
+    auto stdio_write = resolve<FnWriteString>(
+        "mfc140.dll", "?WriteString@CStdioFile@@UEAAXPEBD@Z");
+    snprintf(sym, sizeof(sym),
+             "?ReadString@CStdioFile@@UEAAHAEAV?$CStringT@DU?"
+             "$StrTraitMFC_DLL@DU?$ChTraitsCRT@D@ATL@@@ATL@@@ATL@@@Z");
+    auto stdio_read = resolve<FnReadString>("mfc140.dll", sym);
+    CHECK(stdio_ctor && stdio_open && stdio_write && stdio_read,
+          "CStdioFile symbols resolve");
+    unsigned char stdio_obj[128] = {};
+    stdio_ctor(stdio_obj);
+    CHECK(stdio_open(stdio_obj, "z:\\mfc2text.txt", 0x1000 | 1, nullptr) ==
+              1,
+          "CStdioFile::Open create");
+    stdio_write(stdio_obj, "line one\n");
+    file_close(stdio_obj);
+    CHECK(stdio_open(stdio_obj, "z:\\mfc2text.txt", 0, nullptr) == 1,
+          "CStdioFile::Open read");
+    StrObj line{nullptr};
+    ctor_empty(&line);
+    CHECK(stdio_read(stdio_obj, &line) == 1 &&
+              strcmp(get_string(&line), "line one") == 0,
+          "CStdioFile ReadString round-trip");
+    CHECK(stdio_read(stdio_obj, &line) == 0,
+          "CStdioFile ReadString EOF FALSE");
+    dtor(&line);
+    file_close(stdio_obj);
+    file_dtor(stdio_obj);
+  }
+
+  // ---- CObject runtime class + CException + Afx honesty ----
+  {
+    typedef void*(TRT_GUEST_ABI* FnCtorObj)(void*);
+    typedef void*(TRT_GUEST_ABI* FnGetRtc)(const void*);
+    typedef int(TRT_GUEST_ABI* FnIsKindOf)(const void*, const void*);
+    typedef void*(TRT_GUEST_ABI* FnFileExcCtor)(void*, int, int,
+                                                const char*);
+    typedef int(TRT_GUEST_ABI* FnGetErrMsg)(void*, char*, unsigned int,
+                                            unsigned int*);
+    typedef void*(TRT_GUEST_ABI* FnAfxGetMainWnd)();
+    auto file_ctor = resolve<FnCtorObj>("mfc140.dll", "??0CFile@@QEAA@XZ");
+    auto get_rtc = resolve<FnGetRtc>(
+        "mfc140.dll", "?GetRuntimeClass@CObject@@UEBAPEAUCRuntimeClass@@XZ");
+    auto is_kind_of = resolve<FnIsKindOf>(
+        "mfc140.dll", "?IsKindOf@CObject@@QEBAHPEBUCRuntimeClass@@@Z");
+    auto fileexc_ctor = resolve<FnFileExcCtor>(
+        "mfc140.dll", "??0CFileException@@QEAA@HJPEBD@Z");
+    auto get_err_msg = resolve<FnGetErrMsg>(
+        "mfc140.dll",
+        "?GetErrorMessage@CFileException@@UEAAHPEADIPEAI@Z");
+    auto afx_get_main_wnd =
+        resolve<FnAfxGetMainWnd>("mfc140u.dll", "?AfxGetMainWnd@@YAPEAVCWnd@@XZ");
+    CHECK(file_ctor && get_rtc && is_kind_of && fileexc_ctor &&
+              get_err_msg && afx_get_main_wnd,
+          "CObject/CException/Afx symbols resolve");
+    unsigned char file_obj[128] = {};
+    file_ctor(file_obj);
+    void* rtc = get_rtc(file_obj);
+    CHECK(rtc != nullptr && strcmp(*(const char**)rtc, "CFile") == 0,
+          "CFile runtime class name");
+    CHECK(is_kind_of(file_obj, rtc) == 1, "IsKindOf own class");
+    unsigned char exc_obj[64] = {};
+    fileexc_ctor(exc_obj, 2, 2, "z:\\nope.bin");
+    char msg[256] = {};
+    CHECK(get_err_msg(exc_obj, msg, sizeof(msg), nullptr) == 1 &&
+              strstr(msg, "could not be located") != nullptr,
+          "CFileException::GetErrorMessage real text");
+    CHECK(afx_get_main_wnd() == nullptr,
+          "AfxGetMainWnd NULL (no fake HWND)");
+  }
 
   // ---- arity: every registered symbol in the three modules answers ----
   int total = trt_module_export_count();

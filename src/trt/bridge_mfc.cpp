@@ -86,6 +86,11 @@
 // objects, mfc42/100/110/120 + atl100/110/120 module aliases, ordinal
 // imports. A title that needs those gets the plain verdict from the
 // named-fail log lines above, not synthesized behaviour.
+// MFC remainder slice 2 (2026-12-22): non-UI core depth
+// (CString remainder, geometry, CTime, containers,
+// CFile/CStdioFile/CArchive, CObject/CException).
+// See the slice-2 section before the tables include
+// for what is real vs parked named.
 #include "bridge_mfc.h"
 #include "bridge_msvcrt.h"
 #include "thunk.h"
@@ -101,6 +106,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
+#include <cstdint>
+#include <unordered_map>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #if defined(_WIN32)
 typedef va_list ms_va_list;
@@ -865,6 +879,111 @@ struct Str {
     data_of(s)->data_len = w;
     return hits;
   }
+  // ---- MFC remainder slice: Tokenize/Span/Collate/ReverseFind/Trim ----
+  static bool in_set(C ch, const C* set) {
+    if (!set) return false;
+    for (int i = 0; set[i]; ++i)
+      if (set[i] == ch) return true;
+    return false;
+  }
+  static StrObj TRT_GUEST_ABI Tokenize(const StrObj* s, const C* tokens,
+                                       int* start) {
+    StrObj r;
+    init_empty<C>(&r);
+    if (!start) return r;
+    const C* a = GetString(s);
+    int len = GetLength(s);
+    int i = *start;
+    if (i < 0) i = 0;
+    while (i < len && in_set(a[i], tokens)) ++i;
+    if (i >= len) {
+      *start = -1;
+      return r;
+    }
+    int j = i;
+    while (j < len && !in_set(a[j], tokens)) ++j;
+    set_chars<C>(&r, a + i, j - i);
+    *start = (j < len) ? j + 1 : -1;
+    return r;
+  }
+  static StrObj TRT_GUEST_ABI SpanIncluding(const StrObj* s, const C* set) {
+    StrObj r;
+    init_empty<C>(&r);
+    const C* a = GetString(s);
+    int len = GetLength(s), n = 0;
+    while (n < len && in_set(a[n], set)) ++n;
+    if (n > 0) set_chars<C>(&r, a, n);
+    return r;
+  }
+  static StrObj TRT_GUEST_ABI SpanExcluding(const StrObj* s, const C* set) {
+    StrObj r;
+    init_empty<C>(&r);
+    const C* a = GetString(s);
+    int len = GetLength(s), n = 0;
+    while (n < len && !in_set(a[n], set)) ++n;
+    if (n > 0) set_chars<C>(&r, a, n);
+    return r;
+  }
+  // Collate: MFC uses locale collation (strcoll/wcscoll). This runtime
+  // has no guest locale wired into MFC, so ASCII/code-point order is
+  // used and documented; CollateNoCase folds case first.
+  static int TRT_GUEST_ABI Collate(const StrObj* s, const C* other) {
+    return Compare(s, other);
+  }
+  static int TRT_GUEST_ABI CollateNoCase(const StrObj* s, const C* other) {
+    return CompareNoCase(s, other);
+  }
+  static int TRT_GUEST_ABI ReverseFind(const StrObj* s, int ch) {
+    const C* a = GetString(s);
+    for (int i = GetLength(s) - 1; i >= 0; --i)
+      if (a[i] == (C)ch) return i;
+    return -1;
+  }
+  static void trim_impl(StrObj* s, const C* set, int single, bool use_single,
+                        bool left, bool right) {
+    int len = GetLength(s);
+    if (!len) return;
+    const C* a = GetString(s);
+    int lo = 0, hi = len;
+    auto hit = [&](C ch) {
+      return use_single ? ch == (C)single : in_set(ch, set);
+    };
+    if (left)
+      while (lo < hi && hit(a[lo])) ++lo;
+    if (right)
+      while (hi > lo && hit(a[hi - 1])) --hi;
+    if (lo == 0 && hi == len) return;
+    std::vector<C> tmp(a + lo, a + hi);
+    set_chars<C>(s, tmp.data(), (int)tmp.size());
+  }
+  static void TRT_GUEST_ABI Trim_char(StrObj* s, int ch) {
+    trim_impl(s, nullptr, ch, true, true, true);
+  }
+  static void TRT_GUEST_ABI Trim_set(StrObj* s, const C* set) {
+    trim_impl(s, set, 0, false, true, true);
+  }
+  static void TRT_GUEST_ABI TrimLeft_char(StrObj* s, int ch) {
+    trim_impl(s, nullptr, ch, true, true, false);
+  }
+  static void TRT_GUEST_ABI TrimLeft_set(StrObj* s, const C* set) {
+    trim_impl(s, set, 0, false, true, false);
+  }
+  static void TRT_GUEST_ABI TrimRight_char(StrObj* s, int ch) {
+    trim_impl(s, nullptr, ch, true, false, true);
+  }
+  static void TRT_GUEST_ABI TrimRight_set(StrObj* s, const C* set) {
+    trim_impl(s, set, 0, false, false, true);
+  }
+  static int TRT_GUEST_ABI GetAt(const StrObj* s, int index) {
+    if (index < 0 || index >= GetLength(s)) return 0;
+    return (int)(unsigned int)GetString(s)[index];
+  }
+  static void TRT_GUEST_ABI SetAt(StrObj* s, int index, int ch) {
+    int len = GetLength(s);
+    if (index < 0 || index >= len) return;
+    if (!prepare_write<C>(s, len)) return;
+    reinterpret_cast<C*>(s->psz)[index] = (C)ch;
+  }
   static int TRT_GUEST_ABI LoadString(StrObj* s, unsigned int id) {
     char buf[96];
     snprintf(buf, sizeof(buf), "CString::LoadString(%u)", id);
@@ -1381,6 +1500,2831 @@ int TRT_GUEST_ABI dll_unregister_server() {
 }
 int TRT_GUEST_ABI dll_install(int, void*) {
   return atl_notimpl("DllInstall (MFC/ATL)");
+}
+
+}  // namespace
+
+// ---- MFC remainder slice (2026-12-22): non-UI core depth --------------
+// Real here: CString Tokenize/Span/Collate/ReverseFind/Trim overloads
+// (in Str above), CPoint/CSize/CRect geometry, CTime/CTimeSpan, the
+// concrete MFC containers (CByteArray..CStringArray, CStringList/
+// CPtrList/CObList, CMapStringToString..CMapPtrToWord) with the
+// header-documented member layout so guest inline GetSize/GetCount
+// read true values, CFile/CStdioFile over the VFS (real host file
+// I/O, real errors), CArchive primitive/CString serialization over
+// CFile, CObject runtime-class identity (IsKindOf chain walk) and
+// CException-family error messages. Parked named, never faked:
+// document/view + controls (existing UI named-fails), MFC exception
+// THROWING (AfxThrow* log and return -- a host throw cannot unwind
+// guest EH frames; the exception objects themselves are real),
+// CFile::Duplicate, CFile::SetStatus, CException::ReportError (it
+// would show a message box), AfxGetMainWnd (nullptr, no fake HWND),
+// PE32 execution of the new classes (x86_mfc.inc named-fails them;
+// CString Tokenize/Span are real there too). Object layouts written
+// are the MFC header layouts (vptr first, then documented members);
+// virtual dispatch through our vtable still named-fails like the UI
+// slice -- imported-method calls are the real path.
+namespace {
+
+// CRuntimeClass layout (MFC header): name, object size, schema,
+// create fn, get-base fn, base class ptr, then more we do not touch.
+struct RtcLayout {
+  const char* name;
+  int object_size;
+  unsigned int schema;
+  void* create_fn;
+  void* get_base_fn;
+  RtcLayout* base;
+  void* rest[4];
+};
+RtcLayout g_rtc_cobject{"CObject", 8, 0xFFFF, nullptr, nullptr, nullptr, {}};
+RtcLayout g_rtc_cfile{"CFile", 64, 0xFFFF, nullptr, nullptr, &g_rtc_cobject, {}};
+RtcLayout g_rtc_cstdiofile{"CStdioFile", 72, 0xFFFF, nullptr, nullptr,
+                           &g_rtc_cfile, {}};
+RtcLayout g_rtc_cexception{"CException", 16, 0xFFFF, nullptr, nullptr,
+                           &g_rtc_cobject, {}};
+RtcLayout g_rtc_cmemoryexception{"CMemoryException", 16, 0xFFFF, nullptr,
+                                 nullptr, &g_rtc_cexception, {}};
+RtcLayout g_rtc_cnotsupportedexception{
+    "CNotSupportedException", 16, 0xFFFF, nullptr, nullptr,
+    &g_rtc_cexception, {}};
+RtcLayout g_rtc_cresourceexception{"CResourceException", 16, 0xFFFF, nullptr,
+                                   nullptr, &g_rtc_cexception, {}};
+RtcLayout g_rtc_cuserexception{"CUserException", 16, 0xFFFF, nullptr, nullptr,
+                               &g_rtc_cexception, {}};
+RtcLayout g_rtc_cinvalidargexception{
+    "CInvalidArgException", 16, 0xFFFF, nullptr, nullptr, &g_rtc_cexception,
+    {}};
+RtcLayout g_rtc_cfileexception{"CFileException", 32, 0xFFFF, nullptr, nullptr,
+                               &g_rtc_cexception, {}};
+RtcLayout g_rtc_carchiveexception{"CArchiveException", 32, 0xFFFF, nullptr,
+                                  nullptr, &g_rtc_cexception, {}};
+#define MFC2_RTC_CONTAINER(name)                                            \
+  RtcLayout g_rtc_##name{#name, 40, 0xFFFF, nullptr, nullptr,               \
+                         &g_rtc_cobject, {}}
+MFC2_RTC_CONTAINER(CByteArray);
+MFC2_RTC_CONTAINER(CWordArray);
+MFC2_RTC_CONTAINER(CDWordArray);
+MFC2_RTC_CONTAINER(CUIntArray);
+MFC2_RTC_CONTAINER(CPtrArray);
+MFC2_RTC_CONTAINER(CObArray);
+MFC2_RTC_CONTAINER(CStringArray);
+MFC2_RTC_CONTAINER(CStringList);
+MFC2_RTC_CONTAINER(CPtrList);
+MFC2_RTC_CONTAINER(CObList);
+MFC2_RTC_CONTAINER(CMapStringToString);
+MFC2_RTC_CONTAINER(CMapStringToPtr);
+MFC2_RTC_CONTAINER(CMapPtrToPtr);
+MFC2_RTC_CONTAINER(CMapWordToPtr);
+MFC2_RTC_CONTAINER(CMapPtrToWord);
+#undef MFC2_RTC_CONTAINER
+
+std::mutex g_mfc2_mu;
+std::unordered_map<void*, RtcLayout*> g_obj_rtc;
+
+void obj_set_rtc(void* o, RtcLayout* rtc) {
+  if (!o) return;
+  std::lock_guard<std::mutex> lock(g_mfc2_mu);
+  g_obj_rtc[o] = rtc;
+}
+RtcLayout* obj_get_rtc(const void* o) {
+  std::lock_guard<std::mutex> lock(g_mfc2_mu);
+  auto it = g_obj_rtc.find(const_cast<void*>(o));
+  return it == g_obj_rtc.end() ? &g_rtc_cobject : it->second;
+}
+bool rtc_is_derived(const RtcLayout* rtc, const RtcLayout* base) {
+  if (!rtc || !base) return false;
+  for (int depth = 0; rtc && depth < 64; ++depth) {
+    if (rtc == base) return true;
+    if (rtc->name && base->name && strcmp(rtc->name, base->name) == 0)
+      return true;
+    const RtcLayout* next = rtc->base;
+    if (!next && rtc->get_base_fn) {
+      typedef RtcLayout*(TRT_GUEST_ABI* GetBaseFn)();
+      next = reinterpret_cast<GetBaseFn>(rtc->get_base_fn)();
+    }
+    rtc = next;
+  }
+  return false;
+}
+
+void* TRT_GUEST_ABI obj_ctor(UiObj* o) {
+  if (o) {
+    o->vtbl = g_ui_vtbl;
+    std::lock_guard<std::mutex> lock(g_mfc2_mu);
+    if (!g_obj_rtc.count(o)) g_obj_rtc[o] = &g_rtc_cobject;
+  }
+  return o;
+}
+void TRT_GUEST_ABI obj_dtor(UiObj* o) {
+  if (!o) return;
+  std::lock_guard<std::mutex> lock(g_mfc2_mu);
+  g_obj_rtc.erase(o);
+}
+void TRT_GUEST_ABI obj_serialize(void*, void*) {
+  // CObject::Serialize default is genuinely empty in MFC.
+}
+void TRT_GUEST_ABI obj_assert_valid(const void*) {}
+void TRT_GUEST_ABI obj_dump(const void*, void*) {}
+void* TRT_GUEST_ABI obj_get_runtime_class(const void* o) {
+  return obj_get_rtc(o);
+}
+int TRT_GUEST_ABI obj_is_kind_of(const void* o, const RtcLayout* rtc) {
+  return rtc_is_derived(obj_get_rtc(o), rtc) ? 1 : 0;
+}
+int TRT_GUEST_ABI obj_is_serializable(const void* o) {
+  RtcLayout* rtc = obj_get_rtc(o);
+  return (rtc && rtc->schema != 0xFFFF) ? 1 : 0;
+}
+void* TRT_GUEST_ABI obj_operator_new(size_t n) { return malloc(n ? n : 1); }
+void TRT_GUEST_ABI obj_operator_delete(void* p) { free(p); }
+void* TRT_GUEST_ABI rtc_create_object(RtcLayout* rtc) {
+  if (rtc && rtc->create_fn) {
+    typedef void*(TRT_GUEST_ABI* CreateFn)();
+    return reinterpret_cast<CreateFn>(rtc->create_fn)();
+  }
+  named_log(rtc && rtc->name ? rtc->name : "CRuntimeClass::CreateObject",
+            "MFC dynamic creation unsupported (NOT SUPPORTED - class has "
+            "no create function registered with this runtime)");
+  return nullptr;
+}
+int TRT_GUEST_ABI rtc_is_derived_from(const RtcLayout* rtc,
+                                      const RtcLayout* base) {
+  return rtc_is_derived(rtc, base) ? 1 : 0;
+}
+
+// ---- CPoint / CSize / CRect (header layouts: LONG pairs / RECT) ------
+struct PtLayout {
+  int x, y;
+};
+struct SzLayout {
+  int cx, cy;
+};
+struct RcLayout {
+  int left, top, right, bottom;
+};
+void* TRT_GUEST_ABI pt_ctor(PtLayout* p) {
+  if (p) *p = {0, 0};
+  return p;
+}
+void* TRT_GUEST_ABI pt_ctor_xy(PtLayout* p, int x, int y) {
+  if (p) *p = {x, y};
+  return p;
+}
+void* TRT_GUEST_ABI pt_ctor_point(PtLayout* p, PtLayout v) {
+  if (p) *p = v;
+  return p;
+}
+void* TRT_GUEST_ABI pt_ctor_size(PtLayout* p, SzLayout v) {
+  if (p) *p = {v.cx, v.cy};
+  return p;
+}
+void TRT_GUEST_ABI pt_offset_xy(PtLayout* p, int x, int y) {
+  if (p) {
+    p->x += x;
+    p->y += y;
+  }
+}
+void TRT_GUEST_ABI pt_offset_point(PtLayout* p, PtLayout v) {
+  pt_offset_xy(p, v.x, v.y);
+}
+void TRT_GUEST_ABI pt_offset_size(PtLayout* p, SzLayout v) {
+  pt_offset_xy(p, v.cx, v.cy);
+}
+int TRT_GUEST_ABI pt_eq(const PtLayout* p, PtLayout v) {
+  return p && p->x == v.x && p->y == v.y ? 1 : 0;
+}
+int TRT_GUEST_ABI pt_ne(const PtLayout* p, PtLayout v) {
+  return pt_eq(p, v) ? 0 : 1;
+}
+void TRT_GUEST_ABI pt_add_assign_size(PtLayout* p, SzLayout v) {
+  pt_offset_xy(p, v.cx, v.cy);
+}
+void TRT_GUEST_ABI pt_add_assign_point(PtLayout* p, PtLayout v) {
+  pt_offset_xy(p, v.x, v.y);
+}
+void TRT_GUEST_ABI pt_sub_assign_size(PtLayout* p, SzLayout v) {
+  pt_offset_xy(p, -v.cx, -v.cy);
+}
+void TRT_GUEST_ABI pt_sub_assign_point(PtLayout* p, PtLayout v) {
+  pt_offset_xy(p, -v.x, -v.y);
+}
+PtLayout TRT_GUEST_ABI pt_add_size(const PtLayout* p, SzLayout v) {
+  return PtLayout{p ? p->x + v.cx : v.cx, p ? p->y + v.cy : v.cy};
+}
+PtLayout TRT_GUEST_ABI pt_sub_size(const PtLayout* p, SzLayout v) {
+  return PtLayout{p ? p->x - v.cx : -v.cx, p ? p->y - v.cy : -v.cy};
+}
+PtLayout TRT_GUEST_ABI pt_add_point(const PtLayout* p, PtLayout v) {
+  return PtLayout{p ? p->x + v.x : v.x, p ? p->y + v.y : v.y};
+}
+SzLayout TRT_GUEST_ABI pt_sub_point(const PtLayout* p, PtLayout v) {
+  return SzLayout{p ? p->x - v.x : -v.x, p ? p->y - v.y : -v.y};
+}
+PtLayout TRT_GUEST_ABI pt_neg(const PtLayout* p) {
+  return PtLayout{p ? -p->x : 0, p ? -p->y : 0};
+}
+void* TRT_GUEST_ABI sz_ctor(SzLayout* s) {
+  if (s) *s = {0, 0};
+  return s;
+}
+void* TRT_GUEST_ABI sz_ctor_xy(SzLayout* s, int cx, int cy) {
+  if (s) *s = {cx, cy};
+  return s;
+}
+void* TRT_GUEST_ABI sz_ctor_size(SzLayout* s, SzLayout v) {
+  if (s) *s = v;
+  return s;
+}
+void* TRT_GUEST_ABI sz_ctor_point(SzLayout* s, PtLayout v) {
+  if (s) *s = {v.x, v.y};
+  return s;
+}
+int TRT_GUEST_ABI sz_eq(const SzLayout* s, SzLayout v) {
+  return s && s->cx == v.cx && s->cy == v.cy ? 1 : 0;
+}
+int TRT_GUEST_ABI sz_ne(const SzLayout* s, SzLayout v) {
+  return sz_eq(s, v) ? 0 : 1;
+}
+void TRT_GUEST_ABI sz_add_assign(SzLayout* s, SzLayout v) {
+  if (s) {
+    s->cx += v.cx;
+    s->cy += v.cy;
+  }
+}
+void TRT_GUEST_ABI sz_sub_assign(SzLayout* s, SzLayout v) {
+  if (s) {
+    s->cx -= v.cx;
+    s->cy -= v.cy;
+  }
+}
+SzLayout TRT_GUEST_ABI sz_add(const SzLayout* s, SzLayout v) {
+  return SzLayout{s ? s->cx + v.cx : v.cx, s ? s->cy + v.cy : v.cy};
+}
+SzLayout TRT_GUEST_ABI sz_sub(const SzLayout* s, SzLayout v) {
+  return SzLayout{s ? s->cx - v.cx : -v.cx, s ? s->cy - v.cy : -v.cy};
+}
+SzLayout TRT_GUEST_ABI sz_neg(const SzLayout* s) {
+  return SzLayout{s ? -s->cx : 0, s ? -s->cy : 0};
+}
+PtLayout TRT_GUEST_ABI sz_add_point(const SzLayout* s, PtLayout v) {
+  return PtLayout{s ? s->cx + v.x : v.x, s ? s->cy + v.y : v.y};
+}
+PtLayout TRT_GUEST_ABI sz_sub_point(const SzLayout* s, PtLayout v) {
+  return PtLayout{v.x - (s ? s->cx : 0), v.y - (s ? s->cy : 0)};
+}
+void* TRT_GUEST_ABI rc_ctor(RcLayout* r) {
+  if (r) *r = {0, 0, 0, 0};
+  return r;
+}
+void* TRT_GUEST_ABI rc_ctor_ltrb(RcLayout* r, int l, int t, int rr, int b) {
+  if (r) *r = {l, t, rr, b};
+  return r;
+}
+void* TRT_GUEST_ABI rc_ctor_rect(RcLayout* r, const RcLayout* src) {
+  if (r) *r = src ? *src : RcLayout{0, 0, 0, 0};
+  return r;
+}
+void* TRT_GUEST_ABI rc_ctor_pt_sz(RcLayout* r, PtLayout p, SzLayout s) {
+  if (r) *r = {p.x, p.y, p.x + s.cx, p.y + s.cy};
+  return r;
+}
+void* TRT_GUEST_ABI rc_ctor_pt_pt(RcLayout* r, PtLayout tl, PtLayout br) {
+  if (r) *r = {tl.x, tl.y, br.x, br.y};
+  return r;
+}
+int TRT_GUEST_ABI rc_width(const RcLayout* r) {
+  return r ? r->right - r->left : 0;
+}
+int TRT_GUEST_ABI rc_height(const RcLayout* r) {
+  return r ? r->bottom - r->top : 0;
+}
+SzLayout TRT_GUEST_ABI rc_size(const RcLayout* r) {
+  return SzLayout{rc_width(r), rc_height(r)};
+}
+PtLayout* TRT_GUEST_ABI rc_top_left(RcLayout* r) {
+  return reinterpret_cast<PtLayout*>(r);
+}
+PtLayout* TRT_GUEST_ABI rc_bottom_right(RcLayout* r) {
+  return r ? reinterpret_cast<PtLayout*>(&r->right) : nullptr;
+}
+PtLayout TRT_GUEST_ABI rc_center(const RcLayout* r) {
+  if (!r) return PtLayout{0, 0};
+  return PtLayout{(r->left + r->right) / 2, (r->top + r->bottom) / 2};
+}
+int TRT_GUEST_ABI rc_is_empty(const RcLayout* r) {
+  return !r || r->left >= r->right || r->top >= r->bottom ? 1 : 0;
+}
+int TRT_GUEST_ABI rc_is_null(const RcLayout* r) {
+  return !r || (r->left == 0 && r->top == 0 && r->right == 0 &&
+                r->bottom == 0)
+             ? 1
+             : 0;
+}
+int TRT_GUEST_ABI rc_pt_in_rect(const RcLayout* r, PtLayout p) {
+  return r && p.x >= r->left && p.x < r->right && p.y >= r->top &&
+                 p.y < r->bottom
+             ? 1
+             : 0;
+}
+void TRT_GUEST_ABI rc_normalize(RcLayout* r) {
+  if (!r) return;
+  if (r->left > r->right) std::swap(r->left, r->right);
+  if (r->top > r->bottom) std::swap(r->top, r->bottom);
+}
+void rc_inflate(RcLayout* r, int l, int t, int rr, int b) {
+  if (!r) return;
+  r->left -= l;
+  r->top -= t;
+  r->right += rr;
+  r->bottom += b;
+}
+void TRT_GUEST_ABI rc_inflate_xy(RcLayout* r, int x, int y) {
+  rc_inflate(r, x, y, x, y);
+}
+void TRT_GUEST_ABI rc_inflate_size(RcLayout* r, SzLayout s) {
+  rc_inflate(r, s.cx, s.cy, s.cx, s.cy);
+}
+void TRT_GUEST_ABI rc_inflate_rect(RcLayout* r, const RcLayout* v) {
+  if (v) rc_inflate(r, v->left, v->top, v->right, v->bottom);
+}
+void TRT_GUEST_ABI rc_inflate_ltrb(RcLayout* r, int l, int t, int rr, int b) {
+  rc_inflate(r, l, t, rr, b);
+}
+void TRT_GUEST_ABI rc_deflate_xy(RcLayout* r, int x, int y) {
+  rc_inflate(r, -x, -y, -x, -y);
+}
+void TRT_GUEST_ABI rc_deflate_size(RcLayout* r, SzLayout s) {
+  rc_inflate(r, -s.cx, -s.cy, -s.cx, -s.cy);
+}
+void TRT_GUEST_ABI rc_deflate_rect(RcLayout* r, const RcLayout* v) {
+  if (v) rc_inflate(r, -v->left, -v->top, -v->right, -v->bottom);
+}
+void TRT_GUEST_ABI rc_deflate_ltrb(RcLayout* r, int l, int t, int rr, int b) {
+  rc_inflate(r, -l, -t, -rr, -b);
+}
+void TRT_GUEST_ABI rc_offset_xy(RcLayout* r, int x, int y) {
+  if (!r) return;
+  r->left += x;
+  r->right += x;
+  r->top += y;
+  r->bottom += y;
+}
+void TRT_GUEST_ABI rc_offset_point(RcLayout* r, PtLayout p) {
+  rc_offset_xy(r, p.x, p.y);
+}
+void TRT_GUEST_ABI rc_offset_size(RcLayout* r, SzLayout s) {
+  rc_offset_xy(r, s.cx, s.cy);
+}
+int TRT_GUEST_ABI rc_equal(const RcLayout* r, const RcLayout* v) {
+  return r && v && memcmp(r, v, sizeof(RcLayout)) == 0 ? 1 : 0;
+}
+int TRT_GUEST_ABI rc_intersect(RcLayout* r, const RcLayout* a,
+                               const RcLayout* b) {
+  if (!r || !a || !b) return 0;
+  RcLayout out{std::max(a->left, b->left), std::max(a->top, b->top),
+               std::min(a->right, b->right), std::min(a->bottom, b->bottom)};
+  if (out.left >= out.right || out.top >= out.bottom) {
+    *r = {0, 0, 0, 0};
+    return 0;
+  }
+  *r = out;
+  return 1;
+}
+int TRT_GUEST_ABI rc_union(RcLayout* r, const RcLayout* a,
+                           const RcLayout* b) {
+  if (!r || !a || !b) return 0;
+  if (rc_is_empty(a)) {
+    *r = *b;
+  } else if (rc_is_empty(b)) {
+    *r = *a;
+  } else {
+    *r = RcLayout{std::min(a->left, b->left), std::min(a->top, b->top),
+                  std::max(a->right, b->right),
+                  std::max(a->bottom, b->bottom)};
+  }
+  return rc_is_empty(r) ? 0 : 1;
+}
+int TRT_GUEST_ABI rc_subtract(RcLayout* r, const RcLayout* a,
+                              const RcLayout* b) {
+  // MFC SubtractRect: smallest rect containing a-b; when b cuts a into
+  // pieces MFC keeps the largest remaining piece's bounding rect via
+  // its documented algorithm. We implement the common cases exactly:
+  // no overlap -> a; b covers a -> empty; b trims one side -> trimmed.
+  if (!r || !a || !b) return 0;
+  RcLayout inter;
+  if (!rc_intersect(&inter, a, b)) {
+    *r = *a;
+    return rc_is_empty(r) ? 0 : 1;
+  }
+  if (inter.left <= a->left && inter.right >= a->right &&
+      inter.top <= a->top && inter.bottom >= a->bottom) {
+    *r = {0, 0, 0, 0};
+    return 0;
+  }
+  RcLayout out = *a;
+  if (inter.left <= a->left && inter.right >= a->right) {
+    if (inter.top <= a->top)
+      out.top = inter.bottom;
+    else if (inter.bottom >= a->bottom)
+      out.bottom = inter.top;
+  } else if (inter.top <= a->top && inter.bottom >= a->bottom) {
+    if (inter.left <= a->left)
+      out.left = inter.right;
+    else if (inter.right >= a->right)
+      out.right = inter.left;
+  }
+  *r = out;
+  return rc_is_empty(r) ? 0 : 1;
+}
+void TRT_GUEST_ABI rc_set_rect(RcLayout* r, int x1, int y1, int x2, int y2) {
+  if (r) *r = {x1, y1, x2, y2};
+}
+void TRT_GUEST_ABI rc_set_empty(RcLayout* r) {
+  if (r) *r = {0, 0, 0, 0};
+}
+void TRT_GUEST_ABI rc_copy_rect(RcLayout* r, const RcLayout* src) {
+  if (r && src) *r = *src;
+}
+int TRT_GUEST_ABI rc_eq(const RcLayout* r, const RcLayout* v) {
+  return rc_equal(r, v);
+}
+int TRT_GUEST_ABI rc_ne(const RcLayout* r, const RcLayout* v) {
+  return rc_equal(r, v) ? 0 : 1;
+}
+void TRT_GUEST_ABI rc_add_assign_point(RcLayout* r, PtLayout p) {
+  rc_offset_xy(r, p.x, p.y);
+}
+void TRT_GUEST_ABI rc_add_assign_size(RcLayout* r, SzLayout s) {
+  rc_inflate(r, s.cx, s.cy, s.cx, s.cy);
+}
+void TRT_GUEST_ABI rc_add_assign_rect(RcLayout* r, const RcLayout* v) {
+  rc_inflate_rect(r, v);
+}
+void TRT_GUEST_ABI rc_sub_assign_point(RcLayout* r, PtLayout p) {
+  rc_offset_xy(r, -p.x, -p.y);
+}
+void TRT_GUEST_ABI rc_sub_assign_size(RcLayout* r, SzLayout s) {
+  rc_inflate(r, -s.cx, -s.cy, -s.cx, -s.cy);
+}
+void TRT_GUEST_ABI rc_sub_assign_rect(RcLayout* r, const RcLayout* v) {
+  rc_deflate_rect(r, v);
+}
+void TRT_GUEST_ABI rc_and_assign(RcLayout* r, const RcLayout* v) {
+  RcLayout a = r ? *r : RcLayout{0, 0, 0, 0};
+  rc_intersect(r, &a, v);
+}
+void TRT_GUEST_ABI rc_or_assign(RcLayout* r, const RcLayout* v) {
+  RcLayout a = r ? *r : RcLayout{0, 0, 0, 0};
+  rc_union(r, &a, v);
+}
+// CRect by-value return: Win64 hidden sret pointer is the first arg.
+void* TRT_GUEST_ABI rc_add_point(RcLayout* sret, const RcLayout* r,
+                                 PtLayout p) {
+  *sret = r ? *r : RcLayout{0, 0, 0, 0};
+  rc_offset_xy(sret, p.x, p.y);
+  return sret;
+}
+void* TRT_GUEST_ABI rc_sub_point(RcLayout* sret, const RcLayout* r,
+                                 PtLayout p) {
+  *sret = r ? *r : RcLayout{0, 0, 0, 0};
+  rc_offset_xy(sret, -p.x, -p.y);
+  return sret;
+}
+void* TRT_GUEST_ABI rc_add_size(RcLayout* sret, const RcLayout* r,
+                                SzLayout s) {
+  *sret = r ? *r : RcLayout{0, 0, 0, 0};
+  rc_inflate(sret, s.cx, s.cy, s.cx, s.cy);
+  return sret;
+}
+void* TRT_GUEST_ABI rc_sub_size(RcLayout* sret, const RcLayout* r,
+                                SzLayout s) {
+  *sret = r ? *r : RcLayout{0, 0, 0, 0};
+  rc_inflate(sret, -s.cx, -s.cy, -s.cx, -s.cy);
+  return sret;
+}
+void* TRT_GUEST_ABI rc_add_rect(RcLayout* sret, const RcLayout* r,
+                                const RcLayout* v) {
+  *sret = r ? *r : RcLayout{0, 0, 0, 0};
+  rc_inflate_rect(sret, v);
+  return sret;
+}
+void* TRT_GUEST_ABI rc_sub_rect(RcLayout* sret, const RcLayout* r,
+                                const RcLayout* v) {
+  *sret = r ? *r : RcLayout{0, 0, 0, 0};
+  rc_deflate_rect(sret, v);
+  return sret;
+}
+void* TRT_GUEST_ABI rc_and(RcLayout* sret, const RcLayout* r,
+                           const RcLayout* v) {
+  rc_intersect(sret, r, v);
+  return sret;
+}
+void* TRT_GUEST_ABI rc_or(RcLayout* sret, const RcLayout* r,
+                          const RcLayout* v) {
+  rc_union(sret, r, v);
+  return sret;
+}
+
+// ---- CTime / CTimeSpan (layout: one __time64_t) ----------------------
+struct TmLayout {
+  int64_t t;
+};
+bool tm_breakdown(int64_t t, bool gmt, struct tm* out) {
+  time_t tt = (time_t)t;
+  if (gmt)
+    return gmtime_r(&tt, out) != nullptr;
+  return localtime_r(&tt, out) != nullptr;
+}
+int tm_field(const TmLayout* o, int which) {
+  struct tm tmv;
+  if (!o || !tm_breakdown(o->t, false, &tmv)) return 0;
+  switch (which) {
+    case 0: return tmv.tm_year + 1900;
+    case 1: return tmv.tm_mon + 1;
+    case 2: return tmv.tm_mday;
+    case 3: return tmv.tm_hour;
+    case 4: return tmv.tm_min;
+    case 5: return tmv.tm_sec;
+    case 6: return tmv.tm_wday + 1;  // MFC: 1=Sunday
+    default: return tmv.tm_yday + 1;
+  }
+}
+std::string tm_format_str(int64_t t, const char* fmt, bool gmt) {
+  if (!fmt) return std::string();
+  // MFC %#d style: strip the # (zero-pad removal parked, documented).
+  std::string f;
+  for (const char* p = fmt; *p; ++p) {
+    if (p[0] == '%' && p[1] == '#') {
+      f += '%';
+      ++p;
+    } else {
+      f += *p;
+    }
+  }
+  struct tm tmv;
+  if (!tm_breakdown(t, gmt, &tmv)) return std::string();
+  char buf[1024];
+  size_t n = strftime(buf, sizeof(buf), f.c_str(), &tmv);
+  return std::string(buf, n);
+}
+StrObj str_from_narrow(const std::string& s) {
+  StrObj r;
+  init_empty<char>(&r);
+  set_chars<char>(&r, s.data(), (int)s.size());
+  return r;
+}
+StrObj str_from_wide_fmt(const std::string& s) {
+  StrObj r;
+  init_empty<u16>(&r);
+  if (prepare_write<u16>(&r, (int)s.size())) {
+    StrData* d = data_of(&r);
+    u16* dst = reinterpret_cast<u16*>(chars_of(d));
+    for (size_t i = 0; i < s.size(); ++i) dst[i] = (u16)(unsigned char)s[i];
+    dst[s.size()] = 0;
+    d->data_len = (int)s.size();
+  }
+  return r;
+}
+std::string narrow_from_wide(const u16* w) {
+  std::string s;
+  if (w)
+    for (int i = 0; w[i]; ++i) s += (char)(w[i] & 0xFF);
+  return s;
+}
+void* TRT_GUEST_ABI tm_ctor(TmLayout* o) {
+  if (o) o->t = 0;
+  return o;
+}
+void* TRT_GUEST_ABI tm_ctor_time(TmLayout* o, int64_t t) {
+  if (o) o->t = t;
+  return o;
+}
+void* TRT_GUEST_ABI tm_ctor_ymdhms(TmLayout* o, int year, int month, int day,
+                                   int hour, int min, int sec, int dst) {
+  struct tm tmv{};
+  tmv.tm_year = year - 1900;
+  tmv.tm_mon = month - 1;
+  tmv.tm_mday = day;
+  tmv.tm_hour = hour;
+  tmv.tm_min = min;
+  tmv.tm_sec = sec;
+  tmv.tm_isdst = dst;
+  if (o) o->t = (int64_t)mktime(&tmv);
+  return o;
+}
+void* TRT_GUEST_ABI tm_ctor_copy(TmLayout* o, const TmLayout* src) {
+  if (o) o->t = src ? src->t : 0;
+  return o;
+}
+TmLayout* TRT_GUEST_ABI tm_assign(TmLayout* o, const TmLayout* src) {
+  if (o) o->t = src ? src->t : 0;
+  return o;
+}
+TmLayout* TRT_GUEST_ABI tm_assign_time(TmLayout* o, int64_t t) {
+  if (o) o->t = t;
+  return o;
+}
+int64_t TRT_GUEST_ABI tm_get_time(const TmLayout* o) { return o ? o->t : 0; }
+int TRT_GUEST_ABI tm_get_year(const TmLayout* o) { return tm_field(o, 0); }
+int TRT_GUEST_ABI tm_get_month(const TmLayout* o) { return tm_field(o, 1); }
+int TRT_GUEST_ABI tm_get_day(const TmLayout* o) { return tm_field(o, 2); }
+int TRT_GUEST_ABI tm_get_hour(const TmLayout* o) { return tm_field(o, 3); }
+int TRT_GUEST_ABI tm_get_minute(const TmLayout* o) { return tm_field(o, 4); }
+int TRT_GUEST_ABI tm_get_second(const TmLayout* o) { return tm_field(o, 5); }
+int TRT_GUEST_ABI tm_get_dow(const TmLayout* o) { return tm_field(o, 6); }
+int TRT_GUEST_ABI tm_get_doy(const TmLayout* o) { return tm_field(o, 7); }
+TmLayout TRT_GUEST_ABI tm_add_span(const TmLayout* o, TmLayout span) {
+  return TmLayout{(o ? o->t : 0) + span.t};
+}
+TmLayout TRT_GUEST_ABI tm_sub_span(const TmLayout* o, TmLayout span) {
+  return TmLayout{(o ? o->t : 0) - span.t};
+}
+TmLayout TRT_GUEST_ABI tm_sub_time(const TmLayout* o, TmLayout other) {
+  return TmLayout{(o ? o->t : 0) - other.t};
+}
+TmLayout* TRT_GUEST_ABI tm_add_assign(TmLayout* o, TmLayout span) {
+  if (o) o->t += span.t;
+  return o;
+}
+TmLayout* TRT_GUEST_ABI tm_sub_assign(TmLayout* o, TmLayout span) {
+  if (o) o->t -= span.t;
+  return o;
+}
+#define MFC2_TM_CMP(name, op)                                              \
+  int TRT_GUEST_ABI name(const TmLayout* o, TmLayout other) {              \
+    return (o ? o->t : 0) op other.t ? 1 : 0;                             \
+  }
+MFC2_TM_CMP(tm_eq, ==)
+MFC2_TM_CMP(tm_ne, !=)
+MFC2_TM_CMP(tm_lt, <)
+MFC2_TM_CMP(tm_gt, >)
+MFC2_TM_CMP(tm_le, <=)
+MFC2_TM_CMP(tm_ge, >=)
+#undef MFC2_TM_CMP
+StrObj TRT_GUEST_ABI tm_format_a(const TmLayout* o, const char* fmt) {
+  return str_from_narrow(tm_format_str(o ? o->t : 0, fmt, false));
+}
+StrObj TRT_GUEST_ABI tm_format_w(const TmLayout* o, const u16* fmt) {
+  return str_from_wide_fmt(
+      tm_format_str(o ? o->t : 0, narrow_from_wide(fmt).c_str(), false));
+}
+StrObj TRT_GUEST_ABI tm_format_gmt_a(const TmLayout* o, const char* fmt) {
+  return str_from_narrow(tm_format_str(o ? o->t : 0, fmt, true));
+}
+StrObj TRT_GUEST_ABI tm_format_gmt_w(const TmLayout* o, const u16* fmt) {
+  return str_from_wide_fmt(
+      tm_format_str(o ? o->t : 0, narrow_from_wide(fmt).c_str(), true));
+}
+TmLayout TRT_GUEST_ABI tm_get_current_time() {
+  return TmLayout{(int64_t)time(nullptr)};
+}
+void* TRT_GUEST_ABI ts_ctor(TmLayout* o) {
+  if (o) o->t = 0;
+  return o;
+}
+void* TRT_GUEST_ABI ts_ctor_time(TmLayout* o, int64_t t) {
+  if (o) o->t = t;
+  return o;
+}
+void* TRT_GUEST_ABI ts_ctor_dhms(TmLayout* o, int days, int hours, int mins,
+                                 int secs) {
+  if (o)
+    o->t = ((int64_t)days * 24 + hours) * 3600 + (int64_t)mins * 60 + secs;
+  return o;
+}
+int64_t TRT_GUEST_ABI ts_get_days(const TmLayout* o) {
+  return o ? o->t / 86400 : 0;
+}
+int64_t TRT_GUEST_ABI ts_get_total_hours(const TmLayout* o) {
+  return o ? o->t / 3600 : 0;
+}
+int TRT_GUEST_ABI ts_get_hours(const TmLayout* o) {
+  return o ? (int)((o->t / 3600) % 24) : 0;
+}
+int64_t TRT_GUEST_ABI ts_get_total_minutes(const TmLayout* o) {
+  return o ? o->t / 60 : 0;
+}
+int TRT_GUEST_ABI ts_get_minutes(const TmLayout* o) {
+  return o ? (int)((o->t / 60) % 60) : 0;
+}
+int64_t TRT_GUEST_ABI ts_get_total_seconds(const TmLayout* o) {
+  return o ? o->t : 0;
+}
+int TRT_GUEST_ABI ts_get_seconds(const TmLayout* o) {
+  return o ? (int)(o->t % 60) : 0;
+}
+int64_t TRT_GUEST_ABI ts_get_time_span(const TmLayout* o) {
+  return o ? o->t : 0;
+}
+TmLayout TRT_GUEST_ABI ts_add(const TmLayout* o, TmLayout v) {
+  return TmLayout{(o ? o->t : 0) + v.t};
+}
+TmLayout TRT_GUEST_ABI ts_sub(const TmLayout* o, TmLayout v) {
+  return TmLayout{(o ? o->t : 0) - v.t};
+}
+TmLayout* TRT_GUEST_ABI ts_add_assign(TmLayout* o, TmLayout v) {
+  if (o) o->t += v.t;
+  return o;
+}
+TmLayout* TRT_GUEST_ABI ts_sub_assign(TmLayout* o, TmLayout v) {
+  if (o) o->t -= v.t;
+  return o;
+}
+#define MFC2_TS_CMP(name, op)                                              \
+  int TRT_GUEST_ABI name(const TmLayout* o, TmLayout v) {                  \
+    return (o ? o->t : 0) op v.t ? 1 : 0;                                 \
+  }
+MFC2_TS_CMP(ts_eq, ==)
+MFC2_TS_CMP(ts_ne, !=)
+MFC2_TS_CMP(ts_lt, <)
+MFC2_TS_CMP(ts_gt, >)
+MFC2_TS_CMP(ts_le, <=)
+MFC2_TS_CMP(ts_ge, >=)
+#undef MFC2_TS_CMP
+std::string ts_format_str(int64_t t, const char* fmt) {
+  std::string out;
+  if (!fmt) return out;
+  for (const char* p = fmt; *p; ++p) {
+    if (*p != '%' || !p[1]) {
+      out += *p;
+      continue;
+    }
+    char buf[64];
+    switch (*++p) {
+      case 'D': snprintf(buf, sizeof(buf), "%lld", (long long)(t / 86400)); break;
+      case 'H': snprintf(buf, sizeof(buf), "%02d", (int)((t / 3600) % 24)); break;
+      case 'M': snprintf(buf, sizeof(buf), "%02d", (int)((t / 60) % 60)); break;
+      case 'S': snprintf(buf, sizeof(buf), "%02d", (int)(t % 60)); break;
+      case '%': snprintf(buf, sizeof(buf), "%%"); break;
+      default: snprintf(buf, sizeof(buf), "%%%c", *p); break;
+    }
+    out += buf;
+  }
+  return out;
+}
+StrObj TRT_GUEST_ABI ts_format_a(const TmLayout* o, const char* fmt) {
+  return str_from_narrow(ts_format_str(o ? o->t : 0, fmt));
+}
+StrObj TRT_GUEST_ABI ts_format_w(const TmLayout* o, const u16* fmt) {
+  return str_from_wide_fmt(
+      ts_format_str(o ? o->t : 0, narrow_from_wide(fmt).c_str()));
+}
+
+// ---- concrete MFC containers -----------------------------------------
+// Header layouts (afxtempl.h / afxcoll.h): CArray { vptr, m_pData,
+// m_nSize, m_nMaxSize, m_nGrowBy }, CList { vptr, m_pNodeHead,
+// m_pNodeTail, m_nCount, m_pNodeFree, m_pBlocks, m_nBlockSize },
+// CMap { vptr, m_pHashTable, m_nHashTableSize, m_nCount, m_pFreeList,
+// m_pBlocks, m_nBlockSize }. Maintaining them keeps guest inline
+// GetSize()/GetCount()/GetData() truthful.
+RtcLayout* rtc_for_id(int id) {
+  switch (id) {
+    case 0: return &g_rtc_CByteArray;
+    case 1: return &g_rtc_CWordArray;
+    case 2: return &g_rtc_CDWordArray;
+    case 3: return &g_rtc_CUIntArray;
+    case 4: return &g_rtc_CPtrArray;
+    case 5: return &g_rtc_CObArray;
+    case 6: return &g_rtc_CStringArray;
+    case 7: return &g_rtc_CStringList;
+    case 8: return &g_rtc_CPtrList;
+    case 9: return &g_rtc_CObList;
+    case 10: return &g_rtc_CMapStringToString;
+    case 11: return &g_rtc_CMapStringToPtr;
+    case 12: return &g_rtc_CMapPtrToPtr;
+    case 13: return &g_rtc_CMapWordToPtr;
+    default: return &g_rtc_CMapPtrToWord;
+  }
+}
+int str_width_guess(const StrObj* s) {
+  StrData* d = data_of(s);
+  if (!d || d->data_len <= 0) return 1;
+  const unsigned char* b =
+      reinterpret_cast<const unsigned char*>(chars_of(d));
+  for (int i = 0; i < d->data_len; ++i)
+    if (b[2 * i + 1] != 0) return 1;
+  return 2;
+}
+bool str_content_equal(const StrObj* a, const StrObj* b) {
+  StrData* da = data_of(a);
+  StrData* db = data_of(b);
+  int la = da ? da->data_len : 0;
+  int lb = db ? db->data_len : 0;
+  if (la != lb) return false;
+  if (la == 0) return true;
+  int wa = str_width_guess(a);
+  int wb = str_width_guess(b);
+  const unsigned char* ba =
+      reinterpret_cast<const unsigned char*>(chars_of(da));
+  const unsigned char* bb =
+      reinterpret_cast<const unsigned char*>(chars_of(db));
+  if (wa == wb) return memcmp(ba, bb, (size_t)la * (size_t)wa) == 0;
+  for (int i = 0; i < la; ++i) {
+    int ca = wa == 2 ? ba[2 * i] | (ba[2 * i + 1] << 8) : ba[i];
+    int cb = wb == 2 ? bb[2 * i] | (bb[2 * i + 1] << 8) : bb[i];
+    if (ca != cb) return false;
+  }
+  return true;
+}
+unsigned int str_content_hash(const StrObj* s) {
+  StrData* d = data_of(s);
+  if (!d || d->data_len <= 0) return 0;
+  int w = str_width_guess(s);
+  const unsigned char* b =
+      reinterpret_cast<const unsigned char*>(chars_of(d));
+  unsigned int h = 2166136261u;
+  for (int i = 0; i < d->data_len * w; ++i) {
+    h ^= b[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+void str_assign_copy(StrObj* dst, const StrObj* src) {
+  if (dst == src) return;
+  StrObj tmp;
+  init_copy<char>(&tmp, src);
+  release_data(data_of(dst));
+  *dst = tmp;
+}
+u64 str_copy_bits(const StrObj* src) {
+  StrObj tmp;
+  init_copy<char>(&tmp, src);
+  u64 bits;
+  memcpy(&bits, &tmp, sizeof(bits));
+  return bits;
+}
+
+template <int ESZ, bool IS_STR, int RTC_ID>
+struct ArrT {
+  struct Layout {
+    void** vtbl;
+    unsigned char* data;
+    int64_t size;
+    int64_t max_size;
+    int64_t grow_by;
+  };
+  static unsigned char* elem_ptr(Layout* a, int64_t i) {
+    return a->data + (size_t)i * ESZ;
+  }
+  static void elem_clear(Layout* a, int64_t i) {
+    if (IS_STR) {
+      StrObj* s = reinterpret_cast<StrObj*>(elem_ptr(a, i));
+      release_data(data_of(s));
+      s->psz = g_nil.chars;
+    } else {
+      memset(elem_ptr(a, i), 0, ESZ);
+    }
+  }
+  static void elem_write(Layout* a, int64_t i, u64 v) {
+    if (IS_STR) {
+      StrObj* s = reinterpret_cast<StrObj*>(elem_ptr(a, i));
+      str_assign_copy(s, reinterpret_cast<const StrObj*>((uintptr_t)v));
+    } else {
+      memcpy(elem_ptr(a, i), &v, ESZ);
+    }
+  }
+  static u64 elem_read(const Layout* a, int64_t i) {
+    if (IS_STR) {
+      const StrObj* s = reinterpret_cast<const StrObj*>(
+          a->data + (size_t)i * ESZ);
+      return str_copy_bits(s);
+    }
+    u64 v = 0;
+    memcpy(&v, a->data + (size_t)i * ESZ, ESZ);
+    return v;
+  }
+  static bool ensure(Layout* a, int64_t need) {
+    if (need <= a->max_size) return true;
+    int64_t cap = a->max_size > 0 ? a->max_size : 4;
+    while (cap < need) {
+      int64_t grow = a->grow_by > 0 ? a->grow_by : cap / 2 + 1;
+      cap += grow;
+    }
+    unsigned char* nd = static_cast<unsigned char*>(
+        realloc(a->data, (size_t)cap * ESZ));
+    if (!nd) return false;
+    a->data = nd;
+    a->max_size = cap;
+    return true;
+  }
+  static void* TRT_GUEST_ABI ctor(Layout* a) {
+    if (a) {
+      a->vtbl = g_ui_vtbl;
+      a->data = nullptr;
+      a->size = 0;
+      a->max_size = 0;
+      a->grow_by = 0;
+      obj_set_rtc(a, rtc_for_id(RTC_ID));
+    }
+    return a;
+  }
+  static void TRT_GUEST_ABI dtor(Layout* a) {
+    if (!a) return;
+    RemoveAll(a);
+    free(a->data);
+    a->data = nullptr;
+    a->max_size = 0;
+    obj_dtor(reinterpret_cast<UiObj*>(a));
+  }
+  static int64_t TRT_GUEST_ABI GetSize(const Layout* a) {
+    return a ? a->size : 0;
+  }
+  static int64_t TRT_GUEST_ABI GetUpperBound(const Layout* a) {
+    return a ? a->size - 1 : -1;
+  }
+  static int TRT_GUEST_ABI IsEmpty(const Layout* a) {
+    return !a || a->size == 0 ? 1 : 0;
+  }
+  static void TRT_GUEST_ABI SetSize(Layout* a, int64_t n, int64_t grow_by) {
+    if (!a || n < 0) return;
+    if (grow_by > 0) a->grow_by = grow_by;
+    if (n < a->size) {
+      for (int64_t i = n; i < a->size; ++i) elem_clear(a, i);
+      a->size = n;
+      return;
+    }
+    if (!ensure(a, n)) return;
+    for (int64_t i = a->size; i < n; ++i) {
+      if (IS_STR)
+        reinterpret_cast<StrObj*>(elem_ptr(a, i))->psz = g_nil.chars;
+      else
+        memset(elem_ptr(a, i), 0, ESZ);
+    }
+    a->size = n;
+  }
+  static void TRT_GUEST_ABI FreeExtra(Layout* a) {
+    if (!a) return;
+    if (a->size == 0) {
+      free(a->data);
+      a->data = nullptr;
+      a->max_size = 0;
+      return;
+    }
+    unsigned char* nd = static_cast<unsigned char*>(
+        realloc(a->data, (size_t)a->size * ESZ));
+    if (nd) {
+      a->data = nd;
+      a->max_size = a->size;
+    }
+  }
+  static void TRT_GUEST_ABI RemoveAll(Layout* a) {
+    if (!a) return;
+    for (int64_t i = 0; i < a->size; ++i) elem_clear(a, i);
+    a->size = 0;
+    free(a->data);
+    a->data = nullptr;
+    a->max_size = 0;
+  }
+  static u64 TRT_GUEST_ABI GetAt(const Layout* a, int64_t i) {
+    if (!a || i < 0 || i >= a->size) {
+      named_log("CArray::GetAt index out of range",
+                "MFC container bounds (returning default element)");
+      if (IS_STR) return str_copy_bits(nullptr);
+      return 0;
+    }
+    if (IS_STR) {
+      // CStringArray::GetAt returns const CString& (pointer to element).
+      return (u64)(uintptr_t)(a->data + (size_t)i * ESZ);
+    }
+    return elem_read(a, i);
+  }
+  static void TRT_GUEST_ABI SetAt(Layout* a, int64_t i, u64 v) {
+    if (!a || i < 0 || i >= a->size) {
+      named_log("CArray::SetAt index out of range",
+                "MFC container bounds (write dropped)");
+      return;
+    }
+    elem_write(a, i, v);
+  }
+  static void* TRT_GUEST_ABI ElementAt(Layout* a, int64_t i) {
+    static u64 zero_slot = 0;
+    if (!a || i < 0 || i >= a->size) {
+      named_log("CArray::ElementAt index out of range",
+                "MFC container bounds (returning scratch element)");
+      return &zero_slot;
+    }
+    return elem_ptr(a, i);
+  }
+  static void* TRT_GUEST_ABI GetData(const Layout* a) {
+    return a ? a->data : nullptr;
+  }
+  static void TRT_GUEST_ABI SetAtGrow(Layout* a, int64_t i, u64 v) {
+    if (!a || i < 0) return;
+    if (i >= a->size) SetSize(a, i + 1, -1);
+    if (i < a->size) elem_write(a, i, v);
+  }
+  static int64_t TRT_GUEST_ABI Add(Layout* a, u64 v) {
+    if (!a) return -1;
+    int64_t i = a->size;
+    SetAtGrow(a, i, v);
+    return i;
+  }
+  static int64_t TRT_GUEST_ABI Append(Layout* a, const Layout* src) {
+    if (!a || !src) return a ? a->size : 0;
+    int64_t old = a->size;
+    if (src->size == 0) return old;
+    SetSize(a, old + src->size, -1);
+    for (int64_t i = 0; i < src->size; ++i) {
+      if (IS_STR) {
+        const StrObj* s =
+            reinterpret_cast<const StrObj*>(src->data + (size_t)i * ESZ);
+        elem_write(a, old + i, (u64)(uintptr_t)s);
+      } else {
+        memcpy(elem_ptr(a, old + i), src->data + (size_t)i * ESZ, ESZ);
+      }
+    }
+    return old;
+  }
+  static void TRT_GUEST_ABI Copy(Layout* a, const Layout* src) {
+    if (!a || a == src) return;
+    RemoveAll(a);
+    if (src) Append(a, src);
+  }
+  static void TRT_GUEST_ABI InsertAt(Layout* a, int64_t idx, u64 v,
+                                     int64_t count) {
+    if (!a || count <= 0) return;
+    if (idx < 0) idx = 0;
+    if (idx > a->size) idx = a->size;
+    int64_t old = a->size;
+    SetSize(a, old + count, -1);
+    // Shift tail up (raw move; StrObj ownership moves with the bytes,
+    // the vacated slots are overwritten below without release).
+    memmove(elem_ptr(a, idx + count), elem_ptr(a, idx),
+            (size_t)(old - idx) * ESZ);
+    for (int64_t i = 0; i < count; ++i) {
+      if (IS_STR)
+        reinterpret_cast<StrObj*>(elem_ptr(a, idx + i))->psz = g_nil.chars;
+      elem_write(a, idx + i, v);
+    }
+  }
+  static void TRT_GUEST_ABI InsertAtArray(Layout* a, int64_t idx,
+                                          Layout* src) {
+    if (!a || !src || src->size == 0) return;
+    if (idx < 0) idx = 0;
+    if (idx > a->size) idx = a->size;
+    int64_t old = a->size;
+    int64_t count = src->size;
+    SetSize(a, old + count, -1);
+    memmove(elem_ptr(a, idx + count), elem_ptr(a, idx),
+            (size_t)(old - idx) * ESZ);
+    for (int64_t i = 0; i < count; ++i) {
+      if (IS_STR) {
+        reinterpret_cast<StrObj*>(elem_ptr(a, idx + i))->psz = g_nil.chars;
+        const StrObj* s =
+            reinterpret_cast<const StrObj*>(src->data + (size_t)i * ESZ);
+        elem_write(a, idx + i, (u64)(uintptr_t)s);
+      } else {
+        memcpy(elem_ptr(a, idx + i), src->data + (size_t)i * ESZ, ESZ);
+      }
+    }
+  }
+  static void TRT_GUEST_ABI RemoveAt(Layout* a, int64_t idx, int64_t count) {
+    if (!a || idx < 0 || idx >= a->size || count <= 0) return;
+    if (idx + count > a->size) count = a->size - idx;
+    for (int64_t i = 0; i < count; ++i) elem_clear(a, idx + i);
+    memmove(elem_ptr(a, idx), elem_ptr(a, idx + count),
+            (size_t)(a->size - idx - count) * ESZ);
+    a->size -= count;
+  }
+};
+typedef ArrT<1, false, 0> ArrByte;
+typedef ArrT<2, false, 1> ArrWord;
+typedef ArrT<4, false, 2> ArrDWord;
+typedef ArrT<4, false, 3> ArrUInt;
+typedef ArrT<8, false, 4> ArrPtr;
+typedef ArrT<8, false, 5> ArrOb;
+typedef ArrT<8, true, 6> ArrStr;
+
+template <bool IS_STR, int RTC_ID>
+struct ListT {
+  struct Node {
+    Node* next;
+    Node* prev;
+    u64 data;
+  };
+  struct Layout {
+    void** vtbl;
+    Node* head;
+    Node* tail;
+    int64_t count;
+    void* free_list;
+    void* blocks;
+    int64_t block_size;
+  };
+  static Node* new_node(Layout* l, u64 v) {
+    Node* n = static_cast<Node*>(malloc(sizeof(Node)));
+    if (!n) return nullptr;
+    n->next = n->prev = nullptr;
+    if (IS_STR) {
+      StrObj tmp;
+      init_copy<char>(&tmp,
+                      reinterpret_cast<const StrObj*>((uintptr_t)v));
+      memcpy(&n->data, &tmp, sizeof(n->data));
+    } else {
+      n->data = v;
+    }
+    (void)l;
+    return n;
+  }
+  static void free_node(Node* n, bool release_str) {
+    if (IS_STR && release_str) {
+      StrObj s;
+      memcpy(&s, &n->data, sizeof(s));
+      release_data(data_of(&s));
+    }
+    free(n);
+  }
+  static u64 node_value(const Node* n, bool copy_str) {
+    if (!n) return IS_STR && copy_str ? str_copy_bits(nullptr) : 0;
+    if (IS_STR && copy_str) {
+      StrObj s;
+      memcpy(&s, &n->data, sizeof(s));
+      return str_copy_bits(&s);
+    }
+    return n->data;
+  }
+  static void* TRT_GUEST_ABI ctor(Layout* l, int64_t block_size) {
+    if (l) {
+      l->vtbl = g_ui_vtbl;
+      l->head = l->tail = nullptr;
+      l->count = 0;
+      l->free_list = nullptr;
+      l->blocks = nullptr;
+      l->block_size = block_size > 0 ? block_size : 10;
+      obj_set_rtc(l, rtc_for_id(RTC_ID));
+    }
+    return l;
+  }
+  static void TRT_GUEST_ABI dtor(Layout* l) {
+    if (!l) return;
+    RemoveAll(l);
+    obj_dtor(reinterpret_cast<UiObj*>(l));
+  }
+  static int64_t TRT_GUEST_ABI GetCount(const Layout* l) {
+    return l ? l->count : 0;
+  }
+  static int TRT_GUEST_ABI IsEmpty(const Layout* l) {
+    return !l || l->count == 0 ? 1 : 0;
+  }
+  static u64 TRT_GUEST_ABI GetHead(const Layout* l) {
+    if (IS_STR)
+      return l && l->head ? (u64)(uintptr_t)&l->head->data
+                          : (u64)(uintptr_t)&g_nil.chars;
+    return node_value(l ? l->head : nullptr, false);
+  }
+  static u64 TRT_GUEST_ABI GetTail(const Layout* l) {
+    if (IS_STR)
+      return l && l->tail ? (u64)(uintptr_t)&l->tail->data
+                          : (u64)(uintptr_t)&g_nil.chars;
+    return node_value(l ? l->tail : nullptr, false);
+  }
+  static u64 TRT_GUEST_ABI RemoveHead(Layout* l) {
+    if (!l || !l->head) return IS_STR ? str_copy_bits(nullptr) : 0;
+    Node* n = l->head;
+    l->head = n->next;
+    if (l->head)
+      l->head->prev = nullptr;
+    else
+      l->tail = nullptr;
+    --l->count;
+    u64 v = n->data;  // StrObj ownership transfers to caller
+    free(n);
+    return v;
+  }
+  static u64 TRT_GUEST_ABI RemoveTail(Layout* l) {
+    if (!l || !l->tail) return IS_STR ? str_copy_bits(nullptr) : 0;
+    Node* n = l->tail;
+    l->tail = n->prev;
+    if (l->tail)
+      l->tail->next = nullptr;
+    else
+      l->head = nullptr;
+    --l->count;
+    u64 v = n->data;
+    free(n);
+    return v;
+  }
+  static void* TRT_GUEST_ABI AddHead(Layout* l, u64 v) {
+    if (!l) return nullptr;
+    Node* n = new_node(l, v);
+    if (!n) return nullptr;
+    n->next = l->head;
+    if (l->head)
+      l->head->prev = n;
+    else
+      l->tail = n;
+    l->head = n;
+    ++l->count;
+    return n;
+  }
+  static void* TRT_GUEST_ABI AddTail(Layout* l, u64 v) {
+    if (!l) return nullptr;
+    Node* n = new_node(l, v);
+    if (!n) return nullptr;
+    n->prev = l->tail;
+    if (l->tail)
+      l->tail->next = n;
+    else
+      l->head = n;
+    l->tail = n;
+    ++l->count;
+    return n;
+  }
+  static void TRT_GUEST_ABI AddHeadList(Layout* l, Layout* src) {
+    if (!l || !src) return;
+    for (Node* n = src->tail; n; n = n->prev)
+      AddHead(l, IS_STR ? (u64)(uintptr_t)&n->data : n->data);
+  }
+  static void TRT_GUEST_ABI AddTailList(Layout* l, Layout* src) {
+    if (!l || !src) return;
+    for (Node* n = src->head; n; n = n->next)
+      AddTail(l, IS_STR ? (u64)(uintptr_t)&n->data : n->data);
+  }
+  static void TRT_GUEST_ABI RemoveAll(Layout* l) {
+    if (!l) return;
+    Node* n = l->head;
+    while (n) {
+      Node* next = n->next;
+      free_node(n, true);
+      n = next;
+    }
+    l->head = l->tail = nullptr;
+    l->count = 0;
+  }
+  static u64 TRT_GUEST_ABI GetNext(const Layout* l, Node** pos) {
+    (void)l;
+    if (!pos || !*pos) return IS_STR ? (u64)(uintptr_t)&g_nil.chars : 0;
+    Node* n = *pos;
+    *pos = n->next;
+    if (IS_STR) return (u64)(uintptr_t)&n->data;
+    return n->data;
+  }
+  static u64 TRT_GUEST_ABI GetPrev(const Layout* l, Node** pos) {
+    (void)l;
+    if (!pos || !*pos) return IS_STR ? (u64)(uintptr_t)&g_nil.chars : 0;
+    Node* n = *pos;
+    *pos = n->prev;
+    if (IS_STR) return (u64)(uintptr_t)&n->data;
+    return n->data;
+  }
+  static u64 TRT_GUEST_ABI GetAt(const Layout* l, Node* pos) {
+    (void)l;
+    if (IS_STR)
+      return pos ? (u64)(uintptr_t)&pos->data
+                 : (u64)(uintptr_t)&g_nil.chars;
+    return node_value(pos, false);
+  }
+  static void TRT_GUEST_ABI SetAt(Layout* l, Node* pos, u64 v) {
+    (void)l;
+    if (!pos) return;
+    if (IS_STR) {
+      StrObj* s = reinterpret_cast<StrObj*>(&pos->data);
+      str_assign_copy(s, reinterpret_cast<const StrObj*>((uintptr_t)v));
+    } else {
+      pos->data = v;
+    }
+  }
+  static void TRT_GUEST_ABI RemoveAt(Layout* l, Node* pos) {
+    if (!l || !pos) return;
+    if (pos->prev)
+      pos->prev->next = pos->next;
+    else
+      l->head = pos->next;
+    if (pos->next)
+      pos->next->prev = pos->prev;
+    else
+      l->tail = pos->prev;
+    --l->count;
+    free_node(pos, true);
+  }
+  static void* TRT_GUEST_ABI InsertBefore(Layout* l, Node* pos, u64 v) {
+    if (!l) return nullptr;
+    if (!pos) return AddHead(l, v);
+    Node* n = new_node(l, v);
+    if (!n) return nullptr;
+    n->next = pos;
+    n->prev = pos->prev;
+    if (pos->prev)
+      pos->prev->next = n;
+    else
+      l->head = n;
+    pos->prev = n;
+    ++l->count;
+    return n;
+  }
+  static void* TRT_GUEST_ABI InsertAfter(Layout* l, Node* pos, u64 v) {
+    if (!l) return nullptr;
+    if (!pos) return AddTail(l, v);
+    Node* n = new_node(l, v);
+    if (!n) return nullptr;
+    n->prev = pos;
+    n->next = pos->next;
+    if (pos->next)
+      pos->next->prev = n;
+    else
+      l->tail = n;
+    pos->next = n;
+    ++l->count;
+    return n;
+  }
+  static void* TRT_GUEST_ABI Find(const Layout* l, u64 v, Node* start_after) {
+    if (!l) return nullptr;
+    Node* n = start_after ? start_after->next : l->head;
+    for (; n; n = n->next) {
+      if (IS_STR) {
+        StrObj s;
+        memcpy(&s, &n->data, sizeof(s));
+        if (str_content_equal(
+                &s, reinterpret_cast<const StrObj*>((uintptr_t)v)))
+          return n;
+      } else if (n->data == v) {
+        return n;
+      }
+    }
+    return nullptr;
+  }
+  static void* TRT_GUEST_ABI FindIndex(const Layout* l, int64_t idx) {
+    if (!l || idx < 0) return nullptr;
+    Node* n = l->head;
+    while (n && idx > 0) {
+      n = n->next;
+      --idx;
+    }
+    return n;
+  }
+};
+typedef ListT<true, 7> ListStr;
+typedef ListT<false, 8> ListPtr;
+typedef ListT<false, 9> ListOb;
+
+enum MapKind { MK_STR = 0, MK_PTR = 1, MK_WORD = 2 };
+template <int KEY_KIND, int VAL_KIND, int RTC_ID>
+struct MapT {
+  struct Assoc {
+    Assoc* next;
+    unsigned int hash;
+    unsigned int pad;
+    u64 key;
+    u64 value;
+  };
+  struct Layout {
+    void** vtbl;
+    Assoc** table;
+    unsigned int table_size;
+    unsigned int pad;
+    int64_t count;
+    void* free_list;
+    void* blocks;
+    int64_t block_size;
+  };
+  static unsigned int hash_key(u64 k) {
+    if (KEY_KIND == MK_STR)
+      return str_content_hash(
+          reinterpret_cast<const StrObj*>((uintptr_t)k));
+    if (KEY_KIND == MK_WORD) return (unsigned int)(k & 0xFFFF);
+    return (unsigned int)((k >> 4) ^ k);
+  }
+  static bool key_equal(const Assoc* a, u64 k) {
+    if (KEY_KIND == MK_STR) {
+      StrObj s;
+      memcpy(&s, &a->key, sizeof(s));
+      return str_content_equal(
+          &s, reinterpret_cast<const StrObj*>((uintptr_t)k));
+    }
+    if (KEY_KIND == MK_WORD) return (a->key & 0xFFFF) == (k & 0xFFFF);
+    return a->key == k;
+  }
+  static bool ensure_table(Layout* m) {
+    if (m->table) return true;
+    if (m->table_size == 0) m->table_size = 17;
+    m->table = static_cast<Assoc**>(
+        calloc(m->table_size, sizeof(Assoc*)));
+    return m->table != nullptr;
+  }
+  static Assoc* find_assoc(Layout* m, u64 k, unsigned int h) {
+    if (!m->table || m->table_size == 0) return nullptr;
+    for (Assoc* a = m->table[h % m->table_size]; a; a = a->next)
+      if (a->hash == h && key_equal(a, k)) return a;
+    return nullptr;
+  }
+  static void store_value(u64* slot, u64 v) {
+    if (VAL_KIND == MK_STR) {
+      StrObj* s = reinterpret_cast<StrObj*>(slot);
+      str_assign_copy(s, reinterpret_cast<const StrObj*>((uintptr_t)v));
+    } else if (VAL_KIND == MK_WORD) {
+      *slot = v & 0xFFFF;
+    } else {
+      *slot = v;
+    }
+  }
+  static void write_value_ref(void* ref, u64 stored) {
+    if (!ref) return;
+    if (VAL_KIND == MK_STR) {
+      StrObj s;
+      memcpy(&s, &stored, sizeof(s));
+      str_assign_copy(reinterpret_cast<StrObj*>(ref), &s);
+    } else if (VAL_KIND == MK_WORD) {
+      *reinterpret_cast<unsigned short*>(ref) =
+          (unsigned short)(stored & 0xFFFF);
+    } else {
+      *reinterpret_cast<u64*>(ref) = stored;
+    }
+  }
+  static void write_key_ref(void* ref, u64 stored) {
+    if (!ref) return;
+    if (KEY_KIND == MK_STR) {
+      StrObj s;
+      memcpy(&s, &stored, sizeof(s));
+      str_assign_copy(reinterpret_cast<StrObj*>(ref), &s);
+    } else if (KEY_KIND == MK_WORD) {
+      *reinterpret_cast<unsigned short*>(ref) =
+          (unsigned short)(stored & 0xFFFF);
+    } else {
+      *reinterpret_cast<u64*>(ref) = stored;
+    }
+  }
+  static Assoc* insert_assoc(Layout* m, u64 k, unsigned int h) {
+    if (!ensure_table(m)) return nullptr;
+    Assoc* a = static_cast<Assoc*>(malloc(sizeof(Assoc)));
+    if (!a) return nullptr;
+    a->hash = h;
+    a->pad = 0;
+    if (KEY_KIND == MK_STR) {
+      a->key = str_copy_bits(
+          reinterpret_cast<const StrObj*>((uintptr_t)k));
+    } else if (KEY_KIND == MK_WORD) {
+      a->key = k & 0xFFFF;
+    } else {
+      a->key = k;
+    }
+    if (VAL_KIND == MK_STR) {
+      StrObj nil;
+      nil.psz = g_nil.chars;
+      memcpy(&a->value, &nil, sizeof(a->value));
+    } else {
+      a->value = 0;
+    }
+    unsigned int bucket = h % m->table_size;
+    a->next = m->table[bucket];
+    m->table[bucket] = a;
+    ++m->count;
+    return a;
+  }
+  static void free_assoc(Assoc* a) {
+    if (KEY_KIND == MK_STR) {
+      StrObj s;
+      memcpy(&s, &a->key, sizeof(s));
+      release_data(data_of(&s));
+    }
+    if (VAL_KIND == MK_STR) {
+      StrObj s;
+      memcpy(&s, &a->value, sizeof(s));
+      release_data(data_of(&s));
+    }
+    free(a);
+  }
+  static void* TRT_GUEST_ABI ctor(Layout* m, int64_t block_size) {
+    if (m) {
+      m->vtbl = g_ui_vtbl;
+      m->table = nullptr;
+      m->table_size = 17;
+      m->pad = 0;
+      m->count = 0;
+      m->free_list = nullptr;
+      m->blocks = nullptr;
+      m->block_size = block_size > 0 ? block_size : 10;
+      obj_set_rtc(m, rtc_for_id(RTC_ID));
+    }
+    return m;
+  }
+  static void TRT_GUEST_ABI dtor(Layout* m) {
+    if (!m) return;
+    RemoveAll(m);
+    free(m->table);
+    m->table = nullptr;
+    obj_dtor(reinterpret_cast<UiObj*>(m));
+  }
+  static int64_t TRT_GUEST_ABI GetCount(const Layout* m) {
+    return m ? m->count : 0;
+  }
+  static int TRT_GUEST_ABI IsEmpty(const Layout* m) {
+    return !m || m->count == 0 ? 1 : 0;
+  }
+  static int TRT_GUEST_ABI Lookup(const Layout* m, u64 k, void* value_ref) {
+    if (!m) return 0;
+    Assoc* a = find_assoc(const_cast<Layout*>(m), k, hash_key(k));
+    if (!a) return 0;
+    write_value_ref(value_ref, a->value);
+    return 1;
+  }
+  static void* TRT_GUEST_ABI Index(Layout* m, u64 k) {
+    static u64 scratch = 0;
+    if (!m) return &scratch;
+    unsigned int h = hash_key(k);
+    Assoc* a = find_assoc(m, k, h);
+    if (!a) a = insert_assoc(m, k, h);
+    return a ? &a->value : &scratch;
+  }
+  static void TRT_GUEST_ABI SetAt(Layout* m, u64 k, u64 v) {
+    if (!m) return;
+    unsigned int h = hash_key(k);
+    Assoc* a = find_assoc(m, k, h);
+    if (!a) a = insert_assoc(m, k, h);
+    if (a) store_value(&a->value, v);
+  }
+  static int TRT_GUEST_ABI RemoveKey(Layout* m, u64 k) {
+    if (!m || !m->table) return 0;
+    unsigned int h = hash_key(k);
+    Assoc** pp = &m->table[h % m->table_size];
+    while (*pp) {
+      if ((*pp)->hash == h && key_equal(*pp, k)) {
+        Assoc* dead = *pp;
+        *pp = dead->next;
+        free_assoc(dead);
+        --m->count;
+        return 1;
+      }
+      pp = &(*pp)->next;
+    }
+    return 0;
+  }
+  static void TRT_GUEST_ABI RemoveAll(Layout* m) {
+    if (!m || !m->table) {
+      if (m) m->count = 0;
+      return;
+    }
+    for (unsigned int i = 0; i < m->table_size; ++i) {
+      Assoc* a = m->table[i];
+      while (a) {
+        Assoc* next = a->next;
+        free_assoc(a);
+        a = next;
+      }
+      m->table[i] = nullptr;
+    }
+    m->count = 0;
+  }
+  static void* TRT_GUEST_ABI GetStartPosition(const Layout* m) {
+    if (!m || !m->table) return nullptr;
+    for (unsigned int i = 0; i < m->table_size; ++i)
+      if (m->table[i]) return m->table[i];
+    return nullptr;
+  }
+  static void TRT_GUEST_ABI GetNextAssoc(const Layout* m, Assoc** pos,
+                                         void* key_ref, void* value_ref) {
+    if (!m || !pos || !*pos) return;
+    Assoc* a = *pos;
+    write_key_ref(key_ref, a->key);
+    write_value_ref(value_ref, a->value);
+    Assoc* next = a->next;
+    if (!next && m->table) {
+      unsigned int bucket = a->hash % m->table_size;
+      for (unsigned int i = bucket + 1; i < m->table_size; ++i) {
+        if (m->table[i]) {
+          next = m->table[i];
+          break;
+        }
+      }
+    }
+    *pos = next;
+  }
+  static unsigned int TRT_GUEST_ABI GetHashTableSize(const Layout* m) {
+    return m ? m->table_size : 0;
+  }
+  static void TRT_GUEST_ABI InitHashTable(Layout* m, unsigned int hash_size,
+                                          int alloc_now) {
+    if (!m || hash_size == 0) return;
+    if (!m->table) {
+      m->table_size = hash_size;
+      if (alloc_now) ensure_table(m);
+      return;
+    }
+    Assoc** old = m->table;
+    unsigned int old_size = m->table_size;
+    Assoc** nt =
+        static_cast<Assoc**>(calloc(hash_size, sizeof(Assoc*)));
+    if (!nt) return;
+    for (unsigned int i = 0; i < old_size; ++i) {
+      Assoc* a = old[i];
+      while (a) {
+        Assoc* next = a->next;
+        unsigned int bucket = a->hash % hash_size;
+        a->next = nt[bucket];
+        nt[bucket] = a;
+        a = next;
+      }
+    }
+    free(old);
+    m->table = nt;
+    m->table_size = hash_size;
+  }
+};
+typedef MapT<MK_STR, MK_STR, 10> MapStrStr;
+typedef MapT<MK_STR, MK_PTR, 11> MapStrPtr;
+typedef MapT<MK_PTR, MK_PTR, 12> MapPtrPtr;
+typedef MapT<MK_WORD, MK_PTR, 13> MapWordPtr;
+typedef MapT<MK_PTR, MK_WORD, 14> MapPtrWord;
+
+// ---- CException family -------------------------------------------------
+// Layouts: CException { vptr, BOOL m_bAutoDelete }, CFileException adds
+// { int m_cause, LONG m_lOsError, CString m_strFileName },
+// CArchiveException adds { int m_cause, CString m_strFileName }.
+// Throwing is parked named (see slice header); the objects and their
+// error messages are real.
+struct ExcState {
+  int kind;  // 0 generic 1 memory 2 notsupported 3 resource 4 user
+             // 5 file 6 archive 7 invalidarg
+  int cause;
+  int os_error;
+  std::string file_name;
+  bool auto_delete;
+};
+std::unordered_map<void*, ExcState> g_exc_state;
+
+ExcState* exc_state(void* o, bool create) {
+  std::lock_guard<std::mutex> lock(g_mfc2_mu);
+  auto it = g_exc_state.find(o);
+  if (it != g_exc_state.end()) return &it->second;
+  if (!create) return nullptr;
+  return &g_exc_state[o];
+}
+void exc_init(void* o, int kind, bool auto_delete, RtcLayout* rtc) {
+  if (!o) return;
+  UiObj* u = reinterpret_cast<UiObj*>(o);
+  u->vtbl = g_ui_vtbl;
+  *reinterpret_cast<int*>(static_cast<char*>(o) + 8) = auto_delete ? 1 : 0;
+  ExcState* st = exc_state(o, true);
+  st->kind = kind;
+  st->cause = 0;
+  st->os_error = 0;
+  st->file_name.clear();
+  st->auto_delete = auto_delete;
+  obj_set_rtc(o, rtc);
+}
+std::string exc_message(const ExcState* st) {
+  if (!st) return "Unknown exception";
+  switch (st->kind) {
+    case 1: return "Out of memory";
+    case 2: return "An unsupported operation was attempted";
+    case 3: return "A required resource was unavailable";
+    case 4: return "A user exception was thrown";
+    case 7: return "An invalid argument was encountered";
+    case 5: {
+      const char* what = "A file error occurred";
+      switch (st->cause) {
+        case 2: what = "The file could not be located"; break;
+        case 3: what = "The path is invalid"; break;
+        case 4: what = "Too many open files"; break;
+        case 5: what = "Access to the file was denied"; break;
+        case 6: what = "An invalid file handle was specified"; break;
+        case 9: what = "An invalid seek was attempted"; break;
+        case 10: what = "A hardware I/O error occurred"; break;
+        case 11: what = "A sharing violation occurred"; break;
+        case 12: what = "A locking violation occurred"; break;
+        case 13: what = "The disk is full"; break;
+        case 14: what = "The end of file was reached"; break;
+        default: break;
+      }
+      std::string m = what;
+      if (!st->file_name.empty()) m += ": " + st->file_name;
+      return m;
+    }
+    case 6: {
+      const char* what = "An archive error occurred";
+      switch (st->cause) {
+        case 1: what = "The archive is read-only"; break;
+        case 2: what = "The archive is write-only"; break;
+        case 3: what = "The archive file is in an invalid format"; break;
+        case 4: what = "The archive class is invalid"; break;
+        case 5: what = "The archive schema is invalid"; break;
+        case 6: what = "The archive is closed"; break;
+        default: break;
+      }
+      std::string m = what;
+      if (!st->file_name.empty()) m += ": " + st->file_name;
+      return m;
+    }
+    default: return "Unknown exception";
+  }
+}
+int exc_fill_message(void* o, char* buf, unsigned int cap,
+                     unsigned int* help_context) {
+  if (help_context) *help_context = 0;
+  if (!buf || cap == 0) return 0;
+  std::string m = exc_message(exc_state(o, false));
+  size_t n = m.size() < cap - 1 ? m.size() : cap - 1;
+  memcpy(buf, m.data(), n);
+  buf[n] = 0;
+  return 1;
+}
+int exc_fill_message_w(void* o, u16* buf, unsigned int cap,
+                       unsigned int* help_context) {
+  if (help_context) *help_context = 0;
+  if (!buf || cap == 0) return 0;
+  std::string m = exc_message(exc_state(o, false));
+  size_t n = m.size() < cap - 1 ? m.size() : cap - 1;
+  for (size_t i = 0; i < n; ++i) buf[i] = (u16)(unsigned char)m[i];
+  buf[n] = 0;
+  return 1;
+}
+void* TRT_GUEST_ABI exc_ctor(void* o, int auto_delete) {
+  exc_init(o, 0, auto_delete != 0, &g_rtc_cexception);
+  return o;
+}
+void TRT_GUEST_ABI exc_dtor(void* o) {
+  if (!o) return;
+  {
+    std::lock_guard<std::mutex> lock(g_mfc2_mu);
+    g_exc_state.erase(o);
+  }
+  obj_dtor(reinterpret_cast<UiObj*>(o));
+}
+int TRT_GUEST_ABI exc_get_error_message_a(void* o, char* buf,
+                                          unsigned int cap,
+                                          unsigned int* help) {
+  return exc_fill_message(o, buf, cap, help);
+}
+int TRT_GUEST_ABI exc_get_error_message_w(void* o, u16* buf,
+                                          unsigned int cap,
+                                          unsigned int* help) {
+  return exc_fill_message_w(o, buf, cap, help);
+}
+int TRT_GUEST_ABI exc_report_error(void* o, unsigned int type,
+                                   unsigned int message_id) {
+  (void)o;
+  (void)type;
+  (void)message_id;
+  named_log("CException::ReportError",
+            "MFC message box unsupported (NOT SUPPORTED - no window "
+            "was created; returning 0)");
+  return 0;
+}
+void TRT_GUEST_ABI exc_delete(void* o) {
+  if (!o) return;
+  ExcState* st = exc_state(o, false);
+  bool auto_delete = st && st->auto_delete;
+  exc_dtor(o);
+  if (auto_delete) free(o);
+}
+#define MFC2_EXC_SIMPLE(name, kind, rtc)                                   \
+  void* TRT_GUEST_ABI name##_ctor(void* o) {                               \
+    exc_init(o, kind, true, rtc);                                          \
+    return o;                                                              \
+  }                                                                        \
+  int TRT_GUEST_ABI name##_get_error_message_a(void* o, char* buf,         \
+                                               unsigned int cap,           \
+                                               unsigned int* help) {       \
+    return exc_fill_message(o, buf, cap, help);                            \
+  }                                                                        \
+  int TRT_GUEST_ABI name##_get_error_message_w(void* o, u16* buf,          \
+                                               unsigned int cap,           \
+                                               unsigned int* help) {       \
+    return exc_fill_message_w(o, buf, cap, help);                          \
+  }
+MFC2_EXC_SIMPLE(memexc, 1, &g_rtc_cmemoryexception)
+MFC2_EXC_SIMPLE(nse, 2, &g_rtc_cnotsupportedexception)
+MFC2_EXC_SIMPLE(resexc, 3, &g_rtc_cresourceexception)
+MFC2_EXC_SIMPLE(userexc, 4, &g_rtc_cuserexception)
+MFC2_EXC_SIMPLE(invexc, 7, &g_rtc_cinvalidargexception)
+#undef MFC2_EXC_SIMPLE
+
+int file_cause_from_errno(int e) {
+  switch (e) {
+    case ENOENT: return 2;   // fileNotFound
+    case ENOTDIR: return 3;  // badPath
+    case EMFILE:
+    case ENFILE: return 4;  // tooManyOpenFiles
+    case EACCES:
+    case EPERM:
+    case EROFS: return 5;  // accessDenied
+    case EBADF: return 6;  // invalidFile
+    case EINVAL: return 9;  // badSeek (closest MFC cause)
+    case EIO: return 10;   // hardIO
+    case ENOSPC: return 13;  // diskFull
+    default: return 1;       // generic
+  }
+}
+void fileexc_fill(void* o, int cause, int os_error,
+                  const std::string& file_name, bool wide_name) {
+  if (!o) return;
+  exc_init(o, 5, true, &g_rtc_cfileexception);
+  ExcState* st = exc_state(o, true);
+  st->cause = cause;
+  st->os_error = os_error;
+  st->file_name = file_name;
+  *reinterpret_cast<int*>(static_cast<char*>(o) + 16) = cause;
+  *reinterpret_cast<int*>(static_cast<char*>(o) + 20) = os_error;
+  StrObj* name_slot =
+      reinterpret_cast<StrObj*>(static_cast<char*>(o) + 24);
+  name_slot->psz = g_nil.chars;
+  if (wide_name) {
+    StrObj tmp = str_from_wide_fmt(file_name);
+    *name_slot = tmp;
+  } else {
+    set_chars<char>(name_slot, file_name.data(), (int)file_name.size());
+  }
+}
+void* TRT_GUEST_ABI fileexc_ctor_a(void* o, int cause, int os_error,
+                                   const char* file_name) {
+  fileexc_fill(o, cause, os_error, file_name ? file_name : "", false);
+  return o;
+}
+void* TRT_GUEST_ABI fileexc_ctor_w(void* o, int cause, int os_error,
+                                   const u16* file_name) {
+  fileexc_fill(o, cause, os_error, narrow_from_wide(file_name), true);
+  return o;
+}
+void TRT_GUEST_ABI fileexc_dtor(void* o) {
+  if (!o) return;
+  StrObj* name_slot =
+      reinterpret_cast<StrObj*>(static_cast<char*>(o) + 24);
+  release_data(data_of(name_slot));
+  exc_dtor(o);
+}
+int TRT_GUEST_ABI fileexc_get_error_message_a(void* o, char* buf,
+                                              unsigned int cap,
+                                              unsigned int* help) {
+  return exc_fill_message(o, buf, cap, help);
+}
+int TRT_GUEST_ABI fileexc_get_error_message_w(void* o, u16* buf,
+                                              unsigned int cap,
+                                              unsigned int* help) {
+  return exc_fill_message_w(o, buf, cap, help);
+}
+int TRT_GUEST_ABI fileexc_os_error_to_exception(int os_error) {
+  return file_cause_from_errno(os_error);
+}
+void TRT_GUEST_ABI fileexc_throw_os_error_a(int os_error,
+                                            const char* file_name) {
+  (void)os_error;
+  (void)file_name;
+  named_log("CFileException::ThrowOsError",
+            "MFC exception throw unsupported (NOT SUPPORTED - host "
+            "throw cannot unwind guest EH frames; returning)");
+}
+void TRT_GUEST_ABI fileexc_throw_os_error_w(int os_error,
+                                            const u16* file_name) {
+  (void)os_error;
+  (void)file_name;
+  named_log("CFileException::ThrowOsError",
+            "MFC exception throw unsupported (NOT SUPPORTED - returning)");
+}
+void TRT_GUEST_ABI fileexc_throw_errno_a(int e, const char* file_name) {
+  (void)e;
+  (void)file_name;
+  named_log("CFileException::ThrowErrno",
+            "MFC exception throw unsupported (NOT SUPPORTED - returning)");
+}
+void TRT_GUEST_ABI fileexc_throw_errno_w(int e, const u16* file_name) {
+  (void)e;
+  (void)file_name;
+  named_log("CFileException::ThrowErrno",
+            "MFC exception throw unsupported (NOT SUPPORTED - returning)");
+}
+void arcexc_fill(void* o, int cause, const std::string& file_name,
+                 bool wide_name) {
+  if (!o) return;
+  exc_init(o, 6, true, &g_rtc_carchiveexception);
+  ExcState* st = exc_state(o, true);
+  st->cause = cause;
+  st->file_name = file_name;
+  *reinterpret_cast<int*>(static_cast<char*>(o) + 16) = cause;
+  StrObj* name_slot =
+      reinterpret_cast<StrObj*>(static_cast<char*>(o) + 24);
+  name_slot->psz = g_nil.chars;
+  if (wide_name) {
+    StrObj tmp = str_from_wide_fmt(file_name);
+    *name_slot = tmp;
+  } else {
+    set_chars<char>(name_slot, file_name.data(), (int)file_name.size());
+  }
+}
+void* TRT_GUEST_ABI arcexc_ctor_a(void* o, int cause, const char* file_name) {
+  arcexc_fill(o, cause, file_name ? file_name : "", false);
+  return o;
+}
+void* TRT_GUEST_ABI arcexc_ctor_w(void* o, int cause, const u16* file_name) {
+  arcexc_fill(o, cause, narrow_from_wide(file_name), true);
+  return o;
+}
+void TRT_GUEST_ABI arcexc_dtor(void* o) {
+  if (!o) return;
+  StrObj* name_slot =
+      reinterpret_cast<StrObj*>(static_cast<char*>(o) + 24);
+  release_data(data_of(name_slot));
+  exc_dtor(o);
+}
+int TRT_GUEST_ABI arcexc_get_error_message_a(void* o, char* buf,
+                                             unsigned int cap,
+                                             unsigned int* help) {
+  return exc_fill_message(o, buf, cap, help);
+}
+int TRT_GUEST_ABI arcexc_get_error_message_w(void* o, u16* buf,
+                                             unsigned int cap,
+                                             unsigned int* help) {
+  return exc_fill_message_w(o, buf, cap, help);
+}
+void* TRT_GUEST_ABI afx_get_main_wnd() {
+  named_log("AfxGetMainWnd",
+            "MFC main window unsupported (NOT SUPPORTED - no CWnd was "
+            "created; returning NULL, never a fake HWND)");
+  return nullptr;
+}
+#define MFC2_AFX_THROW(name, what)                                         \
+  void TRT_GUEST_ABI name() {                                              \
+    named_log(what,                                                        \
+              "MFC exception throw unsupported (NOT SUPPORTED - host "     \
+              "throw cannot unwind guest EH frames; returning)");          \
+  }
+MFC2_AFX_THROW(afx_throw_user, "AfxThrowUserException")
+MFC2_AFX_THROW(afx_throw_invalid_arg, "AfxThrowInvalidArgException")
+#undef MFC2_AFX_THROW
+void TRT_GUEST_ABI afx_throw_file_a(int cause, int os_error,
+                                    const char* file_name) {
+  (void)cause;
+  (void)os_error;
+  (void)file_name;
+  named_log("AfxThrowFileException",
+            "MFC exception throw unsupported (NOT SUPPORTED - returning)");
+}
+void TRT_GUEST_ABI afx_throw_file_w(int cause, int os_error,
+                                    const u16* file_name) {
+  (void)cause;
+  (void)os_error;
+  (void)file_name;
+  named_log("AfxThrowFileException",
+            "MFC exception throw unsupported (NOT SUPPORTED - returning)");
+}
+void TRT_GUEST_ABI afx_throw_archive_a(int cause, const char* file_name) {
+  (void)cause;
+  (void)file_name;
+  named_log("AfxThrowArchiveException",
+            "MFC exception throw unsupported (NOT SUPPORTED - returning)");
+}
+void TRT_GUEST_ABI afx_throw_archive_w(int cause, const u16* file_name) {
+  (void)cause;
+  (void)file_name;
+  named_log("AfxThrowArchiveException",
+            "MFC exception throw unsupported (NOT SUPPORTED - returning)");
+}
+
+// ---- CFile / CStdioFile ------------------------------------------------
+// Layout: { vptr, HANDLE m_hFile, BOOL m_bCloseOnDelete, CString
+// m_strFileName }; CStdioFile adds FILE* m_pStream. Real I/O goes
+// through the VFS resolver to a host FILE*; m_hFile holds that FILE*
+// cast (our handle), never a fabricated Win32 handle value.
+struct FileState {
+  FILE* f = nullptr;
+  std::string guest_path;
+  std::string host_path;
+  unsigned int flags = 0;
+  bool close_on_delete = true;
+  bool is_stdio = false;
+  bool wide_name = false;
+  bool dirty = false;  // buffered writes not yet flushed to the fd
+};
+std::unordered_map<void*, FileState> g_file_state;
+
+FileState* file_state(void* o, bool create) {
+  std::lock_guard<std::mutex> lock(g_mfc2_mu);
+  auto it = g_file_state.find(o);
+  if (it != g_file_state.end()) return &it->second;
+  if (!create) return nullptr;
+  return &g_file_state[o];
+}
+void file_layout_init(void* o, bool is_stdio) {
+  if (!o) return;
+  UiObj* u = reinterpret_cast<UiObj*>(o);
+  u->vtbl = g_ui_vtbl;
+  *reinterpret_cast<void**>(static_cast<char*>(o) + 8) =
+      reinterpret_cast<void*>(-1);  // INVALID_HANDLE_VALUE until open
+  *reinterpret_cast<int*>(static_cast<char*>(o) + 16) = 1;
+  StrObj* name_slot =
+      reinterpret_cast<StrObj*>(static_cast<char*>(o) + 24);
+  name_slot->psz = g_nil.chars;
+  if (is_stdio)
+    *reinterpret_cast<void**>(static_cast<char*>(o) + 32) = nullptr;
+  obj_set_rtc(o, is_stdio ? &g_rtc_cstdiofile : &g_rtc_cfile);
+}
+void file_layout_sync(void* o, FileState* st) {
+  if (!o || !st) return;
+  *reinterpret_cast<void**>(static_cast<char*>(o) + 8) =
+      st->f ? reinterpret_cast<void*>(st->f)
+            : reinterpret_cast<void*>(-1);
+  *reinterpret_cast<int*>(static_cast<char*>(o) + 16) =
+      st->close_on_delete ? 1 : 0;
+  StrObj* name_slot =
+      reinterpret_cast<StrObj*>(static_cast<char*>(o) + 24);
+  release_data(data_of(name_slot));
+  name_slot->psz = g_nil.chars;
+  if (st->wide_name) {
+    StrObj tmp = str_from_wide_fmt(st->guest_path);
+    *name_slot = tmp;
+  } else {
+    set_chars<char>(name_slot, st->guest_path.data(),
+                    (int)st->guest_path.size());
+  }
+  if (st->is_stdio)
+    *reinterpret_cast<void**>(static_cast<char*>(o) + 32) =
+        reinterpret_cast<void*>(st->f);
+}
+bool vfs_resolve_narrow(const std::string& guest_path, bool for_write,
+                        std::string* host_out) {
+  std::vector<u16> w(guest_path.size() + 1);
+  for (size_t i = 0; i < guest_path.size(); ++i)
+    w[i] = (u16)(unsigned char)guest_path[i];
+  w[guest_path.size()] = 0;
+  char host[4096];
+  if (trt_vfs_resolve_utf16_rw(w.data(), for_write ? 1 : 0, host,
+                               sizeof(host)) != 0)
+    return false;
+  *host_out = host;
+  return true;
+}
+int file_open_impl(void* o, const std::string& guest_path, bool wide_name,
+                   unsigned int flags, void* error_obj, bool is_stdio) {
+  FileState* st = file_state(o, true);
+  if (!st) return 0;
+  if (st->f) {
+    named_log("CFile::Open on already-open file",
+              "MFC file state (closing previous file first)");
+    fclose(st->f);
+    st->f = nullptr;
+  }
+  st->guest_path = guest_path;
+  st->flags = flags;
+  st->is_stdio = is_stdio;
+  st->wide_name = wide_name;
+  st->close_on_delete = true;
+  unsigned int access = flags & 0x3;
+  bool for_write = access != 0 || (flags & 0x1000) != 0;
+  std::string host;
+  if (!vfs_resolve_narrow(guest_path, for_write, &host)) {
+    named_log("CFile::Open path does not resolve in VFS",
+              "MFC file open failed (NOT SUPPORTED path - returning "
+              "FALSE)");
+    if (error_obj)
+      fileexc_fill(error_obj, 3, ENOENT, guest_path, wide_name);
+    file_layout_sync(o, st);
+    return 0;
+  }
+  st->host_path = host;
+  int oflags = access == 0 ? O_RDONLY : access == 1 ? O_WRONLY : O_RDWR;
+  if (flags & 0x1000) {  // modeCreate
+    oflags |= O_CREAT;
+    if (!(flags & 0x2000) && access != 0) oflags |= O_TRUNC;
+  }
+  int fd = open(host.c_str(), oflags, 0644);
+  if (fd < 0) {
+    int e = errno;
+    if (error_obj)
+      fileexc_fill(error_obj, file_cause_from_errno(e), e, guest_path,
+                   wide_name);
+    file_layout_sync(o, st);
+    return 0;
+  }
+  if ((flags & 0xF0) == 0x10) {  // shareExclusive
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      int e = errno;
+      close(fd);
+      if (error_obj)
+        fileexc_fill(error_obj, 11, e, guest_path, wide_name);
+      file_layout_sync(o, st);
+      return 0;
+    }
+  }
+  const char* mode = access == 0 ? "rb" : access == 1 ? "wb" : "r+b";
+  FILE* f = fdopen(fd, mode);
+  if (!f) {
+    int e = errno;
+    close(fd);
+    if (error_obj)
+      fileexc_fill(error_obj, file_cause_from_errno(e), e, guest_path,
+                   wide_name);
+    file_layout_sync(o, st);
+    return 0;
+  }
+  st->f = f;
+  file_layout_sync(o, st);
+  return 1;
+}
+void* TRT_GUEST_ABI file_ctor(void* o) {
+  file_layout_init(o, false);
+  file_state(o, true);
+  return o;
+}
+void* TRT_GUEST_ABI stdio_ctor(void* o) {
+  file_layout_init(o, true);
+  FileState* st = file_state(o, true);
+  if (st) st->is_stdio = true;
+  return o;
+}
+void* TRT_GUEST_ABI file_ctor_handle(void* o, void* handle) {
+  file_layout_init(o, false);
+  FileState* st = file_state(o, true);
+  if (st) {
+    st->close_on_delete = false;
+    // Only handles that are one of our own FILE* values are usable;
+    // a foreign Win32 handle cannot be turned into host I/O here.
+    std::lock_guard<std::mutex> lock(g_mfc2_mu);
+    for (auto& kv : g_file_state) {
+      if (kv.second.f &&
+          reinterpret_cast<void*>(kv.second.f) == handle) {
+        st->f = kv.second.f;
+        st->guest_path = kv.second.guest_path;
+        break;
+      }
+    }
+    if (!st->f && handle && handle != reinterpret_cast<void*>(-1))
+      named_log("CFile(HANDLE) foreign handle",
+                "MFC file handle unsupported (NOT SUPPORTED - reads/"
+                "writes will fail named)");
+  }
+  if (o)
+    *reinterpret_cast<void**>(static_cast<char*>(o) + 8) = handle;
+  return o;
+}
+void* TRT_GUEST_ABI stdio_ctor_stream(void* o, void* stream) {
+  file_layout_init(o, true);
+  FileState* st = file_state(o, true);
+  if (st) {
+    st->is_stdio = true;
+    st->close_on_delete = false;
+    st->f = reinterpret_cast<FILE*>(stream);
+    file_layout_sync(o, st);
+  }
+  return o;
+}
+void* TRT_GUEST_ABI file_ctor_path_a(void* o, const char* path,
+                                     unsigned int flags) {
+  file_layout_init(o, false);
+  if (!file_open_impl(o, path ? path : "", false, flags, nullptr, false))
+    named_log("CFile(path, flags) open failed",
+              "MFC file constructor (real MFC throws CFileException; "
+              "throw parked, object left closed)");
+  return o;
+}
+void* TRT_GUEST_ABI file_ctor_path_w(void* o, const u16* path,
+                                     unsigned int flags) {
+  file_layout_init(o, false);
+  if (!file_open_impl(o, narrow_from_wide(path), true, flags, nullptr,
+                      false))
+    named_log("CFile(path, flags) open failed",
+              "MFC file constructor (throw parked, object left closed)");
+  return o;
+}
+void* TRT_GUEST_ABI stdio_ctor_path_a(void* o, const char* path,
+                                      unsigned int flags) {
+  file_layout_init(o, true);
+  if (!file_open_impl(o, path ? path : "", false, flags, nullptr, true))
+    named_log("CStdioFile(path, flags) open failed",
+              "MFC file constructor (throw parked, object left closed)");
+  return o;
+}
+void* TRT_GUEST_ABI stdio_ctor_path_w(void* o, const u16* path,
+                                      unsigned int flags) {
+  file_layout_init(o, true);
+  if (!file_open_impl(o, narrow_from_wide(path), true, flags, nullptr,
+                      true))
+    named_log("CStdioFile(path, flags) open failed",
+              "MFC file constructor (throw parked, object left closed)");
+  return o;
+}
+int TRT_GUEST_ABI file_open_a(void* o, const char* path, unsigned int flags,
+                              void* error_obj) {
+  return file_open_impl(o, path ? path : "", false, flags, error_obj,
+                        false);
+}
+int TRT_GUEST_ABI file_open_w(void* o, const u16* path, unsigned int flags,
+                              void* error_obj) {
+  return file_open_impl(o, narrow_from_wide(path), true, flags, error_obj,
+                        false);
+}
+int TRT_GUEST_ABI stdio_open_a(void* o, const char* path,
+                               unsigned int flags, void* error_obj) {
+  return file_open_impl(o, path ? path : "", false, flags, error_obj, true);
+}
+int TRT_GUEST_ABI stdio_open_w(void* o, const u16* path,
+                               unsigned int flags, void* error_obj) {
+  return file_open_impl(o, narrow_from_wide(path), true, flags, error_obj,
+                        true);
+}
+void file_close_impl(void* o, bool flush) {
+  FileState* st = file_state(o, false);
+  if (!st || !st->f) return;
+  if (st->close_on_delete) {
+    if (flush) {
+      fclose(st->f);
+    } else {
+      close(fileno(st->f));
+      fclose(st->f);  // frees struct; flush to closed fd fails harmlessly
+    }
+  } else if (flush) {
+    fflush(st->f);
+  }
+  st->f = nullptr;
+  file_layout_sync(o, st);
+}
+void TRT_GUEST_ABI file_close(void* o) { file_close_impl(o, true); }
+void TRT_GUEST_ABI file_abort(void* o) { file_close_impl(o, false); }
+void TRT_GUEST_ABI file_dtor(void* o) {
+  if (!o) return;
+  file_close_impl(o, true);
+  StrObj* name_slot =
+      reinterpret_cast<StrObj*>(static_cast<char*>(o) + 24);
+  release_data(data_of(name_slot));
+  {
+    std::lock_guard<std::mutex> lock(g_mfc2_mu);
+    g_file_state.erase(o);
+  }
+  obj_dtor(reinterpret_cast<UiObj*>(o));
+}
+unsigned int TRT_GUEST_ABI file_read(void* o, void* buf,
+                                     unsigned int count) {
+  FileState* st = file_state(o, false);
+  if (!st || !st->f || !buf) {
+    named_log("CFile::Read on closed file",
+              "MFC file read failed (returning 0)");
+    return 0;
+  }
+  return (unsigned int)fread(buf, 1, count, st->f);
+}
+void TRT_GUEST_ABI file_write(void* o, const void* buf,
+                              unsigned int count) {
+  FileState* st = file_state(o, false);
+  if (!st || !st->f || !buf) {
+    named_log("CFile::Write on closed file",
+              "MFC file write failed (bytes dropped, named)");
+    return;
+  }
+  size_t n = fwrite(buf, 1, count, st->f);
+  st->dirty = true;
+  if (n != count)
+    named_log("CFile::Write short write",
+              "MFC file write failed (real MFC throws; throw parked)");
+}
+uint64_t TRT_GUEST_ABI file_seek(void* o, int64_t offset,
+                                 unsigned int from) {
+  FileState* st = file_state(o, false);
+  if (!st || !st->f) return (uint64_t)-1;
+  int whence = from == 0 ? SEEK_SET : from == 1 ? SEEK_CUR : SEEK_END;
+  if (fseeko(st->f, (off_t)offset, whence) != 0) {
+    named_log("CFile::Seek failed",
+              "MFC file seek failed (returning -1)");
+    return (uint64_t)-1;
+  }
+  return (uint64_t)ftello(st->f);
+}
+uint64_t TRT_GUEST_ABI file_get_position(const void* o) {
+  FileState* st = file_state(const_cast<void*>(o), false);
+  if (!st || !st->f) return 0;
+  off_t p = ftello(st->f);
+  return p < 0 ? 0 : (uint64_t)p;
+}
+uint64_t TRT_GUEST_ABI file_get_length(const void* o) {
+  FileState* st = file_state(const_cast<void*>(o), false);
+  if (!st || !st->f) return 0;
+  if (st->dirty) {
+    fflush(st->f);
+    st->dirty = false;
+  }
+  struct stat sb;
+  if (fstat(fileno(st->f), &sb) != 0) return 0;
+  return (uint64_t)sb.st_size;
+}
+void TRT_GUEST_ABI file_set_length(void* o, uint64_t new_len) {
+  FileState* st = file_state(o, false);
+  if (!st || !st->f) return;
+  fflush(st->f);
+  if (ftruncate(fileno(st->f), (off_t)new_len) != 0)
+    named_log("CFile::SetLength failed",
+              "MFC file truncate failed (named)");
+}
+void TRT_GUEST_ABI file_flush(void* o) {
+  FileState* st = file_state(o, false);
+  if (st && st->f) {
+    fflush(st->f);
+    st->dirty = false;
+  }
+}
+void file_lock_impl(void* o, uint64_t pos, uint64_t count, bool lock_it) {
+  FileState* st = file_state(o, false);
+  if (!st || !st->f) return;
+  struct flock fl {};
+  fl.l_type = lock_it ? F_WRLCK : F_UNLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = (off_t)pos;
+  fl.l_len = (off_t)count;
+  if (fcntl(fileno(st->f), F_SETLK, &fl) != 0)
+    named_log(lock_it ? "CFile::LockRange failed"
+                      : "CFile::UnlockRange failed",
+              "MFC file lock failed (real MFC throws; throw parked)");
+}
+void TRT_GUEST_ABI file_lock_range(void* o, uint64_t pos, uint64_t count) {
+  file_lock_impl(o, pos, count, true);
+}
+void TRT_GUEST_ABI file_unlock_range(void* o, uint64_t pos,
+                                     uint64_t count) {
+  file_lock_impl(o, pos, count, false);
+}
+void* TRT_GUEST_ABI file_duplicate(const void* o) {
+  (void)o;
+  named_log("CFile::Duplicate",
+            "MFC file duplication unsupported (NOT SUPPORTED - "
+            "returning NULL)");
+  return nullptr;
+}
+std::string file_base_name(const std::string& path) {
+  size_t slash = path.find_last_of("\\/");
+  return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+StrObj file_name_str(const void* o, int which, bool wide) {
+  FileState* st = file_state(const_cast<void*>(o), false);
+  std::string p = st ? st->guest_path : "";
+  std::string out = p;
+  if (which == 0) out = file_base_name(p);
+  if (which == 2) {
+    out = file_base_name(p);
+    size_t dot = out.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) out = out.substr(0, dot);
+  }
+  return wide ? str_from_wide_fmt(out) : str_from_narrow(out);
+}
+StrObj TRT_GUEST_ABI file_get_file_name_a(const void* o) {
+  return file_name_str(o, 0, false);
+}
+StrObj TRT_GUEST_ABI file_get_file_name_w(const void* o) {
+  return file_name_str(o, 0, true);
+}
+StrObj TRT_GUEST_ABI file_get_file_path_a(const void* o) {
+  return file_name_str(o, 1, false);
+}
+StrObj TRT_GUEST_ABI file_get_file_path_w(const void* o) {
+  return file_name_str(o, 1, true);
+}
+StrObj TRT_GUEST_ABI file_get_file_title_a(const void* o) {
+  return file_name_str(o, 2, false);
+}
+StrObj TRT_GUEST_ABI file_get_file_title_w(const void* o) {
+  return file_name_str(o, 2, true);
+}
+void TRT_GUEST_ABI file_seek_to_begin(void* o) { file_seek(o, 0, 0); }
+uint64_t TRT_GUEST_ABI file_seek_to_end(void* o) {
+  return file_seek(o, 0, 2);
+}
+void TRT_GUEST_ABI file_rename_a(const char* old_name,
+                                 const char* new_name) {
+  std::string host_old, host_new;
+  if (!old_name || !new_name ||
+      !vfs_resolve_narrow(old_name, true, &host_old) ||
+      !vfs_resolve_narrow(new_name, true, &host_new) ||
+      rename(host_old.c_str(), host_new.c_str()) != 0)
+    named_log("CFile::Rename failed",
+              "MFC file rename failed (real MFC throws; throw parked)");
+}
+void TRT_GUEST_ABI file_rename_w(const u16* old_name, const u16* new_name) {
+  file_rename_a(narrow_from_wide(old_name).c_str(),
+                narrow_from_wide(new_name).c_str());
+}
+void TRT_GUEST_ABI file_remove_a(const char* name) {
+  std::string host;
+  if (!name || !vfs_resolve_narrow(name, true, &host) ||
+      unlink(host.c_str()) != 0)
+    named_log("CFile::Remove failed",
+              "MFC file remove failed (real MFC throws; throw parked)");
+}
+void TRT_GUEST_ABI file_remove_w(const u16* name) {
+  file_remove_a(narrow_from_wide(name).c_str());
+}
+int file_get_status_impl(const std::string& guest_path, void* status,
+                         bool wide) {
+  std::string host;
+  if (!status || !vfs_resolve_narrow(guest_path, false, &host)) return 0;
+  struct stat sb;
+  if (stat(host.c_str(), &sb) != 0) return 0;
+  char* base = static_cast<char*>(status);
+  *reinterpret_cast<int64_t*>(base + 0) = (int64_t)sb.st_ctime;
+  *reinterpret_cast<int64_t*>(base + 8) = (int64_t)sb.st_mtime;
+  *reinterpret_cast<int64_t*>(base + 16) = (int64_t)sb.st_atime;
+  *reinterpret_cast<uint64_t*>(base + 24) = (uint64_t)sb.st_size;
+  base[32] = S_ISDIR(sb.st_mode) ? 0x10 : 0x20;
+  if (wide) {
+    u16* name = reinterpret_cast<u16*>(base + 34);
+    size_t n = guest_path.size() < 259 ? guest_path.size() : 259;
+    for (size_t i = 0; i < n; ++i)
+      name[i] = (u16)(unsigned char)guest_path[i];
+    name[n] = 0;
+  } else {
+    char* name = base + 33;
+    size_t n = guest_path.size() < 259 ? guest_path.size() : 259;
+    memcpy(name, guest_path.data(), n);
+    name[n] = 0;
+  }
+  return 1;
+}
+int TRT_GUEST_ABI file_get_status_a(const char* name, void* status) {
+  return file_get_status_impl(name ? name : "", status, false);
+}
+int TRT_GUEST_ABI file_get_status_w(const u16* name, void* status) {
+  return file_get_status_impl(narrow_from_wide(name), status, true);
+}
+void TRT_GUEST_ABI file_set_status_a(const char* name, const void* status) {
+  (void)name;
+  (void)status;
+  named_log("CFile::SetStatus",
+            "MFC file status write unsupported (NOT SUPPORTED)");
+}
+void TRT_GUEST_ABI file_set_status_w(const u16* name, const void* status) {
+  (void)name;
+  (void)status;
+  named_log("CFile::SetStatus",
+            "MFC file status write unsupported (NOT SUPPORTED)");
+}
+// CStdioFile text I/O. No CRLF translation on this host (documented);
+// ReadString strips the trailing \n and \r\n.
+bool stdio_read_line(void* o, std::string* out) {
+  FileState* st = file_state(o, false);
+  out->clear();
+  if (!st || !st->f) return false;
+  char buf[1024];
+  bool any = false;
+  while (fgets(buf, sizeof(buf), st->f)) {
+    any = true;
+    *out += buf;
+    if (!out->empty() && out->back() == '\n') break;
+    if (feof(st->f)) break;
+  }
+  if (!any) return false;
+  if (!out->empty() && out->back() == '\n') out->pop_back();
+  if (!out->empty() && out->back() == '\r') out->pop_back();
+  return true;
+}
+int TRT_GUEST_ABI stdio_read_string_a(void* o, StrObj* rstring) {
+  std::string line;
+  if (!stdio_read_line(o, &line)) {
+    if (rstring) set_chars<char>(rstring, nullptr, 0);
+    return 0;
+  }
+  if (rstring) set_chars<char>(rstring, line.data(), (int)line.size());
+  return 1;
+}
+int TRT_GUEST_ABI stdio_read_string_w(void* o, StrObj* rstring) {
+  std::string line;
+  if (!stdio_read_line(o, &line)) {
+    if (rstring) set_chars<u16>(rstring, nullptr, 0);
+    return 0;
+  }
+  if (rstring) {
+    StrObj tmp = str_from_wide_fmt(line);
+    release_data(data_of(rstring));
+    *rstring = tmp;
+  }
+  return 1;
+}
+char* TRT_GUEST_ABI stdio_read_string_buf_a(void* o, char* buf,
+                                            unsigned int max_len) {
+  if (!buf || max_len == 0) return nullptr;
+  std::string line;
+  if (!stdio_read_line(o, &line)) return nullptr;
+  size_t n = line.size() < max_len - 1 ? line.size() : max_len - 1;
+  memcpy(buf, line.data(), n);
+  buf[n] = 0;
+  return buf;
+}
+u16* TRT_GUEST_ABI stdio_read_string_buf_w(void* o, u16* buf,
+                                           unsigned int max_len) {
+  if (!buf || max_len == 0) return nullptr;
+  std::string line;
+  if (!stdio_read_line(o, &line)) return nullptr;
+  size_t n = line.size() < max_len - 1 ? line.size() : max_len - 1;
+  for (size_t i = 0; i < n; ++i) buf[i] = (u16)(unsigned char)line[i];
+  buf[n] = 0;
+  return buf;
+}
+void TRT_GUEST_ABI stdio_write_string_a(void* o, const char* s) {
+  FileState* st = file_state(o, false);
+  if (!st || !st->f || !s) {
+    named_log("CStdioFile::WriteString on closed file",
+              "MFC file write failed (bytes dropped, named)");
+    return;
+  }
+  fputs(s, st->f);
+  st->dirty = true;
+}
+void TRT_GUEST_ABI stdio_write_string_w(void* o, const u16* s) {
+  stdio_write_string_a(o, narrow_from_wide(s).c_str());
+}
+
+// ---- CArchive ----------------------------------------------------------
+// Layout: { vptr, CFile* m_pFile, UINT m_nMode, ... }. Direct I/O over
+// the CFile (no intermediate buffer; IsBufferEmpty is honestly TRUE).
+// Primitive operators write exact little-endian bytes. CString
+// operator<< uses MFC's count-prefix format for narrow strings; wide
+// strings use a documented marker (FF FF FF FF + count + UTF-16) so
+// our own round-trip is exact -- interop with real MFC wide archives
+// is parked. Mode errors and short reads are named logs with zero
+// fill (real MFC throws CArchiveException; throw parked).
+struct ArcState {
+  void* file_obj = nullptr;
+  unsigned int mode = 0;
+  bool closed = false;
+};
+std::unordered_map<void*, ArcState> g_arc_state;
+ArcState* arc_state(void* o, bool create) {
+  std::lock_guard<std::mutex> lock(g_mfc2_mu);
+  auto it = g_arc_state.find(o);
+  if (it != g_arc_state.end()) return &it->second;
+  if (!create) return nullptr;
+  return &g_arc_state[o];
+}
+bool arc_storing(void* o) {
+  ArcState* st = arc_state(o, false);
+  return st && (st->mode & 1) == 0;
+}
+FILE* arc_file(void* o) {
+  ArcState* st = arc_state(o, false);
+  if (!st || st->closed || !st->file_obj) return nullptr;
+  FileState* fs = file_state(st->file_obj, false);
+  return fs ? fs->f : nullptr;
+}
+void* TRT_GUEST_ABI arc_ctor(void* o, void* file_obj, unsigned int mode,
+                             unsigned int buf_size, void* buf) {
+  (void)buf_size;
+  (void)buf;
+  if (o) {
+    UiObj* u = reinterpret_cast<UiObj*>(o);
+    u->vtbl = g_ui_vtbl;
+    *reinterpret_cast<void**>(static_cast<char*>(o) + 8) = file_obj;
+    *reinterpret_cast<unsigned int*>(static_cast<char*>(o) + 16) = mode;
+    memset(static_cast<char*>(o) + 20, 0, 44);
+    ArcState* st = arc_state(o, true);
+    st->file_obj = file_obj;
+    st->mode = mode;
+    st->closed = false;
+  }
+  return o;
+}
+void TRT_GUEST_ABI arc_flush(void* o) {
+  ArcState* st = arc_state(o, false);
+  if (st && st->file_obj) file_flush(st->file_obj);
+}
+void TRT_GUEST_ABI arc_close(void* o) {
+  arc_flush(o);
+  ArcState* st = arc_state(o, false);
+  if (st) st->closed = true;
+}
+void TRT_GUEST_ABI arc_abort(void* o) {
+  ArcState* st = arc_state(o, false);
+  if (st) st->closed = true;
+}
+void TRT_GUEST_ABI arc_dtor(void* o) {
+  if (!o) return;
+  ArcState* st = arc_state(o, false);
+  if (st && !st->closed && (st->mode & 2) == 0) arc_flush(o);
+  std::lock_guard<std::mutex> lock(g_mfc2_mu);
+  g_arc_state.erase(o);
+}
+int TRT_GUEST_ABI arc_is_storing(const void* o) {
+  return arc_storing(const_cast<void*>(o)) ? 1 : 0;
+}
+int TRT_GUEST_ABI arc_is_loading(const void* o) {
+  return arc_storing(const_cast<void*>(o)) ? 0 : 1;
+}
+int TRT_GUEST_ABI arc_is_buffer_empty(const void* o) {
+  (void)o;
+  return 1;
+}
+void* TRT_GUEST_ABI arc_get_file(const void* o) {
+  ArcState* st = arc_state(const_cast<void*>(o), false);
+  return st ? st->file_obj : nullptr;
+}
+void TRT_GUEST_ABI arc_write(void* o, const void* buf, unsigned int count) {
+  FILE* f = arc_file(o);
+  if (!f || !arc_storing(o)) {
+    named_log("CArchive::Write on load/closed archive",
+              "MFC archive write failed (bytes dropped, named)");
+    return;
+  }
+  if (buf && count && fwrite(buf, 1, count, f) != count)
+    named_log("CArchive::Write short write",
+              "MFC archive write failed (named)");
+}
+unsigned int TRT_GUEST_ABI arc_read(void* o, void* buf,
+                                    unsigned int count) {
+  FILE* f = arc_file(o);
+  if (!f || arc_storing(o) || !buf) {
+    named_log("CArchive::Read on store/closed archive",
+              "MFC archive read failed (returning 0)");
+    return 0;
+  }
+  return (unsigned int)fread(buf, 1, count, f);
+}
+void TRT_GUEST_ABI arc_write_string_a(void* o, const char* s) {
+  if (s) arc_write(o, s, (unsigned int)strlen(s));
+}
+void TRT_GUEST_ABI arc_write_string_w(void* o, const u16* s) {
+  if (s) arc_write(o, s, (unsigned int)char_len(s) * 2);
+}
+int TRT_GUEST_ABI arc_read_string_a(void* o, StrObj* rstring) {
+  ArcState* st = arc_state(o, false);
+  std::string line;
+  if (!st || !stdio_read_line(st->file_obj, &line)) {
+    if (rstring) set_chars<char>(rstring, nullptr, 0);
+    return 0;
+  }
+  if (rstring) set_chars<char>(rstring, line.data(), (int)line.size());
+  return 1;
+}
+int TRT_GUEST_ABI arc_read_string_w(void* o, StrObj* rstring) {
+  ArcState* st = arc_state(o, false);
+  std::string line;
+  if (!st || !stdio_read_line(st->file_obj, &line)) {
+    if (rstring) set_chars<u16>(rstring, nullptr, 0);
+    return 0;
+  }
+  if (rstring) {
+    StrObj tmp = str_from_wide_fmt(line);
+    release_data(data_of(rstring));
+    *rstring = tmp;
+  }
+  return 1;
+}
+char* TRT_GUEST_ABI arc_read_string_buf_a(void* o, char* buf,
+                                          unsigned int max_len) {
+  ArcState* st = arc_state(o, false);
+  if (!st) return nullptr;
+  return stdio_read_string_buf_a(st->file_obj, buf, max_len);
+}
+u16* TRT_GUEST_ABI arc_read_string_buf_w(void* o, u16* buf,
+                                         unsigned int max_len) {
+  ArcState* st = arc_state(o, false);
+  if (!st) return nullptr;
+  return stdio_read_string_buf_w(st->file_obj, buf, max_len);
+}
+void arc_write_raw(void* o, const void* p, size_t n) {
+  arc_write(o, p, (unsigned int)n);
+}
+bool arc_read_raw(void* o, void* p, size_t n) {
+  unsigned int got = arc_read(o, p, (unsigned int)n);
+  if (got != n) {
+    memset(static_cast<char*>(p) + got, 0, n - got);
+    named_log("CArchive operator>> short read",
+              "MFC archive read failed (zero-filled; real MFC throws, "
+              "throw parked)");
+    return false;
+  }
+  return true;
+}
+#define MFC2_ARC_OUT(name, type)                                           \
+  void* TRT_GUEST_ABI name(void* o, type v) {                              \
+    arc_write_raw(o, &v, sizeof(v));                                       \
+    return o;                                                              \
+  }
+MFC2_ARC_OUT(arc_out_byte, unsigned char)
+MFC2_ARC_OUT(arc_out_word, unsigned short)
+MFC2_ARC_OUT(arc_out_dword, unsigned int)
+MFC2_ARC_OUT(arc_out_long, int)
+MFC2_ARC_OUT(arc_out_int, int)
+MFC2_ARC_OUT(arc_out_uint, unsigned int)
+MFC2_ARC_OUT(arc_out_float, float)
+MFC2_ARC_OUT(arc_out_double, double)
+MFC2_ARC_OUT(arc_out_longlong, int64_t)
+MFC2_ARC_OUT(arc_out_ulonglong, uint64_t)
+#undef MFC2_ARC_OUT
+#define MFC2_ARC_IN(name, type)                                            \
+  void* TRT_GUEST_ABI name(void* o, type* v) {                             \
+    if (v) arc_read_raw(o, v, sizeof(*v));                                 \
+    return o;                                                              \
+  }
+MFC2_ARC_IN(arc_in_byte, unsigned char)
+MFC2_ARC_IN(arc_in_word, unsigned short)
+MFC2_ARC_IN(arc_in_dword, unsigned int)
+MFC2_ARC_IN(arc_in_long, int)
+MFC2_ARC_IN(arc_in_int, int)
+MFC2_ARC_IN(arc_in_uint, unsigned int)
+MFC2_ARC_IN(arc_in_float, float)
+MFC2_ARC_IN(arc_in_double, double)
+MFC2_ARC_IN(arc_in_longlong, int64_t)
+MFC2_ARC_IN(arc_in_ulonglong, uint64_t)
+#undef MFC2_ARC_IN
+void arc_write_count(void* o, unsigned int len) {
+  if (len < 0xFF) {
+    unsigned char b = (unsigned char)len;
+    arc_write_raw(o, &b, 1);
+  } else if (len < 0xFFFE) {
+    unsigned char b = 0xFF;
+    unsigned short w = (unsigned short)len;
+    arc_write_raw(o, &b, 1);
+    arc_write_raw(o, &w, 2);
+  } else {
+    unsigned char b = 0xFF;
+    unsigned short w = 0xFFFF;
+    arc_write_raw(o, &b, 1);
+    arc_write_raw(o, &w, 2);
+    arc_write_raw(o, &len, 4);
+  }
+}
+void* TRT_GUEST_ABI arc_out_string_a(void* o, const StrObj* s) {
+  int len = StrA::GetLength(s);
+  arc_write_count(o, (unsigned int)len);
+  if (len > 0) arc_write_raw(o, StrA::GetString(s), (size_t)len);
+  return o;
+}
+void* TRT_GUEST_ABI arc_out_string_w(void* o, const StrObj* s) {
+  int len = StrW::GetLength(s);
+  unsigned int marker = 0xFFFFFFFFu;
+  unsigned char b = 0xFF;
+  unsigned short w = 0xFFFF;
+  arc_write_raw(o, &b, 1);
+  arc_write_raw(o, &w, 2);
+  arc_write_raw(o, &marker, 4);
+  arc_write_count(o, (unsigned int)len);
+  if (len > 0) arc_write_raw(o, StrW::GetString(s), (size_t)len * 2);
+  return o;
+}
+// Returns: 0 narrow, 1 wide, -1 error. Sets *len_out.
+int arc_read_string_header(void* o, unsigned int* len_out) {
+  unsigned char b = 0;
+  if (!arc_read_raw(o, &b, 1)) return -1;
+  if (b < 0xFF) {
+    *len_out = b;
+    return 0;
+  }
+  unsigned short w = 0;
+  if (!arc_read_raw(o, &w, 2)) return -1;
+  if (w < 0xFFFF) {
+    *len_out = w;
+    return 0;
+  }
+  unsigned int v = 0;
+  if (!arc_read_raw(o, &v, 4)) return -1;
+  if (v != 0xFFFFFFFFu) {
+    *len_out = v;
+    return 0;
+  }
+  // Wide marker: a count follows.
+  unsigned char b2 = 0;
+  if (!arc_read_raw(o, &b2, 1)) return -1;
+  if (b2 < 0xFF) {
+    *len_out = b2;
+    return 1;
+  }
+  unsigned short w2 = 0;
+  if (!arc_read_raw(o, &w2, 2)) return -1;
+  if (w2 < 0xFFFF) {
+    *len_out = w2;
+    return 1;
+  }
+  unsigned int v2 = 0;
+  if (!arc_read_raw(o, &v2, 4)) return -1;
+  *len_out = v2;
+  return 1;
+}
+void* TRT_GUEST_ABI arc_in_string_a(void* o, StrObj* s) {
+  unsigned int len = 0;
+  int kind = arc_read_string_header(o, &len);
+  if (kind < 0 || len > (1u << 28)) {
+    if (s) set_chars<char>(s, nullptr, 0);
+    return o;
+  }
+  std::string buf(len, '\0');
+  if (kind == 0) {
+    if (len) arc_read_raw(o, &buf[0], len);
+  } else {
+    std::vector<u16> w(len);
+    if (len) arc_read_raw(o, w.data(), (size_t)len * 2);
+    for (unsigned int i = 0; i < len; ++i) buf[i] = (char)(w[i] & 0xFF);
+  }
+  if (s) set_chars<char>(s, buf.data(), (int)buf.size());
+  return o;
+}
+void* TRT_GUEST_ABI arc_in_string_w(void* o, StrObj* s) {
+  unsigned int len = 0;
+  int kind = arc_read_string_header(o, &len);
+  if (kind < 0 || len > (1u << 28)) {
+    if (s) set_chars<u16>(s, nullptr, 0);
+    return o;
+  }
+  std::vector<u16> w(len);
+  if (kind == 1) {
+    if (len) arc_read_raw(o, w.data(), (size_t)len * 2);
+  } else {
+    std::string buf(len, '\0');
+    if (len) arc_read_raw(o, &buf[0], len);
+    for (unsigned int i = 0; i < len; ++i)
+      w[i] = (u16)(unsigned char)buf[i];
+  }
+  if (s) {
+    if (prepare_write<u16>(s, (int)len)) {
+      StrData* d = data_of(s);
+      u16* dst = reinterpret_cast<u16*>(chars_of(d));
+      if (len) memcpy(dst, w.data(), (size_t)len * 2);
+      dst[len] = 0;
+      d->data_len = (int)len;
+    }
+  }
+  return o;
 }
 
 }  // namespace
