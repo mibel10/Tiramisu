@@ -32,6 +32,9 @@ extern "C" {
 
 // Reuse existing Rtl/memory implementations from bridge_kernel32 / bridge_mem.
 void* TRT_STDCALL trt_RtlCaptureContext(void* ctx);
+void TRT_STDCALL trt_RtlRestoreContext(void* ctx, void* exrec);
+i32 TRT_STDCALL trt_NtContinue(void* ctx, u8 raise_alert);
+void TRT_STDCALL trt_RtlRaiseException(void* record);
 void* TRT_STDCALL trt_RtlLookupFunctionEntry(u64 ctrlpc, u64* base_out,
                                              void* history);
 u64 TRT_STDCALL trt_RtlVirtualUnwind(u32 handler_type, u64 image_base,
@@ -2701,6 +2704,10 @@ unsigned long long trt_ntalloc_bytes(void) {
 int trt_bridge_register_ntdll(void) {
   static const trt_named_fn k_fns[] = {
       {"RtlCaptureContext", (void*)&trt_RtlCaptureContext},
+      {"RtlRestoreContext", (void*)&trt_RtlRestoreContext},
+      {"NtContinue", (void*)&trt_NtContinue},
+      {"ZwContinue", (void*)&trt_NtContinue},
+      {"RtlRaiseException", (void*)&trt_RtlRaiseException},
       {"RtlLookupFunctionEntry", (void*)&trt_RtlLookupFunctionEntry},
       {"RtlVirtualUnwind", (void*)&trt_RtlVirtualUnwind},
       {"RtlPcToFileHeader", (void*)&trt_RtlPcToFileHeader},

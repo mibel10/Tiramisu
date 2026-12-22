@@ -13,7 +13,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <setjmp.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
@@ -65,6 +67,26 @@ int TRT_STDCALL trt_GetOverlappedResult(void* h, void* ovl, u32* bytes,
                                         int wait);
 void* TRT_STDCALL trt_AddVectoredExceptionHandler(u32 first, void* handler);
 u32 TRT_STDCALL trt_RemoveVectoredExceptionHandler(void* handle);
+void* TRT_STDCALL trt_AddVectoredContinueHandler(u32 first, void* handler);
+u32 TRT_STDCALL trt_RemoveVectoredContinueHandler(void* handle);
+void TRT_STDCALL trt_RtlRestoreContext(void* ctx, void* exrec);
+void* TRT_STDCALL trt_RtlCaptureContext(void* ctx);
+i32 TRT_STDCALL trt_NtContinue(void* ctx, u8 raise_alert);
+void TRT_STDCALL trt_RtlRaiseException(void* record);
+void* TRT_STDCALL trt_CreateJobObjectW(void* attrs, const u16* name);
+void* TRT_STDCALL trt_OpenJobObjectW(u32 access, int inherit, const u16* name);
+int TRT_STDCALL trt_SetInformationJobObject(void* job, u32 cls, void* info,
+                                            u32 cb);
+int TRT_STDCALL trt_QueryInformationJobObject(void* job, u32 cls, void* info,
+                                              u32 len, u32* ret_len);
+int TRT_STDCALL trt_AssignProcessToJobObject(void* job, void* proc);
+int TRT_STDCALL trt_TerminateJobObject(void* job, u32 exit_code);
+int TRT_STDCALL trt_IsProcessInJob(void* proc, void* job, int* out);
+int trt_job_active_process_would_exceed(u32 create_flags);
+u64 trt_mem_budget_committed(void);
+u64 trt_mem_budget_job_cap(void);
+int trt_mem_budget_charge_commit(u64 bytes);
+void trt_mem_budget_discharge_commit(u64 bytes);
 void TRT_STDCALL trt_RaiseException(u32 code, u32 flags, u32 count, u64* args);
 void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
                                       const u16* title, u32 style,
@@ -221,6 +243,37 @@ i32 TRT_GUEST_ABI veh_hw_recover(void* ep) {
     g_hw_veh_caught.fetch_add(1, std::memory_order_relaxed);
     return -1;  // EXCEPTION_CONTINUE_EXECUTION
   }
+  return 0;
+}
+
+std::vector<int> g_vch_trace;
+std::atomic<u64> g_rtl_raise_arg{0};
+i32 TRT_GUEST_ABI veh_jobveh_catch(void* ep) {
+  const u8* rec = *(const u8* const*)ep;
+  if (*(const u32*)rec != 0xE0001234u) return 0;
+  g_rtl_raise_arg.store(*(const u64*)(rec + 32));
+  return -1;  // EXCEPTION_CONTINUE_EXECUTION
+}
+i32 TRT_GUEST_ABI vch_d_fn(void* ep) {
+  (void)ep; g_vch_trace.push_back(10); return 0;
+}
+i32 TRT_GUEST_ABI vch_a_fn(void* ep) {
+  (void)ep; g_vch_trace.push_back(11); return 0;
+}
+i32 TRT_GUEST_ABI vch_b_fn(void* ep) {
+  g_vch_trace.push_back(12);
+  u8* ctx = *(u8* const*)((const u8*)ep + 8);
+  *(u64*)(ctx + 0x78) = 0xC0FFEEu;  // Rax at resume
+  return -1;  // stop chain, resume
+}
+i32 TRT_GUEST_ABI vch_c_fn(void* ep) {
+  (void)ep; g_vch_trace.push_back(13); return 0;
+}
+jmp_buf g_restore_jb;
+std::atomic<u64> g_restore_sentinel{0};
+i32 TRT_GUEST_ABI restore_landing(u64 sentinel) {
+  g_restore_sentinel.store(sentinel);
+  longjmp(g_restore_jb, 1);
   return 0;
 }
 
@@ -486,6 +539,301 @@ int main() {
     trt_RemoveVectoredExceptionHandler(h_mid);
     trt_RemoveVectoredExceptionHandler(h_tail);
     for (void* h : dummies) trt_RemoveVectoredExceptionHandler(h);
+  }
+
+
+  // ---- Job objects + vectored continue handlers (audit fixes 10+11) ----
+  {
+    // Continue handlers: order, early-stop on -1, resume-anyway, context
+    // mutation visible at resume, wrong-kind remove, NULL handler.
+    g_vch_trace.clear();
+    void* vch_a = trt_AddVectoredContinueHandler(0, (void*)&vch_a_fn);
+    void* vch_b = trt_AddVectoredContinueHandler(0, (void*)&vch_b_fn);
+    void* vch_c = trt_AddVectoredContinueHandler(0, (void*)&vch_c_fn);
+    void* vch_d = trt_AddVectoredContinueHandler(1, (void*)&vch_d_fn);
+    void* veh_catch =
+        trt_AddVectoredExceptionHandler(1, (void*)&veh_jobveh_catch);
+    CHECK(vch_a && vch_b && vch_c && vch_d && veh_catch,
+          "continue handlers + VEH register");
+    trt_SetLastError(0);
+    CHECK(trt_AddVectoredContinueHandler(0, nullptr) == nullptr &&
+              trt_GetLastError() == 87u,
+          "AddVectoredContinueHandler(NULL) -> NULL + 87");
+    CHECK(trt_RemoveVectoredExceptionHandler(vch_a) == 0 &&
+              trt_RemoveVectoredContinueHandler(veh_catch) == 0,
+          "wrong-kind vectored remove fails both ways");
+    using raise_ret_t = u64(TRT_STDCALL*)(u32, u32, u32, u64*);
+    auto raise_ret = (raise_ret_t)(void*)&trt_RaiseException;
+    const u64 resumed_rax = raise_ret(0xE0001234u, 0, 0, nullptr);
+    CHECK(g_vch_trace.size() == 3 && g_vch_trace[0] == 10 &&
+              g_vch_trace[1] == 11 && g_vch_trace[2] == 12,
+          "continue order first-prepend/append, -1 stops chain (13 unseen)");
+    CHECK(resumed_rax == 0xC0FFEEu,
+          "continue handler context mutation (Rax) visible at resume");
+    CHECK(trt_RemoveVectoredContinueHandler(vch_b) == 1 &&
+              trt_RemoveVectoredContinueHandler(vch_b) == 0,
+          "RemoveVectoredContinueHandler works once");
+    g_vch_trace.clear();
+    raise_ret(0xE0001234u, 0, 0, nullptr);
+    CHECK(g_vch_trace.size() == 3 && g_vch_trace[2] == 13,
+          "no -1 from any continue handler still resumes (cannot veto)");
+
+    // RtlRaiseException: same VEH -> continue path; NULL record named-return.
+    g_vch_trace.clear();
+    g_rtl_raise_arg.store(0);
+    u8 rec[152] = {};
+    *(u32*)(rec + 0) = 0xE0001234u;   // ExceptionCode
+    *(u32*)(rec + 24) = 1;            // NumberParameters
+    *(u64*)(rec + 32) = 77;           // ExceptionInformation[0]
+    trt_RtlRaiseException(rec);
+    CHECK(g_rtl_raise_arg.load() == 77 && g_vch_trace.size() == 3,
+          "RtlRaiseException dispatches VEH + continue handlers");
+    trt_RtlRaiseException(nullptr);  // must return, not crash
+    CHECK(true, "RtlRaiseException(NULL) returns named, no host crash");
+    trt_RemoveVectoredContinueHandler(vch_a);
+    trt_RemoveVectoredContinueHandler(vch_c);
+    trt_RemoveVectoredContinueHandler(vch_d);
+    trt_RemoveVectoredExceptionHandler(veh_catch);
+
+    // RtlRestoreContext / NtContinue: invalid named-return, valid jump to
+    // landing pad with register sentinel, integer-only merge returns.
+    trt_RtlRestoreContext(nullptr, nullptr);
+    alignas(16) static u8 rctx[0x4D0];
+    memset(rctx, 0, sizeof(rctx));
+    trt_RtlRestoreContext(rctx, nullptr);  // zero Rip/Rsp
+    CHECK(trt_NtContinue(nullptr, 0) == (i32)0xC000000D &&
+              trt_NtContinue(rctx, 0) == (i32)0xC000000D,
+          "NtContinue invalid context -> STATUS_INVALID_PARAMETER");
+    alignas(16) static u8 restore_stack[65536];
+    auto arm_ctx = [&](u64 sentinel) {
+      memset(rctx, 0, sizeof(rctx));
+      *(u32*)(rctx + 0x30) = 0x10000Fu;  // ContextFlags full
+      *(u64*)(rctx + 0x80) = sentinel;   // Rcx
+      *(u64*)(rctx + 0x98) = (u64)(uintptr_t)(restore_stack +
+                                              sizeof(restore_stack) - 248);
+      *(u64*)(rctx + 0xF8) = (u64)(uintptr_t)&restore_landing;  // Rip
+      *(u32*)(rctx + 0x44) = 0x202u;     // EFlags IF
+    };
+    g_restore_sentinel.store(0);
+    if (setjmp(g_restore_jb) == 0) {
+      arm_ctx(0x1111u);
+      trt_RtlRestoreContext(rctx, nullptr);
+      CHECK(false, "RtlRestoreContext valid context never returns");
+    }
+    CHECK(g_restore_sentinel.load() == 0x1111u,
+          "RtlRestoreContext jumps to Rip with Rcx sentinel");
+    if (setjmp(g_restore_jb) == 0) {
+      arm_ctx(0x2222u);
+      trt_NtContinue(rctx, 1);
+      CHECK(false, "NtContinue valid context never returns");
+    }
+    CHECK(g_restore_sentinel.load() == 0x2222u,
+          "NtContinue jumps to Rip with Rcx sentinel");
+    trt_RtlCaptureContext(rctx);
+    *(u32*)(rctx + 0x30) = 0x100002u;  // CONTEXT_INTEGER only
+    *(u64*)(rctx + 0xF8) = 0;          // Rip garbage: must be ignored
+    trt_RtlRestoreContext(rctx, nullptr);
+    CHECK(true, "RtlRestoreContext INTEGER-only merge returns to caller");
+
+    // Jobs: named namespace, set/query round-trip, honest-fail limits.
+    int in_job = -1;
+    CHECK(trt_IsProcessInJob((void*)(uintptr_t)-1, nullptr, &in_job) == 1 &&
+              in_job == 0,
+          "IsProcessInJob(NULL) FALSE before any assignment");
+    u16 jname[32];
+    make_u16("jobveh-test", jname, 32);
+    void* job = trt_CreateJobObjectW(nullptr, jname);
+    trt_SetLastError(0);
+    void* job2 = trt_CreateJobObjectW(nullptr, jname);
+    CHECK(job && job2 == job && trt_GetLastError() == 183u,
+          "CreateJobObjectW existing name -> same job + ALREADY_EXISTS");
+    void* job_open = trt_OpenJobObjectW(0x1F0003u, 0, jname);
+    u16 junknown[32];
+    make_u16("jobveh-nope", junknown, 32);
+    trt_SetLastError(0);
+    void* job_bad = trt_OpenJobObjectW(0x1F0003u, 0, junknown);
+    CHECK(job_open == job && job_bad == nullptr &&
+              trt_GetLastError() == 2u,
+          "OpenJobObjectW named round-trip + unknown name -> NULL/2");
+
+    alignas(8) u8 ext[144] = {};
+    const u64 committed0 = trt_mem_budget_committed();
+    const u64 cap0 = (committed0 + (4ull << 20)) & ~((1ull << 20) - 1);
+    *(u32*)(ext + 16) = 0x100u | 0x8u;  // PROCESS_MEMORY|ACTIVE_PROCESS
+    *(u32*)(ext + 40) = 1;              // ActiveProcessLimit
+    *(u64*)(ext + 112) = cap0;          // ProcessMemoryLimit
+    CHECK(trt_SetInformationJobObject(job, 9, ext, sizeof(ext)) == 1,
+          "SetInformationJobObject EXTENDED memory+active limits");
+    CHECK(trt_AssignProcessToJobObject(job, (void*)(uintptr_t)-1) == 1,
+          "AssignProcessToJobObject guest self");
+    CHECK(trt_IsProcessInJob((void*)(uintptr_t)-1, nullptr, &in_job) == 1 &&
+              in_job == 1,
+          "IsProcessInJob(NULL) TRUE after self assignment");
+    alignas(8) u8 qext[144] = {};
+    u32 ret_len = 0;
+    CHECK(trt_QueryInformationJobObject(job, 9, qext, sizeof(qext),
+                                        &ret_len) == 1 &&
+              ret_len == 144 && *(u32*)(qext + 16) == (0x100u | 0x8u) &&
+              *(u64*)(qext + 112) == cap0 && *(u32*)(qext + 40) == 1,
+          "Query EXTENDED reads back set limits exactly (no zeroing)");
+    alignas(8) u8 qbasic[64] = {};
+    CHECK(trt_QueryInformationJobObject(job, 2, qbasic, sizeof(qbasic),
+                                        &ret_len) == 1 &&
+              *(u32*)(qbasic + 16) == (0x100u | 0x8u),
+          "Query BASIC reads back LimitFlags");
+    ret_len = 0;
+    trt_SetLastError(0);
+    CHECK(trt_QueryInformationJobObject(job, 2, qbasic, 32, &ret_len) == 0 &&
+              trt_GetLastError() == 122u && ret_len == 64,
+          "Query too-small -> FALSE/122 + needed length");
+    trt_SetLastError(0);
+    CHECK(trt_QueryInformationJobObject((void*)(uintptr_t)0x1234, 2, qbasic,
+                                        sizeof(qbasic), &ret_len) == 0 &&
+              trt_GetLastError() == 6u,
+          "Query invalid handle -> FALSE/6");
+    alignas(8) u8 qacct[96] = {};
+    CHECK(trt_QueryInformationJobObject(job, 1, qacct, 48, &ret_len) == 1 &&
+              *(u32*)(qacct + 40) == 1 && *(u32*)(qacct + 36) >= 1,
+          "Query accounting: active=1, total>=1");
+    alignas(8) u8 qids[24] = {};
+    CHECK(trt_QueryInformationJobObject(job, 3, qids, sizeof(qids),
+                                        &ret_len) == 1 &&
+              *(u32*)(qids + 0) == 1 && *(u32*)(qids + 4) == 1 &&
+              *(u64*)(qids + 8) == 4242u,
+          "Query process-id list: guest pid present");
+    u32 ui = 0x40u;
+    CHECK(trt_SetInformationJobObject(job, 4, &ui, 4) == 1 &&
+              trt_QueryInformationJobObject(job, 4, &ui, 4, &ret_len) == 1 &&
+              ui == 0x40u,
+          "UI restrictions stored + query round-trip");
+    // Unenforceable limits fail named and record nothing.
+    alignas(8) u8 bad_ext[144] = {};
+    *(u32*)(bad_ext + 16) = 0x10u;  // AFFINITY
+    *(u64*)(bad_ext + 48) = 0xFFu;
+    trt_SetLastError(0);
+    CHECK(trt_SetInformationJobObject(job, 9, bad_ext, sizeof(bad_ext)) ==
+                  0 &&
+              trt_GetLastError() == 87u,
+          "Set AFFINITY limit -> honest FALSE/87");
+    *(u32*)(bad_ext + 16) = 0x100u;  // PROCESS_MEMORY with limit 0
+    CHECK(trt_SetInformationJobObject(job, 9, bad_ext, sizeof(bad_ext)) == 0,
+          "Set PROCESS_MEMORY with zero limit -> FALSE");
+    u8 cpu_rate[32] = {};
+    CHECK(trt_SetInformationJobObject(job, 15, cpu_rate, sizeof(cpu_rate)) ==
+              0,
+          "Set CPU-rate control -> honest FALSE");
+    CHECK(trt_QueryInformationJobObject(job, 9, qext, sizeof(qext),
+                                        &ret_len) == 1 &&
+              *(u32*)(qext + 16) == (0x100u | 0x8u),
+          "failed Sets recorded nothing (limits unchanged)");
+
+    // Memory cap ENFORCED through membudget: tighten to committed+1MiB.
+    const u64 committed1 = trt_mem_budget_committed();
+    *(u64*)(ext + 112) = committed1 + (1ull << 20);
+    CHECK(trt_SetInformationJobObject(job, 9, ext, sizeof(ext)) == 1 &&
+              trt_mem_budget_job_cap() == committed1 + (1ull << 20),
+          "job memory cap pushed to membudget ledger");
+    trt_SetLastError(0);
+    CHECK(trt_mem_budget_charge_commit(2ull << 20) == -1 &&
+              trt_GetLastError() == 1455u,
+          "charge past job cap refuses ERROR_COMMITMENT_LIMIT");
+    CHECK(trt_mem_budget_charge_commit(512ull << 10) == 0,
+          "charge under job cap succeeds");
+    trt_mem_budget_discharge_commit(512ull << 10);
+    alignas(8) u8 basic0[64] = {};  // clear all limit flags
+    CHECK(trt_SetInformationJobObject(job, 2, basic0, sizeof(basic0)) == 1 &&
+              trt_mem_budget_job_cap() == 0,
+          "clearing limit flags clears membudget job cap");
+    CHECK(trt_mem_budget_charge_commit(2ull << 20) == 0,
+          "charge succeeds again after cap cleared");
+    trt_mem_budget_discharge_commit(2ull << 20);
+
+    // ACTIVE_PROCESS + TerminateJobObject + KILL_ON_JOB_CLOSE on a real
+    // forked modeled child.
+    *(u32*)(ext + 16) = 0x8u;  // ACTIVE_PROCESS only
+    *(u32*)(ext + 40) = 1;
+    CHECK(trt_SetInformationJobObject(job, 9, ext, sizeof(ext)) == 1,
+          "re-arm ACTIVE_PROCESS limit 1 with guest assigned");
+    pid_t child = fork();
+    if (child == 0) { sleep(30); _exit(0); }
+    trt_child_pid = (int)child;
+    trt_child_running = 1;
+    trt_child_exit_code = 0;
+    trt_SetLastError(0);
+    CHECK(trt_AssignProcessToJobObject(job, (void*)(uintptr_t)0x7777) == 0 &&
+              trt_GetLastError() == 1816u,
+          "Assign past ACTIVE_PROCESS limit -> FALSE/1816");
+    CHECK(trt_job_active_process_would_exceed(0) == 1,
+          "CreateProcess gate sees ACTIVE_PROCESS limit reached");
+    void* job_b = trt_CreateJobObjectW(nullptr, nullptr);
+    CHECK(trt_AssignProcessToJobObject(job_b, (void*)(uintptr_t)0x7777) == 1,
+          "Assign modeled child to second job");
+    CHECK(trt_TerminateJobObject(job_b, 7) == 1 && trt_child_running == 0 &&
+              trt_child_exit_code == 7,
+          "TerminateJobObject really terminates assigned child");
+    int status = 0;
+    waitpid(child, &status, 0);
+    CHECK(WIFSIGNALED(status), "job child died by signal, not fake state");
+    trt_CloseHandle(job_b);
+
+    pid_t child2 = fork();
+    if (child2 == 0) { sleep(30); _exit(0); }
+    trt_child_pid = (int)child2;
+    trt_child_running = 1;
+    void* job_c = trt_CreateJobObjectW(nullptr, nullptr);
+    alignas(8) u8 kill_basic[64] = {};
+    *(u32*)(kill_basic + 16) = 0x2000u;  // KILL_ON_JOB_CLOSE
+    trt_SetInformationJobObject(job_c, 2, kill_basic, sizeof(kill_basic));
+    trt_AssignProcessToJobObject(job_c, (void*)(uintptr_t)0x7777);
+    trt_CloseHandle(job_c);  // last handle -> child must die
+    CHECK(trt_child_running == 0,
+          "KILL_ON_JOB_CLOSE terminates assigned child on last close");
+    waitpid(child2, &status, 0);
+    CHECK(WIFSIGNALED(status), "kill-on-close child died by signal");
+    trt_child_pid = -1;
+    trt_child_running = 0;
+
+    // Guest-self kill semantics in forked probes (would exit this process):
+    // KILL_ON_JOB_CLOSE self-close exits 1; TerminateJobObject self exits 9.
+    pid_t probe = fork();
+    if (probe == 0) {
+      void* pj = trt_CreateJobObjectW(nullptr, nullptr);
+      alignas(8) u8 kb[64] = {};
+      *(u32*)(kb + 16) = 0x2000u;
+      trt_SetInformationJobObject(pj, 2, kb, sizeof(kb));
+      trt_AssignProcessToJobObject(pj, (void*)(uintptr_t)-1);
+      trt_CloseHandle(pj);
+      _exit(99);  // survived: wrong
+    }
+    waitpid(probe, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1,
+          "KILL_ON_JOB_CLOSE self-assigned close exits guest (Windows)");
+    probe = fork();
+    if (probe == 0) {
+      void* pj = trt_CreateJobObjectW(nullptr, nullptr);
+      trt_AssignProcessToJobObject(pj, (void*)(uintptr_t)-1);
+      trt_TerminateJobObject(pj, 9);
+      _exit(99);
+    }
+    waitpid(probe, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 9,
+          "TerminateJobObject self-assigned exits guest with code");
+
+    // Refcounted named job: two closes leave it alive, third releases.
+    trt_CloseHandle(job2);
+    trt_CloseHandle(job_open);
+    CHECK(trt_QueryInformationJobObject(job, 2, qbasic, sizeof(qbasic),
+                                        &ret_len) == 1,
+          "named job alive while handles remain");
+    trt_CloseHandle(job);
+    trt_SetLastError(0);
+    CHECK(trt_QueryInformationJobObject(job, 2, qbasic, sizeof(qbasic),
+                                        &ret_len) == 0 &&
+              trt_GetLastError() == 6u,
+          "job gone after last handle closed");
+    CHECK(trt_IsProcessInJob((void*)(uintptr_t)-1, nullptr, &in_job) == 1 &&
+              in_job == 0 && trt_mem_budget_job_cap() == 0,
+          "assignment + cap fully released after job close");
   }
 
   // ---- Wave 1B.4: Uncapped (>16) Windows + SetTimer/WM_TIMER + IOCP ----

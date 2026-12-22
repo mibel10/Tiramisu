@@ -144,7 +144,14 @@ u32 GSTD guest_k32b_main(u64 a, u64 b, u64 c) {
     ok &= SetInformationJobObject(
         job, JobObjectExtendedLimitInformation, &ext,
         (u32)sizeof(ext));
-    ok &= TerminateJobObject(job, 0);
+    {
+      // TerminateJobObject on a job containing the guest itself really
+      // terminates the guest (Windows semantics, host-tested in
+      // test_wave1 fork probes) — terminate an empty job here.
+      void* empty = CreateJobObjectW((void*)0, (const u16*)0);
+      ok &= empty != (void*)0 && TerminateJobObject(empty, 0);
+      if (empty) CloseHandle(empty);
+    }
     int in_job = 2;
     ok &= IsProcessInJob(GetCurrentProcess(), job, &in_job);
     if (ok && in_job == 1) bits |= 0x0001u;

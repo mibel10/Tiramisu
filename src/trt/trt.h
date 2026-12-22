@@ -565,12 +565,21 @@ u64 trt_mem_budget_va_bytes(void);
 u64 trt_mem_budget_reserved(void);
 u64 trt_mem_budget_va_peak(void);
 u64 trt_mem_budget_va_refusals(void);
+void trt_mem_budget_set_job_cap(u64 bytes);  // 0 clears; min(governor, cap)
+u64 trt_mem_budget_job_cap(void);
 int trt_mem_budget_charge_commit(u64 bytes);
 void trt_mem_budget_discharge_commit(u64 bytes);
 int trt_mem_budget_charge_map(u64 bytes);
 void trt_mem_budget_discharge_map(u64 bytes);
 void trt_mem_budget_report(char* line, unsigned cap);
 void trt_mem_budget_reset(void);
+// Job objects (bridge_kernel32_gap.cpp): the one QueryInformationJobObject
+// implementation (bridge_k32_handles.cpp forwards here so set limits read
+// back), plus the CreateProcess / unhandled-exception job checks.
+int TRT_STDCALL trt_QueryInformationJobObject(void* job, u32 cls, void* info,
+                                              u32 len, u32* ret_len);
+int trt_job_active_process_would_exceed(u32 create_flags);
+int trt_job_die_on_unhandled(void);
 
 // ESRAM budget-ledger surface (bridge_esram.cpp; accounting only)
 void trt_esram_init(u32 size_mb);
