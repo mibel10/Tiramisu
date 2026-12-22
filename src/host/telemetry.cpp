@@ -429,11 +429,14 @@ std::string sanitize_short_field(std::string_view raw, size_t max_len) {
 
 // FIELD CONTRACT: every key serialized below MUST also exist in the ingest
 // server's field allowlist; the server silently drops keys it does not know.
-// The server now accepts exit_gpa and launch_id. Older reports can lack
-// either field. Coordinate future key changes with the ingest allowlist.
-// fault_access and fault_regs (2026-12-22 instrumentation) still need the
-// allowlist update; until it lands, the access address also rides the
-// allowlisted last_events as a priority "fault:acc=" event (main.cpp).
+// The ingest server is versioned at tools/telemetry-server/telemetry.mjs
+// (cleanRecord is the allowlist; telemetry.test.mjs is the contract test).
+// It accepts exit_gpa (32 entries), launch_id, fault_access and fault_regs
+// (2026-12-22 instrumentation) once that file is deployed to the server;
+// until deploy, the access address also rides the allowlisted last_events
+// as a priority "fault:acc=" event (main.cpp). Older reports can lack
+// newer fields. Coordinate future key changes with the ingest allowlist
+// in the same change; reserved funnel/render keys are listed server-side.
 std::string serialize_record_raw(const telemetry_record_fields& r) {
   std::string json;
   json.reserve(768 + (r.missing_apis.size() + r.missing_imports.size() +
