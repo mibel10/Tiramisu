@@ -5,6 +5,7 @@
 
 #include "cover_art.h"
 #include "host_log.h"
+#include "launch_verdict.h"
 #include "steam_install.h"
 #include "usb_storage.h"
 #include "../trt/engine_synthesizer.h"
@@ -267,6 +268,10 @@ struct synth_cache_entry {
 };
 
 std::mutex g_synth_cache_mu;
+// Verdict scans already attempted this session, by synth cache key, so a
+// title whose verdict cannot be stored (read-only media) is not
+// re-synthesized on every rescan. Guarded by g_synth_cache_mu.
+std::unordered_map<std::string, exe_stat_stamp> g_verdict_scan_attempted;
 std::unordered_map<std::string, synth_cache_entry> g_synth_cache;
 
 std::string make_synth_cache_key(const std::string& dir,
@@ -691,6 +696,8 @@ void scan_game_entry(
       cache_hit = true;
     }
   }
+  trt_engine_profile synth_prof;
+  bool have_synth_prof = false;
   if (!cache_hit) {
     char compat[280];
     if (!ge.image.empty()) {
@@ -706,8 +713,9 @@ void scan_game_entry(
     ce.compat = ge.compat;
     if (need_synth) {
       ce.has_synth = true;
-      trt_engine_profile prof;
+      trt_engine_profile& prof = synth_prof;
       if (trt_synthesize_engine(ge.dir.c_str(), ge.exe.c_str(), &prof)) {
+        have_synth_prof = true;
         ge.engine_name = trt_engine_type_name(prof.engine_type);
         ge.gfx_name = trt_graphics_api_name(prof.preferred_gfx);
         ge.audio_name = trt_audio_middleware_name(prof.preferred_audio);
@@ -728,6 +736,36 @@ void scan_game_entry(
     std::lock_guard<std::mutex> lk(g_synth_cache_mu);
     g_synth_cache[cache_key] = std::move(ce);
     g_synth_cache_dirty = true;
+  }
+  // Pre-first-launch verdict: a scannable game gets its SUPPORTED /
+  // PROBABLY SUPPORTED / NOT SUPPORTED verdict stored now, from the same
+  // metadata/imports read above, instead of staying unknown until it has
+  // been launched once. Metadata and catalog only — no provisioning, so
+  // nothing here races a launch. Skipped when a verdict is already stored
+  // (launch refreshes it) or the host cannot judge yet (caps guard inside
+  // the scan); disc images keep their honest unknown.
+  if (need_synth) {
+    launch_verdict stored;
+    const trt_host_caps caps = launch_verdict_host_caps();
+    if (!launch_verdict_read(ge.dir, &stored) &&
+        launch_verdict_scan_caps_ready(caps)) {
+      bool already_attempted = false;
+      {
+        std::lock_guard<std::mutex> lk(g_synth_cache_mu);
+        auto it = g_verdict_scan_attempted.find(cache_key);
+        already_attempted =
+            it != g_verdict_scan_attempted.end() &&
+            cache_stamp_matches(it->second, stamp);
+        if (!already_attempted) g_verdict_scan_attempted[cache_key] = stamp;
+      }
+      if (!already_attempted) {
+        launch_verdict scanned;
+        if (have_synth_prof)
+          launch_verdict_scan_profile(synth_prof, caps, &scanned);
+        else
+          launch_verdict_scan(ge.dir, ge.exe, caps, &scanned);
+      }
+    }
   }
   {
     uint32_t appid = 0;

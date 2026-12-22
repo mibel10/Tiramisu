@@ -27,6 +27,7 @@
 #include "update_check.h"
 #include "mod_manager.h"
 #include "launch_verdict.h"
+#include "launch_failure.h"
 #ifdef TIRAMISU_UWP_HOST
   #include "cover_art.h"
   #include "telemetry.h"
@@ -1409,6 +1410,8 @@ std::string games_json() {
       const pe_compat_info compat = inspect_pe_compat(gdir, exe);
       longan::launch_verdict verdict;
       longan::launch_verdict_read(gdir, &verdict);
+      const bool verdict_clean =
+          longan::launch_has_clean_record(g_local_state_dir, d.name);
       const bool is_int = (root.location == "internal") ||
                           (internal_names.count(xfer_lower(d.name)) > 0);
       std::string usb_id;
@@ -1433,8 +1436,9 @@ std::string games_json() {
            json_escape(input) + "\",\"arch\":\"" + json_escape(compat.arch) +
            "\",\"compat\":\"" + json_escape(compat.badge) + "\",\"compat_ok\":" +
            (compat.ok ? "true" : "false") +
-           ",\"verdict\":\"" + std::string(longan::launch_verdict_state_name(verdict.state)) + "\",\"verdict_text\":\"" +
-           json_escape(longan::launch_verdict_line(verdict)) + "\"" +
+           ",\"verdict\":\"" + std::string(longan::launch_verdict_label_name(longan::launch_verdict_label_of(verdict.state, verdict_clean))) + "\",\"verdict_text\":\"" +
+           json_escape(longan::launch_verdict_line(verdict, verdict_clean)) + "\",\"verdict_reason\":\"" +
+           json_escape(longan::launch_verdict_why(verdict, longan::launch_verdict_history{false, 0, verdict_clean})) + "\"" +
            ",\"location\":\"" + json_escape(root.location) + "\"" +
            ",\"drive\":\"" + json_escape(root.drive) + "\"" +
            ",\"fs\":\"" + json_escape(root.fs) + "\"" +
@@ -1483,6 +1487,8 @@ std::string games_json() {
       if (item.win32_readable && item.kind == "folder" && !item.path.empty() &&
           dir_exists(item.path))
         longan::launch_verdict_read(item.path, &verdict);
+      const bool verdict_clean =
+          longan::launch_has_clean_record(g_local_state_dir, item.name);
       if (!first) j += ",";
       first = false;
       j += "{\"name\":\"" + json_escape(item.name) + "\",\"exe\":\"" +
@@ -1491,8 +1497,9 @@ std::string games_json() {
            json_escape(input) + "\",\"arch\":\"" + json_escape(compat.arch) +
            "\",\"compat\":\"" + json_escape(compat.badge) + "\",\"compat_ok\":" +
            (compat.ok ? "true" : "false") +
-           ",\"verdict\":\"" + std::string(longan::launch_verdict_state_name(verdict.state)) + "\",\"verdict_text\":\"" +
-           json_escape(longan::launch_verdict_line(verdict)) + "\"" +
+           ",\"verdict\":\"" + std::string(longan::launch_verdict_label_name(longan::launch_verdict_label_of(verdict.state, verdict_clean))) + "\",\"verdict_text\":\"" +
+           json_escape(longan::launch_verdict_line(verdict, verdict_clean)) + "\",\"verdict_reason\":\"" +
+           json_escape(longan::launch_verdict_why(verdict, longan::launch_verdict_history{false, 0, verdict_clean})) + "\"" +
            ",\"location\":\"usb\",\"drive\":\"" + json_escape(drv) +
            "\",\"fs\":\"" + json_escape(vol.fs.empty() ? item.fs : vol.fs) +
            "\",\"usb_id\":\"" + json_escape(item.id) +

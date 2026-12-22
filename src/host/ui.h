@@ -199,11 +199,12 @@ void ui_set_games(std::vector<ui_game> games, int selected);
 void ui_set_game_selection(int selected);
 void ui_set_selected_mod_badge(std::wstring badge);
 
-// Pre-launch verdict badge on Home and Library: "Should boot" / "May not
-// boot — <reason>" / "Unknown — not checked yet". The line comes from
-// launch_verdict_line(); dashboard_shelf.cpp reads the stored verdict once per
-// selection and pushes it here. Warn-only: the badge never blocks a launch.
-void ui_set_launch_verdict(launch_verdict_state state, std::wstring line,
+// Pre-launch verdict badge on Home and Library: "SUPPORTED — ..." /
+// "PROBABLY SUPPORTED — ..." / "NOT SUPPORTED — <reason>" / "Not checked
+// yet", always with the plain-words reason under it. The line comes from
+// launch_verdict_line(); dashboard_shelf.cpp reads the stored verdict once
+// per selection and pushes it here. Warn-only: never blocks a launch.
+void ui_set_launch_verdict(launch_verdict_label label, std::wstring line,
                            std::wstring reason);
 void ui_set_qr(const std::string& qr_text);  // empty = hide QR
 void ui_set_setup(const std::vector<std::wstring>& steps, int done_count,

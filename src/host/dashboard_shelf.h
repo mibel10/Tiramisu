@@ -22,10 +22,9 @@ class dashboard_shelf {
   std::future<badge_result> badge_job_;
 
   // Will-it-boot badge for the selected game. The verdict is read once per
-  // selection (never per frame) and kept until the selection moves. When no
-  // verdict is stored the badge says Unknown: the on-selection compute was
-  // cut because it ran bridge registration on a worker thread with no lock,
-  // which can race a launch.
+  // selection (never per frame) and kept until the selection moves. The
+  // library scan's verdict scan stores it before first launch; when no
+  // verdict is stored (unscannable title) the badge says Not checked yet.
   std::string verdict_dir_;
   launch_verdict verdict_;
 
@@ -35,10 +34,12 @@ class dashboard_shelf {
   void refresh_verdict(const std::vector<game_entry>& games, int selected,
                        const std::string& state_dir, bool force,
                        uint64_t now_ms);
-  void publish_verdict(const launch_verdict& verdict, const std::string& reason);
-  // The one-line reason for the selected game (see launch_verdict_why).
-  std::string verdict_reason(const std::vector<game_entry>& games, int selected,
-                           const std::string& state_dir);
+  void publish_verdict(const launch_verdict& verdict,
+                       const launch_verdict_history& history);
+  // This game's own crash/clean history (see launch_verdict_history).
+  launch_verdict_history verdict_history(const std::vector<game_entry>& games,
+                                         int selected,
+                                         const std::string& state_dir);
 
  public:
   void update(const std::vector<game_entry>& games, uint64_t games_revision, int selected,

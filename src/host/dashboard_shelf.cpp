@@ -101,9 +101,11 @@ void dashboard_shelf::refresh_badge(const std::string& state_dir, const game_ent
 }
 
 void dashboard_shelf::publish_verdict(const launch_verdict& verdict,
-                                      const std::string& reason) {
-  ui_set_launch_verdict(verdict.state, host_u82ws(launch_verdict_line(verdict)),
-                        host_u82ws(reason));
+                                      const launch_verdict_history& history) {
+  ui_set_launch_verdict(
+      launch_verdict_label_of(verdict.state, history.ran_clean_before),
+      host_u82ws(launch_verdict_line(verdict, history.ran_clean_before)),
+      host_u82ws(launch_verdict_why(verdict, history)));
 }
 
 // The badge is warn-only and must cost one small file read per selection, not
@@ -122,12 +124,12 @@ bool verdict_name_equals(const std::string& a, const std::string& b) {
   return true;
 }
 
-// The one-line reason for the selected game. Reads launch_failure.txt
+// The selected game own crash/clean history. Reads launch_failure.txt
 // from LocalState once per selection (the same synchronous, launch-safe
 // read the verdict itself does). No background thread, no bridge calls.
-std::string dashboard_shelf::verdict_reason(const std::vector<game_entry>& games,
-                                            int selected,
-                                            const std::string& state_dir) {
+launch_verdict_history dashboard_shelf::verdict_history(
+    const std::vector<game_entry>& games, int selected,
+    const std::string& state_dir) {
   launch_verdict_history history;
   if (selected >= 0 && selected < static_cast<int>(games.size()) &&
       !state_dir.empty()) {
@@ -139,8 +141,10 @@ std::string dashboard_shelf::verdict_reason(const std::vector<game_entry>& games
       history.same_game_failed = true;
       history.last_code = failure.code;
     }
+    history.ran_clean_before =
+        launch_has_clean_record(state_dir, games[selected].name);
   }
-  return launch_verdict_why(verdict_, history);
+  return history;
 }
 
 void dashboard_shelf::refresh_verdict(const std::vector<game_entry>& games,
@@ -154,15 +158,16 @@ void dashboard_shelf::refresh_verdict(const std::vector<game_entry>& games,
     verdict_dir_ = dir;
     verdict_ = {};
     if (!dir.empty()) launch_verdict_read(dir, &verdict_);
-    publish_verdict(verdict_, verdict_reason(games, selected, state_dir));
+    publish_verdict(verdict_, verdict_history(games, selected, state_dir));
   } else if (force) {
-    publish_verdict(verdict_, verdict_reason(games, selected, state_dir));
+    publish_verdict(verdict_, verdict_history(games, selected, state_dir));
   }
 
   // No on-selection compute: synthesizing + provisioning on a worker thread
-  // races the launch path's own provision (no lock on the bridge tables),
-  // so a game with no stored verdict honestly stays Unknown until it is
-  // launched once. The stored verdict is the badge's whole input.
+  // races the launch path's own provision (no lock on the bridge tables).
+  // The library scan runs the metadata/imports-only verdict scan instead
+  // (launch_verdict_scan, no provisioning), so a scannable game already has
+  // a stored verdict before its first launch; selection only reads it.
   (void)now_ms;
 }
 
