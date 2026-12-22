@@ -595,35 +595,10 @@ i32 TRT_GUEST_ABI wrt_RoGetMetaDataFile(void* name, void* locator,
   if (type_def_token) *type_def_token = 0;
   return RO_E_METADATA_NAME_NOT_FOUND_;
 }
-i32 TRT_GUEST_ABI wrt_CoGetObjectContext(const void* riid, void** ppv) {
-  (void)riid;
-  if (!ppv) return E_POINTER_;
-  *ppv = nullptr;
-  return E_NOINTERFACE_;
-}
-i32 TRT_GUEST_ABI wrt_CoGetContextToken(uintptr_t* token) {
-  if (!token) return E_POINTER_;
-  *token = 1u;
-  return S_OK_;
-}
-u32 TRT_GUEST_ABI wrt_CoGetCurrentProcess(void) {
-  static std::atomic<u32> g_proc_id{1};
-  thread_local u32 tls_id = g_proc_id.fetch_add(1, std::memory_order_relaxed);
-  return tls_id;
-}
-void TRT_GUEST_ABI wrt_CoFreeUnusedLibrariesEx(u32 unload_delay, u32 reserved) {
-  (void)unload_delay; (void)reserved;
-  ole_CoFreeUnusedLibraries();
-}
-i32 TRT_GUEST_ABI wrt_CoRegisterInitializeSpy(void* spy, u64* cookie) {
-  if (!spy || !cookie) return E_INVALIDARG_;
-  *cookie = g_ro_cookie_seq.fetch_add(1, std::memory_order_relaxed);
-  return S_OK_;
-}
-i32 TRT_GUEST_ABI wrt_CoRevokeInitializeSpy(u64 cookie) {
-  (void)cookie;
-  return S_OK_;
-}
+// CoGetObjectContext/CoGetContextToken/CoGetCurrentProcess/
+// CoFreeUnusedLibrariesEx/CoRegisterInitializeSpy/CoRevokeInitializeSpy
+// live in bridge_ole.cpp and reach combase via the classic-table merge
+// at registration. Duplicate wrt_ copies here were split-brain COM.
 
 // ============================================================================
 // 2. dwrite.dll — DirectWrite fail-visible bridge
@@ -659,17 +634,8 @@ i32 TRT_GUEST_ABI dw_DWriteCreateFactory(u32 factoryType, const void* iid,
   return E_NOINTERFACE_;
 }
 
-static std::atomic<u32> g_mta_cookie_seq{1};
-i32 TRT_GUEST_ABI wrt_CoIncrementMTAUsage(void** cookie) {
-  if (!cookie) return (i32)0x80004003u;  // E_POINTER
-  const u32 seq = g_mta_cookie_seq.fetch_add(1, std::memory_order_relaxed);
-  *cookie = (void*)(uintptr_t)(0x4D540000u | (seq & 0xFFFFu));
-  return 0;  // S_OK
-}
-i32 TRT_GUEST_ABI wrt_CoDecrementMTAUsage(void* cookie) {
-  (void)cookie;
-  return 0;  // S_OK
-}
+// CoIncrementMTAUsage/CoDecrementMTAUsage: bridge_ole.cpp, via the
+// classic-table merge (see registration below).
 
 // ============================================================================
 // 3. uiautomationcore.dll — UI Automation fail-visible no-op bridge
@@ -2542,15 +2508,12 @@ int trt_bridge_register_winrt(void) {
       {"CoCreateGuid", (void*)&ole_CoCreateGuid},
       {"StringFromGUID2", (void*)&ole_StringFromGUID2},
       {"CoFreeUnusedLibraries", (void*)&ole_CoFreeUnusedLibraries},
-      {"CoIncrementMTAUsage", (void*)&wrt_CoIncrementMTAUsage},
-      {"CoDecrementMTAUsage", (void*)&wrt_CoDecrementMTAUsage},
+      // CoIncrementMTAUsage/CoGetObjectContext/CoGetContextToken/
+      // CoGetCurrentProcess/CoFreeUnusedLibrariesEx/spy pair: supplied
+      // by the classic-table merge below (one ole_ implementation for
+      // ole32 and combase; the old wrt_ copies diverged, e.g.
+      // CoGetCurrentProcess returned a per-thread id).
       {"CoWaitForMultipleHandles", (void*)&ole_CoWaitForMultipleHandles},
-      {"CoGetObjectContext", (void*)&wrt_CoGetObjectContext},
-      {"CoGetContextToken", (void*)&wrt_CoGetContextToken},
-      {"CoGetCurrentProcess", (void*)&wrt_CoGetCurrentProcess},
-      {"CoFreeUnusedLibrariesEx", (void*)&wrt_CoFreeUnusedLibrariesEx},
-      {"CoRegisterInitializeSpy", (void*)&wrt_CoRegisterInitializeSpy},
-      {"CoRevokeInitializeSpy", (void*)&wrt_CoRevokeInitializeSpy},
       {"WindowsSubstring", (void*)&wrt_WindowsSubstring},
       {"WindowsSubstringWithSpecifiedLength",
        (void*)&wrt_WindowsSubstringWithSpecifiedLength},
@@ -2608,6 +2571,27 @@ int trt_bridge_register_winrt(void) {
                       TRT_ROUTE_BUILTIN, k_combase, n_combase);
   trt_module_register("api-ms-win-core-com-l1-1-1.dll",
                       TRT_ROUTE_BUILTIN, k_combase, n_combase);
+  // Unify classic COM: merge the ole32 export table into combase and
+  // the core-com contracts so every classic entry point (CoCreateInstance,
+  // CoRegisterClassObject, CoMarshalInterface, ...) resolves to the
+  // SAME ole_ function pointer whichever module name the guest imports
+  // it from. Without this, a classic symbol missing from k_combase fell
+  // through the BUILTIN fallback to the console's real combase -- a
+  // second COM implementation that knows nothing of our apartments or
+  // CLSID personalities. WinRT-only symbols still fall through to the
+  // system combase (BUILTIN fallback in module_table.cpp).
+  {
+    int n_classic = 0;
+    const trt_named_fn* classic = trt_ole_classic_fns(&n_classic);
+    trt_module_register("combase.dll", TRT_ROUTE_BUILTIN, classic,
+                        n_classic);
+    trt_module_register("api-ms-win-core-com-l1-1-0.dll",
+                        TRT_ROUTE_BUILTIN, classic, n_classic);
+    trt_module_register("api-ms-win-core-com-l1-1-1.dll",
+                        TRT_ROUTE_BUILTIN, classic, n_classic);
+    trt_module_register("api-ms-win-core-marshal-l1-1-0.dll",
+                        TRT_ROUTE_BUILTIN, classic, n_classic);
+  }
 
   static const trt_named_fn k_dwrite[] = {
       {"DWriteCreateFactory", (void*)&dw_DWriteCreateFactory},
