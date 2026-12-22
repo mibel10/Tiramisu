@@ -1769,3 +1769,13 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 #         EnumPort, named REGDB_E_CLASSNOTREG for Segment & co. ---
 clang++ -std=c++20 -O2 -Wall -no-pie   tests/test_dmusic.cpp "$out/libtrt.a" -lpthread   -o "$out/test_dmusic"
 "$out/test_dmusic"
+
+
+# --- 71. DirectShow slice 1 (R5): FilterGraph shell CoCreate/QI,
+#         RenderFile named VFW_E_CANNOT_RENDER + EC_ERRORABORT,
+#         WaitForCompletion returns (never EC_COMPLETE), devenum
+#         S_FALSE-empty, amstream/qedit REGDB_E_CLASSNOTREG. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_directshow.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_directshow"
+"$out/test_directshow"

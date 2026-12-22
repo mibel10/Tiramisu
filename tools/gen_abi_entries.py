@@ -167,6 +167,15 @@ SPEC_FOR_MODULE = {
     "powrprof": "powrprof",
     "propsys": "propsys",
     "psapi": "psapi",
+    # DirectShow slice 1 (R5): Wine specs exist for these; strmiids
+    # has no spec (GUID data module, no exports). Hand ARGENTRYs in
+    # x86_bridge.cpp answer arity until a regen fetches the specs.
+    "quartz": "quartz",
+    "devenum": "devenum",
+    "qcap": "qcap",
+    "qedit": "qedit",
+    "amstream": "amstream",
+    "msdmo": "msdmo",
     "secur32": "secur32",
     "setupapi": "setupapi",
     "shcore": "shcore",

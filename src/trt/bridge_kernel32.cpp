@@ -96,6 +96,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_sys_extras.h"
 #include "bridge_vulkan.h"
 #include "bridge_mf.h"
+#include "bridge_directshow.h"
 #include "bridge_gameinput.h"
 #include "bridge_wldap32.h"
 #include "bridge_directplay.h"
@@ -2248,6 +2249,8 @@ void trt_bridge_boot(const trt_backend* be) {
   trt_bridge_register_avifil32();
   trt_bridge_register_vulkan();
   trt_bridge_register_mf();
+  // DirectShow slice 1 (R5): FilterGraph shell, rendering fails named.
+  trt_bridge_register_directshow();
   trt_bridge_register_gameinput();
   trt_bridge_register_wldap32();
   trt_bridge_register_directplay();

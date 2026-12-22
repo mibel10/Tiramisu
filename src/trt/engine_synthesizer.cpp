@@ -46,6 +46,7 @@
 #include "bridge_mmedia.h"
 #include "bridge_avifil32.h"
 #include "bridge_mf.h"
+#include "bridge_directshow.h"
 #include "bridge_dinput.h"
 #include "bridge_comctl.h"
 #include "bridge_msi.h"
@@ -334,6 +335,16 @@ bool directmusic_module_lower(const std::string& m) {
          base == "dmstyle.dll" || base == "dmband.dll" ||
          base == "dmcompos.dll" || base == "dmusic32.dll" ||
          base == "dmscript.dll";
+}
+
+// DirectShow family (R5 slice 1): import names only; CoCreateInstance-only
+// titles are named by the bridge's CLSID personalities at call time.
+bool directshow_module_lower(const std::string& m) {
+  const std::string base = base_name_lower(m);
+  return base == "quartz.dll" || base == "devenum.dll" ||
+         base == "strmiids.dll" || base == "qcap.dll" ||
+         base == "qedit.dll" || base == "amstream.dll" ||
+         base == "msdmo.dll";
 }
 
 // Build version for the verdict staleness stamp; set by the host.
@@ -2237,6 +2248,7 @@ int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_pro
   trt_bridge_register_oodle();
   trt_bridge_register_dstorage();
   trt_bridge_register_mf();
+  trt_bridge_register_directshow();
 
   // 4. Ensure input & platform bridges are provisioned
   trt_bridge_register_gameinput();
@@ -2434,6 +2446,9 @@ extern "C" bool trt_copy_protection_file_name(const char* relative_path) {
 extern "C" bool trt_directplay_module_name(const char* module_name) {
   return module_name && directplay_module_lower(lower_str(module_name));
 }
+extern "C" bool trt_directshow_module_name(const char* module_name) {
+  return module_name && directshow_module_lower(lower_str(module_name));
+}
 
 extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
                                            const trt_host_caps* caps,
@@ -2587,11 +2602,13 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
 
   std::vector<std::string> directplay;
   std::vector<std::string> directmusic;
+  std::vector<std::string> directshow;
   for (const auto& m : prof->imported_modules) {
     if (m.empty()) continue;
     if (anti_cheat_module_lower(m)) ac.push_back(m);
     if (directplay_module_lower(m)) directplay.push_back(m);
     if (directmusic_module_lower(m)) directmusic.push_back(m);
+    if (directshow_module_lower(m)) directshow.push_back(m);
     if (trt_runtime_depot_has_source(m.c_str()) && !on_disk(m)) {
       char path[1024];
       if (trt_runtime_find_depot_dll(m.c_str(), path, sizeof(path)) == 0 &&
@@ -2637,6 +2654,15 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
     note("DirectMusic score unsupported (silent): imported (" +
          join(directmusic, 3) +
          "); no DirectMusic synthesizer here, music will not play");
+  }
+  // DirectShow is a note, not a blocker: the FilterGraph shell fails
+  // RenderFile named (VFW_E_CANNOT_RENDER + EC_ERRORABORT) so titles
+  // skip cutscenes; cutscene-only is the common case, not a whole-game
+  // NOT SUPPORTED verdict.
+  if (!directshow.empty()) {
+    note("uses DirectShow video (" + join(directshow, 3) +
+         ") -- cutscenes unsupported (skipped): no DirectShow "
+         "decoder/renderer here, RenderFile fails named");
   }
   if (ac.empty() && prof->anti_cheat_files.empty() && prof->needs_anticheat) {
     block(TRT_PRE_ANTI_CHEAT,
