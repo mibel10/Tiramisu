@@ -1619,6 +1619,37 @@ bool focus_frame(void* hdc, i32 l, i32 t, i32 r, i32 b) {
   return true;
 }
 
+bool import_argb(void* hdc, i32 w, i32 h, const u32* argb) {
+  if (!hdc || w <= 0 || h <= 0 || !argb) return false;
+  std::lock_guard<std::mutex> lk(g_mu);
+  surface* s = ensure_locked(hdc, w, h, nullptr);
+  if (!s || s->w != w || s->h != h || !s->px) return false;
+  for (i64 i = 0; i < (i64)w * h; ++i) s->px[i] = argb[i] & 0x00FFFFFFu;
+  s->clip_l = s->clip_t = 0;
+  s->clip_r = w;
+  s->clip_b = h;
+  s->explicit_clip = false;
+  if (s->mask) memset(s->mask, 1, (size_t)w * (size_t)h);
+  s->used = true;
+  maybe_dump(s);
+  return true;
+}
+
+bool export_argb(void* hdc, i32 w, i32 h, u32* argb) {
+  if (!hdc || w <= 0 || h <= 0 || !argb) return false;
+  std::lock_guard<std::mutex> lk(g_mu);
+  for (int i = 0; i < kMaxSurfaces; ++i) {
+    if (g_surfaces[i].used && g_surfaces[i].hdc == hdc) {
+      surface* s = &g_surfaces[i];
+      if (s->w != w || s->h != h || !s->px) return false;
+      for (i64 j = 0; j < (i64)w * h; ++j)
+        argb[j] = 0xFF000000u | (s->px[j] & 0x00FFFFFFu);
+      return true;
+    }
+  }
+  return false;
+}
+
 bool set_pixel(void* hdc, i32 x, i32 y, u32 colorref) {
   std::lock_guard<std::mutex> lk(g_mu);
   surface* s = ensure_locked(hdc, 0, 0, nullptr);

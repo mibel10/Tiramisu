@@ -18,7 +18,8 @@
 //   0x800 GetDisplayMode round-trips the mode
 //   0x1000 clipper: CreateClipper + SetHWnd/GetHWnd/SetClipList/GetClipList
 //   0x2000 QI IID gate + CreateEx IID gate (unknown -> E_NOINTERFACE/null)
-//   0x4000 DDERR codes (NOPALETTEATTACHED/COLORKEYNOTSET/NODC/NOTFOUND)
+//   0x4000 DDERR codes (NOPALETTEATTACHED/COLORKEYNOTSET/NODC foreign
+//          ReleaseDC/NOTFOUND; GetDC itself succeeds since slice 5)
 //   0x8000 BltFast dx/dy beyond dst: no crash, no write
 //   0x10000 flip chain: COMPLEX|FLIP+backbuffer, GetAttachedSurface,
 //           Flip x2 + override swap front/back stores, bad override named
@@ -41,7 +42,7 @@
 //   0x2000000 format conversion 565/555/24/8pal -> 32 and 32 -> 565/24/8pal,
 //           GetPixelFormat masks round-trip
 //   0x4000000 clipper cliplist intersection (Blt/COLORFILL/BltFast),
-//           GetCaps BLTSTRETCH|CANCLIP|COLORKEY set, GDI clear
+//           GetCaps BLTSTRETCH|CANCLIP|COLORKEY|GDI set (slice 5)
 //   0x8000000 BltFast negative dx/dy, Blt dst rect offscreen + src rect
 //           outside source, same-surface overlapping scroll no smear
 //   0x10000000 desc ABI: dwSize-keyed 108/116/120/124/136 layouts for
@@ -53,7 +54,13 @@
 //           GetDeviceIdentifier offsets, surface caps2/3/4 zero
 // Phase 2 (entry arg a==1, host hooks removed): flip chain created,
 // Flip and primary Unlock return DDERR_NODIRECTDRAWSUPPORT and the
-// failed Flip does not rotate. Bits 0x1/0x2/0x4/0x8/0x10.
+// failed Flip does not rotate; gamma QI/ramp still work stored.
+// Bits 0x1/0x2/0x4/0x8/0x10.
+// Phase 3 (a==2, slice 5): 0x1 GetDC draw->ReleaseDC->Blt/Flip pixel,
+// 0x2 GetDC 565 + 8bpp palette sync, 0x4 gamma identity/invert/
+// calibrate-named/caps, 0x8 overlay show/position, 0x10 overlay
+// colorkey/const-alpha/hide/unsupported-named/FOURCC-named,
+// 0x20 overlay z-order + EnumOverlayZOrders.
 typedef unsigned int u32;
 typedef int i32;
 typedef unsigned char u8;
@@ -73,6 +80,13 @@ __attribute__((dllimport)) u32 GSTD DirectDrawCreateEx(void* guid,
                                                        const void* iid,
                                                        void* unk);
 __attribute__((dllimport)) u32 GSTD DirectDrawEnumerateA(void* cb, void* ctx);
+__attribute__((dllimport)) u32 GSTD SetPixel(void* hdc, i32 x, i32 y, u32 c);
+__attribute__((dllimport)) u32 GSTD GetPixel(void* hdc, i32 x, i32 y);
+__attribute__((dllimport)) void* GSTD CreateSolidBrush(u32 c);
+__attribute__((dllimport)) void* GSTD SelectObject(void* hdc, void* obj);
+__attribute__((dllimport)) i32 GSTD Rectangle(void* hdc, i32 l, i32 t, i32 r,
+                                              i32 b);
+__attribute__((dllimport)) i32 GSTD DeleteObject(void* obj);
 
 static void* vmethod(void* obj, u32 slot) {
   void** vtbl = *(void***)obj;
@@ -88,7 +102,7 @@ static const u8 iid_clipper[16] = {0x85,0xDB,0x14,0x6C,0x33,0xA7,0xCE,0x11,
                                    0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
 static const u8 iid_palette[16] = {0x84,0xDB,0x14,0x6C,0x33,0xA7,0xCE,0x11,
                                    0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
-static const u8 iid_gamma[16] = {0x3E,0x1C,0xC1,0x69,0x4B,0x46,0xD1,0x11,
+static const u8 iid_gamma[16] = {0x3E,0x1C,0xC1,0x69,0x6B,0xB4,0xD1,0x11,
                                  0xAD,0x7A,0x00,0xC0,0x4F,0xC2,0x9B,0x4E};
 
 static u32 qi(void* obj, const u8* iid, void** out) {
@@ -297,8 +311,25 @@ static u32 guest_ddraw_nohost(void) {
   u32 uhr = 0;
   if (read_px(prim, 0, 0, &uhr) == 0xFFFF0000u && uhr == 0x887600DEu)
     bits |= 0x8u;
-  void* out = (void*)0x1;
-  if (qi(prim, iid_gamma, &out) == 0x80004002u && !out) bits |= 0x10u;
+  // Gamma works stored even with no host: identity default, settable,
+  // calibrate named unsupported. (Present attempts count nothing.)
+  void* gamma = 0;
+  if (qi(prim, iid_gamma, &gamma) == 0 && gamma) {
+    static u16 ramp[768];
+    u32 ok = 1;
+    if (((u32 GSTD (*)(void*, u32, void*))vmethod(gamma, 3))(gamma, 0,
+            ramp) != 0 || ramp[0] != 0 || ramp[128] != 128 * 257 ||
+        ramp[767] != 65535)
+      ok = 0;
+    if (((u32 GSTD (*)(void*, u32, void*))vmethod(gamma, 4))(gamma, 0,
+            ramp) != 0)
+      ok = 0;
+    if (((u32 GSTD (*)(void*, u32, void*))vmethod(gamma, 4))(gamma, 1,
+            ramp) != 0x80004025u)
+      ok = 0;
+    if (ok) bits |= 0x10u;
+    rel(gamma);
+  }
   return bits;
 }
 
@@ -354,9 +385,295 @@ static u32 GSTD device_cb(void* guid, const char* desc, const char* name,
   return 1;
 }
 
+
+// ---- slice 5: GetDC / overlay / gamma (phase 3, a==2) ----
+static u32 get_dc(void* surf, void** out) {
+  return ((u32 GSTD (*)(void*, void**))vmethod(surf, 17))(surf, out);
+}
+static u32 release_dc(void* surf, void* hdc) {
+  return ((u32 GSTD (*)(void*, void*))vmethod(surf, 26))(surf, hdc);
+}
+static u32 update_overlay(void* ov, i32* sr, void* dest, i32* dr, u32 flags,
+                          void* fx) {
+  return ((u32 GSTD (*)(void*, void*, void*, void*, u32, void*))
+          vmethod(ov, 33))(ov, sr, dest, dr, flags, fx);
+}
+static void* g_z_first;
+static void* g_z_second;
+static u32 g_z_count;
+static u32 GSTD z_cb(void* surf, void* desc, void* ctx) {
+  (void)desc;
+  if (ctx != (void*)(u64)0x9999) return 0;
+  if (g_z_count == 0) g_z_first = surf;
+  if (g_z_count == 1) g_z_second = surf;
+  ++g_z_count;
+  return 1;  // DDENUMRET_OK
+}
+static u32 guest_ddraw_slice5(void) {
+  u32 bits = 0;
+  void* dd = 0;
+  if (DirectDrawCreateEx(0, &dd, iid_dd7, 0) != 0 || !dd) return 0;
+  u8 desc[120];
+  make_desc(desc, 64, 64, 0x200u, 0);  // primary
+  void* prim = 0;
+  make_desc(desc, 64, 64, 0x40u, 0);   // offscreen (desc reused below)
+  void* off = 0;
+  make_desc(desc, 64, 64, 0x200u, 0);
+  if (create_surf(dd, desc, &prim) != 0 || !prim) return 0;
+  make_desc(desc, 64, 64, 0x40u, 0);
+  if (create_surf(dd, desc, &off) != 0 || !off) return 0;
+  if (fill_surf(prim, 64, 64, 0xFF000000u) != 0) return 0;  // present 1
+
+  // 0x1 GetDC: GDI drawing lands in the surface.
+  {
+    u32 ok = 1;
+    void* hdc = 0;
+    if (get_dc(prim, &hdc) != 0 || !hdc) ok = 0;
+    if (ok) {
+      SetPixel(hdc, 0, 0, 0x000000FFu);  // COLORREF red
+      if (GetPixel(hdc, 0, 0) != 0x000000FFu) ok = 0;
+      void* brush = CreateSolidBrush(0x0000FF00u);  // COLORREF green
+      if (!brush) ok = 0;
+      else {
+        SelectObject(hdc, brush);
+        if (!Rectangle(hdc, 1, 0, 5, 3)) ok = 0;
+      }
+      void* hdc2 = (void*)0x1;
+      if (get_dc(prim, &hdc2) != 0x8876026Cu || hdc2) ok = 0;
+      u8 sd[120];
+      for (u32 i = 0; i < 120; ++i) sd[i] = 0;
+      *(u32*)(sd + 0) = 120;
+      if (((u32 GSTD (*)(void*, void*, void*, u32, void*))vmethod(prim, 25))(
+              prim, 0, sd, 0, 0) != 0x8876021Cu)
+        ok = 0;  // Lock while DC out: WASSTILLDRAWING
+      void* from_dc = 0;
+      if (((u32 GSTD (*)(void*, void*, void**))vmethod(dd, 24))(dd, hdc,
+              &from_dc) != 0 || from_dc != prim)
+        ok = 0;
+      else rel(from_dc);
+      if (release_dc(prim, (void*)(u64)0x1234) != 0x8876024Au) ok = 0;
+      if (release_dc(prim, hdc) != 0) ok = 0;
+      if (brush) DeleteObject(brush);
+    }
+    if (blt(off, 0, prim, 0, 0, 0) != 0) ok = 0;
+    if (get_raw(off, 0, 0, 4) != 0xFFFF0000u) ok = 0;
+    if (get_raw(off, 2, 1, 4) != 0xFF00FF00u) ok = 0;
+    if (flip_surf(prim, 0) != 0) ok = 0;  // present 2: red front
+    if (ok) bits |= 0x1u;
+  }
+
+  // 0x2 GetDC format sync: 565 encode + 8bpp palette index.
+  {
+    u32 ok = 1;
+    void* s565 = 0;
+    make_desc_fmt(desc, 8, 8, 0x40u, 16, 0xF800, 0x07E0, 0x001F);
+    if (create_surf(dd, desc, &s565) != 0 || !s565) ok = 0;
+    else {
+      fill_raw(s565, 8, 8, 2, 0);
+      void* hdc = 0;
+      if (get_dc(s565, &hdc) != 0 || !hdc) ok = 0;
+      else {
+        SetPixel(hdc, 1, 1, 0x00FF0000u);  // COLORREF blue
+        if (release_dc(s565, hdc) != 0) ok = 0;
+      }
+      if (get_raw(s565, 1, 1, 2) != 0x001Fu) ok = 0;
+      rel(s565);
+    }
+    static u8 entries[256 * 4];
+    for (u32 i = 0; i < 256 * 4; ++i) entries[i] = 0;
+    entries[5 * 4 + 1] = 255;  // index 5 = green
+    void* pal = 0;
+    if (create_pal(dd, 0x4u, entries, &pal) != 0 || !pal) ok = 0;
+    void* s8 = 0;
+    make_desc8(desc, 8, 8, 0x40u, 0);
+    if (create_surf(dd, desc, &s8) != 0 || !s8) ok = 0;
+    if (ok && pal && s8) {
+      if (set_pal(s8, pal) != 0) ok = 0;
+      fill8_surf(s8, 8, 8, 0);
+      void* hdc = 0;
+      if (get_dc(s8, &hdc) != 0 || !hdc) ok = 0;
+      else {
+        SetPixel(hdc, 0, 0, 0x0000FF00u);  // green = palette index 5
+        if (GetPixel(hdc, 0, 0) != 0x0000FF00u) ok = 0;
+        if (release_dc(s8, hdc) != 0) ok = 0;
+      }
+      if (get_raw(s8, 0, 0, 1) != 5u) ok = 0;
+    }
+    if (s8) rel(s8);
+    if (pal) rel(pal);
+    if (ok) bits |= 0x2u;
+  }
+
+  // 0x4 gamma: identity, invert-red applied at present, calibrate
+  // named, caps truthful, QI only from primary.
+  {
+    u32 ok = 1;
+    void* gamma = 0;
+    if (qi(prim, iid_gamma, &gamma) != 0 || !gamma) ok = 0;
+    void* bad = (void*)0x1;
+    if (qi(off, iid_gamma, &bad) != 0x80004002u || bad) ok = 0;
+    u32 caps[64];
+    for (u32 i = 0; i < 64; ++i) caps[i] = 0;
+    caps[0] = 256;
+    if (((u32 GSTD (*)(void*, void*, void*))vmethod(dd, 11))(dd, caps, 0) !=
+            0 ||
+        !(caps[1] & 0x400u) || !(caps[1] & 0x800u) ||
+        !(caps[1] & 0x4000u) || (caps[1] & 0x2000u) ||
+        !(caps[2] & 0x80u) || (caps[2] & 0x200u) || caps[17] < 16)
+      ok = 0;  // GDI|OVERLAY|OVERLAYSTRETCH, no FOURCC, gamma, no calib
+    static u16 ramp[768];
+    if (gamma) {
+      if (((u32 GSTD (*)(void*, u32, void*))vmethod(gamma, 3))(gamma, 0,
+              ramp) != 0 || ramp[0] != 0 || ramp[128] != 128 * 257 ||
+          ramp[512 + 255] != 65535)
+        ok = 0;
+    }
+    if (fill_surf(prim, 64, 64, 0xFF804020u) != 0) ok = 0;  // present 3
+    if (gamma) {
+      for (u32 i = 0; i < 256; ++i) {
+        ramp[i] = (u16)((255 - i) * 257);       // red inverted
+        ramp[256 + i] = (u16)(i * 257);
+        ramp[512 + i] = (u16)(i * 257);
+      }
+      if (((u32 GSTD (*)(void*, u32, void*))vmethod(gamma, 4))(gamma, 0,
+              ramp) != 0)
+        ok = 0;  // present 4: 0xFF7F4020
+      if (flip_surf(prim, 0) != 0) ok = 0;  // present 5
+      if (((u32 GSTD (*)(void*, u32, void*))vmethod(gamma, 4))(gamma, 1,
+              ramp) != 0x80004025u)
+        ok = 0;  // DDSGR_CALIBRATE named, ramp unchanged
+      static u16 back[768];
+      if (((u32 GSTD (*)(void*, u32, void*))vmethod(gamma, 3))(gamma, 0,
+              back) != 0 || back[128] != 127 * 257)
+        ok = 0;
+      for (u32 c = 0; c < 3; ++c)
+        for (u32 i = 0; i < 256; ++i) ramp[c * 256 + i] = (u16)(i * 257);
+      if (((u32 GSTD (*)(void*, u32, void*))vmethod(gamma, 4))(gamma, 0,
+              ramp) != 0)
+        ok = 0;  // present 6: identity again
+      rel(gamma);
+    }
+    if (ok) bits |= 0x4u;
+  }
+
+  // 0x8 overlay show + position (software composite at present).
+  void* ov = 0;
+  {
+    u32 ok = 1;
+    if (fill_surf(prim, 64, 64, 0xFF0000FFu) != 0) ok = 0;  // present 7
+    make_desc(desc, 16, 16, 0x80u | 0x4000u, 0);  // OVERLAY|VIDEOMEMORY
+    if (create_surf(dd, desc, &ov) != 0 || !ov) ok = 0;
+    if (ov) {
+      u32 scaps[4] = {0, 0, 0, 0};
+      if (((u32 GSTD (*)(void*, void*))vmethod(ov, 14))(ov, scaps) != 0 ||
+          !(scaps[0] & 0x80u))
+        ok = 0;
+      fill_surf(ov, 16, 16, 0xFFFF0000u);
+      i32 dr[4] = {0, 0, 16, 16};
+      if (update_overlay(ov, 0, prim, dr, 0x4000u, 0) != 0) ok = 0;
+      // present 8: red overlay composited
+      i32 x = -1, y = -1;
+      if (((u32 GSTD (*)(void*, i32*, i32*))vmethod(ov, 19))(ov, &x, &y) !=
+              0 || x != 0 || y != 0)
+        ok = 0;
+      if (((u32 GSTD (*)(void*, i32, i32))vmethod(ov, 30))(ov, 32, 32) != 0)
+        ok = 0;  // present 9: blue
+      x = y = -1;
+      if (((u32 GSTD (*)(void*, i32*, i32*))vmethod(ov, 19))(ov, &x, &y) !=
+              0 || x != 32 || y != 32)
+        ok = 0;
+      if (flip_surf(prim, 0) != 0) ok = 0;  // present 10: blue
+      if (((u32 GSTD (*)(void*, i32, i32))vmethod(ov, 30))(ov, 0, 0) != 0)
+        ok = 0;  // present 11: red
+    }
+    if (ok) bits |= 0x8u;
+  }
+
+  // 0x10 overlay colorkey / const-alpha / hide / named unsupported.
+  if (ov) {
+    u32 ok = 1;
+    i32 dr[4] = {0, 0, 16, 16};
+    if (set_ck(ov, 0x10u, 0xFFFF0000u, 0xFFFF0000u) != 0) ok = 0;
+    put_raw(ov, 0, 0, 4, 0xFF00FF00u);
+    if (update_overlay(ov, 0, prim, dr, 0x1000u | 0x4000u, 0) != 0) ok = 0;
+    // present 12: green corner, red keyed out
+    fill_surf(ov, 16, 16, 0xFFFFFFFFu);
+    u8 fx[80];
+    for (u32 i = 0; i < 80; ++i) fx[i] = 0;
+    *(u32*)(fx + 0) = 80;
+    *(u32*)(fx + 32) = 8;    // dwAlphaSrcConstBitDepth (x64 layout)
+    *(u32*)(fx + 36) = 128;  // dwAlphaSrcConst
+    if (update_overlay(ov, 0, prim, dr, 0x40u | 0x4000u, fx) != 0) ok = 0;
+    // present 13: white@128 over blue = 0xFF8080FF
+    if (update_overlay(ov, 0, prim, dr, 0x20u | 0x4000u, 0) != 0x80004025u)
+      ok = 0;  // DDOVER_ALPHASRC named, state unchanged, no present
+    if (update_overlay(off, 0, prim, dr, 0x4000u, 0) != 0x88760244u) ok = 0;
+    i32 x = 0, y = 0;
+    if (((u32 GSTD (*)(void*, i32*, i32*))vmethod(off, 19))(off, &x, &y) !=
+        0x88760244u)
+      ok = 0;
+    if (((u32 GSTD (*)(void*, i32, i32))vmethod(off, 30))(off, 0, 0) !=
+        0x88760244u)
+      ok = 0;
+    // FOURCC (YUV) overlay format: named, never silently RGB.
+    make_desc(desc, 16, 16, 0x80u, 0);
+    *(u32*)(desc + 76) = 0x4u;          // DDPF_FOURCC
+    *(u32*)(desc + 80) = 0x32595559u;   // 'YUY2'
+    void* yuv = (void*)0x1;
+    if (create_surf(dd, desc, &yuv) != 0x88760091u || yuv) ok = 0;
+    if (update_overlay(ov, 0, prim, dr, 0x200u, 0) != 0) ok = 0;
+    // present 14: hidden, blue
+    u32 caps[64];
+    for (u32 i = 0; i < 64; ++i) caps[i] = 0;
+    caps[0] = 256;
+    if (((u32 GSTD (*)(void*, void*, void*))vmethod(dd, 11))(dd, caps, 0) !=
+            0 || caps[18] != 0)
+      ok = 0;  // dwCurrVisibleOverlays truthful after hide
+    if (ok) bits |= 0x10u;
+  }
+
+  // 0x20 overlay z-order + enumeration.
+  if (ov) {
+    u32 ok = 1;
+    void* ovb = 0;
+    make_desc(desc, 16, 16, 0x80u | 0x4000u, 0);
+    if (create_surf(dd, desc, &ovb) != 0 || !ovb) ok = 0;
+    if (ovb) {
+      i32 dr[4] = {0, 0, 16, 16};
+      fill_surf(ov, 16, 16, 0xFFFF0000u);
+      fill_surf(ovb, 16, 16, 0xFF00FF00u);
+      if (update_overlay(ov, 0, prim, dr, 0x4000u, 0) != 0) ok = 0;
+      // present 15: red
+      if (update_overlay(ovb, 0, prim, dr, 0x4000u, 0) != 0) ok = 0;
+      // present 16: green in front
+      if (((u32 GSTD (*)(void*, u32, void*))vmethod(ov, 35))(ov, 0, 0) != 0)
+        ok = 0;  // SENDTOFRONT, present 17: red
+      g_z_first = g_z_second = 0;
+      g_z_count = 0;
+      if (((u32 GSTD (*)(void*, u32, void*, void*))vmethod(prim, 10))(
+              prim, 1, (void*)(u64)0x9999, (void*)z_cb) != 0 ||
+          g_z_count != 2 || g_z_first != ov || g_z_second != ovb)
+        ok = 0;  // FRONTTOBACK enumeration
+      if (((u32 GSTD (*)(void*, u32, void*))vmethod(ovb, 35))(ovb, 4, ov) !=
+          0)
+        ok = 0;  // INSERTINFRONTOF, present 18: green
+      if (update_overlay(ov, 0, prim, dr, 0x200u, 0) != 0) ok = 0;
+      // present 19: green still
+      if (update_overlay(ovb, 0, prim, dr, 0x200u, 0) != 0) ok = 0;
+      // present 20: blue
+      rel(ovb);
+    }
+    if (ok) bits |= 0x20u;
+  }
+  if (ov) rel(ov);
+  if (off) rel(off);
+  return bits;
+}
+
 u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
   (void)b; (void)c;
   if (a == 1) return guest_ddraw_nohost();
+  if (a == 2) return guest_ddraw_slice5();
   u32 bits = 0;
 
   // 1. device (DirectDrawCreateEx -> IDirectDraw7)
@@ -541,8 +858,9 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
     if (qi(dd, iid_gamma, &out) != 0x80004002u || out) ok = 0;
     out = 0;
     if (qi(dd, iid_dd7, &out) != 0 || out != dd) ok = 0; else rel(out);
-    out = (void*)0x1;
-    if (qi(prim, iid_gamma, &out) != 0x80004002u || out) ok = 0;
+    out = 0;
+    if (qi(prim, iid_gamma, &out) != 0 || !out || out == prim) ok = 0;
+    else rel(out);  // GammaControl from the primary (slice 5)
     out = 0;
     if (qi(prim, iid_surf7, &out) != 0 || out != prim) ok = 0; else rel(out);
     void* clip2 = 0;
@@ -572,9 +890,15 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
     u32 ck[2] = {0, 0};
     if (((u32 GSTD (*)(void*, u32, void*))vmethod(prim, 16))(prim, 0x8, ck) !=
             0x88760190u) ok = 0;  // GetColorKey
-    void* hdc = (void*)0x1;
-    if (((u32 GSTD (*)(void*, void**))vmethod(prim, 17))(prim, &hdc) !=
-            0x8876024Au || hdc) ok = 0;  // GetDC
+    void* hdc = 0;
+    if (((u32 GSTD (*)(void*, void**))vmethod(prim, 17))(prim, &hdc) != 0 ||
+        !hdc)
+      ok = 0;  // GetDC succeeds (slice 5)
+    else if (((u32 GSTD (*)(void*, void*))vmethod(prim, 26))(prim, hdc) != 0)
+      ok = 0;  // ReleaseDC
+    if (((u32 GSTD (*)(void*, void*))vmethod(prim, 26))(prim,
+            (void*)(u64)0x1234) != 0x8876024Au)
+      ok = 0;  // ReleaseDC of a foreign DC is DDERR_NODC
     u32 pdsz = 0;
     if (((u32 GSTD (*)(void*, const void*, void*, u32*))vmethod(prim, 41))(
             prim, iid_dd7, 0, &pdsz) != 0x887600FFu) ok = 0;  // GetPrivateData
@@ -1055,14 +1379,14 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
       if (bltfast(dst, 0, 0, src, 0, 0) != 0) ok = 0;
       if (get_raw(dst, 4, 4, 4) != 0xFFFFFFFFu) ok = 0;
       if (get_raw(dst, 1, 1, 4) != 0xFF111111u) ok = 0;
-      // caps: BLTSTRETCH|CANCLIP|COLORKEY set, GDI clear
+      // caps: BLTSTRETCH|CANCLIP|COLORKEY|GDI set (GetDC real)
       u32 caps[64];
       for (u32 i = 0; i < 64; ++i) caps[i] = 0;
       caps[0] = 256;
       if (((u32 GSTD (*)(void*, void*, void*))vmethod(dd, 11))(dd, caps, 0) !=
               0 ||
           !(caps[1] & 0x200u) || !(caps[1] & 0x10000000u) ||
-          !(caps[1] & 0x400000u) || (caps[1] & 0x400u))
+          !(caps[1] & 0x400000u) || !(caps[1] & 0x400u))
         ok = 0;
     }
     if (clip) rel(clip);
@@ -1247,11 +1571,18 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
       if (((u32 GSTD (*)(void*, void*, void*))vmethod(dd, 11))(dd, caps, hel) !=
           0)
         ok = 0;
-      if (caps[0] != 256 || !(caps[1] & 0x40u) || (caps[1] & 0x400u) ||
-          caps[2] != 0 || caps[6] == 0)
+      if (caps[0] != 256 || !(caps[1] & 0x40u) || !(caps[1] & 0x400u) ||
+          caps[2] != 0x80u || caps[6] == 0)
+        ok = 0;
+      // claimed fields (slice 5): CKeyCaps/FXCaps/PalCaps/
+      // AlphaOverlayConst/MaxVisibleOverlays/ddsCaps; curr visible 0
+      if (!caps[3] || !caps[4] || caps[11] != 0x800u || caps[17] < 16 ||
+          caps[18] != 0 || !caps[33])
         ok = 0;
       for (u32 i = 3; i < 64; ++i)
-        if (i != 6 && caps[i] != 0) ok = 0;
+        if (i != 3 && i != 4 && i != 6 && i != 11 && i != 17 && i != 33 &&
+            caps[i] != 0)
+          ok = 0;
       if (hel[0] != 256) ok = 0;
       for (u32 i = 1; i < 64; ++i)
         if (hel[i] != 0) ok = 0;

@@ -207,6 +207,16 @@ bool dib(void* hdc, i32 x, i32 y, i32 dw, i32 dh, const void* bits,
 u32 get_pixel(void* hdc, i32 x, i32 y, bool* ok);
 bool set_pixel(void* hdc, i32 x, i32 y, u32 colorref);
 
+// Bulk ARGB transfer for the DirectDraw GetDC bridge: import creates
+// (or reuses) the DC surface at exactly w x h and fills it from
+// 0xAARRGGBB pixels; export copies the surface back out as opaque
+// ARGB and fails unless the surface is exactly w x h. This is what
+// makes a surface DC's GDI drawing land in the DirectDraw surface
+// (sync in at GetDC, sync out at ReleaseDC) instead of a side buffer
+// nobody presents.
+bool import_argb(void* hdc, i32 w, i32 h, const u32* argb);
+bool export_argb(void* hdc, i32 w, i32 h, u32* argb);
+
 // Evidence helpers: a 24-bit BMP per surface (TIRAMISU_GDI_DUMP=<dir>) and
 // a count of pixels differing from the surface background, so a test can
 // assert "something was actually drawn".

@@ -860,11 +860,12 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 "$out/test_dsound" "$out/guest_dsound.exe"
 
 # --- 15. ddraw: DirectDraw -> backend present (M6 coverage) -----------------
-rm -f "$out/ddraw.lib"
+rm -f "$out/ddraw.lib" "$out/gdi32.lib"
 "$LLD_LINK" /lib /def:src/guest/ddraw.def /out:"$out/ddraw.lib" /machine:x64 /noentry
+"$LLD_LINK" /lib /def:src/guest/gdi32.def /out:"$out/gdi32.lib" /machine:x64 /noentry
 "$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-builtin \
   -c src/guest/guest_ddraw.c -o "$out/guest_ddraw.obj"
-"$LLD_LINK" "$out/guest_ddraw.obj" "$out/ddraw.lib" \
+"$LLD_LINK" "$out/guest_ddraw.obj" "$out/ddraw.lib" "$out/gdi32.lib" \
   /NODEFAULTLIB /ENTRY:guest_ddraw_main /SUBSYSTEM:WINDOWS /MACHINE:X64 \
   /DYNAMICBASE /BASE:0x1D00000 /OUT:"$out/guest_ddraw.exe"
 clang++ -std=c++20 -O2 -Wall -no-pie \
