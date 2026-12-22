@@ -129,7 +129,10 @@ void ui_toast(std::wstring message, float duration_sec = 3.2f);
 // is consumed once by main.cpp to persist the dismissal.
 void ui_launch_failure_show(const std::string& game, const std::string& detail,
                             uint32_t code, bool host_fault,
-                            const std::string& support_why = std::string());
+                            const std::string& support_why = std::string(),
+                            bool safe_mode_offered = false,
+                            bool safe_mode_used = false,
+                            int streak_count = 0);
 void ui_launch_failure_dismiss();
 void ui_launch_failure_clear();  // next launch: hide, do not record a dismissal
 bool ui_launch_failure_visible();

@@ -1101,7 +1101,7 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 "$CLANG" -O2 -Wall -fno-pie -c src/host/vendor/miniz_zip.c -o "$out/wx_miniz_zip.o"
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_webxfer.cpp src/host/webxfer.cpp src/host/launch_verdict.cpp \
-  src/host/launch_failure.cpp \
+  src/host/launch_failure.cpp src/host/launch_guard.cpp \
   src/host/settings.cpp src/host/mod_manager.cpp \
   src/host/update_check.cpp \
   "$out/wx_miniz.o" "$out/wx_miniz_tdef.o" "$out/wx_miniz_tinfl.o" "$out/wx_miniz_zip.o" \
@@ -1411,6 +1411,17 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_launch_failure.cpp src/host/launch_failure.cpp \
   -o "$out/test_launch_failure"
 "$out/test_launch_failure"
+
+# --- 49a3. Per-game logs + crash-loop safe mode + save-restore guard:
+#          title-scoped log slug/rotation/prune, identical-fault streak
+#          offering safe retry, failure-record round-trip, settings safe
+#          override (TFX/mods off, default profile), save conflict
+#          classification and the all-or-nothing pre-restore snapshot ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_launch_guard.cpp src/host/launch_guard.cpp \
+  src/host/launch_failure.cpp src/host/settings.cpp \
+  -o "$out/test_launch_guard"
+"$out/test_launch_guard"
 
 # --- 49a2. Launch loader stage machine: the real launch stages advance in
 #          order and never backwards, a failure freezes the bar at the failed

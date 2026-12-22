@@ -8,6 +8,8 @@
 //   GET  /api/logs                              -> Tail of tiramisu.log
 //   GET  /api/backup-saves                      -> Download .zip of drive_c + profiles + settings
 //   POST /api/restore-saves                     -> Restore drive_c + profiles + settings from .zip
+//        (?confirm=1 after a 409 conflict prompt; overwrites are snapshotted
+//         to save-snapshots/<stamp> first, never blind)
 //   GET  /api/debug-bundle                      -> Download support .zip (logs + settings + summary)
 //   GET  /progress/<id>                         -> Fractional upload progress 0..1
 //   PUT  /upload/<name>.zip                     -> Streaming .zip upload -> extract to games\<stem>
@@ -28,6 +30,7 @@
 #include "mod_manager.h"
 #include "launch_verdict.h"
 #include "launch_failure.h"
+#include "launch_guard.h"
 #ifdef TIRAMISU_UWP_HOST
   #include "cover_art.h"
   #include "telemetry.h"
@@ -103,6 +106,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1116,16 +1120,37 @@ void zip_add_file_if_present(mz_zip_archive* zip, const std::string& path,
                         MZ_DEFAULT_COMPRESSION);
 }
 
-bool restore_saves_zip(const std::string& zip_path, const std::string& root,
-                       int* out_restored, std::string* out_err) {
+struct restore_saves_result {
+  bool ok = false;
+  bool needs_confirm = false;  // conflicts found, nothing extracted yet
+  int restored = 0;
+  std::string err;
+  std::string plan_json;       // conflict prompt data (launch_guard)
+  std::string snapshot;        // save-snapshots/<stamp>, when taken
+};
+
+// Restore never blind-overwrites: the zip is planned against what is on
+// the console first (launch_guard). A restore that would replace newer
+// console saves with older backup copies returns needs_confirm with the
+// conflict list and extracts nothing; the caller re-sends with confirm.
+// Any overwrite (confirmed or simply newer) is snapshotted to
+// save-snapshots/<stamp> before extraction, and a snapshot failure
+// aborts the restore with the console saves untouched.
+restore_saves_result restore_saves_zip(const std::string& zip_path,
+                                       const std::string& root, bool confirm,
+                                       const std::string& stamp) {
+  restore_saves_result out;
   mz_zip_archive zip{};
   if (!mz_zip_reader_init_file(&zip, zip_path.c_str(), 0)) {
-    *out_err = "not a valid backup zip";
-    return false;
+    out.err = "not a valid backup zip";
+    return out;
   }
   const int n = (int)mz_zip_reader_get_num_files(&zip);
   const std::string sep(1, XFER_SEP);
-  int count = 0;
+  struct pending { int index; std::string norm; std::string os_rel; };
+  std::vector<pending> entries;
+  std::vector<save_file_state> incoming;
+  std::vector<save_file_state> existing;
   for (int i = 0; i < n; ++i) {
     mz_zip_archive_file_stat st{};
     if (!mz_zip_reader_file_stat(&zip, i, &st) || st.m_is_directory) continue;
@@ -1137,14 +1162,70 @@ bool restore_saves_zip(const std::string& zip_path, const std::string& root,
     if (!allowed) continue;
     std::string os_rel;
     if (!sanitize_rel_path(norm, XFER_SEP, &os_rel)) continue;
-    const std::string dest = root + sep + os_rel;
+    entries.push_back({i, norm, os_rel});
+    save_file_state inc;
+    inc.rel = norm;
+    inc.size = (uint64_t)st.m_uncomp_size;
+    inc.mtime = (int64_t)st.m_time;
+    inc.exists = true;
+    incoming.push_back(inc);
+    save_file_state ex;
+    ex.rel = norm;
+    struct stat fst {};
+    if (stat((root + sep + os_rel).c_str(), &fst) == 0 &&
+        (fst.st_mode & S_IFMT) == S_IFREG) {
+      ex.exists = true;
+      ex.size = (uint64_t)fst.st_size;
+      ex.mtime = (int64_t)fst.st_mtime;
+    }
+    existing.push_back(ex);
+  }
+  const save_restore_plan plan = save_restore_plan_build(existing, incoming);
+  if (plan.needs_confirm() && !confirm) {
+    out.needs_confirm = true;
+    out.plan_json = save_restore_plan_json(plan);
+    mz_zip_reader_end(&zip);
+    return out;  // nothing extracted, nothing overwritten
+  }
+  if (plan.overwrites > 0) {
+    const std::string snap =
+        save_snapshot_create(root, plan.overwrite_paths(), stamp);
+    if (snap.empty()) {
+      out.err = "could not snapshot current saves; restore aborted, "
+                "nothing overwritten";
+      mz_zip_reader_end(&zip);
+      return out;
+    }
+    out.snapshot = "save-snapshots/" + stamp;
+  }
+  int count = 0;
+  for (const auto& e : entries) {
+    const std::string dest = root + sep + e.os_rel;
     const size_t sl = dest.rfind(XFER_SEP);
     if (sl != std::string::npos) mkdirs(dest.substr(0, sl));
-    if (mz_zip_reader_extract_to_file(&zip, i, dest.c_str(), 0)) ++count;
+    if (mz_zip_reader_extract_to_file(&zip, e.index, dest.c_str(), 0))
+      ++count;
   }
   mz_zip_reader_end(&zip);
-  *out_restored = count;
-  return true;
+  out.ok = true;
+  out.restored = count;
+  out.plan_json = save_restore_plan_json(plan, out.snapshot);
+  return out;
+}
+
+std::string restore_stamp() {
+  const std::time_t now = std::time(nullptr);
+  std::tm tm {};
+#if defined(_WIN32)
+  gmtime_s(&tm, &now);
+#else
+  gmtime_r(&now, &tm);
+#endif
+  char buf[32];
+  std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", &tm);
+  const long long tick =
+      (long long)std::chrono::steady_clock::now().time_since_epoch().count();
+  return std::string(buf) + "-" + std::to_string(tick % 100000);
 }
 
 void send_all(sock_t s, const char* data, size_t len);
@@ -3267,8 +3348,13 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     return false;
   }
   if (strcmp(method, "GET") == 0 && url_path == "/api/logs") {
+    const std::string game = query_param(query, "game");
+    // The slug is filesystem-safe by construction, so a crafted title
+    // cannot escape LocalState\logs.
     const std::string logp =
-        g_local_state_dir + std::string(1, XFER_SEP) + "tiramisu.log";
+        game.empty()
+            ? g_local_state_dir + std::string(1, XFER_SEP) + "tiramisu.log"
+            : game_log_path(g_local_state_dir, game);
     respond(s, "200 OK", "text/plain; charset=utf-8", read_log_tail(logp));
     return false;
   }
@@ -3368,18 +3454,25 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       respond(s, "400 Bad Request", "text/plain", "incomplete backup upload");
       return false;
     }
-    int restored = 0;
-    std::string err;
-    const bool ok = restore_saves_zip(tmp_zip, g_local_state_dir, &restored, &err);
+    const bool confirm = query_param(query, "confirm") == "1";
+    const restore_saves_result rr =
+        restore_saves_zip(tmp_zip, g_local_state_dir, confirm, restore_stamp());
     remove(tmp_zip.c_str());
-    if (!ok) {
-      respond(s, "400 Bad Request", "text/plain", err);
+    if (rr.needs_confirm) {
+      // Prompt data, not an error: the page lists the conflicts and only
+      // re-sends with ?confirm=1 when the user accepts overwriting.
+      respond(s, "409 Conflict", "application/json",
+              "{\"ok\":false,\"needs_confirm\":true,\"plan\":" + rr.plan_json + "}");
+      return false;
+    }
+    if (!rr.ok) {
+      respond(s, "400 Bad Request", "text/plain", rr.err);
       return false;
     }
     settings_load(g_local_state_dir);
-    char rb[96];
-    snprintf(rb, sizeof(rb), "{\"ok\":true,\"restored\":%d}", restored);
-    respond(s, "200 OK", "application/json", rb);
+    respond(s, "200 OK", "application/json",
+            "{\"ok\":true,\"restored\":" + std::to_string(rr.restored) +
+                ",\"plan\":" + rr.plan_json + "}");
     return false;
   }
   if (strcmp(method, "GET") == 0 && url_path == "/api/debug-bundle") {
@@ -3395,6 +3488,12 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     }
     zip_add_file_if_present(&zip, g_local_state_dir + sep + "tiramisu.log",
                             "tiramisu.log", 512ull * 1024);
+    {
+      uint64_t logs_added = 0;
+      zip_add_dir_capped(&zip, g_local_state_dir + sep + "logs", "logs",
+                         2ull * 1024 * 1024, &logs_added,
+                         8ull * 1024 * 1024, nullptr);
+    }
     zip_add_file_if_present(&zip, g_local_state_dir + sep + "settings.ini",
                             "settings.ini", 64ull * 1024);
     std::vector<dir_ent> root_ents;

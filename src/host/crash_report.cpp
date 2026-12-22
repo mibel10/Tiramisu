@@ -193,6 +193,14 @@ std::string crash_report_write(const std::string& local_state,
   section(&text, "settings in force", in.settings_ini, "(settings unavailable)");
   section(&text, "shader census", in.census_json, "(no shaders translated)");
   section(&text, "log tail", scrub_log_tail(in.log_tail), "(log unavailable)");
+  {
+    std::string ref;
+    if (!in.game.empty()) ref += "game: " + in.game + "\n";
+    if (!in.game_log.empty())
+      ref += "per-game log: LocalState\\" + in.game_log +
+             " (this title's lines only; .log.1/.log.2 are older rotations)";
+    section(&text, "game log", ref, "(no per-game log recorded)");
+  }
 
   FILE* f = fopen(path.c_str(), "wb");
   if (!f) return std::string();

@@ -32,6 +32,7 @@ std::string g_profile_ini;
 std::string g_env_ini;
 std::string g_active_game_dir;
 std::string g_active_user_profile_dir;
+bool g_safe_mode = false;
 bool g_needs_tfx_fg_enabled = false;
 int g_needs_tfx_fg_depth_code = 2;  // 0=unknown, 1=depth, 2=flow-only
 std::string g_needs_tfx_fg_reason;
@@ -383,6 +384,21 @@ int make_dir(std::string dir) {
 // override or environment value never leaks into the next session's INI.
 int rebuild_live_settings() {
   g_live = g_base;
+  if (g_safe_mode) {
+    // Default profile: needs/profile overrides are skipped, and the knobs
+    // most likely to break a title are forced off after env so a launcher
+    // override cannot quietly re-arm them for a safe launch.
+    const int env_keys = g_live.apply_ini(g_env_ini);
+    g_live.tfx_upscale = false;
+    g_live.tfx_frame_gen = "off";
+    g_live.mods_enabled = false;
+    g_live.mod_profile.clear();
+    g_live.mod_path.clear();
+    g_live.default_input = "auto";
+    g_live.resolution_scale = 100;
+    g_live.record_enabled = false;
+    return env_keys;
+  }
   const int needs_keys = g_live.apply_ini(g_needs_ini);
   const int profile_keys = g_live.apply_ini(g_profile_ini);
   return needs_keys + profile_keys + g_live.apply_ini(g_env_ini);
@@ -792,14 +808,29 @@ int settings_apply_env() {
   return env.apply_ini(g_env_ini);
 }
 
+void settings_set_safe_mode(bool on) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_safe_mode = on;
+  rebuild_live_settings();
+}
+
+bool settings_safe_mode() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return g_safe_mode;
+}
+
 void settings_clear_profile() {
   std::lock_guard<std::mutex> lock(g_mu);
+  g_safe_mode = false;  // safe mode is one launch only, never the dashboard
   g_active_game_dir.clear();
   g_active_user_profile_dir.clear();
   g_needs_tfx_fg_enabled = false;
   g_needs_tfx_fg_depth_code = 2;
   g_needs_tfx_fg_reason.clear();
-  if (g_profile_ini.empty() && g_needs_ini.empty()) return;
+  if (g_profile_ini.empty() && g_needs_ini.empty()) {
+    rebuild_live_settings();  // still ends safe mode above
+    return;
+  }
   g_needs_ini.clear();
   g_profile_ini.clear();
   rebuild_live_settings();
@@ -1612,7 +1643,7 @@ extern "C" int trt_settings_tfx_frame_gen_int() {
 
 extern "C" int trt_settings_tfx_profile_fg_int() {
   std::lock_guard<std::mutex> lk(g_mu);
-  return g_needs_tfx_fg_enabled ? 1 : 0;
+  return (!g_safe_mode && g_needs_tfx_fg_enabled) ? 1 : 0;
 }
 
 extern "C" int trt_settings_tfx_profile_depth_int() {
