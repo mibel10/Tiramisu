@@ -5,8 +5,12 @@
 // pass states land on a recording device vtable, a pool shares a parameter
 // between two effects, the compiler round-trips its effect, disassembly
 // names the techniques, file forms read a file the host test wrote,
-// resource forms fail cleanly on a PE with no .rsrc, and a byte-exact CTAB
-// is parsed and uploaded to shader constant registers. Returns a bitmask.
+// resource forms fail cleanly on a PE with no .rsrc, a byte-exact CTAB
+// is parsed and uploaded to shader constant registers, and a synthetic
+// binary .fxo the host test built byte by byte loads with its parameters,
+// sampler, pass states, embedded shader bytecode, CTAB and preshader
+// constant uploads, while malformed .fxo variants are rejected.
+// Returns a bitmask.
 // No host compiler is installed in this harness. Shader compilation must
 // report the missing compiler and return no bytecode.
 typedef unsigned int u32;
@@ -157,8 +161,18 @@ static u32 g_rs[256];
 static u32 g_samp[8][16];
 static void* g_tex_stage[8];
 static float g_vs_const[32][4];
+static float g_ps_const[32][4];
 static i32 g_vs_bool[16];
 static u32 g_const_calls;
+static u32 g_tss[8][32];
+static float g_material[17];
+static float g_light[4][27];
+static i32 g_light_enable[4];
+static void* g_bound_vs;
+static void* g_bound_ps;
+static u32 g_vs_creates, g_ps_creates;
+static u32 g_fvf;
+static float g_npatch;
 
 static u32 GSTD dev_addref(void* self) { (void)self; return 2; }
 static u32 GSTD dev_release(void* self) { (void)self; return 1; }
@@ -171,8 +185,60 @@ static i32 GSTD dev_set_texture(void* self, u32 stage, void* tex) {
 static i32 GSTD dev_set_sampler(void* self, u32 stage, u32 id, u32 value) {
   (void)self; if (stage < 8 && id < 16) g_samp[stage][id] = value; return 0;
 }
-static i32 GSTD dev_set_shader(void* self, void* shader) {
-  (void)self; (void)shader; return 0;
+static i32 GSTD dev_set_vs(void* self, void* shader) {
+  (void)self; g_bound_vs = shader; return 0;
+}
+static i32 GSTD dev_set_ps(void* self, void* shader) {
+  (void)self; g_bound_ps = shader; return 0;
+}
+static void* g_vs_obj[2];
+static void* g_ps_obj[2];
+static i32 GSTD dev_create_vs(void* self, const u32* code, void** out) {
+  (void)self;
+  if (!code || (code[0] >> 16) != 0xfffeu) return HR_INVALIDDATA;
+  ++g_vs_creates;
+  *out = g_vs_obj;
+  return 0;
+}
+static i32 GSTD dev_create_ps(void* self, const u32* code, void** out) {
+  (void)self;
+  if (!code || (code[0] >> 16) != 0xffffu) return HR_INVALIDDATA;
+  ++g_ps_creates;
+  *out = g_ps_obj;
+  return 0;
+}
+static i32 GSTD dev_set_tss(void* self, u32 stage, u32 id, u32 value) {
+  (void)self; if (stage < 8 && id < 32) g_tss[stage][id] = value; return 0;
+}
+static i32 GSTD dev_set_material(void* self, const float* m) {
+  (void)self;
+  for (u32 i = 0; i < 17; ++i) g_material[i] = m[i];
+  return 0;
+}
+static i32 GSTD dev_set_light(void* self, u32 index, const float* light) {
+  (void)self;
+  if (index < 4)
+    for (u32 i = 0; i < 27; ++i) g_light[index][i] = light[i];
+  return 0;
+}
+static i32 GSTD dev_light_enable(void* self, u32 index, i32 enable) {
+  (void)self; if (index < 4) g_light_enable[index] = enable; return 0;
+}
+static i32 GSTD dev_set_transform(void* self, u32 id, const float* m) {
+  (void)self; (void)id; (void)m; return 0;
+}
+static i32 GSTD dev_set_fvf(void* self, u32 fvf) {
+  (void)self; g_fvf = fvf; return 0;
+}
+static i32 GSTD dev_set_npatch(void* self, float segments) {
+  (void)self; g_npatch = segments; return 0;
+}
+static i32 GSTD dev_ps_const_f(void* self, u32 start, const float* data,
+                               u32 count) {
+  (void)self;
+  for (u32 i = 0; i < count && start + i < 32; ++i)
+    for (u32 k = 0; k < 4; ++k) g_ps_const[start + i][k] = data[i * 4 + k];
+  return 0;
 }
 static i32 GSTD dev_vs_const_f(void* self, u32 start, const float* data, u32 count) {
   (void)self; ++g_const_calls;
@@ -335,14 +401,23 @@ u32 GSTD guest_d3dx9_effect_main(u64 a, u64 b, u64 c) {
   zero(g_dev_vtbl, sizeof(g_dev_vtbl));
   g_dev_vtbl[1] = (void*)dev_addref;
   g_dev_vtbl[2] = (void*)dev_release;
+  g_dev_vtbl[44] = (void*)dev_set_transform;
+  g_dev_vtbl[49] = (void*)dev_set_material;
+  g_dev_vtbl[51] = (void*)dev_set_light;
+  g_dev_vtbl[53] = (void*)dev_light_enable;
   g_dev_vtbl[57] = (void*)dev_set_rs;
   g_dev_vtbl[65] = (void*)dev_set_texture;
+  g_dev_vtbl[67] = (void*)dev_set_tss;
   g_dev_vtbl[69] = (void*)dev_set_sampler;
-  g_dev_vtbl[92] = (void*)dev_set_shader;
-  g_dev_vtbl[107] = (void*)dev_set_shader;
+  g_dev_vtbl[79] = (void*)dev_set_npatch;
+  g_dev_vtbl[89] = (void*)dev_set_fvf;
+  g_dev_vtbl[91] = (void*)dev_create_vs;
+  g_dev_vtbl[92] = (void*)dev_set_vs;
   g_dev_vtbl[94] = (void*)dev_vs_const_f;
-  g_dev_vtbl[96] = (void*)dev_vs_const_f;
   g_dev_vtbl[98] = (void*)dev_vs_const_b;
+  g_dev_vtbl[106] = (void*)dev_create_ps;
+  g_dev_vtbl[107] = (void*)dev_set_ps;
+  g_dev_vtbl[109] = (void*)dev_ps_const_f;
   g_dev_obj[0] = g_dev_vtbl;
   void* dev = g_dev_obj;
   zero(g_tex_vtbl, sizeof(g_tex_vtbl));
@@ -558,7 +633,7 @@ u32 GSTD guest_d3dx9_effect_main(u64 a, u64 b, u64 c) {
           HR_INVALIDDATA && !r)
     bits |= 1u << 11;
 
-  // 12: invalid arguments and binary .fxo are named failures
+  // 12: invalid arguments and a truncated .fxo are named failures
   void* bad = 0;
   static const u8 binary_fx[8] = {0x01, 0x09, 0xff, 0xfe, 0, 0, 0, 0};
   static const u32 no_ctab[3] = {0xfffe0300u, 0x0000ffffu, 0};
@@ -569,7 +644,8 @@ u32 GSTD guest_d3dx9_effect_main(u64 a, u64 b, u64 c) {
       D3DXDisassembleEffect(0, 0, &bad) == HR_INVALIDCALL &&
       D3DXGetShaderConstantTableEx(0, 0, &bad) == HR_INVALIDCALL &&
       D3DXGetShaderConstantTableEx(no_ctab, 0, &bad) == HR_INVALIDDATA &&
-      D3DXCreateEffectEx(dev, binary_fx, 8, 0, 0, 0, 0, 0, &bad, 0) == HR_NOTIMPL &&
+      D3DXCreateEffectEx(dev, binary_fx, 8, 0, 0, 0, 0, 0, &bad, 0) ==
+          HR_INVALIDDATA &&
       D3DXCreateEffectFromFileA(dev, "Q:/tiramisu_no_such_effect.fx", 0, 0, 0,
                                 0, &bad, 0) == HR_INVALIDDATA)
     bits |= 1u << 12;
@@ -670,6 +746,146 @@ u32 GSTD guest_d3dx9_effect_main(u64 a, u64 b, u64 c) {
         ((FPP)vm(clone, BE_GETFLOAT))(clone, "g_scale", &after) == 0 &&
         after == 9.0f)
       bits |= 1u << 17;
+  }
+
+  // 18: binary .fxo parses into parameters, annotations, defaults and
+  // passes carrying real shader bytecode
+  void* bfx = 0;
+  effect_desc bed;
+  zero(&bed, sizeof(bed));
+  param_desc bpd;
+  pass_desc bpass;
+  zero(&bpass, sizeof(bpass));
+  const char* bann = 0;
+  const char* bann_text = 0;
+  const char* bname = 0;
+  float btint[4] = {0, 0, 0, 0};
+  float bscale = 0;
+  i32 bflag = 0;
+  if (D3DXCreateEffectFromFileA(dev, "Q:/tiramisu_d3dx9_effect_test.fxo", 0,
+                                0, 0, 0, &bfx, 0) == 0 &&
+      bfx && ((FP)vm(bfx, BE_GETDESC))(bfx, &bed) == 0 &&
+      bed.parameters == 8 && bed.techniques == 2 && bed.functions == 0 &&
+      ((FPP)vm(bfx, BE_GETPARAMDESC))(bfx, "g_tint", &bpd) == 0 &&
+      bpd.cls == 1 && bpd.type == 3 && bpd.columns == 4 &&
+      seq(bpd.semantic, "COLOR") && bpd.annotations == 1 &&
+      (bann = ((HPP)vm(bfx, BE_GETANNOTATIONBYNAME))(bfx, "g_tint",
+                                                     "UIName")) != 0 &&
+      ((FPP)vm(bfx, BE_GETSTRING))(bfx, bann, &bann_text) == 0 &&
+      seq(bann_text, "Tint") &&
+      ((FPP)vm(bfx, BE_GETVECTOR))(bfx, "g_tint", btint) == 0 &&
+      btint[0] == 1.0f && btint[1] == 0.5f && btint[2] == 0.25f &&
+      ((FPP)vm(bfx, BE_GETFLOAT))(bfx, "g_scale", &bscale) == 0 &&
+      bscale == 2.0f &&
+      ((FPP)vm(bfx, BE_GETBOOL))(bfx, "g_flag", &bflag) == 0 && bflag == 1 &&
+      ((FPP)vm(bfx, BE_GETSTRING))(bfx, "g_name", &bname) == 0 &&
+      seq(bname, "hero") &&
+      seq(((HPP)vm(bfx, BE_GETPARAMBYSEMANTIC))(bfx, 0, "WORLD"), "g_world") &&
+      ((FPP)vm(bfx, BE_GETPASSDESC))(bfx, "P0", &bpass) == 0 &&
+      seq(bpass.name, "P0") && bpass.vs && bpass.ps &&
+      (bpass.vs[0] >> 16) == 0xfffeu && (bpass.ps[0] >> 16) == 0xffffu &&
+      ((FP)vm(bfx, FX_VALIDATE))(bfx, "Main") == 0 &&
+      ((FPP)vm(bfx, FX_ISUSED))(bfx, "g_scale", "Main") == 1 &&
+      ((FPP)vm(bfx, FX_ISUSED))(bfx, "g_name", "Main") == 0)
+    bits |= 1u << 18;
+
+  // 19: BeginPass applies every state family, binds the embedded shaders
+  // and uploads CTAB + preshader constants; CommitChanges re-pushes them
+  if (bfx) {
+    u32 bpasses = 0;
+    zero(g_rs, sizeof(g_rs));
+    zero(g_samp, sizeof(g_samp));
+    zero(g_tss, sizeof(g_tss));
+    zero(g_vs_const, sizeof(g_vs_const));
+    zero(g_ps_const, sizeof(g_ps_const));
+    zero(g_material, sizeof(g_material));
+    zero(g_light, sizeof(g_light));
+    g_tex_stage[0] = g_tex_stage[1] = 0;
+    g_bound_vs = g_bound_ps = 0;
+    g_vs_creates = g_ps_creates = 0;
+    ((FPP)vm(bfx, BE_SETTEXTURE))(bfx, "g_tex", g_tex_obj);
+    if (((FP)vm(bfx, FX_SETTECH))(bfx, "Main") == 0 &&
+        ((FBegin)vm(bfx, FX_BEGIN))(bfx, &bpasses, 0) == 0 &&
+        bpasses == 2 && ((FU)vm(bfx, FX_BEGINPASS))(bfx, 0) == 0 &&
+        g_rs[22] == 1 &&          // CullMode = None
+        g_rs[27] == 1 &&          // AlphaBlendEnable
+        g_rs[19] == 5 &&          // SrcBlend = SrcAlpha
+        g_rs[7] == 1 &&           // ZEnable = <g_flag>
+        g_rs[24] == 20 &&         // AlphaRef = preshader g_scale * 10
+        g_tss[0][1] == 4 &&       // ColorOp[0] = Modulate
+        g_tex_stage[0] == g_tex_obj && g_tex_stage[1] == g_tex_obj &&
+        g_samp[0][6] == 2 &&      // MinFilter = Linear
+        g_samp[0][5] == 1 &&      // MagFilter = Point
+        g_samp[0][1] == 3 &&      // AddressU = Clamp
+        g_samp[1][1] == 1 &&      // AddressU[1] = Wrap
+        g_material[0] == 1.0f && g_material[16] == 8.0f &&
+        g_light_enable[0] == 1 && g_light[0][2] == 1.0f &&
+        g_vs_creates == 1 && g_ps_creates == 1 &&
+        g_bound_vs == g_vs_obj && g_bound_ps == g_ps_obj &&
+        g_vs_const[0][0] == 2.0f && g_vs_const[1][1] == 2.0f &&
+        g_vs_const[4][1] == 0.5f &&   // g_tint from the VS CTAB
+        g_vs_const[5][0] == 6.0f &&   // preshader c5 = g_scale * 3
+        g_vs_const[8][0] == 0.125f && // VertexShaderConstantF[8]
+        g_ps_const[0][2] == 0.25f &&  // g_tint from the PS CTAB
+        g_ps_const[1][0] == 2.0f) {   // g_scale from the PS CTAB
+      ((FPF)vm(bfx, BE_SETFLOAT))(bfx, "g_scale", 4.0f);
+      ((FPI)vm(bfx, BE_SETBOOL))(bfx, "g_flag", 0);
+      if (((F0)vm(bfx, FX_COMMIT))(bfx) == 0 && g_rs[24] == 40 &&
+          g_rs[7] == 0 && g_vs_const[5][0] == 12.0f &&
+          g_ps_const[1][0] == 4.0f &&
+          ((F0)vm(bfx, FX_ENDPASS))(bfx) == 0 &&
+          ((FU)vm(bfx, FX_BEGINPASS))(bfx, 1) == 0 && g_rs[14] == 0 &&
+          !g_bound_vs && !g_bound_ps &&
+          ((F0)vm(bfx, FX_ENDPASS))(bfx) == 0 &&
+          ((F0)vm(bfx, FX_END))(bfx) == 0)
+        bits |= 1u << 19;
+    }
+  }
+
+  // 20: malformed .fxo variants are named failures, and the compiler
+  // round-trips the original .fxo bytes
+  {
+    static const char* bad_paths[5] = {
+        "Q:/tiramisu_d3dx9_effect_bad1.fxo",  // truncated
+        "Q:/tiramisu_d3dx9_effect_bad2.fxo",  // unknown state operation
+        "Q:/tiramisu_d3dx9_effect_bad3.fxo",  // unknown object usage
+        "Q:/tiramisu_d3dx9_effect_bad4.fxo",  // unsupported preshader opcode
+        "Q:/tiramisu_d3dx9_effect_bad5.fxo",  // unsupported version token
+    };
+    int rejected = 0;
+    for (u32 i = 0; i < 5; ++i) {
+      void* bad_fx = 0;
+      void* bad_errors = 0;
+      const i32 hr = D3DXCreateEffectFromFileA(dev, bad_paths[i], 0, 0, 0, 0,
+                                               &bad_fx, &bad_errors);
+      if (hr == HR_INVALIDDATA && !bad_fx && bad_errors &&
+          contains(buffer_text(bad_errors), ".fxo"))
+        ++rejected;
+      if (bad_errors)
+        ((u32 GSTD (*)(void*))vm(bad_errors, 2))(bad_errors);
+    }
+    void* bcompiler = 0;
+    void* bcompiled = 0;
+    void* brt = 0;
+    effect_desc brd;
+    zero(&brd, sizeof(brd));
+    typedef i32 GSTD (*FCompileEffect2)(void*, u32, void**, void**);
+    if (rejected == 5 &&
+        D3DXCreateEffectCompilerFromFileA(
+            "Q:/tiramisu_d3dx9_effect_test.fxo", 0, 0, 0, &bcompiler, 0) ==
+            0 &&
+        bcompiler &&
+        ((FCompileEffect2)vm(bcompiler, FXC_COMPILEEFFECT))(bcompiler, 0,
+                                                            &bcompiled, 0) ==
+            0 &&
+        bcompiled && buffer_size(bcompiled) > 8 &&
+        ((const u32*)buffer_text(bcompiled))[0] == 0xfeff0901u &&
+        D3DXCreateEffectEx(dev, buffer_text(bcompiled),
+                           buffer_size(bcompiled), 0, 0, 0, 0, 0, &brt, 0) ==
+            0 &&
+        brt && ((FP)vm(brt, BE_GETDESC))(brt, &brd) == 0 &&
+        brd.parameters == 8 && brd.techniques == 2)
+      bits |= 1u << 20;
   }
 
   return bits;

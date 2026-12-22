@@ -10,9 +10,24 @@
 //   include/d3dx9effect.h, include/d3dx9shader.h (SDK vtables and descs)
 // Effect state and CTAB parsing are independent of shader compilation.
 // Shaders require a bound compiler. Pass state can still apply if shader
-// compilation fails. Microsoft binary .fxo effects are rejected with an
-// error buffer and CompileEffect returns the preprocessed
-// effect text (which our own CreateEffect round-trips), not .fxo bytes.
+// compilation fails. CompileEffect returns the preprocessed effect text
+// (which our own CreateEffect round-trips), not .fxo bytes; for an effect
+// created from binary .fxo it returns the original .fxo bytes.
+//
+// Binary .fxo (fx_2_0, tag 0xFEFF0901) is parsed into the same FxData the
+// text path builds: parameters (with defaults, annotations, sampler state
+// blocks), techniques, passes and every pass-state operation in the D3DX
+// state table (render/texture-stage/sampler states, transforms, material,
+// lights, FVF, shader constants, texture/sampler/shader assignment),
+// embedded vertex/pixel shader bytecode fed to the D3D9 device, shader
+// constants uploaded from the bytecode CTAB, and preshaders (FXLC/CLIT/
+// PRSI, in shader bytecode and as standalone state expressions) evaluated
+// on the CPU. Format reference: Wine dlls/d3dx9_36/effect.c +
+// preshader.c and third_party/mojoshader/mojoshader_effects.c (the pool
+// layout, object/resource tables and preshader encoding). Anything outside
+// that -- an unknown state operation, object usage, preshader opcode or
+// malformed offset/count -- fails creation with a named error buffer and
+// a log line, never a half-parsed effect.
 // Wine itself leaves its effect compiler methods, D3DXDisassembleEffect,
 // GetFunctionDesc, SetArrayRange and OnResetDevice as stubs; those are
 // implemented for real here because the parsed data supports them.
@@ -25,6 +40,7 @@
 #include "trt.h"
 #include "bridge_res.h"
 #include "bridge_d3d9.h"
+#include "thunk.h"  // trt_core_log
 
 #include <string.h>
 #include <stdlib.h>
@@ -251,16 +267,33 @@ struct FxValue {
   int owner_idx = -1;
   u32 array_start = 0, array_end = 0;
   vector<std::pair<u32, u32> > sampler_states;
+  // Binary .fxo only: embedded shader bytecode (shader parameters), the
+  // default texture file name (texture parameters / sampler Texture state
+  // naming a file rather than a parameter), and per-element sampler state
+  // blocks for sampler arrays (element 0 also mirrored in sampler_states).
+  vector<u32> shader_code;
+  string texture_name;
+  vector<vector<std::pair<u32, u32> > > sampler_states_elem;
+  vector<string> texture_refs_elem;
   vector<FxValue> pending_annotations;
   FxShared* shared = nullptr;
 };
 
 struct FxState {
-  int kind = 0;  // 0 render state, 1 sampler state, 2 texture, 3 sampler
-  u32 a = 0;     // state id (kind 0) or stage (kinds 1..3)
-  u32 b = 0;     // sampler state id (kind 1)
-  u32 value = 0;
-  string param;  // value comes from this parameter when non-empty
+  // 0 render state, 1 sampler state, 2 texture, 3 sampler assignment,
+  // 4 texture stage state, 5 transform, 6 material, 7 light,
+  // 8 light enable, 9 FVF, 10 NPatch mode, 11 shader constant.
+  int kind = 0;
+  u32 a = 0;  // state id (0, 9), stage (1..4), transform id (5),
+              // material field (6), light index (7, 8), constant kind (11)
+  u32 b = 0;  // sampler/TSS state id (1, 4), light field (7),
+              // constant register (11)
+  u32 value = 0;  // scalar value; register count for kind 11
+  string param;   // value comes from this parameter when non-empty
+  string text;    // texture file name (kind 2/3) when not a parameter
+  vector<float> vec;  // literal vector/matrix/constant registers
+  int preshader = -1;  // FxData::preshaders index computing the value
+  vector<std::pair<u32, u32> > samp_states;  // inline sampler_state (3)
 };
 
 struct FxPass {
@@ -268,8 +301,39 @@ struct FxPass {
   int technique = -1;
   string vs_profile, vs_entry, ps_profile, ps_entry;
   bool vs_null = false, ps_null = false;
+  // Binary .fxo: embedded shader bytecode, or the shader parameter the
+  // pass assigns (its bytecode lives on the parameter).
+  vector<u32> vs_code, ps_code;
+  string vs_param, ps_param;
   vector<FxState> states;
   vector<string> raw;
+};
+
+// A preshader: the CPU program the HLSL compiler hoists out of a shader
+// (or a pass-state expression). Inputs are named by its CTAB symbols and
+// filled from effect parameters; outputs are a float register file.
+struct FxPreshader {
+  struct Operand {
+    int type = 0;  // 0 input, 1 output, 2 literal, 3 temp
+    u32 index = 0;  // scalar index into the file named by type
+    vector<u32> array_regs;  // relative-addressing chain (inputs)
+  };
+  struct Inst {
+    int opcode = 0;
+    u32 elems = 0;
+    vector<Operand> ops;  // sources first, destination last
+  };
+  struct Symbol {
+    string name;
+    u32 reg_index = 0, reg_count = 0;
+    u32 cls = 0, type = 3, rows = 1, cols = 1, elements = 1;
+  };
+  vector<double> literals;
+  vector<Inst> insts;
+  vector<Symbol> symbols;
+  u32 temp_count = 0;
+  u32 register_count = 0;
+  vector<std::pair<u32, u32> > output_map;  // (first register, count)
 };
 
 struct FxTechnique {
@@ -288,6 +352,8 @@ struct FxStruct {
 
 struct FxData {
   string source;
+  vector<u8> binary;  // original .fxo bytes, when created from binary
+  vector<FxPreshader> preshaders;
   vector<FxValue> params, members, elements, annotations;
   vector<FxTechnique> techniques;
   vector<FxPass> passes;
@@ -325,6 +391,10 @@ struct FxObject {
   void* vs_obj = nullptr;
   void* ps_obj = nullptr;
   string vs_key, ps_key;
+  vector<u32> vs_bound_code, ps_bound_code;  // bytecode of the bound shaders
+  int current_pass = -1;
+  float material[17] = {};  // D3DMATERIAL9 being assembled by pass states
+  vector<vector<float> > lights;  // D3DLIGHT9 (27 floats) per light index
   bool capturing = false;
   vector<vector<u8> > capture_values;
   vector<string> capture_strings;
@@ -431,10 +501,10 @@ int render_state_id(const string& name) {
       {"ColorWriteEnable", 168}, {"TweenFactor", 170}, {"BlendOp", 171},
       {"PositionDegree", 172}, {"NormalDegree", 173},
       {"ScissorTestEnable", 174}, {"SlopeScaleDepthBias", 175},
-      {"AntiAliasedLineEnable", 176}, {"MinTessellationLevel", 177},
-      {"MaxTessellationLevel", 178}, {"AdaptiveTess_X", 179},
-      {"AdaptiveTess_Y", 180}, {"AdaptiveTess_Z", 181},
-      {"AdaptiveTess_W", 182}, {"EnableAdaptiveTessellation", 184},
+      {"AntiAliasedLineEnable", 176}, {"MinTessellationLevel", 178},
+      {"MaxTessellationLevel", 179}, {"AdaptiveTess_X", 180},
+      {"AdaptiveTess_Y", 181}, {"AdaptiveTess_Z", 182},
+      {"AdaptiveTess_W", 183}, {"EnableAdaptiveTessellation", 184},
       {"TwoSidedStencilMode", 185}, {"CCW_StencilFail", 186},
       {"CCW_StencilZFail", 187}, {"CCW_StencilPass", 188},
       {"CCW_StencilFunc", 189}, {"ColorWriteEnable1", 190},
@@ -540,8 +610,7 @@ int render_state_family(u32 id) {
 bool render_state_is_float(u32 id) {
   return id == 36 || id == 37 || id == 38 || id == 154 || id == 155 ||
          id == 158 || id == 159 || id == 160 || id == 166 || id == 170 ||
-         id == 175 || id == 177 || id == 178 || id == 179 || id == 180 ||
-         id == 181 || id == 182 || id == 195;
+         id == 175 || (id >= 178 && id <= 183) || id == 195;
 }
 
 // ---- .fx preprocessor -----------------------------------------------------
@@ -1632,10 +1701,22 @@ int TRT_GUEST_ABI be_GetPassDesc(void* self, const char* handle,
   if (i < 0 || !desc) return D3DERR_INVALIDCALL_FX;
   desc->name = d->passes[i].name.c_str();
   desc->annotations = annotation_count(d, 2, i);
-  // No HLSL compiler, so there is no shader bytecode to point at. Null is
-  // the honest answer here, not a pointer to source text.
-  desc->vertex_shader = nullptr;
-  desc->pixel_shader = nullptr;
+  // Embedded .fxo bytecode (or the assigned shader parameter's) is real
+  // bytecode; a text pass has none until a compiler runs, and null is the
+  // honest answer there, not a pointer to source text.
+  const FxPass& p = d->passes[i];
+  const vector<u32>* vs = &p.vs_code;
+  const vector<u32>* ps = &p.ps_code;
+  if (vs->empty() && !p.vs_param.empty()) {
+    FxValue* v = find_value(d, p.vs_param.c_str());
+    if (v) vs = &v->shader_code;
+  }
+  if (ps->empty() && !p.ps_param.empty()) {
+    FxValue* v = find_value(d, p.ps_param.c_str());
+    if (v) ps = &v->shader_code;
+  }
+  desc->vertex_shader = vs->empty() ? nullptr : vs->data();
+  desc->pixel_shader = ps->empty() ? nullptr : ps->data();
   return 0;
 }
 
@@ -2087,15 +2168,24 @@ int TRT_GUEST_ABI be_GetTexture(void* self, const char* h, void** texture) {
   com_addref(*texture);
   return 0;
 }
-int TRT_GUEST_ABI be_GetPixelShader(void* self, const char* h, void** shader) {
-  (void)self; (void)h;
+int get_shader_param(void* self, const char* h, void** shader, bool vertex) {
+  FxObject* o = (FxObject*)self;
   if (shader) *shader = nullptr;
-  return E_NOTIMPL_FX;  // no HLSL compiler: see the file header
+  FxValue* v = find_value(&o->data, h);
+  if (!v || !shader) return D3DERR_INVALIDCALL_FX;
+  if (v->shader_code.empty() || !o->device)
+    return E_NOTIMPL_FX;  // text shader: no bytecode without a compiler
+  void** vt = *(void***)o->device;
+  void* fn = vt ? vt[vertex ? 91 : 106] : nullptr;  // CreateVertex/PixelShader
+  if (!fn) return E_NOTIMPL_FX;
+  return ((int(TRT_GUEST_ABI*)(void*, const u32*, void**))fn)(
+      o->device, v->shader_code.data(), shader);
+}
+int TRT_GUEST_ABI be_GetPixelShader(void* self, const char* h, void** shader) {
+  return get_shader_param(self, h, shader, false);
 }
 int TRT_GUEST_ABI be_GetVertexShader(void* self, const char* h, void** shader) {
-  (void)self; (void)h;
-  if (shader) *shader = nullptr;
-  return E_NOTIMPL_FX;
+  return get_shader_param(self, h, shader, true);
 }
 int TRT_GUEST_ABI be_SetArrayRange(void* self, const char* h, u32 start, u32 end) {
   FxData* d = &((FxObject*)self)->data;
@@ -2108,11 +2198,19 @@ int TRT_GUEST_ABI be_SetArrayRange(void* self, const char* h, u32 start, u32 end
 
 // ---- ID3DXEffect ----------------------------------------------------------
 // IDirect3DDevice9 slots (bridge_d3d9.cpp) and ID3DXEffectStateManager slots.
-constexpr u32 DEV_SET_RENDER_STATE = 57, DEV_SET_TEXTURE = 65,
-              DEV_SET_SAMPLER_STATE = 69, DEV_CREATE_VS = 91,
-              DEV_SET_VS = 92, DEV_CREATE_PS = 106, DEV_SET_PS = 107;
-constexpr u32 SM_SET_RENDER_STATE = 7, SM_SET_TEXTURE = 8,
-              SM_SET_SAMPLER_STATE = 10;
+constexpr u32 DEV_SET_TRANSFORM = 44, DEV_SET_MATERIAL = 49,
+              DEV_SET_LIGHT = 51, DEV_LIGHT_ENABLE = 53,
+              DEV_SET_RENDER_STATE = 57, DEV_SET_TEXTURE = 65,
+              DEV_SET_TEXTURE_STAGE_STATE = 67, DEV_SET_SAMPLER_STATE = 69,
+              DEV_SET_NPATCH_MODE = 79, DEV_SET_FVF = 89,
+              DEV_CREATE_VS = 91, DEV_SET_VS = 92, DEV_CREATE_PS = 106,
+              DEV_SET_PS = 107;
+// ID3DXEffectStateManager slots, in interface order.
+constexpr u32 SM_SET_TRANSFORM = 3, SM_SET_MATERIAL = 4, SM_SET_LIGHT = 5,
+              SM_LIGHT_ENABLE = 6, SM_SET_RENDER_STATE = 7,
+              SM_SET_TEXTURE = 8, SM_SET_TEXTURE_STAGE_STATE = 9,
+              SM_SET_SAMPLER_STATE = 10, SM_SET_NPATCH_MODE = 11,
+              SM_SET_FVF = 12;
 
 void* vtable_slot(void* obj, u32 slot) {
   if (!obj || (uintptr_t)obj < 65536u) return nullptr;
@@ -2147,7 +2245,19 @@ void apply_texture(FxObject* o, u32 stage, void* texture) {
   else call_u32_ptr(o->device, DEV_SET_TEXTURE, stage, texture);
 }
 
+vector<float> state_floats(FxObject* o, const FxState& st, u32 count);
+
 u32 state_word(FxObject* o, const FxState& st, bool is_float) {
+  if (st.preshader >= 0) {
+    const vector<float> v = state_floats(o, st, 1);
+    const float f = v.empty() ? 0.0f : v[0];
+    if (is_float) {
+      u32 bits = 0;
+      memcpy(&bits, &f, 4);
+      return bits;
+    }
+    return (u32)(i32)f;
+  }
   if (st.param.empty()) return st.value;
   FxValue* v = find_value(&o->data, st.param.c_str());
   if (!v) return st.value;
@@ -2162,62 +2272,857 @@ u32 state_word(FxObject* o, const FxState& st, bool is_float) {
   return (u32)(i32)read_word(v, p, 0);
 }
 
-void bind_texture_param(FxObject* o, u32 stage, FxValue* v) {
+
+// ---- shader CTAB, preshaders, constant upload ----------------------------
+// CTAB layout is d3dx9shader.h (see the constant-table object below); this
+// is the lightweight reader the effect runtime needs at BeginPass time.
+struct CtabInfo {
+  string name;
+  u32 regset = 0, regidx = 0, regcnt = 0;
+  u32 cls = 0, type = 3, rows = 1, cols = 1, elements = 1;
+  vector<u32> def_words;
+};
+
+u32 rd32(const u8* p) {
+  u32 v;
+  memcpy(&v, p, 4);
+  return v;
+}
+u32 rd16(const u8* p) {
+  u16 v;
+  memcpy(&v, p, 2);
+  return v;
+}
+
+bool parse_ctab_blob(const u8* base, u32 size, vector<CtabInfo>* out) {
+  if (!base || size < 28 || rd32(base) != 28) return false;
+  const u32 constants = rd32(base + 12);
+  const u32 infos = rd32(base + 16);
+  if (constants > 65536 || infos > size ||
+      constants > (size - infos) / 20)
+    return false;
+  for (u32 i = 0; i < constants; ++i) {
+    const u8* info = base + infos + i * 20;
+    const u32 name_off = rd32(info);
+    const u32 type_off = rd32(info + 12);
+    const u32 def_off = rd32(info + 16);
+    if (type_off > size || size - type_off < 16) return false;
+    const u8* t = base + type_off;
+    CtabInfo c;
+    if (name_off && name_off < size) {
+      const char* s = (const char*)base + name_off;
+      const size_t room = size - name_off;
+      size_t n = 0;
+      while (n < room && s[n]) ++n;
+      c.name.assign(s, n);
+    }
+    c.regset = rd16(info + 4);
+    c.regidx = rd16(info + 6);
+    c.regcnt = rd16(info + 8);
+    c.cls = rd16(t);
+    c.type = rd16(t + 2);
+    c.rows = rd16(t + 4) ? rd16(t + 4) : 1;
+    c.cols = rd16(t + 6) ? rd16(t + 6) : 1;
+    c.elements = rd16(t + 8) ? rd16(t + 8) : 1;
+    if (def_off && def_off < size) {
+      const u32 words = c.cls == PC_STRUCT
+                            ? c.regcnt * 4
+                            : c.rows * c.cols * c.elements;
+      for (u32 w = 0; w < words && def_off + w * 4 + 4 <= size; ++w)
+        c.def_words.push_back(rd32(base + def_off + w * 4));
+    }
+    out->push_back(c);
+  }
+  return true;
+}
+
+bool parse_shader_ctab(const vector<u32>& code, vector<CtabInfo>* out) {
+  if (code.size() < 2) return false;
+  const void* data = nullptr;
+  u32 size = 0;
+  if (dx_FindShaderComment(code.data(), 0x42415443u /* 'CTAB' */, &data,
+                           &size) != 0 ||
+      !data)
+    return false;
+  return parse_ctab_blob((const u8*)data, size, out);
+}
+
+// Preshader opcodes, in the order run_preshader switches on them.
+enum {
+  PSOP_MOV = 1, PSOP_NEG, PSOP_RCP, PSOP_FRC, PSOP_EXP, PSOP_LOG, PSOP_RSQ,
+  PSOP_SIN, PSOP_COS, PSOP_ASIN, PSOP_ACOS, PSOP_ATAN, PSOP_MIN, PSOP_MAX,
+  PSOP_LT, PSOP_GE, PSOP_ADD, PSOP_MUL, PSOP_ATAN2, PSOP_DIV, PSOP_CMP,
+  PSOP_DOT = 23, PSOP_MIN_SCALAR = 25, PSOP_MAX_SCALAR, PSOP_LT_SCALAR,
+  PSOP_GE_SCALAR, PSOP_ADD_SCALAR, PSOP_MUL_SCALAR, PSOP_ATAN2_SCALAR,
+  PSOP_DIV_SCALAR
+};
+
+bool parse_preshader_blob(const u32* tok, u32 count, FxPreshader* out,
+                          string* err) {
+  char line[160];
+  if (count < 2 || (tok[0] >> 16) != 0x4658u ||
+      (tok[0] & 0xffffu) < 0x200u || (tok[0] & 0xffffu) > 0x201u) {
+    *err = "unsupported preshader version token";
+    return false;
+  }
+  const u32* section[4] = {nullptr, nullptr, nullptr, nullptr};
+  u32 section_len[4] = {0, 0, 0, 0};
+  // 0 CTAB, 1 PRSI, 2 FXLC, 3 CLIT
+  static const u32 fourcc[4] = {0x42415443u, 0x49535250u, 0x434c5846u,
+                                0x54494c43u};
+  u32 i = 1;
+  while (i < count) {
+    if (tok[i] == 0xffffu) break;  // standalone preshader EOS token
+    if ((tok[i] & 0xffffu) != 0xfffeu) {
+      *err = "malformed preshader section token";
+      return false;
+    }
+    const u32 len = tok[i] >> 16;
+    if (len < 1 || i + 1 + len > count) {
+      *err = "preshader section overruns the blob";
+      return false;
+    }
+    int which = -1;
+    for (int k = 0; k < 4; ++k)
+      if (tok[i + 1] == fourcc[k]) which = k;
+    if (which < 0) {
+      snprintf(line, sizeof(line), "unknown preshader section 0x%08x",
+               tok[i + 1]);
+      *err = line;
+      return false;
+    }
+    if (section[which]) {
+      *err = "duplicate preshader section";
+      return false;
+    }
+    section[which] = tok + i + 1;
+    section_len[which] = len;
+    i += 1 + len;
+  }
+  if (!section[0] || !section[2] || !section[3]) {
+    *err = "preshader is missing its CTAB, FXLC or CLIT section";
+    return false;
+  }
+  // CLIT: literal doubles.
+  if (section_len[3] < 2 || section[3][1] > (section_len[3] - 2) / 2) {
+    *err = "malformed preshader CLIT section";
+    return false;
+  }
+  out->literals.resize(section[3][1]);
+  if (!out->literals.empty())
+    memcpy(out->literals.data(), section[3] + 2,
+           out->literals.size() * sizeof(double));
+  // CTAB: the input symbols.
+  vector<CtabInfo> infos;
+  if (!parse_ctab_blob((const u8*)(section[0] + 1),
+                       (section_len[0] - 1) * 4, &infos)) {
+    *err = "malformed preshader CTAB section";
+    return false;
+  }
+  for (size_t k = 0; k < infos.size(); ++k) {
+    if (infos[k].regset != RS_FLOAT4) {
+      *err = "preshader input '" + infos[k].name +
+             "' is not in the float register set";
+      return false;
+    }
+    FxPreshader::Symbol sym;
+    sym.name = infos[k].name;
+    sym.reg_index = infos[k].regidx;
+    sym.reg_count = infos[k].regcnt;
+    sym.cls = infos[k].cls;
+    sym.type = infos[k].type;
+    sym.rows = infos[k].rows;
+    sym.cols = infos[k].cols;
+    sym.elements = infos[k].elements;
+    out->symbols.push_back(sym);
+    if (sym.reg_index + sym.reg_count > out->register_count)
+      out->register_count = sym.reg_index + sym.reg_count;
+  }
+  // PRSI: which output registers the preshader writes.
+  if (section[1]) {
+    if (section_len[1] < 8 ||
+        section[1][7] > (section_len[1] - 8) / 2) {
+      *err = "malformed preshader PRSI section";
+      return false;
+    }
+    for (u32 k = 0; k < section[1][7]; ++k) {
+      const u32 base = section[1][8 + k * 2];
+      const u32 cnt = section[1][9 + k * 2];
+      out->output_map.push_back(std::make_pair(base, cnt));
+      if (base + cnt > out->register_count)
+        out->register_count = base + cnt;
+    }
+  }
+  // FXLC: the instructions. Operand order is sources, then destination.
+  const u32* fx = section[2];
+  const u32 fx_len = section_len[2];
+  if (fx_len < 2 || fx[1] > fx_len / 2) {
+    *err = "malformed preshader FXLC section";
+    return false;
+  }
+  u32 p = 2;
+  for (u32 inst_i = 0; inst_i < fx[1]; ++inst_i) {
+    if (p + 2 > fx_len) {
+      *err = "preshader instruction overruns the FXLC section";
+      return false;
+    }
+    const u32 op_tok = fx[p];
+    const u32 operand_count = fx[p + 1] + 1;
+    p += 2;
+    int opcode = 0;
+    switch ((op_tok >> 16) & 0xffffu) {
+      case 0x1000: opcode = PSOP_MOV; break;
+      case 0x1010: opcode = PSOP_NEG; break;
+      case 0x1030: opcode = PSOP_RCP; break;
+      case 0x1040: opcode = PSOP_FRC; break;
+      case 0x1050: opcode = PSOP_EXP; break;
+      case 0x1060: opcode = PSOP_LOG; break;
+      case 0x1070: opcode = PSOP_RSQ; break;
+      case 0x1080: opcode = PSOP_SIN; break;
+      case 0x1090: opcode = PSOP_COS; break;
+      case 0x10a0: opcode = PSOP_ASIN; break;
+      case 0x10b0: opcode = PSOP_ACOS; break;
+      case 0x10c0: opcode = PSOP_ATAN; break;
+      case 0x2000: opcode = PSOP_MIN; break;
+      case 0x2010: opcode = PSOP_MAX; break;
+      case 0x2020: opcode = PSOP_LT; break;
+      case 0x2030: opcode = PSOP_GE; break;
+      case 0x2040: opcode = PSOP_ADD; break;
+      case 0x2050: opcode = PSOP_MUL; break;
+      case 0x2060: opcode = PSOP_ATAN2; break;
+      case 0x2080: opcode = PSOP_DIV; break;
+      case 0x3000: opcode = PSOP_CMP; break;
+      case 0x5000: opcode = PSOP_DOT; break;
+      case 0xa000: opcode = PSOP_MIN_SCALAR; break;
+      case 0xa010: opcode = PSOP_MAX_SCALAR; break;
+      case 0xa020: opcode = PSOP_LT_SCALAR; break;
+      case 0xa030: opcode = PSOP_GE_SCALAR; break;
+      case 0xa040: opcode = PSOP_ADD_SCALAR; break;
+      case 0xa050: opcode = PSOP_MUL_SCALAR; break;
+      case 0xa060: opcode = PSOP_ATAN2_SCALAR; break;
+      case 0xa080: opcode = PSOP_DIV_SCALAR; break;
+      default:
+        snprintf(line, sizeof(line),
+                 "unsupported preshader opcode 0x%04x",
+                 (op_tok >> 16) & 0xffffu);
+        *err = line;
+        return false;
+    }
+    FxPreshader::Inst inst;
+    inst.opcode = opcode;
+    inst.elems = op_tok & 0xffu;
+    if (inst.elems < 1 || inst.elems > 4 || operand_count < 2 ||
+        operand_count > 4) {
+      *err = "malformed preshader instruction shape";
+      return false;
+    }
+    for (u32 o = 0; o < operand_count; ++o) {
+      if (p + 3 > fx_len) {
+        *err = "preshader operand overruns the FXLC section";
+        return false;
+      }
+      const u32 num_arrays = fx[p];
+      const u32 kind = fx[p + 1];
+      const u32 item = fx[p + 2];
+      FxPreshader::Operand operand;
+      operand.index = item;
+      if (kind == 1) {
+        operand.type = 2;
+        if (item >= out->literals.size()) {
+          *err = "preshader literal index out of range";
+          return false;
+        }
+      } else if (kind == 2) {
+        operand.type = 0;
+      } else if (kind == 4) {
+        operand.type = 1;
+        const u32 regs = (item + inst.elems + 3) / 4;
+        if (regs > out->register_count) out->register_count = regs;
+      } else if (kind == 7) {
+        operand.type = 3;
+        if (item + inst.elems > out->temp_count)
+          out->temp_count = item + inst.elems;
+      } else {
+        snprintf(line, sizeof(line),
+                 "unsupported preshader operand kind %u", kind);
+        *err = line;
+        return false;
+      }
+      if (num_arrays) {
+        if (operand.type != 0 || p + 3 + num_arrays * 2 > fx_len) {
+          *err = "malformed preshader relative addressing";
+          return false;
+        }
+        for (u32 a = 0; a < num_arrays; ++a) {
+          const u32 jmp = fx[p + 4 + a * 2];
+          operand.array_regs.push_back(((jmp >> 4) * 4) + ((jmp >> 2) & 3));
+        }
+      }
+      inst.ops.push_back(operand);
+      p += 3 + num_arrays * 2;
+    }
+    out->insts.push_back(inst);
+  }
+  return true;
+}
+
+// 1 = preshader found and parsed, 0 = none, -1 = present but unsupported.
+int find_shader_preshader(const vector<u32>& code, FxPreshader* out,
+                          string* err) {
+  size_t i = 1;  // skip the version token; comments lead the bytecode
+  while (i < code.size()) {
+    const u32 tok = code[i];
+    if ((tok & 0xffffu) != 0xfffeu) break;
+    const u32 len = tok >> 16;
+    if (i + 1 + len > code.size()) break;
+    if (len >= 1 && (code[i + 1] >> 16) == 0x4658u)
+      return parse_preshader_blob(code.data() + i + 1, len, out, err) ? 1
+                                                                       : -1;
+    i += 1 + len;
+  }
+  return 0;
+}
+
+float param_word_as_float(FxValue* v, const u8* p, u32 i) {
+  return (float)read_word(v, p, i);
+}
+
+// Pack a parameter (or CTAB defaults) into float constant registers.
+vector<float> pack_float_regs(FxObject* o, FxValue* v, const CtabInfo& c) {
+  vector<float> regs((size_t)c.regcnt * 4, 0.0f);
+  const u8* data = v ? value_data(&o->data, v) : nullptr;
+  const u32 words = v ? v->bytes / 4 : (u32)c.def_words.size();
+  const auto word = [&](u32 i) -> float {
+    if (i >= words) return 0.0f;
+    if (v && data) return param_word_as_float(v, data, i);
+    if (c.type == PT_FLOAT) {
+      float f;
+      const u32 bits = c.def_words[i];
+      memcpy(&f, &bits, 4);
+      return f;
+    }
+    return (float)(i32)c.def_words[i];
+  };
+  if (c.cls == PC_MATRIX_ROWS || c.cls == PC_MATRIX_COLUMNS) {
+    for (u32 e = 0; e < c.elements; ++e)
+      for (u32 r = 0; r < c.rows && r < 4; ++r)
+        for (u32 k = 0; k < c.cols && k < 4; ++k) {
+          const u32 reg = c.cls == PC_MATRIX_ROWS ? e * c.rows + r
+                                                  : e * c.cols + k;
+          const u32 comp = c.cls == PC_MATRIX_ROWS ? k : r;
+          if (reg < c.regcnt)
+            regs[reg * 4 + comp] = word(e * c.rows * c.cols + r * c.cols + k);
+        }
+  } else if (c.cls == PC_STRUCT) {
+    // Members are packed tight in the parameter; registers take the words
+    // in order (exact when members are float4-sized, the common case).
+    for (u32 i = 0; i < words && i < c.regcnt * 4; ++i) regs[i] = word(i);
+  } else {
+    for (u32 e = 0; e < c.elements && e < c.regcnt; ++e)
+      for (u32 k = 0; k < c.cols && k < 4; ++k)
+        regs[e * 4 + k] = word(e * c.cols + k);
+  }
+  return regs;
+}
+
+bool run_preshader(FxObject* o, const FxPreshader& ps,
+                   vector<float>* out_regs) {
+  vector<float> inregs((size_t)ps.register_count * 4, 0.0f);
+  for (size_t s = 0; s < ps.symbols.size(); ++s) {
+    const FxPreshader::Symbol& sym = ps.symbols[s];
+    CtabInfo c;
+    c.name = sym.name;
+    c.regset = RS_FLOAT4;
+    c.regidx = sym.reg_index;
+    c.regcnt = sym.reg_count;
+    c.cls = sym.cls;
+    c.type = sym.type;
+    c.rows = sym.rows;
+    c.cols = sym.cols;
+    c.elements = sym.elements;
+    FxValue* v = find_value(&o->data, sym.name.c_str());
+    const vector<float> regs = pack_float_regs(o, v, c);
+    for (size_t i = 0; i < regs.size() &&
+                       sym.reg_index * 4 + i < inregs.size();
+         ++i)
+      inregs[sym.reg_index * 4 + i] = regs[i];
+  }
+  out_regs->assign((size_t)ps.register_count * 4, 0.0f);
+  vector<double> temps(ps.temp_count, 0.0);
+  for (size_t ii = 0; ii < ps.insts.size(); ++ii) {
+    const FxPreshader::Inst& inst = ps.insts[ii];
+    const u32 elems = inst.elems;
+    const bool scalar_op = inst.opcode >= PSOP_MIN_SCALAR;
+    double src[3][4] = {};
+    const size_t sources = inst.ops.size() - 1;
+    for (size_t o_i = 0; o_i < sources; ++o_i) {
+      const FxPreshader::Operand& operand = inst.ops[o_i];
+      const bool scalar = scalar_op && o_i == 0;
+      if (!operand.array_regs.empty()) {
+        // Relative addressing: the operand index names an int input
+        // holding the array element, chained through array_regs.
+        const auto in_int = [&](u32 at) -> i32 {
+          if (at >= inregs.size()) return 0;
+          i32 v;
+          memcpy(&v, &inregs[at], 4);
+          return v;
+        };
+        i32 index = in_int(((operand.index >> 4) * 4) +
+                           ((operand.index >> 2) & 3));
+        for (size_t a = 0; a < operand.array_regs.size(); ++a)
+          index = in_int(operand.array_regs[a] + (u32)index);
+        src[o_i][0] = index;
+        continue;
+      }
+      for (u32 e = 0; e < elems; ++e) {
+        const u32 at = operand.index + (scalar ? 0 : e);
+        double value = 0.0;
+        if (operand.type == 2) {
+          value = at < ps.literals.size() ? ps.literals[at] : 0.0;
+        } else if (operand.type == 0) {
+          value = at < inregs.size() ? inregs[at] : 0.0;
+        } else if (operand.type == 1) {
+          value = at < out_regs->size() ? (*out_regs)[at] : 0.0;
+        } else {
+          value = at < temps.size() ? temps[at] : 0.0;
+        }
+        src[o_i][e] = value;
+      }
+    }
+    double dst[4] = {};
+    for (u32 e = 0; e < elems; ++e) {
+      const double a = scalar_op ? src[0][0] : src[0][e];
+      const double b = src[1][e];
+      switch (inst.opcode) {
+        case PSOP_MOV: dst[e] = src[0][e]; break;
+        case PSOP_NEG: dst[e] = -src[0][e]; break;
+        case PSOP_RCP: dst[e] = 1.0 / src[0][e]; break;
+        case PSOP_FRC: dst[e] = src[0][e] - floor(src[0][e]); break;
+        case PSOP_EXP: dst[e] = exp(src[0][e]); break;
+        case PSOP_LOG: dst[e] = log(src[0][e]); break;
+        case PSOP_RSQ: dst[e] = 1.0 / sqrt(src[0][e]); break;
+        case PSOP_SIN: dst[e] = sin(src[0][e]); break;
+        case PSOP_COS: dst[e] = cos(src[0][e]); break;
+        case PSOP_ASIN: dst[e] = asin(src[0][e]); break;
+        case PSOP_ACOS: dst[e] = acos(src[0][e]); break;
+        case PSOP_ATAN: dst[e] = atan(src[0][e]); break;
+        case PSOP_MIN: case PSOP_MIN_SCALAR:
+          dst[e] = a < b ? a : b; break;
+        case PSOP_MAX: case PSOP_MAX_SCALAR:
+          dst[e] = a > b ? a : b; break;
+        case PSOP_LT: case PSOP_LT_SCALAR:
+          dst[e] = a < b ? 1.0 : 0.0; break;
+        case PSOP_GE: case PSOP_GE_SCALAR:
+          dst[e] = a >= b ? 1.0 : 0.0; break;
+        case PSOP_ADD: case PSOP_ADD_SCALAR: dst[e] = a + b; break;
+        case PSOP_MUL: case PSOP_MUL_SCALAR: dst[e] = a * b; break;
+        case PSOP_ATAN2: case PSOP_ATAN2_SCALAR:
+          dst[e] = atan2(a, b); break;
+        case PSOP_DIV: case PSOP_DIV_SCALAR: dst[e] = a / b; break;
+        case PSOP_CMP: dst[e] = src[0][e] >= 0.0 ? src[1][e] : src[2][e];
+          break;
+        case PSOP_DOT: {
+          double sum = 0.0;
+          for (u32 k = 0; k < elems; ++k) sum += src[0][k] * src[1][k];
+          dst[e] = sum;
+          break;
+        }
+        default: return false;
+      }
+    }
+    const FxPreshader::Operand& dest = inst.ops.back();
+    for (u32 e = 0; e < elems; ++e) {
+      const u32 at = dest.index + e;
+      if (dest.type == 3) {
+        if (at < temps.size()) temps[at] = dst[e];
+      } else if (dest.type == 1) {
+        if (at >= out_regs->size()) out_regs->resize(at + 1, 0.0f);
+        (*out_regs)[at] = (float)dst[e];
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void bind_texture_param_elem(FxObject* o, u32 stage, FxValue* v, u32 elem) {
   if (!v) return;
-  if (!v->texture_ref.empty()) {
-    FxValue* tex = find_value(&o->data, v->texture_ref.c_str());
+  string ref = v->texture_ref;
+  if (elem < v->texture_refs_elem.size() &&
+      !v->texture_refs_elem[elem].empty())
+    ref = v->texture_refs_elem[elem];
+  if (!ref.empty()) {
+    FxValue* tex = find_value(&o->data, ref.c_str());
     if (tex) apply_texture(o, stage, *value_texture(tex));
   } else {
     apply_texture(o, stage, *value_texture(v));
   }
-  for (size_t i = 0; i < v->sampler_states.size(); ++i)
-    apply_sampler_state(o, stage, v->sampler_states[i].first,
-                        v->sampler_states[i].second);
+  const vector<std::pair<u32, u32> >* states = &v->sampler_states;
+  if (elem < v->sampler_states_elem.size() &&
+      !v->sampler_states_elem[elem].empty())
+    states = &v->sampler_states_elem[elem];
+  for (size_t i = 0; i < states->size(); ++i)
+    apply_sampler_state(o, stage, (*states)[i].first, (*states)[i].second);
+}
+
+// Upload every CTAB constant of a bound shader from the effect parameters
+// (samplers bind their texture and sampler states), then run the shader's
+// preshader and upload the registers it computes.
+void upload_shader_constants(FxObject* o, bool vertex,
+                             const vector<u32>& code) {
+  if (code.empty() || !o->device) return;
+  const u32 slot_f = vertex ? 94 : 109;   // SetVertex/PixelShaderConstantF
+  const u32 slot_i = vertex ? 96 : 111;  // Set*ShaderConstantI
+  const u32 slot_b = vertex ? 98 : 113;  // Set*ShaderConstantB
+  vector<CtabInfo> infos;
+  if (parse_shader_ctab(code, &infos)) {
+    for (size_t i = 0; i < infos.size(); ++i) {
+      const CtabInfo& c = infos[i];
+      bool skip = false;
+      for (size_t s = 0; s < o->data.skip_constants.size(); ++s)
+        if (o->data.skip_constants[s] == c.name) skip = true;
+      if (skip || !c.regcnt) continue;
+      FxValue* v = find_value(&o->data, c.name.c_str());
+      if (c.regset == RS_SAMPLER) {
+        if (!v) continue;
+        for (u32 e = 0; e < c.regcnt; ++e) {
+          if (v->type >= PT_SAMPLER && v->type <= PT_SAMPLERCUBE)
+            bind_texture_param_elem(o, c.regidx + e, v, e);
+          else
+            apply_texture(o, c.regidx + e, *value_texture(v));
+        }
+      } else if (c.regset == RS_FLOAT4) {
+        const vector<float> regs = pack_float_regs(o, v, c);
+        void* fn = vtable_slot(o->device, slot_f);
+        if (fn)
+          ((int(TRT_GUEST_ABI*)(void*, u32, const float*, u32))fn)(
+              o->device, c.regidx, regs.data(), c.regcnt);
+      } else if (c.regset == RS_INT4) {
+        const vector<float> packed = pack_float_regs(o, v, c);
+        vector<i32> regs(packed.size());
+        for (size_t k = 0; k < packed.size(); ++k)
+          regs[k] = (i32)packed[k];
+        void* fn = vtable_slot(o->device, slot_i);
+        if (fn)
+          ((int(TRT_GUEST_ABI*)(void*, u32, const i32*, u32))fn)(
+              o->device, c.regidx, regs.data(), c.regcnt);
+      } else if (c.regset == RS_BOOL) {
+        const vector<float> packed = pack_float_regs(o, v, c);
+        vector<i32> regs(c.regcnt, 0);
+        for (u32 k = 0; k < c.regcnt && k * 4 < packed.size(); ++k)
+          regs[k] = packed[k * 4] != 0.0f ? 1 : 0;
+        void* fn = vtable_slot(o->device, slot_b);
+        if (fn)
+          ((int(TRT_GUEST_ABI*)(void*, u32, const i32*, u32))fn)(
+              o->device, c.regidx, regs.data(), c.regcnt);
+      }
+    }
+  }
+  FxPreshader preshader;
+  string err;
+  const int found = find_shader_preshader(code, &preshader, &err);
+  if (found < 0) {
+    trt_core_log(("d3dx9: shader preshader not run: " + err).c_str());
+    return;
+  }
+  if (!found) return;
+  vector<float> regs;
+  if (!run_preshader(o, preshader, &regs)) return;
+  void* fn = vtable_slot(o->device, slot_f);
+  if (!fn) return;
+  const auto upload = [&](u32 first, u32 count) {
+    if (!count || first * 4 >= regs.size()) return;
+    if ((first + count) * 4 > regs.size())
+      count = (u32)regs.size() / 4 - first;
+    if (count)
+      ((int(TRT_GUEST_ABI*)(void*, u32, const float*, u32))fn)(
+          o->device, first, regs.data() + first * 4, count);
+  };
+  if (preshader.output_map.empty()) {
+    upload(0, preshader.register_count);
+  } else {
+    for (size_t i = 0; i < preshader.output_map.size(); ++i)
+      upload(preshader.output_map[i].first, preshader.output_map[i].second);
+  }
+}
+
+vector<float> state_floats(FxObject* o, const FxState& st, u32 count) {
+  vector<float> out(count, 0.0f);
+  if (st.preshader >= 0 &&
+      st.preshader < (int)o->data.preshaders.size()) {
+    vector<float> regs;
+    if (run_preshader(o, o->data.preshaders[st.preshader], &regs))
+      for (u32 i = 0; i < count && i < regs.size(); ++i) out[i] = regs[i];
+    return out;
+  }
+  if (!st.param.empty()) {
+    FxValue* v = find_value(&o->data, st.param.c_str());
+    const u8* p = v ? value_data(&o->data, v) : nullptr;
+    if (v && p) {
+      const u32 words = v->bytes / 4;
+      // A float4x3 parameter feeding a 4x4 transform keeps its rows.
+      if (count == 16 && v->rows == 4 && v->cols == 3 && words >= 12) {
+        for (u32 r = 0; r < 4; ++r)
+          for (u32 k = 0; k < 3; ++k)
+            out[r * 4 + k] = param_word_as_float(v, p, r * 3 + k);
+        out[15] = 1.0f;
+        return out;
+      }
+      for (u32 i = 0; i < count && i < words; ++i)
+        out[i] = param_word_as_float(v, p, i);
+      if (count == 16 && words < 16) out[15] = 1.0f;
+    }
+    return out;
+  }
+  for (u32 i = 0; i < count && i < st.vec.size(); ++i) out[i] = st.vec[i];
+  if (count == 16 && st.vec.size() < 16 && !st.vec.empty()) out[15] = 1.0f;
+  return out;
+}
+
+void apply_pass_state(FxObject* o, const FxState& st) {
+  switch (st.kind) {
+    case 0:
+      apply_render_state(o, st.a,
+                         state_word(o, st, render_state_is_float(st.a)));
+      break;
+    case 1:
+      apply_sampler_state(o, st.a, st.b, state_word(o, st, st.b == 8));
+      break;
+    case 2: {  // Texture[stage]
+      FxValue* v = st.param.empty()
+                       ? nullptr
+                       : find_value(&o->data, st.param.c_str());
+      if (v) {
+        if (v->type >= PT_SAMPLER && v->type <= PT_SAMPLERCUBE)
+          bind_texture_param_elem(o, st.a, v, 0);
+        else
+          apply_texture(o, st.a, *value_texture(v));
+      }
+      if (!v && st.text.empty() && !st.value)
+        apply_texture(o, st.a, nullptr);  // Texture[stage] = NULL
+      // A file name in the effect is not loaded by D3DX either; the
+      // application sets the texture itself.
+      break;
+    }
+    case 3: {  // Sampler[stage] = sampler parameter or inline block
+      FxValue* v = st.param.empty()
+                       ? nullptr
+                       : find_value(&o->data, st.param.c_str());
+      if (v) {
+        bind_texture_param_elem(o, st.a, v, 0);
+      } else {
+        if (st.text.empty() && !st.value && st.samp_states.empty())
+          apply_texture(o, st.a, nullptr);  // Sampler[stage] = NULL
+        if (!st.text.empty()) {
+          FxValue* tex = find_value(&o->data, st.text.c_str());
+          if (tex) apply_texture(o, st.a, *value_texture(tex));
+        }
+        for (size_t i = 0; i < st.samp_states.size(); ++i)
+          apply_sampler_state(o, st.a, st.samp_states[i].first,
+                              st.samp_states[i].second);
+      }
+      break;
+    }
+    case 4: {  // texture stage state
+      const u32 value = state_word(o, st, st.b == 7 || st.b == 8 ||
+                                               st.b == 9 || st.b == 10 ||
+                                               st.b == 22 || st.b == 23);
+      if (o->state_manager)
+        call_u32_u32_u32(o->state_manager, SM_SET_TEXTURE_STAGE_STATE, st.a,
+                         st.b, value);
+      else
+        call_u32_u32_u32(o->device, DEV_SET_TEXTURE_STAGE_STATE, st.a, st.b,
+                         value);
+      break;
+    }
+    case 5: {  // transform
+      vector<float> m = state_floats(o, st, 16);
+      void* obj = o->state_manager ? o->state_manager : o->device;
+      void* fn = vtable_slot(obj, o->state_manager ? SM_SET_TRANSFORM
+                                                   : DEV_SET_TRANSFORM);
+      if (fn)
+        ((int(TRT_GUEST_ABI*)(void*, u32, const float*))fn)(obj, st.a,
+                                                            m.data());
+      break;
+    }
+    case 6: {  // material field; the whole D3DMATERIAL9 goes out each time
+      if (st.a < 4) {
+        const vector<float> v = state_floats(o, st, 4);
+        for (int i = 0; i < 4; ++i) o->material[st.a * 4 + i] = v[i];
+      } else {
+        o->material[16] = state_floats(o, st, 1)[0];
+      }
+      void* obj = o->state_manager ? o->state_manager : o->device;
+      void* fn = vtable_slot(obj, o->state_manager ? SM_SET_MATERIAL
+                                                   : DEV_SET_MATERIAL);
+      if (fn)
+        ((int(TRT_GUEST_ABI*)(void*, const float*))fn)(obj, o->material);
+      break;
+    }
+    case 7: {  // light field; D3DLIGHT9 is 27 floats with a u32 type first
+      if (st.a >= o->lights.size()) o->lights.resize(st.a + 1);
+      vector<float>& light = o->lights[st.a];
+      if (light.size() != 27) light.assign(27, 0.0f);
+      if (st.b == 0) {
+        const u32 type = state_word(o, st, false);
+        memcpy(&light[0], &type, 4);
+      } else if (st.b >= 1 && st.b <= 3) {
+        const vector<float> v = state_floats(o, st, 4);
+        for (int i = 0; i < 4; ++i) light[1 + (st.b - 1) * 4 + i] = v[i];
+      } else if (st.b == 4 || st.b == 5) {
+        const vector<float> v = state_floats(o, st, 3);
+        for (int i = 0; i < 3; ++i)
+          light[13 + (st.b - 4) * 3 + i] = v[i];
+      } else if (st.b >= 6 && st.b <= 12) {
+        light[19 + (st.b - 6)] = state_floats(o, st, 1)[0];
+      }
+      void* obj = o->state_manager ? o->state_manager : o->device;
+      void* fn = vtable_slot(obj, o->state_manager ? SM_SET_LIGHT
+                                                   : DEV_SET_LIGHT);
+      if (fn)
+        ((int(TRT_GUEST_ABI*)(void*, u32, const float*))fn)(obj, st.a,
+                                                            light.data());
+      break;
+    }
+    case 8: {  // LightEnable[index]
+      void* obj = o->state_manager ? o->state_manager : o->device;
+      void* fn = vtable_slot(obj, o->state_manager ? SM_LIGHT_ENABLE
+                                                   : DEV_LIGHT_ENABLE);
+      if (fn)
+        ((int(TRT_GUEST_ABI*)(void*, u32, i32))fn)(
+            obj, st.a, state_word(o, st, false) ? 1 : 0);
+      break;
+    }
+    case 9: {  // FVF
+      void* obj = o->state_manager ? o->state_manager : o->device;
+      void* fn =
+          vtable_slot(obj, o->state_manager ? SM_SET_FVF : DEV_SET_FVF);
+      if (fn)
+        ((int(TRT_GUEST_ABI*)(void*, u32))fn)(obj,
+                                              state_word(o, st, false));
+      break;
+    }
+    case 10: {  // NPatch mode (a float segment count)
+      void* obj = o->state_manager ? o->state_manager : o->device;
+      void* fn = vtable_slot(obj, o->state_manager ? SM_SET_NPATCH_MODE
+                                                   : DEV_SET_NPATCH_MODE);
+      if (fn)
+        ((int(TRT_GUEST_ABI*)(void*, float))fn)(
+            obj, state_floats(o, st, 1)[0]);
+      break;
+    }
+    case 11: {  // Vertex/PixelShaderConstant{F,B,I}[register]
+      static const u32 slots[6] = {94, 98, 96, 109, 113, 111};
+      if (st.a >= 6 || !o->device) break;
+      const u32 count = st.value ? st.value : 1;
+      const vector<float> v = state_floats(o, st, count * 4);
+      void* fn = vtable_slot(o->device, slots[st.a]);
+      if (!fn) break;
+      if (st.a == 0 || st.a == 3) {
+        ((int(TRT_GUEST_ABI*)(void*, u32, const float*, u32))fn)(
+            o->device, st.b, v.data(), count);
+      } else if (st.a == 1 || st.a == 4) {
+        vector<i32> regs(count);
+        for (u32 i = 0; i < count; ++i) regs[i] = v[i * 4] != 0.0f;
+        ((int(TRT_GUEST_ABI*)(void*, u32, const i32*, u32))fn)(
+            o->device, st.b, regs.data(), count);
+      } else {
+        vector<i32> regs(v.size());
+        for (size_t i = 0; i < v.size(); ++i) regs[i] = (i32)v[i];
+        ((int(TRT_GUEST_ABI*)(void*, u32, const i32*, u32))fn)(
+            o->device, st.b, regs.data(), count);
+      }
+      break;
+    }
+  }
 }
 
 // A missing compiler leaves the shader unbound. Allow another attempt
 // after the swap chain binds a compiler.
-void bind_pass_shader(FxObject* o, bool vertex, string profile, string entry) {
-  if (entry.empty() || !o->device) return;
-  FxValue* param = find_value(&o->data, entry.c_str());
-  if (param && !param->shader_entry.empty()) {
-    profile = param->shader_profile;
-    entry = param->shader_entry;
+void bind_pass_shader(FxObject* o, bool vertex, const FxPass& pass) {
+  vector<u32>& bound_code = vertex ? o->vs_bound_code : o->ps_bound_code;
+  const vector<u32>* code = vertex ? &pass.vs_code : &pass.ps_code;
+  const string& param_name = vertex ? pass.vs_param : pass.ps_param;
+  string profile = vertex ? pass.vs_profile : pass.ps_profile;
+  string entry = vertex ? pass.vs_entry : pass.ps_entry;
+  if (code->empty() && !param_name.empty()) {
+    FxValue* param = find_value(&o->data, param_name.c_str());
+    if (param && !param->shader_code.empty()) code = &param->shader_code;
+    else if (param && param->shader_entry.empty()) {
+      // A shader parameter holding NULL: bind no shader.
+      void* fn = vtable_slot(o->device, vertex ? DEV_SET_VS : DEV_SET_PS);
+      if (fn) ((int(TRT_GUEST_ABI*)(void*, void*))fn)(o->device, nullptr);
+      bound_code.clear();
+      return;
+    }
+  }
+  if (code->empty() && entry.empty()) {
+    bound_code.clear();  // no shader assignment in this pass
+    return;
+  }
+  if (!o->device) return;
+  if (code->empty()) {
+    FxValue* param = find_value(&o->data, entry.c_str());
+    if (param && !param->shader_entry.empty()) {
+      profile = param->shader_profile;
+      entry = param->shader_entry;
+    } else if (param && !param->shader_code.empty()) {
+      code = &param->shader_code;
+    }
   }
   string& key = vertex ? o->vs_key : o->ps_key;
   void*& cached = vertex ? o->vs_obj : o->ps_obj;
-  const string want = profile + ":" + entry;
+  char code_key[64];
+  if (!code->empty())
+    snprintf(code_key, sizeof(code_key), "code:%p:%zu",
+             (const void*)code->data(), code->size());
+  const string want = code->empty() ? profile + ":" + entry : code_key;
   if (key != want) {
     key = want;
     com_release(cached);
     cached = nullptr;
-    void* code = nullptr;
-    void* errors = nullptr;
-    void* ctab = nullptr;
-    if (dx_CompileShader(o->data.source.c_str(), (u32)o->data.source.size(),
-                         nullptr, nullptr, entry.c_str(),
-                         profile.empty() ? nullptr : profile.c_str(), 0, &code,
-                         &errors, &ctab) == 0 &&
-        code) {
-      FxBuf* b = (FxBuf*)code;
-      const u32* words = (const u32*)(b + 1);
-      const u32 version = b->bytes >= 4 ? words[0] >> 16 : 0;
+    bound_code.clear();
+    vector<u32> compiled;
+    const vector<u32>* words = code;
+    if (words->empty()) {
+      void* code_buf = nullptr;
+      void* errors = nullptr;
+      void* ctab = nullptr;
+      if (dx_CompileShader(o->data.source.c_str(),
+                           (u32)o->data.source.size(), nullptr, nullptr,
+                           entry.c_str(),
+                           profile.empty() ? nullptr : profile.c_str(), 0,
+                           &code_buf, &errors, &ctab) == 0 &&
+          code_buf) {
+        FxBuf* b = (FxBuf*)code_buf;
+        const u32* w = (const u32*)(b + 1);
+        if (b->bytes >= 4 && b->bytes % 4 == 0)
+          compiled.assign(w, w + b->bytes / 4);
+      }
+      com_release(code_buf);
+      com_release(errors);
+      com_release(ctab);
+      words = &compiled;
+    }
+    if (!words->empty()) {
+      const u32 version = (*words)[0] >> 16;
       if (version == 0xfffeu || version == 0xffffu) {
-        void* fn = vtable_slot(o->device, vertex ? DEV_CREATE_VS : DEV_CREATE_PS);
+        bound_code = *words;
+        void* fn =
+            vtable_slot(o->device, vertex ? DEV_CREATE_VS : DEV_CREATE_PS);
         if (fn)
-          ((int(TRT_GUEST_ABI*)(void*, const u32*, void**))fn)(o->device, words,
-                                                               &cached);
+          ((int(TRT_GUEST_ABI*)(void*, const u32*, void**))fn)(
+              o->device, words->data(), &cached);
       }
     }
-    com_release(code);
-    com_release(errors);
-    com_release(ctab);
-    if (!cached) key.clear();
+    if (!cached && bound_code.empty()) key.clear();
   }
   if (cached) {
     void* fn = vtable_slot(o->device, vertex ? DEV_SET_VS : DEV_SET_PS);
     if (fn) ((int(TRT_GUEST_ABI*)(void*, void*))fn)(o->device, cached);
   }
+  upload_shader_constants(o, vertex, bound_code);
 }
 
 int TRT_GUEST_ABI fx_GetPool(void* self, void** pool) {
@@ -2246,7 +3151,14 @@ bool technique_valid(FxData* d, int t) {
   for (size_t i = 0; i < d->techniques[t].passes.size(); ++i) {
     const FxPass& p = d->passes[d->techniques[t].passes[i]];
     const string entries[2] = {p.vs_entry, p.ps_entry};
+    const string params[2] = {p.vs_param, p.ps_param};
+    const bool has_code[2] = {!p.vs_code.empty(), !p.ps_code.empty()};
     for (int e = 0; e < 2; ++e) {
+      if (has_code[e]) continue;
+      if (!params[e].empty()) {
+        if (!find_value(d, params[e].c_str())) return false;
+        continue;
+      }
       if (entries[e].empty()) continue;
       if (find_function(d, entries[e].c_str()) < 0 &&
           !find_value(d, entries[e].c_str()))
@@ -2286,8 +3198,32 @@ int TRT_GUEST_ABI fx_IsParameterUsed(void* self, const char* parameter,
   if (t < 0) return 0;
   for (size_t i = 0; i < o->data.techniques[t].passes.size(); ++i) {
     const FxPass& p = o->data.passes[o->data.techniques[t].passes[i]];
-    for (size_t s = 0; s < p.states.size(); ++s)
-      if (p.states[s].param == v->name) return 1;
+    for (size_t s = 0; s < p.states.size(); ++s) {
+      const FxState& st = p.states[s];
+      if (st.param == v->name ||
+          st.param.compare(0, v->name.size() + 1, v->name + ".") == 0 ||
+          st.param.compare(0, v->name.size() + 1, v->name + "[") == 0)
+        return 1;
+      if (st.preshader >= 0 &&
+          st.preshader < (int)o->data.preshaders.size()) {
+        const FxPreshader& ps = o->data.preshaders[st.preshader];
+        for (size_t q = 0; q < ps.symbols.size(); ++q)
+          if (ps.symbols[q].name == v->name) return 1;
+      }
+    }
+    if (p.vs_param == v->name || p.ps_param == v->name) return 1;
+    const vector<u32>* codes[2] = {&p.vs_code, &p.ps_code};
+    for (int e = 0; e < 2; ++e) {
+      vector<CtabInfo> infos;
+      if (parse_shader_ctab(*codes[e], &infos))
+        for (size_t q = 0; q < infos.size(); ++q)
+          if (infos[q].name == v->name) return 1;
+      FxPreshader ps;
+      string err;
+      if (find_shader_preshader(*codes[e], &ps, &err) == 1)
+        for (size_t q = 0; q < ps.symbols.size(); ++q)
+          if (ps.symbols[q].name == v->name) return 1;
+    }
     const string entries[2] = {p.vs_entry, p.ps_entry};
     for (int e = 0; e < 2; ++e) {
       const int f = find_function(&o->data, entries[e].c_str());
@@ -2320,45 +3256,53 @@ int TRT_GUEST_ABI fx_BeginPass(void* self, u32 index) {
   const FxTechnique& t = o->data.techniques[o->current_technique];
   if (index >= t.passes.size()) return D3DERR_INVALIDCALL_FX;
   const FxPass& p = o->data.passes[t.passes[index]];
-  for (size_t i = 0; i < p.states.size(); ++i) {
-    const FxState& st = p.states[i];
-    if (st.kind == 0) {
-      apply_render_state(o, st.a, state_word(o, st, render_state_is_float(st.a)));
-    } else if (st.kind == 1) {
-      apply_sampler_state(o, st.a, st.b, state_word(o, st, st.b == 8));
-    } else {
-      bind_texture_param(o, st.a, find_value(&o->data, st.param.c_str()));
-    }
-  }
+  o->current_pass = t.passes[index];
+  for (size_t i = 0; i < p.states.size(); ++i) apply_pass_state(o, p.states[i]);
   if (p.vs_null) {
     void* fn = vtable_slot(o->device, DEV_SET_VS);
     if (fn) ((int(TRT_GUEST_ABI*)(void*, void*))fn)(o->device, nullptr);
+    o->vs_bound_code.clear();
   } else {
-    bind_pass_shader(o, true, p.vs_profile, p.vs_entry);
+    bind_pass_shader(o, true, p);
   }
   if (p.ps_null) {
     void* fn = vtable_slot(o->device, DEV_SET_PS);
     if (fn) ((int(TRT_GUEST_ABI*)(void*, void*))fn)(o->device, nullptr);
+    o->ps_bound_code.clear();
   } else {
-    bind_pass_shader(o, false, p.ps_profile, p.ps_entry);
+    bind_pass_shader(o, false, p);
   }
   o->in_pass = true;
   return 0;
 }
 
-// Parameter values live in the effect, and without compiled shaders there
-// are no constant registers to push them to mid-pass.
+// Push current parameter values into the bound shaders' constant registers
+// and re-apply pass states that read a parameter or a preshader.
 int TRT_GUEST_ABI fx_CommitChanges(void* self) {
-  return ((FxObject*)self)->in_begin ? 0 : E_FAIL_FX;
+  FxObject* o = (FxObject*)self;
+  if (!o->in_begin) return E_FAIL_FX;
+  if (o->in_pass && o->current_pass >= 0 &&
+      o->current_pass < (int)o->data.passes.size()) {
+    const FxPass& p = o->data.passes[o->current_pass];
+    for (size_t i = 0; i < p.states.size(); ++i)
+      if (!p.states[i].param.empty() || p.states[i].preshader >= 0)
+        apply_pass_state(o, p.states[i]);
+  }
+  upload_shader_constants(o, true, o->vs_bound_code);
+  upload_shader_constants(o, false, o->ps_bound_code);
+  return 0;
 }
 int TRT_GUEST_ABI fx_EndPass(void* self) {
-  ((FxObject*)self)->in_pass = false;
+  FxObject* o = (FxObject*)self;
+  o->in_pass = false;
+  o->current_pass = -1;
   return 0;
 }
 int TRT_GUEST_ABI fx_End(void* self) {
   FxObject* o = (FxObject*)self;
   o->in_pass = false;
   o->in_begin = false;
+  o->current_pass = -1;
   return 0;
 }
 int TRT_GUEST_ABI fx_GetDevice(void* self, void** device) {
@@ -2375,6 +3319,8 @@ int TRT_GUEST_ABI fx_OnLostDevice(void* self) {
   o->vs_obj = o->ps_obj = nullptr;
   o->vs_key.clear();
   o->ps_key.clear();
+  o->vs_bound_code.clear();
+  o->ps_bound_code.clear();
   return 0;
 }
 int TRT_GUEST_ABI fx_OnResetDevice(void* self) {
@@ -2526,6 +3472,12 @@ int TRT_GUEST_ABI fxc_CompileEffect(void* self, u32 flags, void** effect,
   (void)flags;
   if (errors) *errors = nullptr;
   if (!effect) return D3DERR_INVALIDCALL_FX;
+  if (!o->data.binary.empty()) {
+    // Created from .fxo: hand back the original compiled bytes.
+    *effect = make_buffer((const char*)o->data.binary.data(),
+                          (u32)o->data.binary.size());
+    return *effect ? 0 : E_OUTOFMEMORY_FX;
+  }
   // Preprocessed effect text, which our CreateEffect accepts back. It is
   // not Microsoft .fxo bytecode; producing that needs an HLSL compiler.
   *effect = make_buffer(o->data.source.c_str(), (u32)o->data.source.size());
@@ -3145,6 +4097,971 @@ const void* const* ctab_vtbl() {
   return vt;
 }
 
+// ---- binary .fxo -----------------------------------------------------------
+// Layout (Wine dlls/d3dx9_36/effect.c, mojoshader_effects.c): a tag and a
+// table offset, a pool of type descriptions / strings / values addressed
+// by offsets from byte 8, then parameter, technique/pass/state tables and
+// the small/large object tables holding strings, texture names and shader
+// bytecode. Large resources bind an object payload, a parameter reference
+// or a preshader expression to one state.
+struct FxoType {
+  u32 cls = 0, type = 3, rows = 1, cols = 1, elements = 0;
+  string name, semantic;
+  vector<FxoType> members;
+  u32 bytes = 4;
+};
+
+struct FxoParser {
+  const u8* pool = nullptr;
+  u32 pool_len = 0;
+  const u8* cur = nullptr;
+  const u8* end = nullptr;
+  FxData* d = nullptr;
+  string error;
+  u32 object_count = 0;
+
+  struct Object {
+    const u8* payload = nullptr;
+    u32 len = 0;
+    bool defined = false;
+  };
+  vector<Object> objects;  // by object id; 0 is the null object
+
+  // One slot per state record in a pass, in file order: resources name
+  // states by this index, shader assignments included.
+  struct Slot {
+    int pass = -1;
+    int state = -1;      // index into pass.states, or -1 for a shader
+    int vertex = -1;     // 1 vertex shader, 0 pixel shader, -1 neither
+    u32 object_id = 0;
+    bool has_resource = false;
+    bool resolved = false;
+  };
+  vector<vector<Slot> > pass_slots;  // per pass index
+
+  // Sampler-state records inside a sampler parameter, in file order.
+  struct SampRec {
+    int param = -1;
+    u32 elem = 0, rec = 0, op = 0, object_id = 0;
+    bool has_resource = false;
+    bool resolved = false;
+  };
+  vector<SampRec> samp_recs;
+
+  struct Resource {
+    u32 technique = 0, index = 0, element = 0, state = 0, usage = 0;
+    const u8* payload = nullptr;
+    u32 len = 0;
+  };
+  vector<Resource> resources;
+
+  bool fail(const string& message) {
+    if (error.empty()) error = "d3dx9: binary effect (.fxo): " + message + "\n";
+    return false;
+  }
+  bool table_u32(u32* out) {
+    if (end - cur < 4) return fail("table overruns the file");
+    *out = rd32(cur);
+    cur += 4;
+    return true;
+  }
+  bool pool_bytes(u32 off, u32 len, const u8** out) {
+    if (off > pool_len || len > pool_len - off) {
+      char line[128];
+      snprintf(line, sizeof(line),
+               "pool offset %u+%u out of range (pool is %u bytes)", off, len,
+               pool_len);
+      return fail(line);
+    }
+    *out = pool + off;
+    return true;
+  }
+  bool pool_string(u32 off, string* out) {
+    out->clear();
+    if (!off) return true;
+    const u8* p = nullptr;
+    if (!pool_bytes(off, 4, &p)) return false;
+    const u32 len = rd32(p);
+    if (!len) return true;
+    if (!pool_bytes(off + 4, len, &p)) return false;
+    size_t n = 0;
+    while (n < len && p[n]) ++n;
+    out->assign((const char*)p, n);
+    return true;
+  }
+  bool pool_word(u32 off, u32* out) {
+    const u8* p = nullptr;
+    if (!pool_bytes(off, 4, &p)) return false;
+    *out = rd32(p);
+    return true;
+  }
+
+  bool read_type(u32 off, FxoType* out, int depth, u32* next) {
+    if (depth > 8) return fail("type description nested too deep");
+    const u8* p = nullptr;
+    if (!pool_bytes(off, 20, &p)) return false;
+    out->type = rd32(p);
+    out->cls = rd32(p + 4);
+    const u32 name_off = rd32(p + 8);
+    const u32 semantic_off = rd32(p + 12);
+    out->elements = rd32(p + 16);
+    if (out->type == 17 || out->type == 18)
+      return fail("fragment shader parameters are not supported");
+    if (out->type > 16) return fail("unknown parameter type in .fxo");
+    if (out->cls > PC_STRUCT) return fail("unknown parameter class in .fxo");
+    if (out->elements > 65536) return fail("parameter array too large");
+    if (!pool_string(name_off, &out->name) ||
+        !pool_string(semantic_off, &out->semantic))
+      return false;
+    u32 at = off + 20;
+    const u32 count = out->elements ? out->elements : 1;
+    if (out->cls == PC_STRUCT) {
+      u32 members = 0;
+      if (!pool_word(at, &members)) return false;
+      at += 4;
+      if (members > 256) return fail("struct has too many members");
+      u32 bytes = 0;
+      for (u32 i = 0; i < members; ++i) {
+        FxoType member;
+        if (!read_type(at, &member, depth + 1, &at)) return false;
+        bytes += member.bytes;
+        out->members.push_back(member);
+      }
+      out->rows = out->cols = 1;
+      out->bytes = bytes * count;
+    } else if (out->cls == PC_OBJECT) {
+      out->rows = out->cols = 1;
+      out->bytes = 4 * count;
+    } else {
+      u32 first = 0, second = 0;
+      if (!pool_word(at, &first) || !pool_word(at + 4, &second))
+        return false;
+      at += 8;
+      // Scalar/vector: columns then rows. Matrix: rows then columns.
+      if (out->cls == PC_MATRIX_ROWS || out->cls == PC_MATRIX_COLUMNS) {
+        out->rows = first;
+        out->cols = second;
+      } else {
+        out->cols = first;
+        out->rows = second;
+      }
+      if (!out->rows || out->rows > 4 || !out->cols || out->cols > 4)
+        return fail("parameter dimensions out of range");
+      out->bytes = out->rows * out->cols * 4 * count;
+    }
+    if (next) *next = at;
+    return true;
+  }
+
+  string type_name(const FxoType& t, const string& struct_name) {
+    static const char* base[17] = {
+        "void",   "bool",      "int",       "float",     "string",
+        "texture", "texture1d", "texture2d", "texture3d", "texturecube",
+        "sampler", "sampler1d", "sampler2d", "sampler3d", "samplercube",
+        "pixelshader", "vertexshader"};
+    if (t.cls == PC_STRUCT) return struct_name;
+    string name = base[t.type];
+    if (t.cls == PC_VECTOR && t.cols > 1)
+      name += (char)('0' + t.cols);
+    if (t.cls == PC_MATRIX_ROWS || t.cls == PC_MATRIX_COLUMNS) {
+      name += (char)('0' + t.rows);
+      name += 'x';
+      name += (char)('0' + t.cols);
+    }
+    return name;
+  }
+
+  // Register struct shapes so member handles resolve like the text path.
+  string register_struct(const FxoType& t, const string& hint) {
+    const string name = "fxo_struct_" + hint;
+    for (size_t i = 0; i < d->structs.size(); ++i)
+      if (d->structs[i].name == name) return name;
+    FxStruct st;
+    st.name = name;
+    d->structs.push_back(st);
+    const size_t at = d->structs.size() - 1;
+    for (size_t i = 0; i < t.members.size(); ++i) {
+      const FxoType& m = t.members[i];
+      FxValue v;
+      v.name = m.name;
+      v.semantic = m.semantic;
+      v.cls = m.cls;
+      v.type = m.type;
+      v.rows = m.rows;
+      v.cols = m.cols;
+      v.elements = m.elements > 1 ? m.elements : 0;
+      v.bytes = m.bytes;
+      v.struct_members = (u32)m.members.size();
+      v.type_name = type_name(
+          m, m.cls == PC_STRUCT ? register_struct(m, hint + "_" + m.name)
+                                : string());
+      d->structs[at].members.push_back(v);
+    }
+    return name;
+  }
+
+  void fill_value_shape(const FxoType& t, FxValue* v) {
+    v->name = t.name;
+    v->semantic = t.semantic;
+    v->cls = t.cls;
+    v->type = t.type;
+    v->rows = t.rows;
+    v->cols = t.cols;
+    v->elements = t.elements > 1 ? t.elements : 0;
+    v->bytes = t.bytes;
+    v->struct_members = (u32)t.members.size();
+    v->type_name = type_name(
+        t, t.cls == PC_STRUCT ? register_struct(t, t.name) : string());
+  }
+
+  // Sampler state records at a pool offset: a count, then records of
+  // {operation, index, type offset, value offset}. Texture records are
+  // reported through samp_recs (parameter) or the returned object id
+  // (inline pass sampler); other records become D3DSAMP pairs.
+  bool read_sampler_states(u32 value_off, u32 elements, int param,
+                           vector<vector<std::pair<u32, u32> > >* per_elem,
+                           vector<u32>* texture_ids) {
+    u32 at = value_off;
+    for (u32 e = 0; e < elements; ++e) {
+      u32 count = 0;
+      if (!pool_word(at, &count)) return false;
+      at += 4;
+      if (count > 64) return fail("sampler state block too large");
+      vector<std::pair<u32, u32> > states;
+      u32 texture_id = 0;
+      for (u32 i = 0; i < count; ++i) {
+        u32 op = 0, index = 0, type_off = 0, val_off = 0;
+        if (!pool_word(at, &op) || !pool_word(at + 4, &index) ||
+            !pool_word(at + 8, &type_off) || !pool_word(at + 12, &val_off))
+          return false;
+        at += 16;
+        (void)index;
+        FxoType t;
+        if (!read_type(type_off, &t, 0, nullptr)) return false;
+        u32 word = 0;
+        if (!pool_word(val_off, &word)) return false;
+        if (op == 164) {  // Texture
+          texture_id = word;
+          if (param >= 0) {
+            SampRec rec;
+            rec.param = param;
+            rec.elem = e;
+            rec.rec = i;
+            rec.op = op;
+            rec.object_id = word;
+            samp_recs.push_back(rec);
+          }
+        } else if (op >= 165 && op <= 177) {
+          states.push_back(std::make_pair(op - 164, word));
+          if (param >= 0) {
+            SampRec rec;
+            rec.param = param;
+            rec.elem = e;
+            rec.rec = i;
+            rec.op = op;
+            rec.object_id = word;
+            samp_recs.push_back(rec);
+          }
+        } else {
+          char line[96];
+          snprintf(line, sizeof(line),
+                   "unsupported sampler state operation %u", op);
+          return fail(line);
+        }
+      }
+      per_elem->push_back(states);
+      texture_ids->push_back(texture_id);
+    }
+    return true;
+  }
+
+  bool read_annotations(u32 count, int owner_kind, int owner_idx) {
+    for (u32 i = 0; i < count; ++i) {
+      u32 type_off = 0, value_off = 0;
+      if (!table_u32(&type_off) || !table_u32(&value_off)) return false;
+      FxoType t;
+      if (!read_type(type_off, &t, 0, nullptr)) return false;
+      FxValue v;
+      fill_value_shape(t, &v);
+      v.owner_kind = owner_kind;
+      v.owner_idx = owner_idx;
+      v.flags = 4;  // D3DX_PARAMETER_ANNOTATION
+      const u8* p = nullptr;
+      if (!pool_bytes(value_off, t.bytes, &p)) return false;
+      v.data.assign(p, p + t.bytes);
+      if (v.data.size() < 4) v.data.resize(4, 0);
+      d->annotations.push_back(v);
+    }
+    return true;
+  }
+
+  bool validate_shader(const vector<u32>& code, int vertex,
+                       const string& what) {
+    if (code.size() < 2) return fail(what + " shader bytecode is truncated");
+    const u32 version = code[0] >> 16;
+    if (version != 0xfffeu && version != 0xffffu)
+      return fail(what + " shader bytecode has no D3D9 version token");
+    if (vertex == 1 && version != 0xfffeu)
+      return fail(what + " holds pixel shader bytecode in a vertex slot");
+    if (vertex == 0 && version != 0xffffu)
+      return fail(what + " holds vertex shader bytecode in a pixel slot");
+    if (code.back() != 0x0000ffffu)
+      return fail(what + " shader bytecode has no END token");
+    FxPreshader ps;
+    string err;
+    if (find_shader_preshader(code, &ps, &err) < 0)
+      return fail(what + " shader preshader: " + err);
+    // A CTAB comment that does not parse is malformed, not absent.
+    size_t i = 1;
+    while (i < code.size() && (code[i] & 0xffffu) == 0xfffeu) {
+      const u32 len = code[i] >> 16;
+      if (i + 1 + len > code.size()) break;
+      if (len >= 1 && code[i + 1] == 0x42415443u) {
+        vector<CtabInfo> infos;
+        if (!parse_shader_ctab(code, &infos))
+          return fail(what + " shader CTAB does not parse");
+        break;
+      }
+      i += 1 + len;
+    }
+    return true;
+  }
+
+  bool object_payload(u32 id, const u8** payload, u32* len) {
+    *payload = nullptr;
+    *len = 0;
+    if (!id) return true;
+    if (id >= objects.size() || !objects[id].defined) {
+      char line[96];
+      snprintf(line, sizeof(line), "reference to undefined object %u", id);
+      return fail(line);
+    }
+    *payload = objects[id].payload;
+    *len = objects[id].len;
+    return true;
+  }
+
+  string payload_string(const u8* payload, u32 len) {
+    size_t n = 0;
+    while (n < len && payload[n]) ++n;
+    return string((const char*)payload, n);
+  }
+
+  bool assign_shader_code(vector<u32>* out, const u8* payload, u32 len,
+                          int vertex, const string& what) {
+    out->clear();
+    if (!len) return true;  // empty shader object: NULL shader
+    if (len % 4) return fail(what + " shader bytecode is not dword aligned");
+    out->resize(len / 4);
+    memcpy(out->data(), payload, len);
+    return validate_shader(*out, vertex, what);
+  }
+
+  // A texture named by payload: a parameter reference when the name is a
+  // parameter, otherwise the default file name (stored, never loaded).
+  void assign_texture_name(FxValue* v, u32 elem, const string& name) {
+    if (find_value(d, name.c_str())) {
+      if (elem >= v->texture_refs_elem.size())
+        v->texture_refs_elem.resize(elem + 1);
+      v->texture_refs_elem[elem] = name;
+      if (!elem) v->texture_ref = name;
+    } else if (!elem) {
+      v->texture_name = name;
+    }
+  }
+
+  bool parse_parameters(u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+      u32 type_off = 0, value_off = 0, flags = 0, annotations = 0;
+      if (!table_u32(&type_off) || !table_u32(&value_off) ||
+          !table_u32(&flags) || !table_u32(&annotations))
+        return false;
+      FxoType t;
+      if (!read_type(type_off, &t, 0, nullptr)) return false;
+      FxValue v;
+      fill_value_shape(t, &v);
+      v.flags = flags & 7;
+      v.literal = (flags & 2) != 0;
+      const u32 elements = t.elements ? t.elements : 1;
+      if (t.cls == PC_OBJECT && t.type >= PT_SAMPLER &&
+          t.type <= PT_SAMPLERCUBE) {
+        vector<u32> texture_ids;
+        if (!read_sampler_states(value_off, elements, (int)i,
+                                 &v.sampler_states_elem, &texture_ids))
+          return false;
+        if (!v.sampler_states_elem.empty())
+          v.sampler_states = v.sampler_states_elem[0];
+        v.data.assign(v.bytes < 4 ? 4 : v.bytes, 0);
+        // Texture object ids ride in the data words until resolution.
+        for (u32 e = 0; e < elements && e < texture_ids.size(); ++e)
+          memcpy(v.data.data() + e * 4, &texture_ids[e], 4);
+      } else {
+        const u8* p = nullptr;
+        if (!pool_bytes(value_off, t.bytes, &p)) return false;
+        v.data.assign(p, p + t.bytes);
+        if (v.data.size() < 4) v.data.resize(4, 0);
+      }
+      d->params.push_back(v);
+      if (!read_annotations(annotations, 0, (int)i)) return false;
+    }
+    return true;
+  }
+
+  // Decode one pass state record into the pass (shader assignments become
+  // slots only; their bytecode resolves with the object tables).
+  bool decode_state(u32 op, u32 index, const FxoType& t, u32 value_off,
+                    FxPass* pass, int pass_idx, u32 slot_idx) {
+    static const u32 render_ids[103] = {
+        7, 8, 9, 14, 15, 16, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 34, 35,
+        36, 37, 38, 48, 52, 53, 54, 55, 56, 57, 58, 59, 60, 128, 129, 130,
+        131, 132, 133, 134, 135, 136, 137, 139, 140, 141, 142, 143, 145, 146,
+        147, 148, 151, 152, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163,
+        165, 166, 167, 168, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180,
+        181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194,
+        195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209};
+    static const u32 tss_ids[18] = {1, 26, 2, 3, 4, 27, 5, 6, 28,
+                                    7, 8, 9, 10, 11, 22, 23, 24, 32};
+    Slot slot;
+    slot.pass = pass_idx;
+    if (op > 178) {
+      char line[96];
+      snprintf(line, sizeof(line), "unsupported pass state operation %u",
+               op);
+      return fail(line);
+    }
+    const bool is_object = t.cls == PC_OBJECT;
+    const bool is_sampler = is_object && t.type >= PT_SAMPLER &&
+                            t.type <= PT_SAMPLERCUBE;
+    vector<u32> words;
+    vector<float> floats;
+    u32 object_id = 0;
+    if (is_sampler) {
+      // Inline sampler_state block; resolved below with the state.
+    } else if (is_object) {
+      if (!pool_word(value_off, &object_id)) return false;
+    } else {
+      const u8* p = nullptr;
+      if (!pool_bytes(value_off, t.bytes, &p)) return false;
+      words.resize(t.bytes / 4);
+      if (!words.empty()) memcpy(words.data(), p, t.bytes);
+      floats.resize(words.size());
+      for (size_t i = 0; i < words.size(); ++i) {
+        if (t.type == PT_FLOAT) {
+          float f;
+          memcpy(&f, &words[i], 4);
+          floats[i] = f;
+        } else {
+          floats[i] = (float)(i32)words[i];
+        }
+      }
+    }
+    const auto scalar_word = [&]() -> u32 {
+      if (words.empty()) return 0;
+      if (floats.size() >= 3 && t.type == PT_FLOAT) {
+        // A float4 colour state packs to an ARGB dword.
+        const auto channel = [](float f) -> u32 {
+          if (!(f > 0.0f)) return 0;
+          if (f >= 1.0f) return 255;
+          return (u32)(f * 255.0f + 0.5f);
+        };
+        const u32 a = floats.size() >= 4 ? channel(floats[3]) : 255;
+        return (a << 24) | (channel(floats[0]) << 16) |
+               (channel(floats[1]) << 8) | channel(floats[2]);
+      }
+      return words[0];
+    };
+
+    FxState st;
+    char raw[160];
+    if (op == 146 || op == 147) {
+      slot.vertex = op == 146 ? 1 : 0;
+      slot.object_id = object_id;
+      snprintf(raw, sizeof(raw), "%sShader = <object %u>",
+               slot.vertex ? "Vertex" : "Pixel", object_id);
+      pass->raw.push_back(raw);
+      pass_slots[pass_idx].push_back(slot);
+      (void)slot_idx;
+      return true;
+    }
+    if (op <= 102) {
+      st.kind = 0;
+      st.a = render_ids[op];
+      st.value = scalar_word();
+    } else if (op <= 120) {
+      st.kind = 4;
+      st.a = index;
+      st.b = tss_ids[op - 103];
+      st.value = scalar_word();
+    } else if (op == 121) {
+      st.kind = 10;
+      st.vec = floats.empty() ? vector<float>(1, 0.0f) : floats;
+    } else if (op == 122) {
+      st.kind = 9;
+      st.value = scalar_word();
+    } else if (op <= 126) {
+      st.kind = 5;
+      st.a = op == 123 ? 3 : op == 124 ? 2 : op == 125 ? 256 + index
+                                                        : 16 + index;
+      st.vec = floats;
+    } else if (op <= 131) {
+      st.kind = 6;
+      st.a = op - 127;
+      st.vec = floats;
+    } else if (op <= 144) {
+      st.kind = 7;
+      st.a = index;
+      st.b = op - 132;
+      st.value = scalar_word();
+      st.vec = floats;
+    } else if (op == 145) {
+      st.kind = 8;
+      st.a = index;
+      st.value = scalar_word();
+    } else if (op <= 163) {
+      static const u32 kinds[16] = {0, 1, 2, 0, 0, 0, 0, 0,
+                                    3, 4, 5, 3, 3, 3, 3, 3};
+      st.kind = 11;
+      st.a = kinds[op - 148];
+      st.b = index;
+      const u32 regs = t.cls == PC_MATRIX_ROWS ||
+                               t.cls == PC_MATRIX_COLUMNS
+                           ? t.rows * (t.elements ? t.elements : 1)
+                           : (t.elements ? t.elements : 1);
+      st.value = regs;
+      st.vec.assign((size_t)regs * 4, 0.0f);
+      if (t.cls == PC_MATRIX_ROWS || t.cls == PC_MATRIX_COLUMNS) {
+        for (u32 r = 0; r < t.rows && r < regs; ++r)
+          for (u32 k = 0; k < t.cols && k < 4; ++k) {
+            const u32 reg = t.cls == PC_MATRIX_ROWS ? r : k;
+            const u32 comp = t.cls == PC_MATRIX_ROWS ? k : r;
+            if (reg < regs && r * t.cols + k < floats.size())
+              st.vec[reg * 4 + comp] = floats[r * t.cols + k];
+          }
+      } else {
+        for (size_t i = 0; i < floats.size() && i < st.vec.size(); ++i)
+          st.vec[i] = floats[i];
+      }
+    } else if (op == 164) {
+      st.kind = 2;
+      st.a = index;
+      st.value = object_id;
+    } else if (op <= 177) {
+      st.kind = 1;
+      st.a = index;
+      st.b = op - 164;
+      st.value = scalar_word();
+    } else {  // 178: Sampler[stage] assignment
+      st.kind = 3;
+      st.a = index;
+      if (is_sampler) {
+        vector<vector<std::pair<u32, u32> > > per_elem;
+        vector<u32> texture_ids;
+        if (!read_sampler_states(value_off, 1, -1, &per_elem, &texture_ids))
+          return false;
+        st.samp_states = per_elem.empty()
+                             ? vector<std::pair<u32, u32> >()
+                             : per_elem[0];
+        st.value = texture_ids.empty() ? 0 : texture_ids[0];
+        // Sentinel: an inline block, not a NULL sampler assignment. The
+        // texture object id resolves into text/param below.
+        st.text = "\x01inline";
+      } else {
+        st.value = object_id;
+      }
+    }
+    slot.state = (int)pass->states.size();
+    slot.object_id = (st.kind == 2 || st.kind == 3) ? st.value : 0;
+    pass->states.push_back(st);
+    pass_slots[pass_idx].push_back(slot);
+    snprintf(raw, sizeof(raw), "state op %u[%u] = %u", op, index, st.value);
+    pass->raw.push_back(raw);
+    (void)slot_idx;
+    return true;
+  }
+
+  bool parse_techniques(u32 count) {
+    for (u32 ti = 0; ti < count; ++ti) {
+      u32 name_off = 0, annotations = 0, passes = 0;
+      if (!table_u32(&name_off) || !table_u32(&annotations) ||
+          !table_u32(&passes))
+        return false;
+      FxTechnique technique;
+      if (!pool_string(name_off, &technique.name)) return false;
+      d->techniques.push_back(technique);
+      if (!read_annotations(annotations, 1, (int)ti)) return false;
+      if (passes > 4096) return fail("technique has too many passes");
+      for (u32 pi = 0; pi < passes; ++pi) {
+        u32 pass_name = 0, pass_annotations = 0, states = 0;
+        if (!table_u32(&pass_name) || !table_u32(&pass_annotations) ||
+            !table_u32(&states))
+          return false;
+        FxPass pass;
+        pass.technique = (int)ti;
+        if (!pool_string(pass_name, &pass.name)) return false;
+        const int pass_idx = (int)d->passes.size();
+        d->passes.push_back(pass);
+        pass_slots.push_back(vector<Slot>());
+        d->techniques[ti].passes.push_back(pass_idx);
+        if (!read_annotations(pass_annotations, 2, pass_idx)) return false;
+        if (states > 65536) return fail("pass has too many states");
+        for (u32 si = 0; si < states; ++si) {
+          u32 op = 0, index = 0, type_off = 0, value_off = 0;
+          if (!table_u32(&op) || !table_u32(&index) ||
+              !table_u32(&type_off) || !table_u32(&value_off))
+            return false;
+          FxoType t;
+          if (!read_type(type_off, &t, 0, nullptr)) return false;
+          if (!decode_state(op, index, t, value_off, &d->passes[pass_idx],
+                            pass_idx, si))
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool parse_objects() {
+    u32 small = 0, large = 0;
+    if (!table_u32(&small) || !table_u32(&large)) return false;
+    if (small > 65536 || large > 65536)
+      return fail("object table too large");
+    for (u32 i = 0; i < small; ++i) {
+      u32 id = 0, len = 0;
+      if (!table_u32(&id) || !table_u32(&len)) return false;
+      const u32 padded = (len + 3) & ~3u;
+      if ((u32)(end - cur) < padded)
+        return fail("small object overruns the file");
+      if (!id || id >= objects.size())
+        return fail("small object id out of range");
+      if (objects[id].defined) return fail("duplicate object definition");
+      objects[id].payload = cur;
+      objects[id].len = len;
+      objects[id].defined = true;
+      cur += padded;
+    }
+    for (u32 i = 0; i < large; ++i) {
+      Resource r;
+      if (!table_u32(&r.technique) || !table_u32(&r.index) ||
+          !table_u32(&r.element) || !table_u32(&r.state) ||
+          !table_u32(&r.usage))
+        return false;
+      u32 len = 0;
+      if (!table_u32(&len)) return false;
+      const u32 padded = (len + 3) & ~3u;
+      if ((u32)(end - cur) < padded)
+        return fail("large object overruns the file");
+      r.payload = cur;
+      r.len = len;
+      cur += padded;
+      resources.push_back(r);
+    }
+    return true;
+  }
+
+  // Bind one resource payload to its target state.
+  bool apply_resource(const Resource& r) {
+    if (r.usage > 2) {
+      char line[96];
+      snprintf(line, sizeof(line), "unsupported object usage %u", r.usage);
+      return fail(line);
+    }
+    if (r.technique == 0xffffffffu) {
+      // A parameter's sampler state, or the parameter object itself.
+      if (r.index >= d->params.size())
+        return fail("resource names a parameter that does not exist");
+      FxValue* v = &d->params[r.index];
+      SampRec* rec = nullptr;
+      for (size_t i = 0; i < samp_recs.size(); ++i)
+        if (samp_recs[i].param == (int)r.index &&
+            samp_recs[i].elem == r.element && samp_recs[i].rec == r.state)
+          rec = &samp_recs[i];
+      if (rec) {
+        if (rec->has_resource) return fail("duplicate resource for a state");
+        rec->has_resource = true;
+        rec->resolved = true;
+        if (rec->object_id && rec->object_id < objects.size() &&
+            !objects[rec->object_id].defined) {
+          objects[rec->object_id].payload = r.payload;
+          objects[rec->object_id].len = r.len;
+          objects[rec->object_id].defined = true;
+        }
+        if (r.usage == 2)
+          return fail("preshader expression on a sampler state");
+        const string name = payload_string(r.payload, r.len);
+        if (rec->op == 164) {
+          if (r.usage == 1 && !find_value(d, name.c_str()))
+            return fail("sampler texture references unknown parameter '" +
+                        name + "'");
+          assign_texture_name(v, r.element, name);
+        } else if (r.usage == 1) {
+          // A sampler state taken from a parameter: resolve it now to the
+          // parameter's current word is wrong (it can change), so this is
+          // recorded as a pass-style state instead -- not representable in
+          // the sampler block. Honest failure.
+          return fail("sampler state from a parameter is not supported");
+        }
+        return true;
+      }
+      // The parameter object itself (shader bytecode, texture/string name).
+      if (v->cls != PC_OBJECT)
+        return fail("resource targets a non-object parameter");
+      if (r.usage == 2) return fail("preshader expression on a parameter");
+      const string name = payload_string(r.payload, r.len);
+      if (v->type == PT_PIXELSHADER || v->type == PT_VERTEXSHADER) {
+        if (r.usage != 0) return fail("shader parameter from a reference");
+        return assign_shader_code(&v->shader_code, r.payload, r.len,
+                                  v->type == PT_VERTEXSHADER ? 1 : 0,
+                                  "parameter '" + v->name + "'");
+      }
+      if (r.usage == 1 && !find_value(d, name.c_str()))
+        return fail("parameter references unknown parameter '" + name + "'");
+      if (v->type == PT_STRING) {
+        v->str = name;
+      } else {
+        assign_texture_name(v, r.element, name);
+      }
+      return true;
+    }
+    if (r.technique >= d->techniques.size())
+      return fail("resource names a technique that does not exist");
+    const FxTechnique& technique = d->techniques[r.technique];
+    if (r.index >= technique.passes.size())
+      return fail("resource names a pass that does not exist");
+    const int pass_idx = technique.passes[r.index];
+    FxPass& pass = d->passes[pass_idx];
+    if (r.state >= pass_slots[pass_idx].size())
+      return fail("resource names a state that does not exist");
+    Slot& slot = pass_slots[pass_idx][r.state];
+    if (slot.has_resource) return fail("duplicate resource for a state");
+    slot.has_resource = true;
+    slot.resolved = true;
+    if (slot.object_id && slot.object_id < objects.size() &&
+        !objects[slot.object_id].defined) {
+      objects[slot.object_id].payload = r.payload;
+      objects[slot.object_id].len = r.len;
+      objects[slot.object_id].defined = true;
+    }
+    if (slot.vertex >= 0) {
+      vector<u32>* code = slot.vertex ? &pass.vs_code : &pass.ps_code;
+      string* param = slot.vertex ? &pass.vs_param : &pass.ps_param;
+      if (r.usage == 0)
+        return assign_shader_code(code, r.payload, r.len, slot.vertex,
+                                  "pass '" + pass.name + "'");
+      if (r.usage == 1) {
+        const string name = payload_string(r.payload, r.len);
+        if (!find_value(d, name.c_str()))
+          return fail("shader references unknown parameter '" + name + "'");
+        *param = name;
+        return true;
+      }
+      return fail("preshader expression on a shader assignment");
+    }
+    FxState& st = pass.states[slot.state];
+    if (r.usage == 2) {
+      if (r.len < 4) return fail("preshader resource is truncated");
+      const u32 name_len = rd32(r.payload);
+      if (name_len > r.len || r.len - name_len < 4)
+        return fail("preshader resource name overruns the payload");
+      const string name =
+          payload_string(r.payload + 4, name_len < r.len - 4
+                                           ? name_len
+                                           : r.len - 4);
+      if (!name.empty() && (st.kind == 2 || st.kind == 3))
+        return fail("array-selector preshader on an object state");
+      const u8* blob = r.payload + 4 + name_len;
+      const u32 blob_len = r.len - 4 - name_len;
+      if (blob_len % 4) return fail("preshader blob is not dword aligned");
+      FxPreshader ps;
+      string err;
+      if (!parse_preshader_blob((const u32*)blob, blob_len / 4, &ps, &err))
+        return fail("pass state preshader: " + err);
+      st.preshader = (int)d->preshaders.size();
+      d->preshaders.push_back(ps);
+      return true;
+    }
+    const string name = payload_string(r.payload, r.len);
+    if (r.usage == 1) {
+      if (!find_value(d, name.c_str()))
+        return fail("state references unknown parameter '" + name + "'");
+      FxValue* named = find_value(d, name.c_str());
+      if (st.kind == 3 && !st.text.empty() && named &&
+          !(named->type >= PT_SAMPLER && named->type <= PT_SAMPLERCUBE)) {
+        // Inline sampler block whose Texture names a parameter.
+        st.text = name;
+      } else {
+        st.param = name;
+        if (st.kind == 3) st.text.clear();
+      }
+      return true;
+    }
+    // Usage 0: the payload is the object itself.
+    if (st.kind == 2 || st.kind == 3) {
+      if (find_value(d, name.c_str()))
+        st.param = name;
+      else
+        st.text = name;
+      return true;
+    }
+    return fail("object payload on a non-object pass state");
+  }
+
+  // Resolve every object-id reference that no resource claimed.
+  bool resolve_objects() {
+    for (size_t i = 0; i < resources.size(); ++i)
+      if (!apply_resource(resources[i])) return false;
+    // Parameters and annotations.
+    for (size_t i = 0; i < d->params.size(); ++i) {
+      FxValue& v = d->params[i];
+      if (v.cls != PC_OBJECT) continue;
+      const u32 elements = v.elements ? v.elements : 1;
+      for (u32 e = 0; e < elements; ++e) {
+        u32 id = 0;
+        if (v.data.size() >= (e + 1) * 4)
+          memcpy(&id, v.data.data() + e * 4, 4);
+        if (!id) continue;
+        const u8* payload = nullptr;
+        u32 len = 0;
+        if (!object_payload(id, &payload, &len)) return false;
+        if (v.type == PT_PIXELSHADER || v.type == PT_VERTEXSHADER) {
+          if (!e && !assign_shader_code(&v.shader_code, payload, len,
+                                        v.type == PT_VERTEXSHADER ? 1 : 0,
+                                        "parameter '" + v.name + "'"))
+            return false;
+        } else if (v.type == PT_STRING) {
+          if (!e) v.str = payload_string(payload, len);
+        } else if (v.type >= PT_SAMPLER && v.type <= PT_SAMPLERCUBE) {
+          // The sampler's Texture object for this element, unless a
+          // resource already named it.
+          bool claimed = false;
+          for (size_t s = 0; s < samp_recs.size(); ++s)
+            if (samp_recs[s].param == (int)i && samp_recs[s].elem == e &&
+                samp_recs[s].op == 164 && samp_recs[s].resolved)
+              claimed = true;
+          if (!claimed)
+            assign_texture_name(&v, e, payload_string(payload, len));
+        } else {
+          assign_texture_name(&v, e, payload_string(payload, len));
+        }
+      }
+    }
+    for (size_t i = 0; i < d->annotations.size(); ++i) {
+      FxValue& v = d->annotations[i];
+      if (v.type != PT_STRING || v.data.size() < 4) continue;
+      u32 id = 0;
+      memcpy(&id, v.data.data(), 4);
+      if (!id) continue;
+      const u8* payload = nullptr;
+      u32 len = 0;
+      if (!object_payload(id, &payload, &len)) return false;
+      v.str = payload_string(payload, len);
+    }
+    // Pass states and shader assignments.
+    for (size_t pi = 0; pi < d->passes.size(); ++pi) {
+      FxPass& pass = d->passes[pi];
+      for (size_t si = 0; si < pass_slots[pi].size(); ++si) {
+        Slot& slot = pass_slots[pi][si];
+        if (slot.resolved) continue;
+        const u8* payload = nullptr;
+        u32 len = 0;
+        if (!object_payload(slot.object_id, &payload, &len)) return false;
+        if (slot.vertex >= 0) {
+          vector<u32>* code = slot.vertex ? &pass.vs_code : &pass.ps_code;
+          bool* null_flag = slot.vertex ? &pass.vs_null : &pass.ps_null;
+          if (!slot.object_id || !len) {
+            *null_flag = true;
+          } else if (!assign_shader_code(code, payload, len, slot.vertex,
+                                         "pass '" + pass.name + "'")) {
+            return false;
+          }
+          continue;
+        }
+        FxState& st = pass.states[slot.state];
+        if (st.kind == 2 || st.kind == 3) {
+          const bool inline_sampler =
+              st.kind == 3 && st.text == "\x01inline";
+          if (!slot.object_id || !len) {
+            if (inline_sampler) st.text.clear();
+            // st.value stays 0: a NULL texture/sampler assignment.
+          } else {
+            const string name = payload_string(payload, len);
+            if (inline_sampler) {
+              st.text = name;
+            } else if (find_value(d, name.c_str())) {
+              st.param = name;
+            } else {
+              st.text = name;
+            }
+          }
+        }
+        // Numeric states carry their value inline; nothing to resolve.
+      }
+    }
+    return true;
+  }
+};
+
+bool parse_binary_effect(const u8* data, u32 len, FxData* d, string* error) {
+  const u8* original = data;
+  const u32 original_len = len;
+  if (len < 8) {
+    *error = "d3dx9: binary effect (.fxo) is truncated\n";
+    return false;
+  }
+  u32 token = rd32(data);
+  if (token == 0xbcf00bcfu) {  // XNA 4 wrapper around a plain .fxo
+    const u32 inner = rd32(data + 4);
+    if (inner < 8 || inner > len || len - inner < 8) {
+      *error = "d3dx9: binary effect (.fxo) XNA wrapper is malformed\n";
+      return false;
+    }
+    data += inner;
+    len -= inner;
+    token = rd32(data);
+  }
+  if (token != 0xfeff0901u) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "d3dx9: unsupported binary effect version token 0x%08x "
+             "(only fx_2_0 .fxo, 0xfeff0901)\n",
+             token);
+    *error = line;
+    return false;
+  }
+  const u32 table_off = rd32(data + 4);
+  if (table_off > len - 8) {
+    *error = "d3dx9: binary effect (.fxo) table offset out of range\n";
+    return false;
+  }
+  FxoParser parser;
+  parser.pool = data + 8;
+  parser.pool_len = table_off;
+  parser.cur = data + 8 + table_off;
+  parser.end = data + len;
+  parser.d = d;
+  u32 params = 0, techniques = 0, functions = 0, objects = 0;
+  if (!parser.table_u32(&params) || !parser.table_u32(&techniques) ||
+      !parser.table_u32(&functions) || !parser.table_u32(&objects)) {
+    *error = parser.error;
+    return false;
+  }
+  (void)functions;  // not reported: no function table is stored
+  if (params > 65536 || techniques > 4096 || objects > 65536) {
+    *error = "d3dx9: binary effect (.fxo) table counts out of range\n";
+    return false;
+  }
+  parser.object_count = objects;
+  parser.objects.resize(objects ? objects : 1);
+  if (!parser.parse_parameters(params) ||
+      !parser.parse_techniques(techniques) || !parser.parse_objects() ||
+      !parser.resolve_objects()) {
+    *error = parser.error;
+    return false;
+  }
+  build_children(d);
+  d->binary.assign(original, original + original_len);
+  return true;
+}
+
 // ---- object creation ------------------------------------------------------
 struct FxMacroIn { const char* name; const char* definition; };
 
@@ -3179,23 +5096,6 @@ string effect_text(const u8* data, u32 len) {
 int create_object(const void* src, u32 len, const void* defines, void* include,
                   const char* skip_constants, u32 flags, bool compiler,
                   void* device, void* pool, void** errors, void** out) {
-  const string raw = effect_text((const u8*)src, len);
-  if (raw.empty()) {
-    set_error(errors,
-              "d3dx9: compiled binary effect (.fxo) is not supported; "
-              "this bridge parses .fx source\n");
-    return E_NOTIMPL_FX;
-  }
-  vector<FxMacro> macros;
-  if (defines) {
-    const FxMacroIn* in = (const FxMacroIn*)defines;
-    for (int i = 0; in[i].name && i < 256; ++i) {
-      FxMacro m;
-      m.name = in[i].name;
-      m.value = in[i].definition ? in[i].definition : "1";
-      macros.push_back(m);
-    }
-  }
   FxObject* o = new FxObject();
   o->vtbl = compiler ? compiler_vtbl() : effect_vtbl();
   o->ref = 1;
@@ -3215,11 +5115,42 @@ int create_object(const void* src, u32 len, const void* defines, void* include,
     }
   }
   string error;
-  const string text = preprocess_fx(raw, &macros, include, 0);
-  if (!parse_effect_text(text, &o->data, &error)) {
-    set_error(errors, error);
-    delete o;
-    return E_FAIL_FX;
+  const u32 token = len >= 4 ? rd32((const u8*)src) : 0;
+  const bool binary = token == 0xfeff0901u || token == 0xbcf00bcfu ||
+                      (token >> 16) == 0xfeffu;
+  if (binary) {
+    // Compiled .fxo: defines and includes do not apply.
+    if (!parse_binary_effect((const u8*)src, len, &o->data, &error)) {
+      trt_core_log(error.c_str());
+      set_error(errors, error);
+      delete o;
+      return D3DXERR_INVALIDDATA_FX;
+    }
+  } else {
+    const string raw = effect_text((const u8*)src, len);
+    if (raw.empty()) {
+      set_error(errors,
+                "d3dx9: effect data is neither .fx source nor a binary "
+                ".fxo (fx_2_0)\n");
+      delete o;
+      return D3DXERR_INVALIDDATA_FX;
+    }
+    vector<FxMacro> macros;
+    if (defines) {
+      const FxMacroIn* in = (const FxMacroIn*)defines;
+      for (int i = 0; in[i].name && i < 256; ++i) {
+        FxMacro m;
+        m.name = in[i].name;
+        m.value = in[i].definition ? in[i].definition : "1";
+        macros.push_back(m);
+      }
+    }
+    const string text = preprocess_fx(raw, &macros, include, 0);
+    if (!parse_effect_text(text, &o->data, &error)) {
+      set_error(errors, error);
+      delete o;
+      return E_FAIL_FX;
+    }
   }
   o->current_technique = o->data.techniques.empty() ? -1 : 0;
   attach_pool(o);
