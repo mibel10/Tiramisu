@@ -220,6 +220,83 @@ i32 TRT_STDCALL trt_agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth(
   return 1;  // AGS_FAILURE
 }
 
+// ---- TLOU: AGS DX12 extensions + agsCheckDriverVersion --------------------
+// The Last of Us Part I imports agsDriverExtensionsDX12_* and
+// agsCheckDriverVersion from amd_ags_x64.dll; only the DX11 set above was
+// registered, so those imports dangled. Same honest shape as DX11: the
+// console has no AMD driver-extension surface, every entry point returns
+// AGS_FAILURE (1) and engines take their non-AGS path. AGS is __cdecl, so
+// a generic argument list is ABI-safe on both x64 and x86.
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_CreateDevice(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_CreateDevice -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_DestroyDevice(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_DestroyDevice -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_PushMarker(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_PushMarker -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_PopMarker(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_PopMarker -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_SetMarker(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_SetMarker -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_SetMaxAsyncCompileQueueDepth(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_SetMaxAsyncCompileQueueDepth -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_SetDiskShaderCacheEnabled(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_SetDiskShaderCacheEnabled -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_SetMaxAsyncCompileThreadCount(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_SetMaxAsyncCompileThreadCount -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_NotifyResourceBeginWrites(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_NotifyResourceBeginWrites -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsDriverExtensionsDX12_NotifyResourceEndWrites(void*, void*, void*, void*) {
+  static std::atomic<char> once{0};
+  if (!once.exchange(1))
+    nvlog("amd_ags: agsDriverExtensionsDX12_NotifyResourceEndWrites -> AGS_FAILURE (1) (honest stub)");
+  return 1;  // AGS_FAILURE
+}
+i32 TRT_STDCALL trt_agsCheckDriverVersion(const char* reported,
+                                          unsigned required) {
+  (void)reported; (void)required;
+  static std::atomic<char> once{0};
+  if (!once.exchange(1)) {
+    nvlog("amd_ags: agsCheckDriverVersion -> AGS_FAILURE (1) (honest stub)");
+  }
+  return 1;  // AGS_FAILURE: no AMD driver version to check against
+}
+
 // ---- registration ----------------------------------------------------------
 static const trt_named_fn k_nvapi_fns[] = {
     {"NvAPI_Initialize", (void*)&trt_NvAPI_Initialize},
@@ -285,6 +362,17 @@ int trt_bridge_register_nvapi(void) {
       {"agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth", (void*)&trt_agsDriverExtensionsDX11_SetMaxAsyncCompileQueueDepth},
       {"agsDriverExtensionsDX11_SetDiskShaderCacheEnabled", (void*)&trt_agsDriverExtensionsDX11_SetDiskShaderCacheEnabled},
       {"agsDriverExtensionsDX11_SetMaxAsyncCompileThreadCount", (void*)&trt_agsDriverExtensionsDX11_SetMaxAsyncCompileThreadCount},
+      {"agsDriverExtensionsDX12_CreateDevice", (void*)&trt_agsDriverExtensionsDX12_CreateDevice},
+      {"agsDriverExtensionsDX12_DestroyDevice", (void*)&trt_agsDriverExtensionsDX12_DestroyDevice},
+      {"agsDriverExtensionsDX12_PushMarker", (void*)&trt_agsDriverExtensionsDX12_PushMarker},
+      {"agsDriverExtensionsDX12_PopMarker", (void*)&trt_agsDriverExtensionsDX12_PopMarker},
+      {"agsDriverExtensionsDX12_SetMarker", (void*)&trt_agsDriverExtensionsDX12_SetMarker},
+      {"agsDriverExtensionsDX12_SetMaxAsyncCompileQueueDepth", (void*)&trt_agsDriverExtensionsDX12_SetMaxAsyncCompileQueueDepth},
+      {"agsDriverExtensionsDX12_SetDiskShaderCacheEnabled", (void*)&trt_agsDriverExtensionsDX12_SetDiskShaderCacheEnabled},
+      {"agsDriverExtensionsDX12_SetMaxAsyncCompileThreadCount", (void*)&trt_agsDriverExtensionsDX12_SetMaxAsyncCompileThreadCount},
+      {"agsDriverExtensionsDX12_NotifyResourceBeginWrites", (void*)&trt_agsDriverExtensionsDX12_NotifyResourceBeginWrites},
+      {"agsDriverExtensionsDX12_NotifyResourceEndWrites", (void*)&trt_agsDriverExtensionsDX12_NotifyResourceEndWrites},
+      {"agsCheckDriverVersion", (void*)&trt_agsCheckDriverVersion},
   };
   trt_module_register("amd_ags_x64.dll", TRT_ROUTE_BUILTIN, k_amdags_fns,
                       (int)(sizeof(k_amdags_fns) / sizeof(k_amdags_fns[0])));

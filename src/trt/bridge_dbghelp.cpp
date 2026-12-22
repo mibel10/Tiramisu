@@ -714,6 +714,36 @@ int TRT_GUEST_ABI dbg_MakeSureDirectoryPathExists(const char* dir_path) {
   return 1;
 }
 
+// ---- imagehlp certificate APIs (TLOU import surface) ---------------------
+// ImageEnumerateCertificates / ImageGetCertificateHeader /
+// ImageGetCertificateData: guest images here carry no Authenticode
+// certificate table we can read, so the documented failure for an
+// unsigned image is the honest answer: FALSE + ERROR_NOT_FOUND (1168),
+// counts/lengths zeroed. Never fabricate a certificate.
+int TRT_GUEST_ABI dbg_ImageEnumerateCertificates(void* file, u32 type_filter,
+                                                 u32* cert_count,
+                                                 u32* indices,
+                                                 u32 index_count) {
+  (void)file; (void)type_filter; (void)indices; (void)index_count;
+  if (cert_count) *cert_count = 0;
+  trt_SetLastError(1168);  // ERROR_NOT_FOUND
+  return 0;
+}
+int TRT_GUEST_ABI dbg_ImageGetCertificateHeader(void* file, u32 index,
+                                                void* header) {
+  (void)file; (void)index; (void)header;
+  trt_SetLastError(1168);  // ERROR_NOT_FOUND
+  return 0;
+}
+int TRT_GUEST_ABI dbg_ImageGetCertificateData(void* file, u32 index,
+                                              void* cert,
+                                              u32* required_length) {
+  (void)file; (void)index; (void)cert;
+  if (required_length) *required_length = 0;
+  trt_SetLastError(1168);  // ERROR_NOT_FOUND
+  return 0;
+}
+
 int trt_bridge_register_dbghelp(void) {
   static const trt_named_fn k_fns[] = {
       {"SymInitialize", (void*)&dbg_SymInitializeA},
@@ -779,6 +809,18 @@ int trt_bridge_register_dbghelp(void) {
   // dbgcore: the dump-write engine MiniDumpWriteDump sits on — same surface
   trt_module_register("dbgcore.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  // imagehlp.dll: historically the same Sym*/Image* surface as dbghelp,
+  // plus the certificate APIs above (TLOU imports them from imagehlp).
+  trt_module_register("imagehlp.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  static const trt_named_fn k_imagehlp_cert_fns[] = {
+      {"ImageEnumerateCertificates", (void*)&dbg_ImageEnumerateCertificates},
+      {"ImageGetCertificateHeader", (void*)&dbg_ImageGetCertificateHeader},
+      {"ImageGetCertificateData", (void*)&dbg_ImageGetCertificateData},
+  };
+  trt_module_register("imagehlp.dll", TRT_ROUTE_BUILTIN, k_imagehlp_cert_fns,
+                      (int)(sizeof(k_imagehlp_cert_fns) /
+                            sizeof(k_imagehlp_cert_fns[0])));
   return 0;
 }
 

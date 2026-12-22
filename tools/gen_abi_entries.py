@@ -110,6 +110,8 @@ SPEC_FOR_MODULE = {
     "d3dx11_47": "d3dx11_43",
     "dbgcore": "dbghelp",  # the crash dumper's exports live in dbghelp's spec
     "dbghelp": "dbghelp",
+    "imagehlp": "dbghelp",  # imagehlp exports live in dbghelp's spec
+    "odbc32": "odbc32",
     "ddraw": "ddraw",
     "dhcpcsvc": "dhcpcsvc",
     "dinput": "dinput",
@@ -191,6 +193,7 @@ SPEC_FOR_MODULE = {
     "xaudio2_7": "xaudio2_7",
     "xaudio2_8": "xaudio2_7",
     "xaudio2_9": "xaudio2_7",
+    "xaudio2_9redist": "xaudio2_7",
     "xinput1_1": "xinput1_4",
     "xinput1_2": "xinput1_4",
     "xinput1_3": "xinput1_4",
@@ -202,7 +205,44 @@ SPEC_FOR_MODULE = {
 # Names Wine spells differently from the Microsoft export, or that only exist
 # in the -arch=win32 line.  Nothing here needs a hint today; kept as the place
 # to record an override when a spec rename needs one.
-SYMBOL_ALIAS: dict[tuple[str, str], str] = {}
+SYMBOL_ALIAS: dict[tuple[str, str], str] = {
+    # Wine odbc32.spec stubs the A spellings; the unsuffixed export is
+    # the ANSI function with the identical signature.
+    ("odbc32", "SQLColAttributesA"): "SQLColAttributes",
+    ("odbc32", "SQLConnectA"): "SQLConnect",
+    ("odbc32", "SQLDescribeColA"): "SQLDescribeCol",
+    ("odbc32", "SQLErrorA"): "SQLError",
+    ("odbc32", "SQLExecDirectA"): "SQLExecDirect",
+    ("odbc32", "SQLGetCursorNameA"): "SQLGetCursorName",
+    ("odbc32", "SQLPrepareA"): "SQLPrepare",
+    ("odbc32", "SQLSetCursorNameA"): "SQLSetCursorName",
+    ("odbc32", "SQLColAttributeA"): "SQLColAttribute",
+    ("odbc32", "SQLGetConnectAttrA"): "SQLGetConnectAttr",
+    ("odbc32", "SQLGetDescFieldA"): "SQLGetDescField",
+    ("odbc32", "SQLGetDescRecA"): "SQLGetDescRec",
+    ("odbc32", "SQLGetDiagFieldA"): "SQLGetDiagField",
+    ("odbc32", "SQLGetStmtAttrA"): "SQLGetStmtAttr",
+    ("odbc32", "SQLSetConnectAttrA"): "SQLSetConnectAttr",
+    ("odbc32", "SQLColumnsA"): "SQLColumns",
+    ("odbc32", "SQLGetConnectOptionA"): "SQLGetConnectOption",
+    ("odbc32", "SQLGetInfoA"): "SQLGetInfo",
+    ("odbc32", "SQLGetTypeInfoA"): "SQLGetTypeInfo",
+    ("odbc32", "SQLSetConnectOptionA"): "SQLSetConnectOption",
+    ("odbc32", "SQLSpecialColumnsA"): "SQLSpecialColumns",
+    ("odbc32", "SQLStatisticsA"): "SQLStatistics",
+    ("odbc32", "SQLTablesA"): "SQLTables",
+    ("odbc32", "SQLBrowseConnectA"): "SQLBrowseConnect",
+    ("odbc32", "SQLColumnPrivilegesA"): "SQLColumnPrivileges",
+    ("odbc32", "SQLForeignKeysA"): "SQLForeignKeys",
+    ("odbc32", "SQLNativeSqlA"): "SQLNativeSql",
+    ("odbc32", "SQLPrimaryKeysA"): "SQLPrimaryKeys",
+    ("odbc32", "SQLProcedureColumnsA"): "SQLProcedureColumns",
+    ("odbc32", "SQLProceduresA"): "SQLProcedures",
+    ("odbc32", "SQLTablePrivilegesA"): "SQLTablePrivileges",
+    ("odbc32", "SQLDriversA"): "SQLDrivers",
+    ("odbc32", "SQLSetDescFieldA"): "SQLSetDescField",
+    ("odbc32", "SQLSetStmtAttrA"): "SQLSetStmtAttr",
+}
 
 # Extra specs to consult when the module registers a neighbour's exports too
 # (the d3dx10 runtimes ship the D3DX11 entry points as well).
@@ -256,6 +296,8 @@ MODULE_ALIAS = {
     "d3d12core": "d3d12",
     "shfolder": "shell32",
     "dbgcore": "dbghelp",
+    "imagehlp": "dbghelp",
+    "xaudio2_9redist": "xaudio2_9",
     "sspicli": "secur32",
 }
 
@@ -271,6 +313,7 @@ HEADERS_FOR_MODULE: dict[str, list[str]] = {
     "cryptui": ["cryptui"],
     "dbgcore": ["dbghelp"],
     "dbghelp": ["dbghelp"],
+    "imagehlp": ["dbghelp"],
     "mswsock": ["mswsock", "winsock2"],
     "ntdll": ["evntprov", "errhandlingapi"],
     "ncrypt": ["ncrypt"],
@@ -448,6 +491,56 @@ PINNED_MOD: dict[tuple[str, str], tuple[str, int, int, str]] = {
         (m, "#103"): ("stdcall", 1, 0, "src/trt/bridge_xinput.cpp:221 (XInputPowerOffController)")
         for m in ("xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinput9_1_0", "xinputuap")
     },
+    **{
+        (m, "#1"): ("stdcall", 3, 0,
+                    "xaudio2_9redist/xaudio2_9 ordinal 1 = XAudio2Create"
+                    "(ppXAudio2, Flags, XAudio2Processor)")
+        for m in ("xaudio2", "xaudio2_0", "xaudio2_1", "xaudio2_2",
+                  "xaudio2_3", "xaudio2_4", "xaudio2_5", "xaudio2_6",
+                  "xaudio2_7", "xaudio2_8", "xaudio2_9", "xaudio2_9redist")
+    },
+    # ODBC A-variant ordinals (Wine spec stubs them; arity is the
+    # unsuffixed ANSI export's, from odbc32.spec).
+    ("odbc32", "#206"): ("stdcall", 7, 0, "wine odbc32.spec SQLColAttributes"),
+    ("odbc32", "#207"): ("stdcall", 7, 0, "wine odbc32.spec SQLConnect"),
+    ("odbc32", "#208"): ("stdcall", 9, 0, "wine odbc32.spec SQLDescribeCol"),
+    ("odbc32", "#210"): ("stdcall", 8, 0, "wine odbc32.spec SQLError"),
+    ("odbc32", "#211"): ("stdcall", 3, 0, "wine odbc32.spec SQLExecDirect"),
+    ("odbc32", "#217"): ("stdcall", 4, 0, "wine odbc32.spec SQLGetCursorName"),
+    ("odbc32", "#219"): ("stdcall", 3, 0, "wine odbc32.spec SQLPrepare"),
+    ("odbc32", "#221"): ("stdcall", 3, 0, "wine odbc32.spec SQLSetCursorName"),
+    ("odbc32", "#227"): ("stdcall", 7, 0, "wine odbc32.spec SQLColAttribute"),
+    ("odbc32", "#232"): ("stdcall", 5, 0, "wine odbc32.spec SQLGetConnectAttr"),
+    ("odbc32", "#233"): ("stdcall", 6, 0, "wine odbc32.spec SQLGetDescField"),
+    ("odbc32", "#234"): ("stdcall", 11, 0, "wine odbc32.spec SQLGetDescRec"),
+    ("odbc32", "#235"): ("stdcall", 7, 0, "wine odbc32.spec SQLGetDiagField"),
+    ("odbc32", "#238"): ("stdcall", 5, 0, "wine odbc32.spec SQLGetStmtAttr"),
+    ("odbc32", "#239"): ("stdcall", 4, 0, "wine odbc32.spec SQLSetConnectAttr"),
+    ("odbc32", "#240"): ("stdcall", 9, 0, "wine odbc32.spec SQLColumns"),
+    ("odbc32", "#242"): ("stdcall", 3, 0, "wine odbc32.spec SQLGetConnectOption"),
+    ("odbc32", "#245"): ("stdcall", 5, 0, "wine odbc32.spec SQLGetInfo"),
+    ("odbc32", "#247"): ("stdcall", 2, 0, "wine odbc32.spec SQLGetTypeInfo"),
+    ("odbc32", "#250"): ("stdcall", 3, 0, "wine odbc32.spec SQLSetConnectOption"),
+    ("odbc32", "#252"): ("stdcall", 10, 0, "wine odbc32.spec SQLSpecialColumns"),
+    ("odbc32", "#253"): ("stdcall", 9, 0, "wine odbc32.spec SQLStatistics"),
+    ("odbc32", "#254"): ("stdcall", 9, 0, "wine odbc32.spec SQLTables"),
+    ("odbc32", "#255"): ("stdcall", 6, 0, "wine odbc32.spec SQLBrowseConnect"),
+    ("odbc32", "#256"): ("stdcall", 9, 0, "wine odbc32.spec SQLColumnPrivileges"),
+    ("odbc32", "#260"): ("stdcall", 13, 0, "wine odbc32.spec SQLForeignKeys"),
+    ("odbc32", "#262"): ("stdcall", 6, 0, "wine odbc32.spec SQLNativeSql"),
+    ("odbc32", "#265"): ("stdcall", 7, 0, "wine odbc32.spec SQLPrimaryKeys"),
+    ("odbc32", "#266"): ("stdcall", 9, 0, "wine odbc32.spec SQLProcedureColumns"),
+    ("odbc32", "#267"): ("stdcall", 7, 0, "wine odbc32.spec SQLProcedures"),
+    ("odbc32", "#270"): ("stdcall", 7, 0, "wine odbc32.spec SQLTablePrivileges"),
+    ("odbc32", "#271"): ("stdcall", 8, 0, "wine odbc32.spec SQLDrivers"),
+    ("odbc32", "#273"): ("stdcall", 5, 0, "wine odbc32.spec SQLSetDescField"),
+    ("odbc32", "#276"): ("stdcall", 4, 0, "wine odbc32.spec SQLSetStmtAttr"),
+    ("imagehlp", "ImageEnumerateCertificates"): (
+        "stdcall", 5, 0, "imagehlp.h ImageEnumerateCertificates(HANDLE, WORD, PDWORD, PDWORD, DWORD)"),
+    ("imagehlp", "ImageGetCertificateHeader"): (
+        "stdcall", 3, 0, "imagehlp.h ImageGetCertificateHeader(HANDLE, DWORD, LPWIN_CERTIFICATE)"),
+    ("imagehlp", "ImageGetCertificateData"): (
+        "stdcall", 4, 0, "imagehlp.h ImageGetCertificateData(HANDLE, DWORD, LPWIN_CERTIFICATE, PDWORD)"),
     ("steamclient64", "CreateInterface"): (
         "cdecl", 1, 0, "src/trt/bridge_steam.h:133 (trt_SteamInternal_CreateInterface(version))"),
     ("steamclient64", "SteamClient"): (

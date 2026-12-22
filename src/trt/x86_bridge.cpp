@@ -1142,6 +1142,7 @@ static const char* abi_module_alias(const char* mod) {
         {"wsock32", "ws2_32"}, {"dstoragecore", "dstorage"},
         {"sechost", "advapi32"}, {"d3d12core", "d3d12"},
         {"shfolder", "shell32"}, {"dbgcore", "dbghelp"},
+        {"imagehlp", "dbghelp"}, {"xaudio2_9redist", "xaudio2_9"},
         {"sspicli", "secur32"},
     };
     for (const auto& a : k_alias)
