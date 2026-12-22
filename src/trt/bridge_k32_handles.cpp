@@ -17,6 +17,7 @@
 #include "pe.h"
 #include "thunk.h"
 #include "trt.h"
+#include "apiset.h"
 
 #include <atomic>
 #include <chrono>
@@ -793,6 +794,190 @@ int TRT_STDCALL k_Console5ArgsFail(void* h, u32 a, u32 b, u32 c, u32* d) {
   return 0;
 }
 
+
+// Headless console screen buffer (Sven Co-op svends.exe telemetry):
+// ReadConsoleOutputCharacterA / WriteConsoleOutputAttribute were the last
+// missing console surface. There is no visible AppContainer console, but
+// the screen buffer itself is real state: dedicated-server style guests
+// write characters/attributes and read them back, so the buffer is kept
+// in memory (80x25, space + 0x07 default) exactly like a conhost buffer
+// nobody is looking at. Std output/error pseudo-handles (-11/-12) and
+// input (-10) address it; anything else is ERROR_INVALID_HANDLE.
+struct k_console_cell { unsigned short ch; unsigned short attr; };
+constexpr int k_console_w = 80;
+constexpr int k_console_h = 25;
+k_console_cell k_console_cells[k_console_w * k_console_h];
+bool k_console_init = false;
+std::mutex k_console_mu;
+
+void k_console_ensure_locked() {
+  if (k_console_init) return;
+  for (auto& c : k_console_cells) { c.ch = ' '; c.attr = 0x07; }
+  k_console_init = true;
+}
+bool k_console_handle_ok(void* h) {
+  const long long v = (long long)(long)(uintptr_t)h;
+  return v == -10 || v == -11 || v == -12;
+}
+// COORD is passed by value: X in low 16 bits, Y in high 16 bits.
+int k_console_index(unsigned int coord, int offset) {
+  const int x = (short)(coord & 0xFFFFu);
+  const int y = (short)(coord >> 16);
+  const int lin = y * k_console_w + x + offset;
+  return (lin >= 0 && lin < k_console_w * k_console_h) ? lin : -1;
+}
+
+int TRT_STDCALL k_ReadConsoleOutputCharacterA(void* h, char* buf, u32 len,
+                                              u32 coord, u32* read_out) {
+  if (read_out) *read_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  if (!buf && len) { trt_SetLastError(k_err_invalid_param); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    buf[n] = (char)(k_console_cells[idx].ch & 0xFF);
+  }
+  if (read_out) *read_out = n;
+  return 1;
+}
+int TRT_STDCALL k_ReadConsoleOutputCharacterW(void* h, unsigned short* buf,
+                                              u32 len, u32 coord,
+                                              u32* read_out) {
+  if (read_out) *read_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  if (!buf && len) { trt_SetLastError(k_err_invalid_param); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    buf[n] = k_console_cells[idx].ch;
+  }
+  if (read_out) *read_out = n;
+  return 1;
+}
+int TRT_STDCALL k_WriteConsoleOutputCharacterA(void* h, const char* buf,
+                                               u32 len, u32 coord,
+                                               u32* written_out) {
+  if (written_out) *written_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  if (!buf && len) { trt_SetLastError(k_err_invalid_param); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    k_console_cells[idx].ch = (unsigned char)buf[n];
+  }
+  if (written_out) *written_out = n;
+  return 1;
+}
+int TRT_STDCALL k_WriteConsoleOutputCharacterW(void* h,
+                                               const unsigned short* buf,
+                                               u32 len, u32 coord,
+                                               u32* written_out) {
+  if (written_out) *written_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  if (!buf && len) { trt_SetLastError(k_err_invalid_param); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    k_console_cells[idx].ch = buf[n];
+  }
+  if (written_out) *written_out = n;
+  return 1;
+}
+int TRT_STDCALL k_WriteConsoleOutputAttribute(void* h,
+                                              const unsigned short* attrs,
+                                              u32 len, u32 coord,
+                                              u32* written_out) {
+  if (written_out) *written_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  if (!attrs && len) { trt_SetLastError(k_err_invalid_param); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    k_console_cells[idx].attr = attrs[n];
+  }
+  if (written_out) *written_out = n;
+  return 1;
+}
+int TRT_STDCALL k_ReadConsoleOutputAttribute(void* h, unsigned short* attrs,
+                                             u32 len, u32 coord,
+                                             u32* read_out) {
+  if (read_out) *read_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  if (!attrs && len) { trt_SetLastError(k_err_invalid_param); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    attrs[n] = k_console_cells[idx].attr;
+  }
+  if (read_out) *read_out = n;
+  return 1;
+}
+int TRT_STDCALL k_FillConsoleOutputCharacterA(void* h, char ch, u32 len,
+                                              u32 coord, u32* written_out) {
+  if (written_out) *written_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    k_console_cells[idx].ch = (unsigned char)ch;
+  }
+  if (written_out) *written_out = n;
+  return 1;
+}
+int TRT_STDCALL k_FillConsoleOutputCharacterW(void* h, unsigned short ch,
+                                              u32 len, u32 coord,
+                                              u32* written_out) {
+  if (written_out) *written_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    k_console_cells[idx].ch = ch;
+  }
+  if (written_out) *written_out = n;
+  return 1;
+}
+int TRT_STDCALL k_FillConsoleOutputAttribute(void* h, unsigned short attr,
+                                             u32 len, u32 coord,
+                                             u32* written_out) {
+  if (written_out) *written_out = 0;
+  if (!k_console_handle_ok(h)) { trt_SetLastError(k_err_invalid_handle); return 0; }
+  std::lock_guard<std::mutex> lk(k_console_mu);
+  k_console_ensure_locked();
+  u32 n = 0;
+  for (; n < len; ++n) {
+    const int idx = k_console_index(coord, (int)n);
+    if (idx < 0) break;
+    k_console_cells[idx].attr = attr;
+  }
+  if (written_out) *written_out = n;
+  return 1;
+}
+
 u32 TRT_STDCALL k_GetLargestConsoleWindowSize(void* h) {
   (void)h;
   trt_SetLastError(k_err_invalid_handle);
@@ -921,12 +1106,18 @@ const trt_named_fn k_fns[] = {
     {"SetConsoleWindowInfo", (void*)&k_Console3ArgsFail, TRT_IMPL_NAMED_SILENT},
     {"GetLargestConsoleWindowSize", (void*)&k_GetLargestConsoleWindowSize, TRT_IMPL_NAMED_SILENT},
     {"PeekConsoleInputW", (void*)&k_Console4ArgsFail, TRT_IMPL_NAMED_SILENT},
-    {"FillConsoleOutputCharacterA", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
-    {"FillConsoleOutputCharacterW", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
-    {"FillConsoleOutputAttribute", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
-    {"WriteConsoleOutputCharacterA", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
-    {"WriteConsoleOutputCharacterW", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
-    {"WriteConsoleOutputAttribute", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"FillConsoleOutputCharacterA", (void*)&k_FillConsoleOutputCharacterA},
+    {"FillConsoleOutputCharacterW", (void*)&k_FillConsoleOutputCharacterW},
+    {"FillConsoleOutputAttribute", (void*)&k_FillConsoleOutputAttribute},
+    {"WriteConsoleOutputCharacterA", (void*)&k_WriteConsoleOutputCharacterA},
+    {"WriteConsoleOutputCharacterW", (void*)&k_WriteConsoleOutputCharacterW},
+    {"WriteConsoleOutputAttribute", (void*)&k_WriteConsoleOutputAttribute},
+    {"WriteConsoleOutputAttributeA", (void*)&k_WriteConsoleOutputAttribute},
+    {"ReadConsoleOutputCharacterA", (void*)&k_ReadConsoleOutputCharacterA},
+    {"ReadConsoleOutputCharacterW", (void*)&k_ReadConsoleOutputCharacterW},
+    {"ReadConsoleOutputAttribute", (void*)&k_ReadConsoleOutputAttribute},
+    {"ApiSetQueryApiSetPresence", (void*)&trt_ApiSetQueryApiSetPresence},
+    {"ApiSetQueryApiSetPresenceEx", (void*)&trt_ApiSetQueryApiSetPresenceEx},
     {"ScrollConsoleScreenBufferA", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
     {"ScrollConsoleScreenBufferW", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
     {"GetConsoleTitleA", (void*)&k_GetConsoleTitle, TRT_IMPL_NAMED_SILENT},

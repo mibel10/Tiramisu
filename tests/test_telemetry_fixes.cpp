@@ -13501,6 +13501,374 @@ static void test_sweep4_patterns(void) {
         "sweep4: kernel32!SetSearchPathMode validates flags");
 }
 
+
+// sweep5: 2026-12-22 queue-diagnosis items 1+3 remainder (Portal 36 /
+// Sven 14 / Wallpaper launcher / OpenGL legacy 12 / Quadrillion 22).
+extern "C" unsigned int* trt_dstorage_sdk_version_ptr(void);
+static i32 TRT_GUEST_ABI sweep5_mf_invoke(void* self, void* result);
+static void* g_sweep5_mf_self = nullptr;
+static void* g_sweep5_mf_result = nullptr;
+static i32 TRT_GUEST_ABI sweep5_mf_invoke(void* self, void* result) {
+  g_sweep5_mf_self = self;
+  g_sweep5_mf_result = result;
+  return 0;
+}
+
+static void test_sweep5_api_remainder(void) {
+  printf("[test_sweep5_api_remainder] Portal/Sven/Wallpaper/GL/DStorage remainder\n");
+  // Must-resolve sweep: Portal os-fallback surface (telemetry union) +
+  // Sven console/dlg surface. Regression guard for the whole patterns.
+  const struct { const char* mod; const char* sym; } kSweep[] = {
+      {"advapi32.dll", "RegCreateKeyExA"}, {"advapi32.dll", "RegEnumKeyExA"},
+      {"advapi32.dll", "RegEnumValueA"}, {"advapi32.dll", "RegQueryValueA"},
+      {"gdi32.dll", "CopyMetaFileA"}, {"gdi32.dll", "CreateDIBitmap"},
+      {"gdi32.dll", "CreateHatchBrush"}, {"gdi32.dll", "DPtoLP"},
+      {"gdi32.dll", "Escape"}, {"gdi32.dll", "GetBkColor"},
+      {"gdi32.dll", "GetLayout"}, {"gdi32.dll", "GetNearestPaletteIndex"},
+      {"gdi32.dll", "GetObjectType"}, {"gdi32.dll", "GetSystemPaletteEntries"},
+      {"gdi32.dll", "GetTextColor"}, {"gdi32.dll", "GetViewportExtEx"},
+      {"gdi32.dll", "GetWindowExtEx"}, {"gdi32.dll", "OffsetViewportOrgEx"},
+      {"gdi32.dll", "OffsetWindowOrgEx"}, {"gdi32.dll", "PtVisible"},
+      {"gdi32.dll", "RectVisible"}, {"gdi32.dll", "ScaleViewportExtEx"},
+      {"gdi32.dll", "ScaleWindowExtEx"}, {"gdi32.dll", "SetLayout"},
+      {"gdi32.dll", "SetROP2"}, {"gdi32.dll", "SetRectRgn"},
+      {"gdi32.dll", "SetViewportExtEx"}, {"gdi32.dll", "SetWindowExtEx"},
+      {"kernel32.dll", "CopyFileA"}, {"kernel32.dll", "GetFileAttributesExA"},
+      {"kernel32.dll", "GetLongPathNameA"},
+      {"kernel32.dll", "GetPrivateProfileIntA"},
+      {"kernel32.dll", "GetPrivateProfileStringA"},
+      {"kernel32.dll", "GetProfileIntA"}, {"kernel32.dll", "GetShortPathNameA"},
+      {"kernel32.dll", "GetVolumeInformationA"},
+      {"kernel32.dll", "GlobalAddAtomA"}, {"kernel32.dll", "GlobalDeleteAtom"},
+      {"kernel32.dll", "GlobalDeleteAtomA"}, {"kernel32.dll", "GlobalFindAtomA"},
+      {"kernel32.dll", "GlobalFlags"}, {"kernel32.dll", "GlobalGetAtomNameA"},
+      {"kernel32.dll", "GlobalHandle"},
+      {"kernel32.dll", "WritePrivateProfileStringA"},
+      {"kernel32.dll", "lstrcatA"},
+      {"shell32.dll", "DragQueryFileA"}, {"shell32.dll", "SHAppBarMessage"},
+      {"shell32.dll", "SHBrowseForFolderA"}, {"shell32.dll", "SHGetDesktopFolder"},
+      {"shell32.dll", "SHGetFileInfoA"}, {"shell32.dll", "SHGetPathFromIDListA"},
+      {"shell32.dll", "SHGetSpecialFolderLocation"},
+      {"shlwapi.dll", "PathFindExtensionA"}, {"shlwapi.dll", "PathIsUNCA"},
+      {"shlwapi.dll", "PathStripToRootA"},
+      {"user32.dll", "BeginDeferWindowPos"}, {"user32.dll", "CharUpperBuffA"},
+      {"user32.dll", "CopyAcceleratorTableA"},
+      {"user32.dll", "CreateAcceleratorTableA"},
+      {"user32.dll", "CreateDialogIndirectParamA"},
+      {"user32.dll", "DefFrameProcA"}, {"user32.dll", "DefMDIChildProcA"},
+      {"user32.dll", "DeferWindowPos"}, {"user32.dll", "GetDlgItemInt"},
+      {"user32.dll", "LoadStringA"}, {"user32.dll", "SetDlgItemInt"},
+      {"user32.dll", "LoadBitmapW"}, {"advapi32.dll", "RegDeleteKeyValueW"},
+      // Sven
+      {"kernel32.dll", "IsBadReadPtr"}, {"kernel32.dll", "IsBadStringPtrA"},
+      {"kernel32.dll", "IsBadWritePtr"},
+      {"kernel32.dll", "ReadConsoleOutputCharacterA"},
+      {"kernel32.dll", "ReadConsoleOutputCharacterW"},
+      {"kernel32.dll", "WriteConsoleOutputAttribute"},
+      {"kernel32.dll", "WriteConsoleOutputAttributeA"},
+      {"kernel32.dll", "WriteConsoleOutputCharacterA"},
+      {"kernel32.dll", "ReadConsoleOutputAttribute"},
+      {"kernel32.dll", "WriteConsoleInputA"},
+      {"opengl32.dll", "glVertex3i"},
+      // Wallpaper remainder + GL uint family + Quadrillion
+      {"user32.dll", "SetProcessDefaultLayout"},
+      {"user32.dll", "GetProcessDefaultLayout"},
+      {"user32.dll", "GetLastActivePopup"},
+      {"mfplat.dll", "MFInvokeCallback"},
+      {"opengl32.dll", "glUniform1ui"}, {"opengl32.dll", "glUniform2ui"},
+      {"opengl32.dll", "glUniform3ui"}, {"opengl32.dll", "glUniform4ui"},
+      {"opengl32.dll", "glUniform1uiv"}, {"opengl32.dll", "glUniform2uiv"},
+      {"opengl32.dll", "glUniform3uiv"}, {"opengl32.dll", "glUniform4uiv"},
+      {"opengl32.dll", "glGetUniformuiv"},
+      {"opengl32.dll", "glTexParameterIiv"},
+      {"opengl32.dll", "glTexParameterIuiv"},
+      {"opengl32.dll", "glGetTexParameterIiv"},
+      {"opengl32.dll", "glGetTexParameterIuiv"},
+      {"ntdll.dll", "ApiSetQueryApiSetPresence"},
+      {"ntdll.dll", "ApiSetQueryApiSetPresenceEx"},
+      {"kernelbase.dll", "ApiSetQueryApiSetPresence"},
+      {"kernelbase.dll", "ApiSetQueryApiSetPresenceEx"},
+  };
+  for (const auto& e : kSweep) {
+    char lbl[128];
+    snprintf(lbl, sizeof(lbl), "sweep5: %s!%s resolves", e.mod, e.sym);
+    check(trt_resolve_export(e.mod, e.sym, 0) != nullptr, lbl);
+  }
+  // x86 arity for the PE32 patterns (Portal/Sven are x86).
+  const struct { const char* mod; const char* sym; int n; } kArity[] = {
+      {"kernel32.dll", "GlobalDeleteAtomA", 1},
+      {"kernel32.dll", "ReadConsoleOutputCharacterA", 5},
+      {"kernel32.dll", "WriteConsoleOutputAttributeA", 5},
+      {"user32.dll", "GetLastActivePopup", 1},
+      {"user32.dll", "SetProcessDefaultLayout", 1},
+      {"mfplat.dll", "MFInvokeCallback", 2},
+      {"opengl32.dll", "glUniform2ui", 3},
+      {"opengl32.dll", "glUniform1uiv", 3},
+      {"ntdll.dll", "ApiSetQueryApiSetPresence", 2},
+      {"ntdll.dll", "ApiSetQueryApiSetPresenceEx", 3},
+  };
+  for (const auto& e : kArity) {
+    char lbl[128];
+    snprintf(lbl, sizeof(lbl), "sweep5: x86 arity %s!%s == %d (got %d)",
+             e.mod, e.sym, e.n, trt_abi_arg_count(e.mod, e.sym));
+    check(trt_abi_arg_count(e.mod, e.sym) == e.n, lbl);
+  }
+
+  // Atom add/delete round-trip via the A alias + bad-atom error.
+  {
+    using AddAtomFn = u32(TRT_GUEST_ABI*)(const char*);
+    using DelAtomFn = u32(TRT_GUEST_ABI*)(u32);
+    using FindAtomFn = u32(TRT_GUEST_ABI*)(const char*);
+    auto add = resolve_fn<AddAtomFn>("kernel32.dll", "GlobalAddAtomA");
+    auto del = resolve_fn<DelAtomFn>("kernel32.dll", "GlobalDeleteAtomA");
+    auto find = resolve_fn<FindAtomFn>("kernel32.dll", "GlobalFindAtomA");
+    const u32 atom = add ? add("Sweep5Atom") : 0;
+    check(atom >= 0xC000 && find && find("sweep5atom") == atom,
+          "sweep5: GlobalAddAtomA/FindAtomA round-trip");
+    check(del && del(atom) == 0 && find && find("Sweep5Atom") == 0,
+          "sweep5: GlobalDeleteAtomA deletes the atom");
+    check(del && del(atom) == atom && trt_GetLastError() == 87,
+          "sweep5: GlobalDeleteAtomA unknown atom returns atom + ERROR_INVALID_PARAMETER");
+  }
+
+  // Console screen buffer: write chars+attrs, read them back, counts exact.
+  {
+    using GetStdFn = void*(TRT_GUEST_ABI*)(u32);
+    using WriteChFn = i32(TRT_GUEST_ABI*)(void*, const char*, u32, u32, u32*);
+    using ReadChFn = i32(TRT_GUEST_ABI*)(void*, char*, u32, u32, u32*);
+    using WriteAttrFn = i32(TRT_GUEST_ABI*)(void*, const u16*, u32, u32, u32*);
+    using ReadAttrFn = i32(TRT_GUEST_ABI*)(void*, u16*, u32, u32, u32*);
+    auto get_std = resolve_fn<GetStdFn>("kernel32.dll", "GetStdHandle");
+    auto wr_ch = resolve_fn<WriteChFn>("kernel32.dll", "WriteConsoleOutputCharacterA");
+    auto rd_ch = resolve_fn<ReadChFn>("kernel32.dll", "ReadConsoleOutputCharacterA");
+    auto wr_at = resolve_fn<WriteAttrFn>("kernel32.dll", "WriteConsoleOutputAttributeA");
+    auto rd_at = resolve_fn<ReadAttrFn>("kernel32.dll", "ReadConsoleOutputAttribute");
+    void* out_h = get_std ? get_std(0xFFFFFFF5u) : nullptr;  // STD_OUTPUT_HANDLE
+    const u32 coord = (2u << 16) | 5u;  // x=5, y=2
+    u32 n = 0;
+    check(out_h && wr_ch && wr_ch(out_h, "SVEN!", 5, coord, &n) == 1 && n == 5,
+          "sweep5: WriteConsoleOutputCharacterA writes 5");
+    char buf[8] = {};
+    n = 0;
+    check(rd_ch && rd_ch(out_h, buf, 5, coord, &n) == 1 && n == 5 &&
+              memcmp(buf, "SVEN!", 5) == 0,
+          "sweep5: ReadConsoleOutputCharacterA reads back written chars");
+    const u16 attrs[3] = {0x1F, 0x2E, 0x4C};
+    n = 0;
+    check(wr_at && wr_at(out_h, attrs, 3, coord, &n) == 1 && n == 3,
+          "sweep5: WriteConsoleOutputAttributeA writes 3");
+    u16 back[3] = {};
+    n = 0;
+    check(rd_at && rd_at(out_h, back, 3, coord, &n) == 1 && n == 3 &&
+              memcmp(back, attrs, sizeof(attrs)) == 0,
+          "sweep5: ReadConsoleOutputAttribute reads back written attrs");
+    check(rd_ch && rd_ch(nullptr, buf, 1, coord, &n) == 0 &&
+              trt_GetLastError() == 6,
+          "sweep5: console read on bad handle is FALSE + ERROR_INVALID_HANDLE");
+  }
+
+  // Process default layout round-trip + invalid flag.
+  {
+    using SetLayoutFn = i32(TRT_GUEST_ABI*)(u32);
+    using GetLayoutFn = i32(TRT_GUEST_ABI*)(u32*);
+    auto set_l = resolve_fn<SetLayoutFn>("user32.dll", "SetProcessDefaultLayout");
+    auto get_l = resolve_fn<GetLayoutFn>("user32.dll", "GetProcessDefaultLayout");
+    u32 layout = 0xFFFFFFFFu;
+    check(set_l && get_l && set_l(1u) == 1 && get_l(&layout) == 1 && layout == 1u,
+          "sweep5: Set/GetProcessDefaultLayout round-trips LAYOUT_RTL");
+    check(set_l && set_l(0x80000000u) == 0 && trt_GetLastError() == 87 &&
+              get_l(&layout) == 1 && layout == 1u,
+          "sweep5: SetProcessDefaultLayout rejects bad flags, keeps old value");
+    check(set_l && set_l(0u) == 1, "sweep5: SetProcessDefaultLayout resets to LTR");
+  }
+
+  // GetLastActivePopup: self-fallback, owned popup, invalid hwnd.
+  {
+    using CreateWndFn = void*(TRT_GUEST_ABI*)(u32, const u16*, const u16*, u32,
+                                              i32, i32, i32, i32, void*, void*,
+                                              void*, void*);
+    using PopupFn = void*(TRT_GUEST_ABI*)(void*);
+    auto create_wnd = resolve_fn<CreateWndFn>("user32.dll", "CreateWindowExW");
+    auto popup = resolve_fn<PopupFn>("user32.dll", "GetLastActivePopup");
+    static const u16 k_cls[] = {'S', 'T', 'A', 'T', 'I', 'C', 0};
+    static const u16 k_title[] = {'S', '5', 0};
+    void* owner = create_wnd ? create_wnd(0, k_cls, k_title, 0x00CF0000u, 0, 0,
+                                          100, 100, nullptr, nullptr, nullptr,
+                                          nullptr)
+                             : nullptr;
+    check(owner != nullptr, "sweep5: owner window created");
+    if (owner && popup) {
+      check(popup(owner) == owner,
+            "sweep5: GetLastActivePopup falls back to the window itself");
+      void* owned = create_wnd(0, k_cls, k_title, 0x80000000u, 0, 0, 50, 50,
+                               owner, nullptr, nullptr, nullptr);
+      check(owned && popup(owner) == owned,
+            "sweep5: GetLastActivePopup returns the owned popup");
+    }
+    check(popup && popup(nullptr) == nullptr && trt_GetLastError() == 1400,
+          "sweep5: GetLastActivePopup(NULL) is NULL + ERROR_INVALID_WINDOW_HANDLE");
+  }
+
+  // MFInvokeCallback actually invokes with the async result (state carrier).
+  {
+    using InvokeFn = i32(TRT_GUEST_ABI*)(void*, void*);
+    using CreateArFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, void**);
+    auto invoke = resolve_fn<InvokeFn>("mfplat.dll", "MFInvokeCallback");
+    auto create_ar = resolve_fn<CreateArFn>("mfplat.dll", "MFCreateAsyncResult");
+    static void* vt[5] = {};
+    vt[4] = (void*)&sweep5_mf_invoke;
+    static void* cb_vtbl = (void*)vt;  // COM object: first field is vtbl ptr
+    void* cb_obj = (void*)&cb_vtbl;
+    void* state_sentinel = (void*)(uintptr_t)0x5EED;
+    void* ar = nullptr;
+    const i32 ar_hr = create_ar ? create_ar(nullptr, cb_obj, nullptr, &ar) : -1;
+    check(ar_hr == 0 && ar != nullptr, "sweep5: MFCreateAsyncResult for invoke test");
+    g_sweep5_mf_self = nullptr;
+    g_sweep5_mf_result = nullptr;
+    check(invoke && invoke(cb_obj, ar) == 0 && g_sweep5_mf_self == cb_obj &&
+              g_sweep5_mf_result == ar,
+          "sweep5: MFInvokeCallback invokes callback with the async result");
+    check(invoke && invoke(nullptr, ar) == (i32)0x80004003u,
+          "sweep5: MFInvokeCallback(NULL) is E_POINTER");
+    (void)state_sentinel;
+  }
+
+  // ApiSet presence from the loader's own contract table.
+  {
+    struct unicode_string { u16 length; u16 max_length; u32 pad; const u16* buf; };
+    using PresenceFn = i32(TRT_GUEST_ABI*)(const void*, u8*);
+    using PresenceExFn = i32(TRT_GUEST_ABI*)(const void*, u8*, u8*);
+    auto presence = resolve_fn<PresenceFn>("ntdll.dll", "ApiSetQueryApiSetPresence");
+    auto presence_ex = resolve_fn<PresenceExFn>("ntdll.dll", "ApiSetQueryApiSetPresenceEx");
+    static const u16 k_known[] = {'a','p','i','-','m','s','-','w','i','n','-',
+        'c','o','r','e','-','s','y','n','c','h','-','l','1','-','2','-','0',0};
+    static const u16 k_unknown[] = {'a','p','i','-','m','s','-','w','i','n','-',
+        'c','o','r','e','-','n','o','p','e','-','l','1','-','0','-','0',0};
+    unicode_string known{(u16)(sizeof(k_known) - 2), (u16)sizeof(k_known), 0, k_known};
+    unicode_string unknown{(u16)(sizeof(k_unknown) - 2), (u16)sizeof(k_unknown), 0, k_unknown};
+    u8 present = 0xEE, sealed = 0xEE;
+    const i32 pres_status = presence ? presence(&known, &present) : -1;
+    char pres_lbl[128];
+    snprintf(pres_lbl, sizeof(pres_lbl),
+             "sweep5: ApiSetQueryApiSetPresence known contract present "
+             "(status=0x%x present=%u len=%u)",
+             (u32)pres_status, present, known.length);
+    check(pres_status == 0 && present == 1, pres_lbl);
+    present = 0xEE;
+    check(presence_ex && presence_ex(&unknown, &present, &sealed) == 0 &&
+              present == 0 && sealed == 0,
+          "sweep5: ApiSetQueryApiSetPresenceEx unknown contract is absent");
+    check(presence && presence(nullptr, &present) == (i32)0xC000000Du,
+          "sweep5: ApiSetQueryApiSetPresence(NULL) is STATUS_INVALID_PARAMETER");
+  }
+
+  // DStorageSDKVersion synthesis: version variable + non-exe still fails.
+  {
+    unsigned int* ver = trt_dstorage_sdk_version_ptr();
+    check(ver && *ver == 123u,
+          "sweep5: DStorageSDKVersion bridge variable holds 1.2.3 (123)");
+    using GpaFn = void*(TRT_GUEST_ABI*)(void*, const char*);
+    using GmhFn = void*(TRT_GUEST_ABI*)(const char*);
+    auto gpa = resolve_fn<GpaFn>("kernel32.dll", "GetProcAddress");
+    auto gmh = resolve_fn<GmhFn>("kernel32.dll", "GetModuleHandleA");
+    void* hk32 = gmh ? gmh("kernel32.dll") : nullptr;
+    check(gpa && hk32 && gpa(hk32, "DStorageSDKVersion") == nullptr,
+          "sweep5: GPA(DStorageSDKVersion) on non-exe module still NULL");
+    if (trt_image* main_img = trt_images_first()) {
+      void* hmain = trt_images_handle(main_img);
+      void* got = (gpa && hmain) ? gpa(hmain, "DStorageSDKVersion") : nullptr;
+      check(got == (void*)ver,
+            "sweep5: GPA(main exe, DStorageSDKVersion) synthesizes version");
+    }
+  }
+
+  // GL uint uniforms set/get round-trip on a real program.
+  {
+    using WglCreateFn = void*(TRT_GUEST_ABI*)(void*);
+    using WglMakeFn = i32(TRT_GUEST_ABI*)(void*, void*);
+    using CreateShaderFn = u32(TRT_GUEST_ABI*)(u32);
+    using ShaderSrcFn = void(TRT_GUEST_ABI*)(u32, i32, const char* const*, const i32*);
+    using VoidUFn = void(TRT_GUEST_ABI*)(u32);
+    using CreateProgFn = u32(TRT_GUEST_ABI*)(void);
+    using AttachFn = void(TRT_GUEST_ABI*)(u32, u32);
+    using GetLocFn = i32(TRT_GUEST_ABI*)(u32, const char*);
+    using Uniform2uiFn = void(TRT_GUEST_ABI*)(i32, u32, u32);
+    using Uniform1uivFn = void(TRT_GUEST_ABI*)(i32, i32, const u32*);
+    using GetUniformuivFn = void(TRT_GUEST_ABI*)(u32, i32, u32*);
+    auto wgl_create = resolve_fn<WglCreateFn>("opengl32.dll", "wglCreateContext");
+    auto wgl_make = resolve_fn<WglMakeFn>("opengl32.dll", "wglMakeCurrent");
+    void* ctx = wgl_create ? wgl_create(nullptr) : nullptr;
+    if (ctx && wgl_make) wgl_make(nullptr, ctx);
+    auto cr_sh = resolve_fn<CreateShaderFn>("opengl32.dll", "glCreateShader");
+    auto sh_src = resolve_fn<ShaderSrcFn>("opengl32.dll", "glShaderSource");
+    auto cmp_sh = resolve_fn<VoidUFn>("opengl32.dll", "glCompileShader");
+    auto mk_prog = resolve_fn<CreateProgFn>("opengl32.dll", "glCreateProgram");
+    auto attach = resolve_fn<AttachFn>("opengl32.dll", "glAttachShader");
+    auto link = resolve_fn<VoidUFn>("opengl32.dll", "glLinkProgram");
+    auto use = resolve_fn<VoidUFn>("opengl32.dll", "glUseProgram");
+    auto get_loc = resolve_fn<GetLocFn>("opengl32.dll", "glGetUniformLocation");
+    auto uni2ui = resolve_fn<Uniform2uiFn>("opengl32.dll", "glUniform2ui");
+    auto uni1uiv = resolve_fn<Uniform1uivFn>("opengl32.dll", "glUniform1uiv");
+    auto get_uiv = resolve_fn<GetUniformuivFn>("opengl32.dll", "glGetUniformuiv");
+    check(ctx && cr_sh && mk_prog && uni2ui && get_uiv,
+          "sweep5: GL context + uint uniform procs resolve");
+    if (ctx && cr_sh && sh_src && cmp_sh && mk_prog && attach && link && use &&
+        get_loc && uni2ui && uni1uiv && get_uiv) {
+      const char* vs_src =
+          "#version 330\n"
+          "uniform uvec2 u_pair;\n"
+          "uniform uint u_count;\n"
+          "void main() { gl_Position = vec4(float(u_pair.x) + float(u_count)); }\n";
+      const char* fs_src =
+          "#version 330\n"
+          "out vec4 c;\n"
+          "void main() { c = vec4(1.0); }\n";
+      u32 vs = cr_sh(0x8B31u);
+      const char* vs_arr[1] = {vs_src};
+      sh_src(vs, 1, vs_arr, nullptr);
+      cmp_sh(vs);
+      u32 fs = cr_sh(0x8B30u);
+      const char* fs_arr[1] = {fs_src};
+      sh_src(fs, 1, fs_arr, nullptr);
+      cmp_sh(fs);
+      u32 prog = mk_prog();
+      attach(prog, vs);
+      attach(prog, fs);
+      link(prog);
+      use(prog);
+      const i32 loc_pair = get_loc(prog, "u_pair");
+      const i32 loc_count = get_loc(prog, "u_count");
+      check(loc_pair >= 0 && loc_count >= 0,
+            "sweep5: uint uniform locations resolve");
+      if (loc_pair >= 0 && loc_count >= 0) {
+        uni2ui(loc_pair, 4000000000u, 7u);
+        const u32 cnt[1] = {123456u};
+        uni1uiv(loc_count, 1, cnt);
+        u32 pair_back[2] = {};
+        u32 count_back = 0;
+        get_uiv(prog, loc_pair, pair_back);
+        get_uiv(prog, loc_count, &count_back);
+        check(pair_back[0] == 4000000000u && pair_back[1] == 7u &&
+                  count_back == 123456u,
+              "sweep5: glUniform2ui/1uiv round-trip through glGetUniformuiv");
+      }
+      // TexParameterI border color round-trip.
+      using TexParamIFn = void(TRT_GUEST_ABI*)(u32, u32, const i32*);
+      using GetTexParamIFn = void(TRT_GUEST_ABI*)(u32, u32, i32*);
+      auto tex_i = resolve_fn<TexParamIFn>("opengl32.dll", "glTexParameterIiv");
+      auto get_tex_i = resolve_fn<GetTexParamIFn>("opengl32.dll", "glGetTexParameterIiv");
+      const i32 border[4] = {11, 22, 33, 44};
+      i32 border_back[4] = {};
+      if (tex_i && get_tex_i) {
+        tex_i(0x0DE1u, 0x1004u, border);  // GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR
+        get_tex_i(0x0DE1u, 0x1004u, border_back);
+      }
+      check(memcmp(border, border_back, sizeof(border)) == 0,
+            "sweep5: glTexParameterIiv border color round-trips");
+    }
+  }
+}
+
 static void test_wine_crt_posix_msix_lane3() {
   // 1. POSIX File I/O (VFS/MSIX routed)
   {
@@ -14047,6 +14415,7 @@ int main(int argc, char** argv) {
   test_sweep2_patterns();
   test_sweep3_patterns();
   test_sweep4_patterns();
+  test_sweep5_api_remainder();
   test_wine_crt_posix_msix_lane3();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);

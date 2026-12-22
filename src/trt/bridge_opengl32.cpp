@@ -458,6 +458,7 @@ struct gl_tex_obj {
   u32 wrap_t = GL_REPEAT_V;
   u32 wrap_r = GL_REPEAT_V;
   u32 compare_mode = 0;
+  i32 border_color[4] = {0, 0, 0, 0};
   float priority = 1.0f;
   std::vector<u8> level0_rgba;
   u32 version = 0;
@@ -3535,6 +3536,75 @@ void TRT_GUEST_ABI trt_glGetTexLevelParameteriv(u32 target, int, u32 pname, int*
   else if (pname == 0x1001) *params = (int)tx.h;
   else *params = 0;
 }
+
+// Integer texture parameters (WEBFISHING GL3 surface): border color is
+// stored per-texture (4 components); every other pname routes into the
+// same state glTexParameteri maintains, first component wins.
+constexpr u32 GL_TEXTURE_BORDER_COLOR_V = 0x1004u;
+static gl_tex_obj* tex_param_obj(wgl_ctx* c, u32 target, bool create_default) {
+  u32 tid = bound_tex_for_target(c, target, c->active_tex_unit);
+  auto tex = c->share->texs.find(tid);
+  if (tex != c->share->texs.end()) return &tex->second;
+  if (!texture_parameter_target(target)) return nullptr;
+  if (!create_default && !c->default_textures.count(target)) return nullptr;
+  return &c->default_textures[target];
+}
+void TRT_GUEST_ABI trt_glTexParameterIiv(u32 target, u32 pname,
+                                         const int* params) {
+  if (!params) return;
+  if (pname != GL_TEXTURE_BORDER_COLOR_V) {
+    trt_glTexParameteri(target, pname, params[0]);
+    return;
+  }
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  if (gl_tex_obj* t = tex_param_obj(c, target, true))
+    memcpy(t->border_color, params, sizeof(t->border_color));
+}
+void TRT_GUEST_ABI trt_glTexParameterIuiv(u32 target, u32 pname,
+                                          const u32* params) {
+  if (!params) return;
+  if (pname != GL_TEXTURE_BORDER_COLOR_V) {
+    trt_glTexParameteri(target, pname, (int)params[0]);
+    return;
+  }
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  if (gl_tex_obj* t = tex_param_obj(c, target, true))
+    memcpy(t->border_color, params, sizeof(t->border_color));
+}
+void TRT_GUEST_ABI trt_glGetTexParameterIiv(u32 target, u32 pname,
+                                            int* params) {
+  if (!params) return;
+  if (pname != GL_TEXTURE_BORDER_COLOR_V) {
+    trt_glGetTexParameteriv(target, pname, params);
+    return;
+  }
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  gl_tex_obj* t = tex_param_obj(c, target, false);
+  if (t) memcpy(params, t->border_color, sizeof(t->border_color));
+  else memset(params, 0, sizeof(i32) * 4);
+}
+void TRT_GUEST_ABI trt_glGetTexParameterIuiv(u32 target, u32 pname,
+                                             u32* params) {
+  if (!params) return;
+  if (pname != GL_TEXTURE_BORDER_COLOR_V) {
+    int v = 0;
+    trt_glGetTexParameteriv(target, pname, &v);
+    params[0] = (u32)v;
+    return;
+  }
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  gl_tex_obj* t = tex_param_obj(c, target, false);
+  if (t) memcpy(params, t->border_color, sizeof(t->border_color));
+  else memset(params, 0, sizeof(u32) * 4);
+}
 void TRT_GUEST_ABI trt_glGetTexParameterfv(u32 target, u32 pname, float* params) {
   if (!params) return;
   std::lock_guard<std::mutex> lk(g_gl_mu);
@@ -4358,6 +4428,80 @@ void TRT_GUEST_ABI trt_glUniform3i(int l, int a, int b, int c) { int v[3] = {a, 
 void TRT_GUEST_ABI trt_glUniform4i(int l, int a, int b, int c, int d) { int v[4] = {a, b, c, d}; set_unif_bytes(l, v, 16); }
 void TRT_GUEST_ABI trt_glUniform1iv(int l, int cnt, const int* v) {
   if (v && cnt > 0) for (int i = 0; i < cnt; ++i) trt_glUniform1i(l + i, v[i]);
+}
+
+void TRT_GUEST_ABI trt_glUniform2iv(int l, int cnt, const int* v) {
+  if (v && cnt > 0) for (int i = 0; i < cnt; ++i) set_unif_bytes(l + i, v + i * 2, 8);
+}
+void TRT_GUEST_ABI trt_glUniform3iv(int l, int cnt, const int* v) {
+  if (v && cnt > 0) for (int i = 0; i < cnt; ++i) set_unif_bytes(l + i, v + i * 3, 12);
+}
+void TRT_GUEST_ABI trt_glUniform4iv(int l, int cnt, const int* v) {
+  if (v && cnt > 0) for (int i = 0; i < cnt; ++i) set_unif_bytes(l + i, v + i * 4, 16);
+}
+// Unsigned-int uniforms (GL3, WEBFISHING): same constant-buffer state the
+// i/f variants write, so values round-trip through glGetUniformuiv and
+// reach the shader identically.
+void TRT_GUEST_ABI trt_glUniform1ui(int l, u32 a) { set_unif_bytes(l, &a, 4); }
+void TRT_GUEST_ABI trt_glUniform2ui(int l, u32 a, u32 b) { u32 v[2] = {a, b}; set_unif_bytes(l, v, 8); }
+void TRT_GUEST_ABI trt_glUniform3ui(int l, u32 a, u32 b, u32 c) { u32 v[3] = {a, b, c}; set_unif_bytes(l, v, 12); }
+void TRT_GUEST_ABI trt_glUniform4ui(int l, u32 a, u32 b, u32 c, u32 d) { u32 v[4] = {a, b, c, d}; set_unif_bytes(l, v, 16); }
+void TRT_GUEST_ABI trt_glUniform1uiv(int l, int cnt, const u32* v) {
+  if (v && cnt > 0) for (int i = 0; i < cnt; ++i) set_unif_bytes(l + i, &v[i], 4);
+}
+void TRT_GUEST_ABI trt_glUniform2uiv(int l, int cnt, const u32* v) {
+  if (v && cnt > 0) for (int i = 0; i < cnt; ++i) set_unif_bytes(l + i, v + i * 2, 8);
+}
+void TRT_GUEST_ABI trt_glUniform3uiv(int l, int cnt, const u32* v) {
+  if (v && cnt > 0) for (int i = 0; i < cnt; ++i) set_unif_bytes(l + i, v + i * 3, 12);
+}
+void TRT_GUEST_ABI trt_glUniform4uiv(int l, int cnt, const u32* v) {
+  if (v && cnt > 0) for (int i = 0; i < cnt; ++i) set_unif_bytes(l + i, v + i * 4, 16);
+}
+// Uniform readback from the same CB bytes the setters wrote. Component
+// count comes from the uniform's declared kind; sampler uniforms report
+// their texture unit.
+static void get_unif_bytes(u32 prog, int loc, void* out) {
+  if (!out || loc < 0) return;
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  auto it = c->share->progs.find(prog);
+  if (it == c->share->progs.end()) return;
+  gl_prog_obj& p = it->second;
+  const u32 uidx = (u32)loc >> 12;
+  const u32 elem = (u32)loc & 0xFFFu;
+  if (uidx >= p.uniforms.size()) return;
+  const gl_prog_uniform& u = p.uniforms[uidx];
+  u32 bytes = hlsl_val_kind_comp_bytes(u.kind);
+  if (!bytes) bytes = 4;
+  if (bytes > 16) bytes = 16;
+  memset(out, 0, bytes);
+  if (u.is_sampler || u.is_image) {
+    const int unit = u.sampler_unit;
+    memcpy(out, &unit, 4);
+    return;
+  }
+  const u32 stride = (bytes <= 16) ? 16u : bytes;
+  auto read_cb = [&](const std::vector<u8>& cb, int base) -> bool {
+    if (base < 0) return false;
+    const u32 off = (u32)base + elem * stride;
+    if (off >= cb.size()) return false;
+    memcpy(out, cb.data() + off, std::min(bytes, (u32)cb.size() - off));
+    return true;
+  };
+  if (read_cb(p.vs_cb0, u.vs_off)) return;
+  if (read_cb(p.ps_cb0, u.ps_off)) return;
+  read_cb(p.cs_cb0, u.cs_off);
+}
+void TRT_GUEST_ABI trt_glGetUniformiv(u32 prog, int loc, int* params) {
+  get_unif_bytes(prog, loc, params);
+}
+void TRT_GUEST_ABI trt_glGetUniformfv(u32 prog, int loc, float* params) {
+  get_unif_bytes(prog, loc, params);
+}
+void TRT_GUEST_ABI trt_glGetUniformuiv(u32 prog, int loc, u32* params) {
+  get_unif_bytes(prog, loc, params);
 }
 void TRT_GUEST_ABI trt_glUniform1f(int l, float a) { set_unif_bytes(l, &a, 4); }
 void TRT_GUEST_ABI trt_glUniform2f(int l, float a, float b) { float v[2] = {a, b}; set_unif_bytes(l, v, 8); }
@@ -5261,6 +5405,8 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glTexParameterf", (void*)&trt_glTexParameterf},
     {"glTexParameteriv", (void*)&trt_glTexParameteriv},
     {"glTexParameterfv", (void*)&trt_glTexParameterfv},
+    {"glTexParameterIiv", (void*)&trt_glTexParameterIiv},
+    {"glTexParameterIuiv", (void*)&trt_glTexParameterIuiv},
     {"glTexEnvi", (void*)&trt_glTexEnvi},
     {"glTexEnvf", (void*)&trt_glTexEnvf},
     {"glTexEnvfv", (void*)&trt_glTexEnvfv},
@@ -5276,6 +5422,8 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glGetTexParameteriv", (void*)&trt_glGetTexParameteriv},
     {"glGetTexLevelParameteriv", (void*)&trt_glGetTexLevelParameteriv},
     {"glGetTexParameterfv", (void*)&trt_glGetTexParameterfv},
+    {"glGetTexParameterIiv", (void*)&trt_glGetTexParameterIiv},
+    {"glGetTexParameterIuiv", (void*)&trt_glGetTexParameterIuiv},
     {"glGetTexLevelParameterfv", (void*)&trt_glGetTexLevelParameterfv},
     {"glAreTexturesResident", (void*)&trt_glAreTexturesResident},
     {"glPrioritizeTextures", (void*)&trt_glPrioritizeTextures},
@@ -5386,6 +5534,20 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glUniform3i", (void*)&trt_glUniform3i},
     {"glUniform4i", (void*)&trt_glUniform4i},
     {"glUniform1iv", (void*)&trt_glUniform1iv},
+    {"glUniform2iv", (void*)&trt_glUniform2iv},
+    {"glUniform3iv", (void*)&trt_glUniform3iv},
+    {"glUniform4iv", (void*)&trt_glUniform4iv},
+    {"glUniform1ui", (void*)&trt_glUniform1ui},
+    {"glUniform2ui", (void*)&trt_glUniform2ui},
+    {"glUniform3ui", (void*)&trt_glUniform3ui},
+    {"glUniform4ui", (void*)&trt_glUniform4ui},
+    {"glUniform1uiv", (void*)&trt_glUniform1uiv},
+    {"glUniform2uiv", (void*)&trt_glUniform2uiv},
+    {"glUniform3uiv", (void*)&trt_glUniform3uiv},
+    {"glUniform4uiv", (void*)&trt_glUniform4uiv},
+    {"glGetUniformiv", (void*)&trt_glGetUniformiv},
+    {"glGetUniformfv", (void*)&trt_glGetUniformfv},
+    {"glGetUniformuiv", (void*)&trt_glGetUniformuiv},
     {"glUniform1f", (void*)&trt_glUniform1f},
     {"glUniform1fARB", (void*)&trt_glUniform1f},
     {"glUniform2f", (void*)&trt_glUniform2f},

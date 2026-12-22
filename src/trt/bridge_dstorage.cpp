@@ -963,6 +963,14 @@ long TRT_GUEST_ABI dstorage_DStorageCreateCompressionCodec(u32 format, u32 threa
 
 }  // extern "C"
 
+
+// Bridge-owned DStorageSDKVersion variable handed out by
+// trt_GetProcAddress when the main guest exe lacks the export.
+extern "C" unsigned int* trt_dstorage_sdk_version_ptr(void) {
+  static unsigned int version = TRT_DSTORAGE_SDK_VERSION;
+  return &version;
+}
+
 extern "C" int trt_bridge_register_dstorage(void) {
   static const trt_named_fn k_fns[] = {
       {"DStorageGetFactory", (void*)&dstorage_DStorageGetFactory},

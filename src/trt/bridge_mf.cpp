@@ -1185,6 +1185,19 @@ i32 TRT_GUEST_ABI mf_MFPutWorkItem(u32 q, void* cb, void* state) {
   if (res) mfar_Release(res);
   return S_OK_;
 }
+
+// MFInvokeCallback(pCallback, pAsyncResult): synchronously invoke the
+// IMFAsyncCallback (vtable slot 4, after QI/AddRef/Release/GetParameters)
+// with the supplied IMFAsyncResult, which carries the caller's state
+// object via GetState. Never returns S_OK without invoking.
+i32 TRT_GUEST_ABI mf_MFInvokeCallback(void* cb, void* async_result) {
+  if (!cb) return E_POINTER_;
+  const void** vt = *(const void***)cb;
+  if (!vt || !vt[4]) return E_INVALIDARG_;
+  const u64 hr = trt_call_guest((void*)vt[4], (u64)(uintptr_t)cb,
+                                (u64)(uintptr_t)async_result, 0, 0);
+  return (i32)(u32)hr;
+}
 i32 TRT_GUEST_ABI mf_MFTEnumEx(const u8*, u32, const void*, const void*,
                                void*** arr, u32* count) {
   if (arr) *arr = nullptr;
@@ -1799,6 +1812,7 @@ extern "C" int trt_bridge_register_mf(void) {
       {"MFCreateSample", (void*)&mf_MFCreateSample},
       {"MFCreateAsyncResult", (void*)&mf_MFCreateAsyncResult},
       {"MFPutWorkItem", (void*)&mf_MFPutWorkItem},
+      {"MFInvokeCallback", (void*)&mf_MFInvokeCallback},
       {"MFTEnumEx", (void*)&mf_MFTEnumEx},
       {"MFCreateDXGIDeviceManager", (void*)&mf_MFCreateDXGIDeviceManager},
       {"MFGetStrideForBitmapInfoHeader",

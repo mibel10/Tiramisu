@@ -7,6 +7,7 @@
 #include "thunk.h"
 #include "images.h"
 #include "pe_exports.h"
+#include "apiset.h"
 
 #include <mutex>
 #include <new>
@@ -2709,6 +2710,8 @@ int trt_bridge_register_ntdll(void) {
       {"RtlUnwindEx", (void*)&trt_RtlUnwindEx},
       {"RtlNtStatusToDosError", (void*)&nt_RtlNtStatusToDosError},
       {"RtlGetVersion", (void*)&nt_RtlGetVersion},
+      {"ApiSetQueryApiSetPresence", (void*)&trt_ApiSetQueryApiSetPresence},
+      {"ApiSetQueryApiSetPresenceEx", (void*)&trt_ApiSetQueryApiSetPresenceEx},
       {"LdrGetProcedureAddress", (void*)&nt_LdrGetProcedureAddress},
       {"wine_get_version", (void*)&nt_wine_get_version},
       {"RtlVerifyVersionInfo", (void*)&nt_RtlVerifyVersionInfo},

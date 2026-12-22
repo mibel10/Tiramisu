@@ -33,6 +33,7 @@
 // in bridge_thread.cpp.
 extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_winmm.h"
+#include "bridge_dstorage.h"
 #include "bridge_d3d9.h"
 
 
@@ -3869,6 +3870,24 @@ void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name) {
   // Resolve forwarded exports with the same lookup rules as direct probes.
   void* fn = trt_pe_find_export(trt_runtime_backend(), trt_runtime_export_resolver(),
                                img, by_ordinal ? nullptr : name, ordinal);
+  if (!fn && !by_ordinal && strcmp(name, "DStorageSDKVersion") == 0 &&
+      img == trt_images_first()) {
+    // Quadrillion Carrots (22 exit-127 records): UnityPlayer probes the
+    // main exe for the exported DStorageSDKVersion data symbol and exits
+    // 127 when it is absent. The exe template normally exports it; when
+    // it does not, hand out the bridge-owned version variable matching
+    // the DirectStorage ABI our dstorage bridge serves. Main-exe only:
+    // a probe against any other module still fails and is recorded.
+    fn = (void*)trt_dstorage_sdk_version_ptr();
+    char line[256];
+    snprintf(line, sizeof(line),
+             "kernel32: GetProcAddress(%s!DStorageSDKVersion) -> synthesized "
+             "bridge version %u",
+             trt_images_name(handle) ? trt_images_name(handle) : "?",
+             TRT_DSTORAGE_SDK_VERSION);
+    trt_core_log(line);
+    return fn;
+  }
   if (!fn) {
     // Log it exactly like the synthetic-handle branch above: a failed
     // dynamic lookup against a REAL image used to be silent, which is

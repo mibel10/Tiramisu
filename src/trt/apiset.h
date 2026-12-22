@@ -22,6 +22,25 @@ const char* trt_apiset_target(const char* contract_name);
 // True if the name looks like an api-ms contract DLL.
 int trt_apiset_is_contract(const char* name);
 
+// Guest-called exports must use the Win64 ABI on any host (see trt.h).
+#if defined(_WIN32)
+#  define TRT_APISET_ABI
+#elif defined(__x86_64__) && defined(__clang__)
+#  define TRT_APISET_ABI __attribute__((ms_abi))
+#else
+#  define TRT_APISET_ABI
+#endif
+
+// ntdll ApiSet presence query (Quadrillion Carrots telemetry): answers from
+// the same contract table the loader uses. name is a UNICODE_STRING*
+// (Length/MaximumLength/Buffer, Win64 layout); present/sealed are BOOLEAN*.
+// Returns NTSTATUS (0 = STATUS_SUCCESS, present written TRUE/FALSE).
+int TRT_APISET_ABI trt_ApiSetQueryApiSetPresence(const void* name,
+                                                 unsigned char* present);
+int TRT_APISET_ABI trt_ApiSetQueryApiSetPresenceEx(const void* name,
+                                                   unsigned char* present,
+                                    unsigned char* sealed);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2421,6 +2421,37 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"kernel32","GlobalAddAtomA",1},{"kernel32","GlobalAddAtomW",1},
         {"kernel32","GlobalFindAtomA",1},{"kernel32","GlobalFindAtomW",1},
         {"kernel32","GlobalDeleteAtom",1},
+        {"kernel32","GlobalDeleteAtomA",1},{"kernel32","GlobalDeleteAtomW",1},
+        {"kernel32","ReadConsoleOutputCharacterA",5},
+        {"kernel32","ReadConsoleOutputCharacterW",5},
+        {"kernel32","ReadConsoleOutputAttribute",5},
+        {"kernel32","WriteConsoleOutputCharacterA",5},
+        {"kernel32","WriteConsoleOutputCharacterW",5},
+        {"kernel32","WriteConsoleOutputAttributeA",5},
+        {"kernel32","FillConsoleOutputCharacterA",5},
+        {"kernel32","FillConsoleOutputCharacterW",5},
+        {"kernel32","FillConsoleOutputAttribute",5},
+        {"kernel32","ApiSetQueryApiSetPresence",2},
+        {"kernel32","ApiSetQueryApiSetPresenceEx",3},
+        {"kernelbase","ApiSetQueryApiSetPresence",2},
+        {"kernelbase","ApiSetQueryApiSetPresenceEx",3},
+        {"ntdll","ApiSetQueryApiSetPresence",2},
+        {"ntdll","ApiSetQueryApiSetPresenceEx",3},
+        {"user32","GetLastActivePopup",1},
+        {"user32","SetProcessDefaultLayout",1},
+        {"user32","GetProcessDefaultLayout",1},
+        {"mf","MFInvokeCallback",2},
+        {"opengl32","glUniform1ui",2},{"opengl32","glUniform2ui",3},
+        {"opengl32","glUniform3ui",4},{"opengl32","glUniform4ui",5},
+        {"opengl32","glUniform1uiv",3},{"opengl32","glUniform2uiv",3},
+        {"opengl32","glUniform3uiv",3},{"opengl32","glUniform4uiv",3},
+        {"opengl32","glUniform2iv",3},{"opengl32","glUniform3iv",3},
+        {"opengl32","glUniform4iv",3},
+        {"opengl32","glGetUniformiv",3},{"opengl32","glGetUniformfv",3},
+        {"opengl32","glGetUniformuiv",3},
+        {"opengl32","glTexParameterIiv",3},{"opengl32","glTexParameterIuiv",3},
+        {"opengl32","glGetTexParameterIiv",3},
+        {"opengl32","glGetTexParameterIuiv",3},
         {"kernel32","GlobalGetAtomNameA",3},
         {"kernel32","GlobalGetAtomNameW",3},
         {"kernel32","GlobalHandle",1},{"kernel32","GlobalFlags",1},
@@ -3716,6 +3747,26 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "GlobalGetAtomNameA") ||
             sym_eq(symbol, "GlobalGetAtomNameW")) P(0x2);
         if (sym_eq(symbol, "LoadStringA")) P(0x4);
+        // Console screen buffer: buffer/attrs (arg1) + count out (arg4).
+        if (sym_eq(symbol, "ReadConsoleOutputCharacterA") ||
+            sym_eq(symbol, "ReadConsoleOutputCharacterW") ||
+            sym_eq(symbol, "ReadConsoleOutputAttribute") ||
+            sym_eq(symbol, "WriteConsoleOutputCharacterA") ||
+            sym_eq(symbol, "WriteConsoleOutputCharacterW") ||
+            sym_eq(symbol, "WriteConsoleOutputAttribute") ||
+            sym_eq(symbol, "WriteConsoleOutputAttributeA")) P(0x12);
+        if (sym_eq(symbol, "FillConsoleOutputCharacterA") ||
+            sym_eq(symbol, "FillConsoleOutputCharacterW") ||
+            sym_eq(symbol, "FillConsoleOutputAttribute")) P(0x10);
+        if (sym_eq(symbol, "ApiSetQueryApiSetPresence")) P(0x3);
+        if (sym_eq(symbol, "ApiSetQueryApiSetPresenceEx")) P(0x7);
+    }
+    if (mod_eq(module, "ntdll")) {
+        if (sym_eq(symbol, "ApiSetQueryApiSetPresence")) P(0x3);
+        if (sym_eq(symbol, "ApiSetQueryApiSetPresenceEx")) P(0x7);
+    }
+    if (mod_eq(module, "mfplat")) {
+        if (sym_eq(symbol, "MFInvokeCallback")) P(0x3);
     }
     if (mod_eq(module, "user32")) {
         if (sym_eq(symbol, "LoadStringA") || sym_eq(symbol, "LoadStringW"))
@@ -3725,6 +3776,8 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
             sym_eq(symbol, "CopyAcceleratorTableW")) P(0x2);
         if (sym_eq(symbol, "CreateDialogIndirectParamA") ||
             sym_eq(symbol, "CreateDialogIndirectParamW")) P(0x2);
+
+        if (sym_eq(symbol, "GetProcessDefaultLayout")) P(0x1);
     }
     if (mod_eq(module, "shell32")) {
         if (sym_eq(symbol, "SHBrowseForFolderA") ||
@@ -3766,6 +3819,17 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
                 if (!tail[2]) P(0);
             }
         }
+        if (sym_eq(symbol, "glUniform1uiv") || sym_eq(symbol, "glUniform2uiv") ||
+            sym_eq(symbol, "glUniform3uiv") || sym_eq(symbol, "glUniform4uiv") ||
+            sym_eq(symbol, "glUniform2iv") || sym_eq(symbol, "glUniform3iv") ||
+            sym_eq(symbol, "glUniform4iv") || sym_eq(symbol, "glGetUniformiv") ||
+            sym_eq(symbol, "glGetUniformfv") || sym_eq(symbol, "glGetUniformuiv") ||
+            sym_eq(symbol, "glTexParameterIiv") ||
+            sym_eq(symbol, "glTexParameterIuiv") ||
+            sym_eq(symbol, "glGetTexParameterIiv") ||
+            sym_eq(symbol, "glGetTexParameterIuiv")) P(0x4);
+        if (sym_eq(symbol, "glUniform1ui") || sym_eq(symbol, "glUniform2ui") ||
+            sym_eq(symbol, "glUniform3ui") || sym_eq(symbol, "glUniform4ui")) P(0x0);
         if (sym_eq(symbol, "glDeleteRenderbuffersEXT") || sym_eq(symbol, "glDeleteRenderbuffers")) P(2);
         if (sym_eq(symbol, "glGetRenderbufferParameterivEXT") || sym_eq(symbol, "glGetRenderbufferParameteriv")) P(4);
         if (sym_eq(symbol, "glBlitFramebufferEXT") || sym_eq(symbol, "glBlitFramebuffer")) P(0);
