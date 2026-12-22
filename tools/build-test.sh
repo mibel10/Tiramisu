@@ -1853,5 +1853,5 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 #         small-buffer delivery, ping/pong, close handshake status from
 #         the peer frame, honest handshake/protocol failures. Loopback
 #         RFC 6455 server fixture in the test; no external network. ---
-clang++ -std=c++20 -O2 -Wall -no-pie   tests/test_winhttp_websocket.cpp "/libtrt.a" -lpthread   -o "/test_winhttp_websocket"
-"/test_winhttp_websocket"
+clang++ -std=c++20 -O2 -Wall -no-pie   tests/test_winhttp_websocket.cpp "$out/libtrt.a" -lpthread   -o "$out/test_winhttp_websocket"
+"$out/test_winhttp_websocket"
