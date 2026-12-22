@@ -1189,6 +1189,56 @@ void* TRT_STDCALL trt_GetCapture(void) {
   return nullptr;
 }
 void* TRT_STDCALL trt_GetForegroundWindow(void) { return trt_GetActiveWindow(); }
+
+// Wallpaper Engine remainder: last active popup + process default layout.
+// GetLastActivePopup: the most recently activated owned popup of the given
+// window; documented fallback is the window itself when it has no popup.
+// Owned windows are tracked via guest_window.parent (owner for top-level
+// popups); the focused window wins when it is owned by the queried window.
+void* TRT_STDCALL trt_GetLastActivePopup(void* hwnd) {
+  extern void TRT_STDCALL trt_SetLastError(u32);
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  std::lock_guard<std::mutex> lk(g_win_mu);
+  if (!hv || !find_win_locked(hv)) {
+    trt_SetLastError(1400);  // ERROR_INVALID_WINDOW_HANDLE
+    return nullptr;
+  }
+  if (g_focus_window) {
+    const guest_window* f = find_win_locked((u64)(uintptr_t)g_focus_window);
+    if (f && f->parent == hv && f->handle != hv)
+      return (void*)(uintptr_t)f->handle;
+  }
+  for (size_t i = g_wins.size(); i > 0; --i) {
+    const guest_window& w = g_wins[i - 1];
+    if (w.parent == hv && w.handle != hv)
+      return (void*)(uintptr_t)w.handle;
+  }
+  return hwnd;
+}
+
+// Process default layout (LAYOUT_RTL/BTT/VBH/BITMAPORIENTATIONPRESERVED).
+// Stored process-wide and round-tripped by GetProcessDefaultLayout, which
+// CreateWindowEx consults on real Windows for WS_EX_LAYOUTRTL inheritance.
+static std::atomic<u32> g_process_default_layout{0};
+int TRT_STDCALL trt_SetProcessDefaultLayout(u32 layout) {
+  extern void TRT_STDCALL trt_SetLastError(u32);
+  constexpr u32 k_layout_mask = 0x0000000Fu;  // RTL|BTT|VBH|BITMAPORIENTATIONPRESERVED
+  if (layout & ~k_layout_mask) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
+  g_process_default_layout.store(layout, std::memory_order_relaxed);
+  return 1;
+}
+int TRT_STDCALL trt_GetProcessDefaultLayout(u32* layout_out) {
+  extern void TRT_STDCALL trt_SetLastError(u32);
+  if (!layout_out) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
+  *layout_out = g_process_default_layout.load(std::memory_order_relaxed);
+  return 1;
+}
 u64 TRT_STDCALL trt_GetKeyboardLayout(u32 tid) {
   (void)tid;
   return 0x04090409;  // en-US
@@ -2062,6 +2112,9 @@ static const trt_named_fn k_user32_fns[] = {
   {"ReleaseCapture", (void*)&trt_ReleaseCapture},
   {"GetCapture", (void*)&trt_GetCapture},
   {"GetForegroundWindow", (void*)&trt_GetForegroundWindow},
+  {"GetLastActivePopup", (void*)&trt_GetLastActivePopup},
+  {"SetProcessDefaultLayout", (void*)&trt_SetProcessDefaultLayout},
+  {"GetProcessDefaultLayout", (void*)&trt_GetProcessDefaultLayout},
   {"GetKeyboardLayout", (void*)&trt_GetKeyboardLayout},
   {"SendMessageW", (void*)&trt_SendMessageW},
   {"GetDC", (void*)&trt_GetDC},

@@ -389,4 +389,36 @@ const char* trt_apiset_target(const char* contract_name) {
   return best;
 }
 
+
+int TRT_APISET_ABI trt_ApiSetQueryApiSetPresenceEx(const void* name_in,
+                                    unsigned char* present,
+                                    unsigned char* sealed) {
+  if (!name_in || !present) return (int)0xC000000Du;  // STATUS_INVALID_PARAMETER
+  // UNICODE_STRING (Win64): u16 Length, u16 MaximumLength, pad, u16* Buffer.
+  const unsigned char* us = (const unsigned char*)name_in;
+  unsigned short len_bytes;
+  const unsigned short* buf;
+  memcpy(&len_bytes, us, 2);
+  memcpy(&buf, us + 8, sizeof(buf));
+  if (!buf || len_bytes == 0) {
+    *present = 0;
+    if (sealed) *sealed = 0;
+    return 0;
+  }
+  char narrow[192];
+  size_t n = len_bytes / 2;
+  if (n >= sizeof(narrow)) n = sizeof(narrow) - 1;
+  for (size_t i = 0; i < n; ++i) narrow[i] = (char)(buf[i] & 0x7F);
+  narrow[n] = 0;
+  const int found = trt_apiset_target(narrow) != nullptr;
+  *present = found ? 1 : 0;
+  if (sealed) *sealed = found ? 1 : 0;
+  return 0;  // STATUS_SUCCESS; absence is reported via *present, not status
+}
+
+int TRT_APISET_ABI trt_ApiSetQueryApiSetPresence(const void* name,
+                                                 unsigned char* present) {
+  return trt_ApiSetQueryApiSetPresenceEx(name, present, nullptr);
+}
+
 } // extern "C"

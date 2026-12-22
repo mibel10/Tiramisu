@@ -6360,6 +6360,8 @@ static const trt_named_fn k_gap_fns[] = {
   {"GlobalFindAtomA", (void*)&trt_GlobalFindAtomA},
   {"GlobalFindAtomW", (void*)&trt_GlobalFindAtomW},
   {"GlobalDeleteAtom", (void*)&trt_GlobalDeleteAtom},
+  {"GlobalDeleteAtomA", (void*)&trt_GlobalDeleteAtom},
+  {"GlobalDeleteAtomW", (void*)&trt_GlobalDeleteAtom},
   {"GlobalGetAtomNameA", (void*)&trt_GlobalGetAtomNameA},
   {"GlobalGetAtomNameW", (void*)&trt_GlobalGetAtomNameW},
   {"GlobalHandle", (void*)&trt_GlobalHandle},
