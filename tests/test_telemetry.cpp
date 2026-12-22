@@ -1333,9 +1333,11 @@ int main() {
       if (b == std::string::npos) return size_t(999);
       const size_t e = pjson.find(']', b);
       if (e == std::string::npos || e == b + pat.size()) return size_t(0);
+      // Count quoted elements, not commas: perf lines contain commas
+      // inside their strings ("perf:ft=n=100,avg10=...").
       size_t n = 1;
-      for (size_t i = b + pat.size(); i < e; ++i)
-        if (pjson[i] == ',') ++n;
+      for (size_t i = b + pat.size(); i + 2 < e; ++i)
+        if (pjson[i] == '"' && pjson[i + 1] == ',' && pjson[i + 2] == '"') ++n;
       return n;
     };
     CHECK(array_len("progress") <= 16 && array_len("last_events") <= 10,
