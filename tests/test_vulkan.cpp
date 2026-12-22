@@ -203,7 +203,12 @@ void vk_dispatch(const trt_vk_dispatch_cmd* c, void*) {
 void vk_copy_b2i(u64, u64, u64, u32, u32, u32, u32, const void*, u64, void*) {
   ++g_obs.copies_b2i;
 }
-void vk_present(u64, u32, void*) { ++g_obs.presents; }
+bool g_present_ok = true;
+u32 vk_present(u64, u32, void*) {
+  if (!g_present_ok) return 0;
+  ++g_obs.presents;
+  return 1;
+}
 
 }  // namespace
 
@@ -775,24 +780,25 @@ int main(int argc, char** argv) {
     // the call and return VK_NULL_HANDLE, never a stage-less pipeline.
     const u32 bad_spv[5] = {0, 0, 0, 0, 0};
     struct { u32 sType; const void* pNext; u32 flags; size_t sz; const u32* code; } bad_smci{15u, nullptr, 0, sizeof(bad_spv), bad_spv};
-    u64 bad_mod = 0;
-    ((VkCreateSm_t)fn("vkCreateShaderModule"))(dev, &bad_smci, nullptr, &bad_mod);
-    CHECK(bad_mod != 0, "garbage shader module created (translation is deferred to pipeline creation)");
+    u64 bad_mod = 0xDEADu;
+    i32 rc_bad_mod = ((VkCreateSm_t)fn("vkCreateShaderModule"))(dev, &bad_smci, nullptr, &bad_mod);
+    CHECK(rc_bad_mod == -1000012000 && bad_mod == 0,
+          "garbage SPIR-V rejected at vkCreateShaderModule with VK_ERROR_INVALID_SHADER_NV");
     int pipes_before = g_obs.pipes_created;
     struct { u32 sType; const void* pNext; u32 flags; u32 stage; u64 module; const char* pName; const void* pSpec; } bad_stage{18u, nullptr, 0, 0x1u, bad_mod, "main", nullptr};
     struct { u32 sType; const void* pNext; u32 flags; u32 stageCount; const void* pStages; const void* pvi, *pia, *pt, *pv, *pr, *pm, *pds, *pcb, *pdy; u64 layout, rp; u32 sp; u64 bh; i32 bi; } bad_gpci{28u, nullptr, 0, 1u, &bad_stage};
     u64 bad_pipe = 0xDEADu;
     i32 rc_bad_pipe = ((VkCreateGp_t)gdpa(dev, "vkCreateGraphicsPipelines"))(dev, 0, 1, &bad_gpci, nullptr, &bad_pipe);
-    CHECK(rc_bad_pipe != 0 && bad_pipe == 0,
-          "vkCreateGraphicsPipelines fails visibly on untranslatable SPIR-V");
+    CHECK(rc_bad_pipe == -1000012000 && bad_pipe == 0,
+          "vkCreateGraphicsPipelines fails with VK_ERROR_INVALID_SHADER_NV on bad module");
     CHECK(g_obs.pipes_created == pipes_before,
           "failed graphics pipeline never reaches the backend hook");
     int comp_before = g_obs.comp_pipes_created;
     struct { u32 sType; const void* pNext; u32 flags; struct { u32 s; const void* pn; u32 fl; u32 stg; u64 m; const char* nm; const void* sp; } stage; u64 layout, base; i32 bidx; } bad_cci{29u, nullptr, 0, {18u, nullptr, 0, 0x20u, bad_mod, "main", nullptr}};
     u64 bad_cpipe = 0xDEADu;
     i32 rc_bad_cpipe = ((VkCreateCp_t)fn("vkCreateComputePipelines"))(dev, 0, 1, &bad_cci, nullptr, &bad_cpipe);
-    CHECK(rc_bad_cpipe != 0 && bad_cpipe == 0,
-          "vkCreateComputePipelines fails visibly on untranslatable SPIR-V");
+    CHECK(rc_bad_cpipe == -1000012000 && bad_cpipe == 0,
+          "vkCreateComputePipelines fails with VK_ERROR_INVALID_SHADER_NV on bad module");
     CHECK(g_obs.comp_pipes_created == comp_before,
           "failed compute pipeline never reaches the backend hook");
 
@@ -1002,6 +1008,310 @@ int main(int argc, char** argv) {
       using ResetF_t=i32(TRT_GUEST_ABI*)(void*,u32,const u64*);
       ((ResetF_t)gdpa(dev,"vkResetFences"))(dev,1,&fence);
       CHECK(((Status_t)gdpa(dev,"vkGetFenceStatus"))(dev,fence)==1, "reset fence unsignals");
+    }
+
+
+    // --- 2d. Vulkan hardening: extension/feature truth, present counting,
+    // semaphore gating, memory/shader validation (offline, hook backend) ---
+    {
+      using EnumExt_t = i32(TRT_GUEST_ABI*)(const char*, u32*, void*);
+      using EnumDevExt2_t = i32(TRT_GUEST_ABI*)(void*, const char*, u32*, void*);
+      auto has_ext = [](const std::vector<u8>& buf, u32 cnt, const char* name) {
+        for (u32 e = 0; e < cnt; ++e)
+          if (strcmp((const char*)buf.data() + (size_t)e * 260, name) == 0) return true;
+        return false;
+      };
+      u32 icnt = 0;
+      ((EnumExt_t)fn("vkEnumerateInstanceExtensionProperties"))(nullptr, &icnt, nullptr);
+      std::vector<u8> ibuf((size_t)icnt * 260);
+      ((EnumExt_t)fn("vkEnumerateInstanceExtensionProperties"))(nullptr, &icnt, ibuf.data());
+      CHECK(has_ext(ibuf, icnt, "VK_KHR_surface") &&
+            !has_ext(ibuf, icnt, "VK_EXT_debug_utils"),
+            "instance extensions: surface advertised, unimplemented debug_utils absent");
+      u32 dcnt = 0;
+      ((EnumDevExt2_t)gipa(inst, "vkEnumerateDeviceExtensionProperties"))(gpu, nullptr, &dcnt, nullptr);
+      std::vector<u8> dbuf((size_t)dcnt * 260);
+      ((EnumDevExt2_t)gipa(inst, "vkEnumerateDeviceExtensionProperties"))(gpu, nullptr, &dcnt, dbuf.data());
+      CHECK(has_ext(dbuf, dcnt, "VK_KHR_swapchain") &&
+            !has_ext(dbuf, dcnt, "VK_KHR_sampler_ycbcr_conversion") &&
+            !has_ext(dbuf, dcnt, "VK_KHR_buffer_device_address"),
+            "device extensions: ycbcr/buffer-device-address absent (features FALSE)");
+
+      // Instance validation: unknown extension/layer/API fail named.
+      const char* bad_iext = "VK_EXT_debug_utils";
+      struct ICI { u32 s; const void* n; u32 fl; const void* app; u32 lc; const char* const* pl; u32 ec; const char* const* pe; };
+      void* inst_bad = (void*)0x1;
+      ICI ici_bad{1u, nullptr, 0, nullptr, 0, nullptr, 1, &bad_iext};
+      CHECK(((VkCreateInst_t)fn("vkCreateInstance"))(&ici_bad, nullptr, &inst_bad) == -7 && inst_bad == nullptr,
+            "vkCreateInstance rejects unadvertised extension VK_ERROR_EXTENSION_NOT_PRESENT");
+      const char* bad_layer = "VK_LAYER_KHRONOS_validation";
+      ICI ici_layer{1u, nullptr, 0, nullptr, 1, &bad_layer, 0, nullptr};
+      CHECK(((VkCreateInst_t)fn("vkCreateInstance"))(&ici_layer, nullptr, &inst_bad) == -6,
+            "vkCreateInstance rejects unknown layer VK_ERROR_LAYER_NOT_PRESENT");
+      struct AppInfo { u32 s; const void* n; const char* name; u32 ver; const char* eng; u32 ever; u32 api; };
+      AppInfo app14{0u, nullptr, "t", 0, nullptr, 0, (1u << 22) | (4u << 12)};
+      ICI ici_api{1u, nullptr, 0, &app14, 0, nullptr, 0, nullptr};
+      CHECK(((VkCreateInst_t)fn("vkCreateInstance"))(&ici_api, nullptr, &inst_bad) == -9,
+            "vkCreateInstance rejects API 1.4 with VK_ERROR_INCOMPATIBLE_DRIVER");
+
+      // Device validation: unadvertised extension + false feature struct.
+      const char* ycbcr_ext = "VK_KHR_sampler_ycbcr_conversion";
+      struct DCI { u32 s; const void* n; u32 fl; u32 qcc; const void* pqc; u32 lc; const void* pl; u32 ec; const char* const* pe; const void* pf; };
+      void* dev_bad2 = (void*)0x1;
+      DCI dci_ycbcr{3u, nullptr, 0, 1, &dq, 0, nullptr, 1, &ycbcr_ext, nullptr};
+      CHECK(((VkCreateDev_t)fn("vkCreateDevice"))(gpu, &dci_ycbcr, nullptr, &dev_bad2) == -7 && dev_bad2 == nullptr,
+            "vkCreateDevice rejects VK_KHR_sampler_ycbcr_conversion (not advertised)");
+      struct Feat1 { u32 s; const void* n; u32 v; };
+      Feat1 ycbcr_feat{1000156004u, nullptr, 1u};
+      DCI dci_yfeat{3u, &ycbcr_feat, 0, 1, &dq, 0, nullptr, 0, nullptr, nullptr};
+      CHECK(((VkCreateDev_t)fn("vkCreateDevice"))(gpu, &dci_yfeat, nullptr, &dev_bad2) == -8,
+            "vkCreateDevice rejects samplerYcbcrConversion feature VK_ERROR_FEATURE_NOT_PRESENT");
+      using CreateH2_t = i32(TRT_GUEST_ABI*)(void*, const void*, const void*, u64*);
+      u64 ycbcr_obj = 0xDEADu;
+      CHECK(((CreateH2_t)gdpa(dev, "vkCreateSamplerYcbcrConversion"))(dev, nullptr, nullptr, &ycbcr_obj) == -8 && ycbcr_obj == 0,
+            "vkCreateSamplerYcbcrConversion fails named, no fake object");
+      using Addr_t = u64(TRT_GUEST_ABI*)(void*, const void*);
+      struct AddrInfo { u32 s; const void* n; u64 buf; };
+      AddrInfo addr_info{1000257002u, nullptr, stg};
+      CHECK(((Addr_t)gdpa(dev, "vkGetBufferDeviceAddress"))(dev, &addr_info) == 0,
+            "vkGetBufferDeviceAddress returns 0 (feature not present), no fabricated address");
+
+      // Queue family truth + distinct queues.
+      struct QFP { u32 flags, count, tsbits; u32 g[3]; };
+      using QFP_t = void(TRT_GUEST_ABI*)(void*, u32*, void*);
+      u32 qfc = 1; QFP qfp{};
+      ((QFP_t)fn("vkGetPhysicalDeviceQueueFamilyProperties"))(gpu, &qfc, &qfp);
+      CHECK(qfc == 1 && qfp.flags == 0x7u && qfp.count == 4,
+            "queue family: graphics|compute|transfer, no sparse-binding claim");
+      void* q_bad = (void*)0x1;
+      ((VkGetQ_t)fn("vkGetDeviceQueue"))(dev, 0, 1, &q_bad);
+      CHECK(q_bad == nullptr, "vkGetDeviceQueue index beyond created count is NULL");
+      struct DQ { u32 s; const void* n; u32 fl; u32 qfi; u32 qc; const float* pr; };
+      float prios[4] = {1.f, 1.f, 1.f, 1.f};
+      DQ dq4{2u, nullptr, 0, 0, 4, prios};
+      DCI dci_q4{3u, nullptr, 0, 1, &dq4, 0, nullptr, 0, nullptr, nullptr};
+      void* dev_q4 = nullptr;
+      CHECK(((VkCreateDev_t)fn("vkCreateDevice"))(gpu, &dci_q4, nullptr, &dev_q4) == 0 && dev_q4,
+            "vkCreateDevice with 4 queues succeeds");
+      void* queues[4] = {};
+      for (u32 i = 0; i < 4; ++i) ((VkGetQ_t)fn("vkGetDeviceQueue"))(dev_q4, 0, i, &queues[i]);
+      CHECK(queues[0] && queues[0] != queues[1] && queues[1] != queues[2] && queues[2] != queues[3],
+            "four created queues are four distinct queue objects");
+      if (dev_q4) ((VkDestroyDev_t)fn("vkDestroyDevice"))(dev_q4, nullptr);
+
+      // Surface truth: FIFO only, no transfer-src, sentinel extent.
+      using SurfCaps_t = i32(TRT_GUEST_ABI*)(void*, u64, void*);
+      using SurfModes_t = i32(TRT_GUEST_ABI*)(void*, u64, u32*, u32*);
+      using CreateSurf_t = i32(TRT_GUEST_ABI*)(void*, const void*, const void*, u64*);
+      struct SurfCI { u32 s; const void* n; u32 fl; void* hinst; void* hwnd; };
+      SurfCI sci2{1000009000u, nullptr, 0, nullptr, (void*)0x100ull};
+      u64 surf = 0;
+      CHECK(((CreateSurf_t)fn("vkCreateWin32SurfaceKHR"))(inst, &sci2, nullptr, &surf) == 0 && surf,
+            "win32 surface created");
+      struct Caps { u32 minc, maxc; u32 cur[2]; u32 mine[2]; u32 maxe[2]; u32 layers, sup_t, cur_t, alpha, usage; };
+      Caps caps{};
+      ((SurfCaps_t)gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))(gpu, surf, &caps);
+      CHECK(caps.cur[0] == 0xFFFFFFFFu && !(caps.usage & 0x1u) && (caps.usage & 0x10u),
+            "surface caps: sentinel extent, color usage, no transfer-src claim");
+      u32 mode_cnt = 0;
+      ((SurfModes_t)gipa(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR"))(gpu, surf, &mode_cnt, nullptr);
+      u32 modes[2] = {99, 99};
+      u32 mode_cap = 2;
+      ((SurfModes_t)gipa(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR"))(gpu, surf, &mode_cap, modes);
+      CHECK(mode_cnt == 1 && mode_cap == 1 && modes[0] == 2,
+            "present modes: FIFO only, no MAILBOX claim");
+
+      // Swapchain validation + present counting.
+      using CreateSc_t = i32(TRT_GUEST_ABI*)(void*, const void*, const void*, u64*);
+      using Acquire_t = i32(TRT_GUEST_ABI*)(void*, u64, u64, u64, u64, u32*);
+      using Present_t = i32(TRT_GUEST_ABI*)(void*, const void*);
+      struct ScCI { u32 s; const void* n; u32 fl; u64 surf; u32 minc; u32 fmt; u32 cs; u32 w, h; u32 layers; u32 usage; u32 sharing; u32 qfc; const u32* pqf; u32 pre; u32 alpha; u32 mode; u32 clipped; u64 old; };
+      ScCI scci{1000001000u, nullptr, 0, surf, 2, 44, 0, 1280, 720, 1, 0x10, 0, 0, nullptr, 1, 1, 1 /*MAILBOX*/, 1, 0};
+      u64 sc = 0xDEADu;
+      CHECK(((CreateSc_t)fn("vkCreateSwapchainKHR"))(dev, &scci, nullptr, &sc) != 0 && sc == 0,
+            "swapchain with unadvertised MAILBOX mode rejected");
+      scci.mode = 2; scci.fmt = 37;  // RGBA8 is advertised
+      CHECK(((CreateSc_t)fn("vkCreateSwapchainKHR"))(dev, &scci, nullptr, &sc) == 0 && sc,
+            "FIFO swapchain created");
+      struct SemCI { u32 s; const void* n; u32 fl; };
+      SemCI sem_ci{9u, nullptr, 0};
+      u64 acq_sem = 0, pres_sem = 0;
+      ((CreateH2_t)gdpa(dev, "vkCreateSemaphore"))(dev, &sem_ci, nullptr, &acq_sem);
+      ((CreateH2_t)gdpa(dev, "vkCreateSemaphore"))(dev, &sem_ci, nullptr, &pres_sem);
+      u32 img_idx = 99;
+      CHECK(((Acquire_t)fn("vkAcquireNextImageKHR"))(dev, sc, ~0ull, acq_sem, 0, &img_idx) == 0 && img_idx < 2,
+            "acquire signals binary semaphore");
+      // Submit waits acq_sem (consumed), signals pres_sem; present waits it.
+      ((VkBeginCb_t)fn("vkBeginCommandBuffer"))(cb, &cbbi);
+      ((VkEndCb_t)fn("vkEndCommandBuffer"))(cb);
+      struct SI2 { u32 s; const void* n; u32 wc; const u64* pw; const u32* ps; u32 cbc; void* const* pcb; u32 sc; const u64* psig; };
+      u32 stage_mask = 0x400u;
+      SI2 si_wait{4u, nullptr, 1, &acq_sem, &stage_mask, 1, &cb, 1, &pres_sem};
+      CHECK(((VkSubmit_t)fn("vkQueueSubmit"))(q, 1, &si_wait, 0) == 0,
+            "submit waiting signaled acquire semaphore executes");
+      struct PI { u32 s; const void* n; u32 wc; const u64* pw; u32 scc; const u64* psc; const u32* pidx; i32* pres; };
+      i32 pres_rc = -1;
+      PI pi{1000001001u, nullptr, 1, &pres_sem, 1, &sc, &img_idx, &pres_rc};
+      int presents_before = g_obs.presents;
+      CHECK(((Present_t)fn("vkQueuePresentKHR"))(q, &pi) == 0 && pres_rc == 0 &&
+            g_obs.presents == presents_before + 1,
+            "present waiting signaled semaphore presents exactly one frame");
+      // Invalid presents never count.
+      u64 bad_sc = 0xABCDEull; i32 bad_pres_rc = -1;
+      PI pi_bad{1000001001u, nullptr, 0, nullptr, 1, &bad_sc, &img_idx, &bad_pres_rc};
+      CHECK(((Present_t)fn("vkQueuePresentKHR"))(q, &pi_bad) == -1000000000 &&
+            bad_pres_rc == -1000000000 && g_obs.presents == presents_before + 1,
+            "present of unknown swapchain: SURFACE_LOST, not counted");
+      CHECK(((Present_t)fn("vkQueuePresentKHR"))(q, nullptr) != 0 &&
+            g_obs.presents == presents_before + 1,
+            "present with null info rejected, not counted");
+      // Host hook reports no frame: surface lost, not counted.
+      g_present_ok = false;
+      PI pi_ok{1000001001u, nullptr, 0, nullptr, 1, &sc, &img_idx, &pres_rc};
+      CHECK(((Present_t)fn("vkQueuePresentKHR"))(q, &pi_ok) == -1000000000 &&
+            g_obs.presents == presents_before + 1,
+            "host presenting no frame: SURFACE_LOST, not counted");
+      g_present_ok = true;
+      // No host hook at all: surface lost, not counted.
+      trt_vk_set_hooks(nullptr);
+      CHECK(((Present_t)fn("vkQueuePresentKHR"))(q, &pi_ok) == -1000000000 &&
+            g_obs.presents == presents_before + 1,
+            "present with no host hook: SURFACE_LOST, not counted");
+      trt_vk_set_hooks(&hk);
+      // Gated present: unsignaled wait queues it; acquire signal drains it.
+      u64 gate_sem = 0;
+      ((CreateH2_t)gdpa(dev, "vkCreateSemaphore"))(dev, &sem_ci, nullptr, &gate_sem);
+      PI pi_gate{1000001001u, nullptr, 1, &gate_sem, 1, &sc, &img_idx, &pres_rc};
+      CHECK(((Present_t)fn("vkQueuePresentKHR"))(q, &pi_gate) == 0 &&
+            g_obs.presents == presents_before + 1,
+            "present gated on unsignaled semaphore does not present yet");
+      u32 img2 = 99;
+      ((Acquire_t)fn("vkAcquireNextImageKHR"))(dev, sc, ~0ull, gate_sem, 0, &img2);
+      CHECK(g_obs.presents == presents_before + 2,
+            "signaling the wait semaphore executes the gated present once");
+
+      // Gated submit: timeline wait parks execution + fence until signal.
+      struct SemType2 { u32 s; const void* n; u32 type; u64 init; };
+      SemType2 tl_type{1000207002u, nullptr, 1, 0};
+      struct SemCI2 { u32 s; const void* n; u32 fl; };
+      SemCI2 tl_ci{9u, &tl_type, 0};
+      u64 tl_sem = 0;
+      ((CreateH2_t)gdpa(dev, "vkCreateSemaphore"))(dev, &tl_ci, nullptr, &tl_sem);
+      struct FenceCI { u32 s; const void* n; u32 fl; };
+      FenceCI fence_ci{8u, nullptr, 0};
+      u64 gate_fence = 0;
+      ((CreateH2_t)gdpa(dev, "vkCreateFence"))(dev, &fence_ci, nullptr, &gate_fence);
+      using FenceStatus_t = i32(TRT_GUEST_ABI*)(void*, u64);
+      auto fence_status = (FenceStatus_t)gdpa(dev, "vkGetFenceStatus");
+      struct TLInfo { u32 s; const void* n; u32 wc; const u64* wv; u32 sc; const u64* sv; };
+      u64 wait_val = 10;
+      TLInfo tl_info{1000207003u, nullptr, 1, &wait_val, 0, nullptr};
+      SI2 si_gate{4u, &tl_info, 1, &tl_sem, &stage_mask, 1, &cb, 0, nullptr};
+      CHECK(((VkSubmit_t)fn("vkQueueSubmit"))(q, 1, &si_gate, gate_fence) == 0 &&
+            fence_status(dev, gate_fence) == 1,
+            "submit gated on timeline value: fence stays NOT_READY");
+      struct SigInfo { u32 s; const void* n; u64 sem; u64 val; };
+      using Signal_t = i32(TRT_GUEST_ABI*)(void*, const void*);
+      SigInfo sig9{1000207005u, nullptr, tl_sem, 9};
+      ((Signal_t)gdpa(dev, "vkSignalSemaphore"))(dev, &sig9);
+      CHECK(fence_status(dev, gate_fence) == 1,
+            "timeline signal below wait value does not release submit");
+      SigInfo sig10{1000207005u, nullptr, tl_sem, 10};
+      CHECK(((Signal_t)gdpa(dev, "vkSignalSemaphore"))(dev, &sig10) == 0 &&
+            fence_status(dev, gate_fence) == 0,
+            "timeline signal at wait value executes submit and signals fence");
+      CHECK(((Signal_t)gdpa(dev, "vkSignalSemaphore"))(dev, &sig10) != 0,
+            "timeline signal with non-increasing value rejected");
+      // Binary semaphore misuse is named.
+      u64 counter = 123;
+      using Counter_t = i32(TRT_GUEST_ABI*)(void*, u64, u64*);
+      CHECK(((Counter_t)gdpa(dev, "vkGetSemaphoreCounterValue"))(dev, acq_sem, &counter) != 0,
+            "counter value of binary semaphore rejected");
+      SigInfo sig_bin{1000207005u, nullptr, acq_sem, 1};
+      CHECK(((Signal_t)gdpa(dev, "vkSignalSemaphore"))(dev, &sig_bin) != 0,
+            "host-signaling a binary semaphore rejected");
+      // Unknown fence is named, never signaled.
+      CHECK(fence_status(dev, 0xABCDEull) == -4,
+            "unknown fence status is VK_ERROR_DEVICE_LOST, not signaled");
+
+      // Memory validation.
+      struct AllocInfo { u32 s; const void* n; u64 sz; u32 mti; };
+      u64 mem2 = 0xDEADu;
+      AllocInfo ai_bad_type{5u, nullptr, 4096, 2};
+      CHECK(((VkAllocMem_t)fn("vkAllocateMemory"))(dev, &ai_bad_type, nullptr, &mem2) != 0 && mem2 == 0,
+            "allocate with unknown memory type rejected");
+      AllocInfo ai_zero{5u, nullptr, 0, 1};
+      CHECK(((VkAllocMem_t)fn("vkAllocateMemory"))(dev, &ai_zero, nullptr, &mem2) != 0,
+            "zero-size allocation rejected");
+      AllocInfo ai_huge{5u, nullptr, 3ull << 30, 0};
+      CHECK(((VkAllocMem_t)fn("vkAllocateMemory"))(dev, &ai_huge, nullptr, &mem2) != 0,
+            "allocation larger than advertised heap rejected");
+      AllocInfo ai_ok{5u, nullptr, 4096, 1};
+      CHECK(((VkAllocMem_t)fn("vkAllocateMemory"))(dev, &ai_ok, nullptr, &mem2) == 0 && mem2,
+            "host-visible allocation succeeds");
+      void* mp2 = nullptr;
+      CHECK(((VkMapMem_t)fn("vkMapMemory"))(dev, mem2, 0, 4096, 0, &mp2) == 0 && mp2,
+            "map host-visible memory succeeds");
+      void* mp3 = (void*)0x1;
+      CHECK(((VkMapMem_t)fn("vkMapMemory"))(dev, mem2, 0, 16, 0, &mp3) != 0 && mp3 == nullptr,
+            "double map rejected");
+      ((VkUnmapMem_t)fn("vkUnmapMemory"))(dev, mem2);
+      CHECK(((VkMapMem_t)fn("vkMapMemory"))(dev, mem2, 4000, 200, 0, &mp3) != 0,
+            "map range past block end rejected");
+      struct Range { u32 s; const void* n; u64 mem; u64 off; u64 sz; };
+      using Flush_t = i32(TRT_GUEST_ABI*)(void*, u32, const void*);
+      Range range_ok{6u, nullptr, mem2, 0, 4096};
+      CHECK(((Flush_t)gdpa(dev, "vkFlushMappedMemoryRanges"))(dev, 1, &range_ok) == 0,
+            "flush of valid coherent range succeeds");
+      Range range_bad{6u, nullptr, 0xABCDEull, 0, 16};
+      CHECK(((Flush_t)gdpa(dev, "vkFlushMappedMemoryRanges"))(dev, 1, &range_bad) != 0,
+            "flush of unknown memory rejected");
+      CHECK(((VkBindBuf_t)fn("vkBindBufferMemory"))(dev, stg, mem2, 4096) != 0,
+            "bind buffer past memory block end rejected");
+
+      // SPIR-V structural validation variants.
+      const u32 trunc_spv[6] = {0x07230203u, 0x00010000u, 0, 2, 0, (5u << 16) | 17u};
+      struct SmCI { u32 s; const void* n; u32 fl; size_t sz; const u32* code; };
+      SmCI trunc_ci{15u, nullptr, 0, sizeof(trunc_spv), trunc_spv};
+      u64 trunc_mod = 0xDEADu;
+      CHECK(((VkCreateSm_t)fn("vkCreateShaderModule"))(dev, &trunc_ci, nullptr, &trunc_mod) == -1000012000 && trunc_mod == 0,
+            "SPIR-V instruction overrun rejected VK_ERROR_INVALID_SHADER_NV");
+      SmCI odd_ci{15u, nullptr, 0, 21, trunc_spv};
+      CHECK(((VkCreateSm_t)fn("vkCreateShaderModule"))(dev, &odd_ci, nullptr, &trunc_mod) == -1000012000,
+            "SPIR-V codeSize not a word multiple rejected");
+
+#if __has_include(<vulkan/vulkan_core.h>)
+      VkPhysicalDeviceProperties props{};
+      using Props_t = void(TRT_GUEST_ABI*)(void*, void*);
+      ((Props_t)fn("vkGetPhysicalDeviceProperties"))(gpu, &props);
+      CHECK(props.limits.maxGeometryOutputVertices == 0 &&
+            props.limits.maxTessellationGenerationLevel == 0 &&
+            props.limits.lineWidthRange[0] == 1.0f &&
+            props.limits.lineWidthRange[1] == 1.0f &&
+            props.limits.maxMemoryAllocationCount == 16384,
+            "limits: geometry/tessellation zero, line width [1,1], bounded allocations");
+      // Features2 fills unimplemented feature structs all-FALSE.
+      VkPhysicalDeviceSamplerYcbcrConversionFeatures yfeat{};
+      yfeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+      yfeat.samplerYcbcrConversion = 0xDEAD;
+      VkPhysicalDeviceFeatures2 f2b{};
+      f2b.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+      f2b.pNext = &yfeat;
+      using Feat2_t = void(TRT_GUEST_ABI*)(void*, void*);
+      ((Feat2_t)fn("vkGetPhysicalDeviceFeatures2"))(gpu, &f2b);
+      CHECK(yfeat.samplerYcbcrConversion == 0,
+            "Features2: samplerYcbcrConversion honestly FALSE, not garbage");
+      // Properties2 fills known pNext structs.
+      VkPhysicalDeviceVulkan12Properties p12{};
+      p12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+      memset(p12.driverName, 0xAB, sizeof(p12.driverName));
+      VkPhysicalDeviceProperties2 p2{};
+      p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+      p2.pNext = &p12;
+      ((Props_t)fn("vkGetPhysicalDeviceProperties2"))(gpu, &p2);
+      CHECK(p12.driverName[0] == 'T' && p12.conformanceVersion.major == 1,
+            "Properties2: Vulkan12 properties filled, not garbage");
+#endif
     }
 
     ((VkDestroyDev_t)fn("vkDestroyDevice"))(dev, nullptr);

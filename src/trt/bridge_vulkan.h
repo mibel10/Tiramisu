@@ -155,7 +155,10 @@ struct trt_vk_hooks {
   void (*copy_buf_to_img)(u64 src_buf, u64 dst_img, u64 buf_off, u32 w, u32 h,
                           u32 mip, u32 layer, const void* cpu_bytes,
                           u64 byte_len, void* user);
-  void (*present)(u64 swapchain_id, u32 image_index, void* user);
+  // Returns nonzero only when a frame was actually presented to the host
+  // swapchain; vkQueuePresentKHR counts/reports success from this, never
+  // from the guest call alone.
+  u32 (*present)(u64 swapchain_id, u32 image_index, void* user);
   void (*flush)(void* user);  // .245: Flush per submit
   // Optional live-host narrowing for the bridge format table. Returns
   // nonzero and writes TRT_VK_FMT_HOST_* bits only when a real device
