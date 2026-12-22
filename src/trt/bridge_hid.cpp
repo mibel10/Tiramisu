@@ -46,6 +46,9 @@
 //    Wine's hidp.c carries.
 //  - SetupDi enumerates ONLY the HID class GUID; other classes still get an
 //    empty set (ERROR_NO_MORE_ITEMS). Device paths are stable per device:
+//  - R10 slice 1: CM_* tree is present-devices-only (unknown ID/devinst
+//    fails, nothing invented), CM_Get_DevNode_Status/Child/Sibling,
+//    interface-list multi-SZ, DEVPKEY properties, INF parser subset.
 //    \\?\HID#VID_045E&PID_xxxx#6&<idx>&0&0000#{4D1E55B2-F16F-11CF-88CB-001111000030}
 //  - Exports Wine itself leaves as `stub` (HidD_GetConfiguration,
 //    HidD_GetMsGenreDescriptor, HidD_Hello, HidD_SetConfiguration,
@@ -615,6 +618,15 @@ namespace {
 
 extern "C" void TRT_GUEST_ABI trt_SetLastError(u32 e);
 void hid_set_error(u32 e) { trt_SetLastError(e); }
+// Device index for a HidD handle, or -1 with the error set: ERROR_INVALID_
+// HANDLE for a foreign handle, ERROR_DEVICE_NOT_CONNECTED (1167) when the
+// pad behind a once-valid handle has gone away.
+int hid_live_dev(void* dev) {
+  int idx = hid_dev_from_handle(dev);
+  if (idx < 0) { hid_set_error(6); return -1; }
+  if (!hid_device_present(idx)) { hid_set_error(1167); return -1; }
+  return idx;
+}
 
 // Copy a UTF-8 string into a guest UTF-16 buffer. Returns TRUE on success;
 // FALSE with ERROR_INSUFFICIENT_BUFFER when the buffer is too small.
@@ -634,8 +646,9 @@ int hid_copy_string(const char* utf8, u16* out, u32 out_bytes) {
 // HidD_* (hid.dll). Signatures match the existing bridge's thunk table.
 // ---------------------------------------------------------------------------
 int TRT_GUEST_ABI trt_HidD_GetAttributes(void* dev, void* attrib) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0 || !attrib) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
+  if (!attrib) { hid_set_error(6); return 0; }
   hidd_attributes* a = (hidd_attributes*)attrib;
   if (a->size < sizeof(hidd_attributes)) { hid_set_error(87); return 0; }
   const hid_device& d = g_hid_devices[idx];
@@ -646,8 +659,9 @@ int TRT_GUEST_ABI trt_HidD_GetAttributes(void* dev, void* attrib) {
 }
 
 int TRT_GUEST_ABI trt_HidD_GetPreparsedData(void* dev, void** preparsed) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0 || !preparsed) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
+  if (!preparsed) { hid_set_error(6); return 0; }
   hid_preparsed* copy = (hid_preparsed*)malloc(sizeof(hid_preparsed));
   if (!copy) { hid_set_error(8); return 0; }
   memcpy(copy, g_hid_devices[idx].preparsed, sizeof(hid_preparsed));
@@ -662,23 +676,23 @@ int TRT_GUEST_ABI trt_HidD_FreePreparsedData(void* preparsed) {
 }
 
 int TRT_GUEST_ABI trt_HidD_GetManufacturerString(void* dev, u16* buf, u32 len) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
   return hid_copy_string(g_hid_devices[idx].manufacturer, buf, len);
 }
 int TRT_GUEST_ABI trt_HidD_GetProductString(void* dev, u16* buf, u32 len) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
   return hid_copy_string(g_hid_devices[idx].product, buf, len);
 }
 int TRT_GUEST_ABI trt_HidD_GetSerialNumberString(void* dev, u16* buf, u32 len) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
   return hid_copy_string(g_hid_devices[idx].serial, buf, len);
 }
 int TRT_GUEST_ABI trt_HidD_GetIndexedString(void* dev, u32 index, u16* buf, u32 len) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
   // String indices follow the descriptor convention: 1 = manufacturer,
   // 2 = product, 3 = serial number. Anything else is not present.
   const char* s = nullptr;
@@ -695,18 +709,19 @@ int TRT_GUEST_ABI trt_HidD_GetPhysicalDescriptor(void* dev, void* buf, u32 len) 
   return 0;
 }
 int TRT_GUEST_ABI trt_HidD_FlushQueue(void* dev) {
-  if (hid_dev_from_handle(dev) < 0) { hid_set_error(6); return 0; }
+  if (hid_live_dev(dev) < 0) return 0;
   return 1;
 }
 int TRT_GUEST_ABI trt_HidD_SetNumInputBuffers(void* dev, u32 num) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
   g_hid_devices[idx].num_buffers = num;
   return 1;
 }
 int TRT_GUEST_ABI trt_HidD_GetNumInputBuffers(void* dev, u32* num) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0 || !num) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
+  if (!num) { hid_set_error(6); return 0; }
   *num = g_hid_devices[idx].num_buffers;
   return 1;
 }
@@ -715,8 +730,9 @@ int TRT_GUEST_ABI trt_HidD_GetNumInputBuffers(void* dev, u32* num) {
 // the live snapshot; GetFeature/SetFeature have no feature data on these
 // devices (FALSE, ERROR_NOT_FOUND); SetOutputReport on a gamepad is rumble.
 int TRT_GUEST_ABI trt_HidD_GetInputReport(void* dev, void* buf, u32 len) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0 || !buf) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
+  if (!buf) { hid_set_error(6); return 0; }
   u32 need = g_hid_devices[idx].preparsed->input_len;
   if (len < need) { hid_set_error(122); return 0; }
   if (!hid_build_input_report(idx, (u8*)buf, len)) { hid_set_error(1168); return 0; }
@@ -733,8 +749,9 @@ int TRT_GUEST_ABI trt_HidD_SetFeature(void* dev, void* buf, u32 len) {
   return 0;
 }
 int TRT_GUEST_ABI trt_HidD_SetOutputReport(void* dev, void* buf, u32 len) {
-  int idx = hid_dev_from_handle(dev);
-  if (idx < 0 || !buf) { hid_set_error(6); return 0; }
+  int idx = hid_live_dev(dev);
+  if (idx < 0) return 0;
+  if (!buf) { hid_set_error(6); return 0; }
   const hid_device& d = g_hid_devices[idx];
   if (d.pad_index < 0) { hid_set_error(1168); return 0; }  // kb/mouse: no output
   if (len < d.preparsed->output_len) { hid_set_error(122); return 0; }
@@ -1435,14 +1452,28 @@ devinfo_set g_devsets[k_max_devinfo];
 bool guid_is_hid(const void* g) {
   return g && memcmp(g, &kGuidHid, sizeof(kGuidHid)) == 0;
 }
-void* alloc_devset(const void* guid, u32 flags) {
+bool hid_enumerator_matches(const char* enumerator) {
+  if (!enumerator || !enumerator[0]) return true;
+  const char* want = "HID";
+  for (int i = 0;; ++i) {
+    char a = enumerator[i], b = want[i];
+    if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+    if (a != b) return false;
+    if (!a) return true;
+  }
+}
+void* alloc_devset(const void* guid, u32 flags, const char* enumerator) {
   for (int i = 0; i < k_max_devinfo; ++i) {
     if (!g_devsets[i].used) {
       g_devsets[i].used = true;
       if (guid) memcpy(&g_devsets[i].class_guid, guid, sizeof(guid_bytes));
       else memset(&g_devsets[i].class_guid, 0, sizeof(guid_bytes));
       g_devsets[i].flags = flags;
-      g_devsets[i].hid_only = !guid || guid_is_hid(guid);
+      // DIGCF_ALLCLASSES (0x4) includes every class we have (HID) whatever
+      // GUID was passed; a non-HID enumerator (USB/PCI/...) matches nothing.
+      g_devsets[i].hid_only =
+          (!guid || guid_is_hid(guid) || (flags & 0x4u)) &&
+          hid_enumerator_matches(enumerator);
       g_devsets[i].last_iface_idx = -1;
       return (void*)(uintptr_t)(k_devinfo_tag | (u32)(i + 1));
     }
@@ -1503,21 +1534,29 @@ static_assert(sizeof(sp_device_interface_data) == 32, "SP_DEVICE_INTERFACE_DATA 
 
 void* TRT_GUEST_ABI trt_SetupDiCreateDeviceInfoList(const void* cls_guid, void* hwnd_parent) {
   (void)hwnd_parent;
-  void* h = alloc_devset(cls_guid, 0);
+  void* h = alloc_devset(cls_guid, 0, nullptr);
   if (h == (void*)(uintptr_t)-1) hid_set_error(87);
   return h;
 }
 void* TRT_GUEST_ABI trt_SetupDiGetClassDevsW(const void* cls_guid, const u16* enumerator,
                                              void* hwnd_parent, u32 flags) {
-  (void)enumerator; (void)hwnd_parent;
-  void* h = alloc_devset(cls_guid, flags);
+  (void)hwnd_parent;
+  char enum_ascii[64];
+  u32 ei = 0;
+  if (enumerator)
+    for (; enumerator[ei] && ei + 1 < sizeof(enum_ascii); ++ei)
+      enum_ascii[ei] = (enumerator[ei] < 0x80) ? (char)enumerator[ei] : '?';
+  enum_ascii[ei] = 0;
+  void* h = alloc_devset(cls_guid, flags, enumerator ? enum_ascii : nullptr);
   if (h == (void*)(uintptr_t)-1) { hid_set_error(87); return h; }
   return h;
 }
 void* TRT_GUEST_ABI trt_SetupDiGetClassDevsA(const void* cls_guid, const char* enumerator,
                                              void* hwnd_parent, u32 flags) {
-  (void)enumerator;
-  return trt_SetupDiGetClassDevsW(cls_guid, nullptr, hwnd_parent, flags);
+  (void)hwnd_parent;
+  void* h = alloc_devset(cls_guid, flags, enumerator);
+  if (h == (void*)(uintptr_t)-1) hid_set_error(87);
+  return h;
 }
 int TRT_GUEST_ABI trt_SetupDiDestroyDeviceInfoList(void* dev_info) {
   devinfo_set* s = find_devset(dev_info);
@@ -1558,15 +1597,21 @@ int TRT_GUEST_ABI trt_SetupDiEnumDeviceInterfaces(void* dev_info, void* dev_data
   if (dev_data) {
     sp_devinfo_data* dd = (sp_devinfo_data*)dev_data;
     idx = hid_idx_from_devinst(dd->dev_inst);
-    if (idx < 0 || index != 0) { hid_set_error(259); return 0; }
+    if (idx < 0 || !hid_device_present(idx) || index != 0) {
+      hid_set_error(259);
+      return 0;
+    }
   } else {
     idx = hid_nth_present((int)index);
     if (idx < 0) { hid_set_error(259); return 0; }
   }
-  (void)idx;
   d->iface_class_guid = kGuidHid;
-  d->flags = 0;
-  d->reserved = nullptr;
+  d->flags = 1;  // SPINT_ACTIVE: the interface is present and usable
+  // Reserved is opaque to the caller; carry the device index so
+  // GetDeviceInterfaceDetail resolves THIS interface even when the caller
+  // enumerates several before asking for details (the old code resolved
+  // via the last enumeration, and the A variant always used device 0).
+  d->reserved = (void*)(uintptr_t)(idx + 1);
   s->last_iface_idx = idx;
   return 1;
 }
@@ -1580,13 +1625,14 @@ int TRT_GUEST_ABI trt_SetupDiGetDeviceInterfaceDetailW(void* dev_info, void* ifa
   // interfaces in order, so resolve via dev_data when given, else via the
   // last EnumDeviceInterfaces result on this set.
   int idx = -1;
-  if (dev_data) {
-    idx = hid_idx_from_devinst(((sp_devinfo_data*)dev_data)->dev_inst);
-  } else {
-    idx = s->last_iface_idx;
-    if (idx < 0) idx = hid_nth_present(0);
+  {
+    uintptr_t r = (uintptr_t)((sp_device_interface_data*)iface_data)->reserved;
+    if (r >= 1 && r <= (uintptr_t)kHidDeviceCount) idx = (int)r - 1;
   }
-  if (idx < 0) { hid_set_error(259); return 0; }
+  if (idx < 0 && dev_data)
+    idx = hid_idx_from_devinst(((sp_devinfo_data*)dev_data)->dev_inst);
+  if (idx < 0) idx = s->last_iface_idx;
+  if (idx < 0 || !hid_device_present(idx)) { hid_set_error(259); return 0; }
   u16 path[160];
   hid_device_path(idx, path, 160);
   u32 path_chars = 0;
@@ -1612,16 +1658,22 @@ int TRT_GUEST_ABI trt_SetupDiGetDeviceInterfaceDetailW(void* dev_info, void* ifa
   }
   return 1;
 }
-int TRT_GUEST_ABI trt_SetupDiGetDeviceInterfaceDetailA(void* dev_info, void*,
+int TRT_GUEST_ABI trt_SetupDiGetDeviceInterfaceDetailA(void* dev_info, void* iface_data,
                                                        void* detail, u32 detail_size,
                                                        u32* required, void* dev_data) {
-  // Same layout, but the path is ANSI. Re-run the W logic and convert.
+  // Same layout, but the path is ANSI.
   devinfo_set* s = find_devset(dev_info);
   if (!s) { hid_set_error(6); return 0; }
+  if (!iface_data) { hid_set_error(87); return 0; }
   int idx = -1;
-  if (dev_data) idx = hid_idx_from_devinst(((sp_devinfo_data*)dev_data)->dev_inst);
-  else idx = hid_nth_present(0);
-  if (idx < 0) { hid_set_error(259); return 0; }
+  {
+    uintptr_t r = (uintptr_t)((sp_device_interface_data*)iface_data)->reserved;
+    if (r >= 1 && r <= (uintptr_t)kHidDeviceCount) idx = (int)r - 1;
+  }
+  if (idx < 0 && dev_data)
+    idx = hid_idx_from_devinst(((sp_devinfo_data*)dev_data)->dev_inst);
+  if (idx < 0) idx = s->last_iface_idx;
+  if (idx < 0 || !hid_device_present(idx)) { hid_set_error(259); return 0; }
   u16 wpath[160];
   hid_device_path(idx, wpath, 160);
   u32 n = 0;
@@ -1655,35 +1707,70 @@ enum : u32 {
 };
 int hid_get_reg_property(int idx, u32 prop, u32* reg_type, u8* buf, u32 size, u32* required) {
   const hid_device& d = g_hid_devices[idx];
-  char tmp[256];
+  char tmp[512];
   u32 type = 1;  // REG_SZ
   const char* val = nullptr;
+  u32 val_len = 0;  // bytes incl. final NUL (multi: incl. both NULs)
+  u32 dword_val = 0;
+  bool is_dword = false;
+  auto set_str = [&](const char* v) {
+    val = v;
+    val_len = (u32)strlen(v) + 1;
+  };
   switch (prop) {
-    case kSpdrpDevicedesc: val = d.product; break;
-    case kSpdrpClass: val = "HIDClass"; break;
-    case kSpdrpClassguid: val = "{4D1E55B2-F16F-11CF-88CB-001111000030}"; break;
-    case kSpdrpMfg: val = d.manufacturer; break;
-    case kSpdrpFriendlyname: val = d.product; break;
-    case kSpdrpHardwareid:
-      type = 7;  // REG_MULTI_SZ
-      snprintf(tmp, sizeof(tmp), "HID\\VID_%04X&PID_%04X&REV_%04X", d.vid, d.pid, d.version);
+    case kSpdrpDevicedesc: set_str(d.product); break;
+    case kSpdrpClass: set_str("HIDClass"); break;
+    case kSpdrpClassguid: set_str("{4D1E55B2-F16F-11CF-88CB-001111000030}"); break;
+    case kSpdrpMfg: set_str(d.manufacturer); break;
+    case kSpdrpFriendlyname: set_str(d.product); break;
+    case 22: set_str("HID"); break;  // SPDRP_ENUMERATOR_NAME
+    case kSpdrpHardwareid: {
+      type = 7;  // REG_MULTI_SZ: most specific first, as Windows reports
+      int n = snprintf(tmp, sizeof(tmp),
+                       "HID\\VID_%04X&PID_%04X&REV_%04X", d.vid, d.pid,
+                       d.version);
+      n += 1 + snprintf(tmp + n + 1, sizeof(tmp) - (size_t)n - 1,
+                        "HID\\VID_%04X&PID_%04X", d.vid, d.pid);
       val = tmp;
+      val_len = (u32)n + 2;  // last string NUL + list-terminating NUL
+      break;
+    }
+    case 2: {  // SPDRP_COMPATIBLEIDS
+      type = 7;
+      const char* usage = (idx == kDevKeyboard) ? "0006"
+                          : (idx == kDevMouse)  ? "0002" : "0005";
+      const char* sys = (idx == kDevKeyboard) ? "HID_DEVICE_SYSTEM_KEYBOARD"
+                        : (idx == kDevMouse)  ? "HID_DEVICE_SYSTEM_MOUSE"
+                                              : "HID_DEVICE_SYSTEM_GAME";
+      int n = snprintf(tmp, sizeof(tmp), "HID_DEVICE_UP:0001_U:%s", usage);
+      n += 1 + snprintf(tmp + n + 1, sizeof(tmp) - (size_t)n - 1, "%s", sys);
+      n += 1 + snprintf(tmp + n + 1, sizeof(tmp) - (size_t)n - 1, "HID_DEVICE");
+      val = tmp;
+      val_len = (u32)n + 2;
+      break;
+    }
+    case 10:  // SPDRP_CONFIGFLAGS: no config flags set
+    case 15:  // SPDRP_CAPABILITIES: no removable/ejectable claims
+    case 34:  // SPDRP_INSTALL_STATE: 0 = installed
+      type = 4;  // REG_DWORD
+      is_dword = true;
+      dword_val = 0;
+      val_len = 4;
       break;
     default:
       if (reg_type) *reg_type = 0;
       if (required) *required = 0;
-      hid_set_error(13);  // ERROR_INVALID_DATA
+      hid_set_error(13);  // ERROR_INVALID_DATA: property not present
       return 0;
   }
-  u32 chars = 0;
-  while (val[chars]) ++chars;
-  u32 need = (type == 7) ? (chars + 2) : (chars + 1);  // multi-sz: double NUL
   if (reg_type) *reg_type = type;
-  if (required) *required = need;
-  if (!buf || size < need) { hid_set_error(122); return 0; }
-  memcpy(buf, val, chars);
-  buf[chars] = 0;
-  if (type == 7) buf[chars + 1] = 0;
+  if (required) *required = val_len;
+  if (!buf || size < val_len) { hid_set_error(122); return 0; }
+  if (is_dword) memcpy(buf, &dword_val, 4);
+  else {
+    memcpy(buf, val, val_len - 1);
+    buf[val_len - 1] = 0;
+  }
   return 1;
 }
 int TRT_GUEST_ABI trt_SetupDiGetDeviceRegistryPropertyW(void* dev_info, void* dev_data, u32 prop,
@@ -1694,15 +1781,21 @@ int TRT_GUEST_ABI trt_SetupDiGetDeviceRegistryPropertyW(void* dev_info, void* de
   int idx = hid_idx_from_devinst(((sp_devinfo_data*)dev_data)->dev_inst);
   if (idx < 0) { hid_set_error(1168); return 0; }
   // Fetch the ANSI value, then widen it.
-  u8 ansi[256];
+  u8 ansi[512];
   u32 rtype = 0, rneed = 0;
   int rc = hid_get_reg_property(idx, prop, &rtype, ansi, sizeof(ansi), &rneed);
   if (!rc) {
     if (reg_type) *reg_type = rtype;
-    if (required) *required = rneed * 2;
+    if (required) *required = (rtype == 4) ? rneed : rneed * 2;
     return 0;
   }
   if (reg_type) *reg_type = rtype;
+  if (rtype == 4) {  // REG_DWORD: same 4 bytes in both variants
+    if (required) *required = 4;
+    if (!buf || size < 4) { hid_set_error(122); return 0; }
+    memcpy(buf, ansi, 4);
+    return 1;
+  }
   u32 need = rneed * 2;
   if (required) *required = need;
   if (!buf || size < need) { hid_set_error(122); return 0; }
@@ -1762,26 +1855,22 @@ void* TRT_GUEST_ABI trt_SetupDiOpenDevRegKey(void* dev_info, void* dev_data,
 }
 
 // ---- CFGMGR32-style device-node queries (imported by SDL3 via SETUPAPI) ----
-// Preserved from the old bridge (run53, Spider-Man): locating a node
-// synthesizes a stable devinst from the ID string; the parent query reports
-// CR_NO_SUCH_DEVNODE (no PnP tree on the console); the ID query returns the
-// real instance ID for our HID devices, falling back to the old synthetic
-// TRT\DEVINST_%08x form for anything else.
+// R10: present-devices-only tree (see the R10 block below). Locating an ID
+// that is not a present device (or the root) fails CR_NO_SUCH_DEVNODE; the
+// old bridge synthesized a devinst for any string and a TRT\DEVINST ID for
+// any number, inventing hardware that is not there.
+i32 hid_cm_locate_ascii(u32* devinst, const char* device_id);
 i32 TRT_GUEST_ABI hid_CM_Locate_DevNodeA(u32* devinst, const char* device_id, u32 /*flags*/) {
-  if (!devinst || !device_id || !device_id[0]) return 0x05;  // CR_INVALID_DEVINST
-  *devinst = hid_fnv1a(device_id);
-  return 0;  // CR_SUCCESS
+  return hid_cm_locate_ascii(devinst, device_id);
 }
 i32 TRT_GUEST_ABI hid_CM_Locate_DevNodeW(u32* devinst, const u16* device_id, u32 /*flags*/) {
   if (!devinst || !device_id || !device_id[0]) return 0x05;  // CR_INVALID_DEVINST
   char ascii[256];
   size_t i = 0;
-  for (; device_id[i] && i + 1 < sizeof(ascii); ++i) {
+  for (; device_id[i] && i + 1 < sizeof(ascii); ++i)
     ascii[i] = (device_id[i] < 0x80) ? (char)device_id[i] : '?';
-  }
   ascii[i] = 0;
-  *devinst = hid_fnv1a(ascii);
-  return 0;  // CR_SUCCESS
+  return hid_cm_locate_ascii(devinst, ascii);
 }
 i32 TRT_GUEST_ABI hid_CM_Get_Device_IDA(u32 devinst, char* buf, u32 buf_len, u32 flags);
 i32 TRT_GUEST_ABI hid_CM_Get_Device_IDW(u32 devinst, u16* buf, u32 buf_len, u32 flags) {
@@ -1794,37 +1883,20 @@ i32 TRT_GUEST_ABI hid_CM_Get_Device_IDW(u32 devinst, u16* buf, u32 buf_len, u32 
   for (size_t i = 0; i <= len; ++i) buf[i] = (u16)(u8)tmp[i];
   return 0;  // CR_SUCCESS
 }
-i32 TRT_GUEST_ABI hid_CM_Get_Device_Interface_List_SizeW(
-    u32* out_len, const void* /*iface_guid*/, const u16* /*dev_id*/, u32 /*flags*/) {
-  if (!out_len) return 0x03;  // CR_INVALID_POINTER
-  *out_len = 1;  // double-NUL empty list (single NUL wchar)
-  return 0;      // CR_SUCCESS
-}
-i32 TRT_GUEST_ABI hid_CM_Get_Device_Interface_ListW(
-    const void* /*iface_guid*/, const u16* /*dev_id*/, u16* buf, u32 buf_len,
-    u32 /*flags*/) {
-  if (!buf || buf_len == 0) return 0x1A;  // CR_BUFFER_SMALL
-  buf[0] = 0;
-  if (buf_len > 1) buf[1] = 0;
-  return 0;  // CR_SUCCESS
-}
-i32 TRT_GUEST_ABI hid_CM_Get_Parent(u32* parent_devinst, u32 devinst, u32 flags) {
-  (void)devinst; (void)flags;
-  if (parent_devinst) *parent_devinst = 0;
-  return 0x0D;  // CR_NO_SUCH_DEVNODE
-}
+i32 TRT_GUEST_ABI hid_CM_Get_Parent(u32* parent_devinst, u32 devinst, u32 flags);
 i32 TRT_GUEST_ABI hid_CM_Get_Device_IDA(u32 devinst, char* buf, u32 buf_len, u32 /*flags*/) {
   if (!buf || buf_len == 0) return 0x03;  // CR_INVALID_POINTER
-  int idx = hid_idx_from_devinst(devinst);
   char id[128];
-  if (idx >= 0) {
+  if (devinst == hid_fnv1a("HTREE\\ROOT\\0")) {
+    snprintf(id, sizeof(id), "HTREE\\ROOT\\0");
+  } else {
+    int idx = hid_idx_from_devinst(devinst);
+    if (idx < 0 || !hid_device_present(idx)) return 0x05;  // CR_INVALID_DEVINST
     u16 wid[96];
     hid_device_id(idx, wid, 96);
     int i = 0;
     for (; wid[i] && i < 120; ++i) id[i] = (char)(u8)wid[i];
     id[i] = 0;
-  } else {
-    snprintf(id, sizeof(id), "TRT\\DEVINST_%08x", devinst ? devinst : 1u);
   }
   if (strlen(id) + 1 > buf_len) return 0x1A;  // CR_BUFFER_SMALL
   memcpy(buf, id, strlen(id) + 1);
@@ -1849,9 +1921,848 @@ u32 TRT_GUEST_ABI hid_CM_MapCrToWin32Err(u32 cr, u32 def) {
     default: return def;
   }
 }
-u32 TRT_GUEST_ABI hid_CM_Get_DevNode_PropertyW(u32 dn, u32 prop, u32* ptype, u8* buf, u32* buflen, u32 flags) {
-  (void)dn; (void)prop; (void)ptype; (void)buf; (void)buflen; (void)flags;
-  return 0x0D;  // CR_NO_SUCH_DEVNODE
+
+
+// ---------------------------------------------------------------------------
+// R10 slice 1 (2026-12-22): cfgmgr32 device-tree honesty + DEVPKEY properties
+// + SetupAPI INF parsing subset.
+//
+// Device tree model (truthful, present devices only): a root devnode
+// HTREE\ROOT\0 whose children are exactly the present HID devices
+// (keyboard, mouse, connected pads). No other devnode exists: locating an
+// unknown instance ID fails CR_NO_SUCH_DEVNODE, an unknown devinst fails
+// CR_INVALID_DEVINST -- the old bridge invented a devinst for ANY ID string
+// and a TRT\DEVINST_%08x ID for any number, which made absent hardware look
+// present. Disconnected pads are not phantom/phantom-locatable either: we
+// keep no install history, so CM_LOCATE_DEVNODE_PHANTOM sees the same
+// present-only set.
+// ---------------------------------------------------------------------------
+constexpr u32 kCrSuccess = 0x00, kCrInvalidPointer = 0x03,
+              kCrInvalidDevinst = 0x05, kCrNoSuchDevnode = 0x0D,
+              kCrBufferSmall = 0x1A, kCrNoSuchValue = 0x25;
+u32 hid_root_devinst() { return hid_fnv1a("HTREE\\ROOT\\0"); }
+bool hid_is_root(u32 dn) { return dn == hid_root_devinst(); }
+// Present-device index for a devinst, -1 unknown/not present, -2 root.
+int hid_present_idx_from_devinst(u32 dn) {
+  if (hid_is_root(dn)) return -2;
+  int idx = hid_idx_from_devinst(dn);
+  if (idx < 0 || !hid_device_present(idx)) return -1;
+  return idx;
+}
+bool hid_ascii_eq_ci(const char* a, const char* b) {
+  for (;; ++a, ++b) {
+    char x = *a, y = *b;
+    if (x >= 'a' && x <= 'z') x = (char)(x - 32);
+    if (y >= 'a' && y <= 'z') y = (char)(y - 32);
+    if (x != y) return false;
+    if (!x) return true;
+  }
+}
+void hid_device_id_ascii(int idx, char* out, u32 cap) {
+  u16 wid[96];
+  hid_device_id(idx, wid, 96);
+  u32 i = 0;
+  for (; wid[i] && i + 1 < cap; ++i) out[i] = (char)(u8)wid[i];
+  out[i] = 0;
+}
+i32 hid_cm_locate_ascii(u32* devinst, const char* device_id) {
+  if (!devinst || !device_id || !device_id[0]) return (i32)kCrInvalidDevinst;
+  if (hid_ascii_eq_ci(device_id, "HTREE\\ROOT\\0")) {
+    *devinst = hid_root_devinst();
+    return (i32)kCrSuccess;
+  }
+  for (int i = 0; i < kHidDeviceCount; ++i) {
+    if (!hid_device_present(i)) continue;
+    char id[96];
+    hid_device_id_ascii(i, id, sizeof(id));
+    if (hid_ascii_eq_ci(device_id, id)) {
+      *devinst = hid_devinst_for(i);
+      return (i32)kCrSuccess;
+    }
+  }
+  return (i32)kCrNoSuchDevnode;
+}
+
+
+i32 TRT_GUEST_ABI hid_CM_Get_Parent(u32* parent_devinst, u32 devinst, u32 flags) {
+  (void)flags;
+  if (!parent_devinst) return (i32)kCrInvalidPointer;
+  int idx = hid_present_idx_from_devinst(devinst);
+  if (idx == -1) return (i32)kCrInvalidDevinst;
+  if (idx == -2) return (i32)kCrNoSuchDevnode;  // root has no parent
+  *parent_devinst = hid_root_devinst();
+  return (i32)kCrSuccess;
+}
+
+i32 TRT_GUEST_ABI hid_CM_Get_DevNode_Status(u32* status, u32* problem,
+                                            u32 dn, u32 flags) {
+  (void)flags;
+  if (!status || !problem) return (i32)kCrInvalidPointer;
+  int idx = hid_present_idx_from_devinst(dn);
+  if (idx == -1) return (i32)kCrInvalidDevinst;
+  // DN_ROOT_ENUMERATED=0x1, DN_DRIVER_LOADED=0x2, DN_ENUM_LOADED=0x4,
+  // DN_STARTED=0x8. No DN_HAS_PROBLEM: problem number is 0.
+  *status = (idx == -2) ? (0x1u | 0x8u) : (0x2u | 0x4u | 0x8u);
+  *problem = 0;
+  return (i32)kCrSuccess;
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Child(u32* child, u32 dn, u32 flags) {
+  (void)flags;
+  if (!child) return (i32)kCrInvalidPointer;
+  int idx = hid_present_idx_from_devinst(dn);
+  if (idx == -1) return (i32)kCrInvalidDevinst;
+  if (idx != -2) return (i32)kCrNoSuchDevnode;  // HID devices have no children
+  int first = hid_nth_present(0);
+  if (first < 0) return (i32)kCrNoSuchDevnode;
+  *child = hid_devinst_for(first);
+  return (i32)kCrSuccess;
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Sibling(u32* sibling, u32 dn, u32 flags) {
+  (void)flags;
+  if (!sibling) return (i32)kCrInvalidPointer;
+  int idx = hid_present_idx_from_devinst(dn);
+  if (idx < 0) return (i32)(idx == -2 ? kCrNoSuchDevnode : kCrInvalidDevinst);
+  for (int i = idx + 1; i < kHidDeviceCount; ++i) {
+    if (hid_device_present(i)) {
+      *sibling = hid_devinst_for(i);
+      return (i32)kCrSuccess;
+    }
+  }
+  return (i32)kCrNoSuchDevnode;
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Device_ID_Size(u32* size, u32 dn, u32 flags) {
+  (void)flags;
+  if (!size) return (i32)kCrInvalidPointer;
+  int idx = hid_present_idx_from_devinst(dn);
+  if (idx == -1) return (i32)kCrInvalidDevinst;
+  char id[96];
+  if (idx == -2) snprintf(id, sizeof(id), "HTREE\\ROOT\\0");
+  else hid_device_id_ascii(idx, id, sizeof(id));
+  *size = (u32)strlen(id);  // characters, excluding the NUL (per docs)
+  return (i32)kCrSuccess;
+}
+
+// CM_Get_Device_Interface_List{,_Size}{A,W}: multi-SZ of interface paths for
+// the HID interface class over present devices. Other interface classes are
+// an empty list (success, one NUL) -- no such interface exists here. An
+// optional device instance ID filters to that one device; an ID that is not
+// a present device yields the empty list, never an invented path.
+int hid_iface_list_devices(const void* guid, const char* dev_id_ascii,
+                           int* out_idx, int max_out) {
+  if (!guid_is_hid(guid)) return 0;
+  int n = 0;
+  for (int i = 0; i < kHidDeviceCount && n < max_out; ++i) {
+    if (!hid_device_present(i)) continue;
+    if (dev_id_ascii && dev_id_ascii[0]) {
+      char id[96];
+      hid_device_id_ascii(i, id, sizeof(id));
+      if (!hid_ascii_eq_ci(dev_id_ascii, id)) continue;
+    }
+    out_idx[n++] = i;
+  }
+  return n;
+}
+u32 hid_iface_list_chars(const int* idxs, int n) {
+  u32 total = 1;  // terminating empty string
+  for (int i = 0; i < n; ++i) {
+    u16 path[160];
+    hid_device_path(idxs[i], path, 160);
+    u32 len = 0;
+    while (path[len]) ++len;
+    total += len + 1;
+  }
+  return total;
+}
+void hid_wide_to_ascii(const u16* in, char* out, u32 cap) {
+  u32 i = 0;
+  if (in) for (; in[i] && i + 1 < cap; ++i)
+    out[i] = (in[i] < 0x80) ? (char)in[i] : '?';
+  out[i] = 0;
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Device_Interface_List_SizeW(
+    u32* out_len, const void* guid, const u16* dev_id, u32 flags) {
+  (void)flags;  // PRESENT and ALL_DEVICES both see present-only (no phantoms)
+  if (!out_len || !guid) return (i32)kCrInvalidPointer;
+  char id[256];
+  hid_wide_to_ascii(dev_id, id, sizeof(id));
+  int idxs[kHidDeviceCount];
+  int n = hid_iface_list_devices(guid, dev_id ? id : nullptr, idxs,
+                                 kHidDeviceCount);
+  *out_len = hid_iface_list_chars(idxs, n);
+  return (i32)kCrSuccess;
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Device_Interface_List_SizeA(
+    u32* out_len, const void* guid, const char* dev_id, u32 flags) {
+  (void)flags;
+  if (!out_len || !guid) return (i32)kCrInvalidPointer;
+  int idxs[kHidDeviceCount];
+  int n = hid_iface_list_devices(guid, dev_id, idxs, kHidDeviceCount);
+  *out_len = hid_iface_list_chars(idxs, n);
+  return (i32)kCrSuccess;
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Device_Interface_ListW(
+    const void* guid, const u16* dev_id, u16* buf, u32 buf_len, u32 flags) {
+  (void)flags;
+  if (!guid) return (i32)kCrInvalidPointer;
+  char id[256];
+  hid_wide_to_ascii(dev_id, id, sizeof(id));
+  int idxs[kHidDeviceCount];
+  int n = hid_iface_list_devices(guid, dev_id ? id : nullptr, idxs,
+                                 kHidDeviceCount);
+  if (!buf || buf_len < hid_iface_list_chars(idxs, n))
+    return (i32)kCrBufferSmall;
+  u32 pos = 0;
+  for (int i = 0; i < n; ++i) {
+    u16 path[160];
+    hid_device_path(idxs[i], path, 160);
+    for (u32 j = 0; path[j]; ++j) buf[pos++] = path[j];
+    buf[pos++] = 0;
+  }
+  buf[pos] = 0;
+  return (i32)kCrSuccess;
+}
+i32 TRT_GUEST_ABI hid_CM_Get_Device_Interface_ListA(
+    const void* guid, const char* dev_id, char* buf, u32 buf_len, u32 flags) {
+  (void)flags;
+  if (!guid) return (i32)kCrInvalidPointer;
+  int idxs[kHidDeviceCount];
+  int n = hid_iface_list_devices(guid, dev_id, idxs, kHidDeviceCount);
+  if (!buf || buf_len < hid_iface_list_chars(idxs, n))
+    return (i32)kCrBufferSmall;
+  u32 pos = 0;
+  for (int i = 0; i < n; ++i) {
+    u16 path[160];
+    hid_device_path(idxs[i], path, 160);
+    for (u32 j = 0; path[j]; ++j) buf[pos++] = (char)(u8)path[j];
+    buf[pos++] = 0;
+  }
+  buf[pos] = 0;
+  return (i32)kCrSuccess;
+}
+
+// DEVPKEY device properties: fmtid {a45c254e-df1c-4efd-8020-67d146a850e0},
+// pid = SPDRP code + 2 (devpkey.h). DEVPROP types: STRING=0x12,
+// STRING_LIST=0x2012 (STRING|LIST mod), UINT32=0x07, GUID=0x0D.
+const guid_bytes kGuidDevpkeyDevice = {0xa45c254e, 0xdf1c, 0x4efd,
+                                       {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8,
+                                        0x50, 0xe0}};
+struct devpropkey { guid_bytes fmtid; u32 pid; };
+// Returns 1 ok, 0 unknown property, -1 buffer too small. Value is UTF-16
+// (strings/multi) or 4-byte LE (uint32); *need is bytes required.
+int hid_devprop_value(int idx, const devpropkey* key, u32* type_out,
+                      u8* buf, u32 size, u32* need_out) {
+  if (!key || memcmp(&key->fmtid, &kGuidDevpkeyDevice, sizeof(guid_bytes)))
+    return 0;
+  if (key->pid < 2) return 0;
+  u32 spdrp = key->pid - 2;
+  u8 ansi[512];
+  u32 rtype = 0, rneed = 0;
+  if (!hid_get_reg_property(idx, spdrp, &rtype, ansi, sizeof(ansi), &rneed))
+    return 0;
+  u32 dtype = (rtype == 7) ? 0x2012u : (rtype == 4) ? 0x07u : 0x12u;
+  u32 need = (rtype == 4) ? 4u : rneed * 2u;
+  if (type_out) *type_out = dtype;
+  if (need_out) *need_out = need;
+  if (!buf || size < need) return -1;
+  if (rtype == 4) {
+    memcpy(buf, ansi, 4);
+  } else {
+    u16* out = (u16*)buf;
+    for (u32 i = 0; i < rneed; ++i) out[i] = (u16)ansi[i];
+  }
+  return 1;
+}
+i32 TRT_GUEST_ABI hid_CM_Get_DevNode_PropertyW(u32 dn, const void* key,
+                                               u32* ptype, u8* buf,
+                                               u32* buflen, u32 flags) {
+  (void)flags;
+  if (!key || !buflen) return (i32)kCrInvalidPointer;
+  int idx = hid_present_idx_from_devinst(dn);
+  if (idx < 0) return (i32)kCrInvalidDevinst;
+  u32 need = 0;
+  int rc = hid_devprop_value(idx, (const devpropkey*)key, ptype, buf,
+                             *buflen, &need);
+  if (rc == 0) { *buflen = 0; return (i32)kCrNoSuchValue; }
+  *buflen = need;
+  return (i32)(rc < 0 ? kCrBufferSmall : kCrSuccess);
+}
+int TRT_GUEST_ABI trt_SetupDiGetDevicePropertyW(void* dev_info, void* dev_data,
+                                                const void* key, u32* ptype,
+                                                u8* buf, u32 size,
+                                                u32* required, u32 flags) {
+  (void)flags;
+  devinfo_set* s = find_devset(dev_info);
+  if (!s || !dev_data || !key) { hid_set_error(6); return 0; }
+  int idx = hid_idx_from_devinst(((sp_devinfo_data*)dev_data)->dev_inst);
+  if (idx < 0 || !hid_device_present(idx)) { hid_set_error(1168); return 0; }
+  u32 need = 0;
+  int rc = hid_devprop_value(idx, (const devpropkey*)key, ptype, buf, size,
+                             &need);
+  if (rc == 0) { hid_set_error(1168); return 0; }  // ERROR_NOT_FOUND
+  if (required) *required = need;
+  if (rc < 0) { hid_set_error(122); return 0; }
+  return 1;
+}
+int TRT_GUEST_ABI trt_SetupDiGetDevicePropertyA(void* dev_info, void* dev_data,
+                                                const void* key, u32* ptype,
+                                                u8* buf, u32 size,
+                                                u32* required, u32 flags) {
+  // Property values are always UTF-16 in the unified model, even via the
+  // A entry point (documented SetupDiGetDeviceProperty behaviour).
+  return trt_SetupDiGetDevicePropertyW(dev_info, dev_data, key, ptype, buf,
+                                       size, required, flags);
+}
+
+// ---------------------------------------------------------------------------
+// SetupAPI INF parsing subset (real parser over the guest file).
+// Sections, key = field,field lines, bare field lines, ';' comments outside
+// quotes, quoted fields ("" = literal quote), '\' line continuation,
+// %StringKey% substitution from [Strings] / [Strings.xxxx], ANSI/UTF-8 and
+// UTF-16LE-BOM input. Field 0 is the key (empty for bare lines), fields
+// 1..n are the values. Handles are heap objects tagged 'INF' in a registry
+// so a stale/foreign handle fails instead of dereferencing guest memory.
+// ---------------------------------------------------------------------------
+struct inf_line {
+  char* key;        // "" when the line has no '='
+  char** fields;    // value fields (unquoted, trimmed)
+  int n_fields;
+};
+struct inf_section {
+  char* name;
+  inf_line* lines;
+  int n_lines, cap_lines;
+};
+struct inf_file {
+  u32 magic;  // 'TRTI'
+  inf_section* sections;
+  int n_sections, cap_sections;
+};
+constexpr u32 kInfMagic = 0x49525454u;  // "TRTI"
+inf_file* g_inf_files[32];
+
+char* inf_strdup_range(const char* s, size_t n) {
+  char* out = (char*)malloc(n + 1);
+  if (!out) return nullptr;
+  memcpy(out, s, n);
+  out[n] = 0;
+  return out;
+}
+char* inf_trim_dup(const char* s, size_t n) {
+  while (n && (*s == ' ' || *s == '\t')) { ++s; --n; }
+  while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r'))
+    --n;
+  // Strip one pair of surrounding quotes, unescaping "" -> ".
+  if (n >= 2 && s[0] == '"' && s[n - 1] == '"') {
+    char* out = (char*)malloc(n + 1);
+    if (!out) return nullptr;
+    size_t w = 0;
+    for (size_t i = 1; i + 1 < n; ++i) {
+      out[w++] = s[i];
+      if (s[i] == '"' && i + 2 < n && s[i + 1] == '"') ++i;
+    }
+    out[w] = 0;
+    return out;
+  }
+  return inf_strdup_range(s, n);
+}
+inf_section* inf_get_section(inf_file* f, const char* name, size_t nlen) {
+  for (int i = 0; i < f->n_sections; ++i) {
+    if (strlen(f->sections[i].name) == nlen &&
+        [&] {
+          for (size_t j = 0; j < nlen; ++j) {
+            char a = f->sections[i].name[j], b = name[j];
+            if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+            if (b >= 'a' && b <= 'z') b = (char)(b - 32);
+            if (a != b) return false;
+          }
+          return true;
+        }())
+      return &f->sections[i];
+  }
+  if (f->n_sections == f->cap_sections) {
+    int cap = f->cap_sections ? f->cap_sections * 2 : 8;
+    inf_section* ns = (inf_section*)realloc(f->sections,
+                                            (size_t)cap * sizeof(inf_section));
+    if (!ns) return nullptr;
+    f->sections = ns;
+    f->cap_sections = cap;
+  }
+  inf_section* s = &f->sections[f->n_sections++];
+  memset(s, 0, sizeof(*s));
+  s->name = inf_trim_dup(name, nlen);
+  return s;
+}
+const inf_section* inf_find_section(const inf_file* f, const char* name) {
+  if (!f || !name) return nullptr;
+  for (int i = 0; i < f->n_sections; ++i)
+    if (hid_ascii_eq_ci(f->sections[i].name, name)) return &f->sections[i];
+  return nullptr;
+}
+// Split a value list on commas outside quotes; append fields to the line.
+bool inf_parse_fields(inf_line* line, const char* s, size_t n) {
+  int cap = 0;
+  size_t start = 0;
+  bool in_quote = false;
+  for (size_t i = 0; i <= n; ++i) {
+    if (i < n && s[i] == '"') {
+      if (in_quote && i + 1 < n && s[i + 1] == '"') { ++i; continue; }
+      in_quote = !in_quote;
+      continue;
+    }
+    if (i == n || (s[i] == ',' && !in_quote)) {
+      if (line->n_fields == cap) {
+        cap = cap ? cap * 2 : 4;
+        char** nf = (char**)realloc(line->fields, (size_t)cap * sizeof(char*));
+        if (!nf) return false;
+        line->fields = nf;
+      }
+      line->fields[line->n_fields++] = inf_trim_dup(s + start, i - start);
+      start = i + 1;
+    }
+  }
+  return true;
+}
+bool inf_parse(inf_file* f, char* text) {
+  inf_section* cur = nullptr;
+  char* p = text;
+  while (*p) {
+    char* eol = p;
+    while (*eol && *eol != '\n') ++eol;
+    size_t len = (size_t)(eol - p);
+    // '\' continuation: join with the next physical line.
+    char joined[8192];
+    size_t jlen = 0;
+    for (;;) {
+      size_t take = len;
+      bool cont = take && p[take - 1] == '\\' &&
+                  !(take >= 2 && p[take - 2] == '\\');
+      if (cont) --take;
+      if (jlen + take >= sizeof(joined)) take = sizeof(joined) - 1 - jlen;
+      memcpy(joined + jlen, p, take);
+      jlen += take;
+      p = *eol ? eol + 1 : eol;
+      if (!cont || !*p) break;
+      eol = p;
+      while (*eol && *eol != '\n') ++eol;
+      len = (size_t)(eol - p);
+    }
+    joined[jlen] = 0;
+    // Strip ';' comment outside quotes.
+    bool in_q = false;
+    for (size_t i = 0; i < jlen; ++i) {
+      if (joined[i] == '"') in_q = !in_q;
+      else if (joined[i] == ';' && !in_q) { joined[i] = 0; jlen = i; break; }
+    }
+    // Trim.
+    char* s = joined;
+    while (*s == ' ' || *s == '\t' || *s == '\r') ++s;
+    size_t slen = strlen(s);
+    while (slen && (s[slen - 1] == ' ' || s[slen - 1] == '\t' ||
+                    s[slen - 1] == '\r'))
+      s[--slen] = 0;
+    if (!slen) continue;
+    if (s[0] == '[') {
+      char* close = strchr(s, ']');
+      if (!close) return false;
+      cur = inf_get_section(f, s + 1, (size_t)(close - (s + 1)));
+      if (!cur) return false;
+      continue;
+    }
+    if (!cur) continue;  // lines before the first section are ignored
+    if (cur->n_lines == cur->cap_lines) {
+      int cap = cur->cap_lines ? cur->cap_lines * 2 : 16;
+      inf_line* nl = (inf_line*)realloc(cur->lines,
+                                        (size_t)cap * sizeof(inf_line));
+      if (!nl) return false;
+      cur->lines = nl;
+      cur->cap_lines = cap;
+    }
+    inf_line* line = &cur->lines[cur->n_lines];
+    memset(line, 0, sizeof(*line));
+    // Find '=' outside quotes.
+    char* eq = nullptr;
+    in_q = false;
+    for (size_t i = 0; i < slen; ++i) {
+      if (s[i] == '"') in_q = !in_q;
+      else if (s[i] == '=' && !in_q) { eq = s + i; break; }
+    }
+    if (eq) {
+      line->key = inf_trim_dup(s, (size_t)(eq - s));
+      if (!inf_parse_fields(line, eq + 1, slen - (size_t)(eq + 1 - s)))
+        return false;
+    } else {
+      line->key = inf_strdup_range("", 0);
+      if (!inf_parse_fields(line, s, slen)) return false;
+    }
+    ++cur->n_lines;
+  }
+  return f->n_sections > 0;
+}
+void inf_free(inf_file* f) {
+  if (!f) return;
+  for (int i = 0; i < f->n_sections; ++i) {
+    inf_section* s = &f->sections[i];
+    free(s->name);
+    for (int j = 0; j < s->n_lines; ++j) {
+      free(s->lines[j].key);
+      for (int k = 0; k < s->lines[j].n_fields; ++k)
+        free(s->lines[j].fields[k]);
+      free(s->lines[j].fields);
+    }
+    free(s->lines);
+  }
+  free(f->sections);
+  f->magic = 0;
+  free(f);
+}
+inf_file* inf_from_handle(void* h) {
+  if (!h || h == (void*)(uintptr_t)-1) return nullptr;
+  for (int i = 0; i < 32; ++i)
+    if (g_inf_files[i] == (inf_file*)h && g_inf_files[i]->magic == kInfMagic)
+      return g_inf_files[i];
+  return nullptr;
+}
+// %Key% substitution from [Strings] / [Strings.xxxx] (first match wins,
+// language sections searched after the plain one is absent for that key).
+const char* inf_string_lookup(const inf_file* f, const char* key) {
+  const inf_section* plain = inf_find_section(f, "Strings");
+  auto search = [&](const inf_section* s) -> const char* {
+    if (!s) return nullptr;
+    for (int i = 0; i < s->n_lines; ++i)
+      if (hid_ascii_eq_ci(s->lines[i].key, key) && s->lines[i].n_fields > 0)
+        return s->lines[i].fields[0];
+    return nullptr;
+  };
+  if (const char* v = search(plain)) return v;
+  for (int i = 0; i < f->n_sections; ++i) {
+    const char* name = f->sections[i].name;
+    if (strlen(name) > 8 && name[7] == '.') {
+      char head[8];
+      memcpy(head, name, 7);
+      head[7] = 0;
+      if (hid_ascii_eq_ci(head, "Strings"))
+        if (const char* v = search(&f->sections[i])) return v;
+    }
+  }
+  return nullptr;
+}
+void inf_expand(const inf_file* f, const char* in, char* out, u32 cap) {
+  u32 w = 0;
+  for (u32 i = 0; in[i] && w + 1 < cap;) {
+    if (in[i] == '%') {
+      const char* close = strchr(in + i + 1, '%');
+      if (close && close > in + i + 1 && close - (in + i) < 128) {
+        char key[128];
+        size_t klen = (size_t)(close - (in + i + 1));
+        memcpy(key, in + i + 1, klen);
+        key[klen] = 0;
+        if (const char* v = inf_string_lookup(f, key)) {
+          for (u32 j = 0; v[j] && w + 1 < cap; ++j) out[w++] = v[j];
+          i = (u32)(close - in) + 1;
+          continue;
+        }
+      }
+    }
+    out[w++] = in[i++];
+  }
+  out[w] = 0;
+}
+struct inf_context {  // INFCONTEXT: 24 bytes on 64-bit
+  void* inf;
+  void* current_inf;
+  u32 section;
+  u32 line;
+};
+static_assert(sizeof(inf_context) == 24, "INFCONTEXT is 24 bytes");
+bool inf_context_line(void* ctx_v, const inf_file** f_out,
+                      const inf_section** s_out, const inf_line** l_out) {
+  if (!ctx_v) return false;
+  inf_context* c = (inf_context*)ctx_v;
+  inf_file* f = inf_from_handle(c->inf);
+  if (!f || c->section >= (u32)f->n_sections) return false;
+  const inf_section* s = &f->sections[c->section];
+  if (c->line >= (u32)s->n_lines) return false;
+  *f_out = f;
+  *s_out = s;
+  *l_out = &s->lines[c->line];
+  return true;
+}
+int inf_find_line(inf_file* f, const char* section, const char* key,
+                  u32 start_line, void* ctx_out) {
+  const inf_section* s = inf_find_section(f, section);
+  if (!s) { hid_set_error(0x800F0100u); return 0; }  // SPAPI_E_SECTION_NOT_FOUND
+  for (int i = (int)start_line; i < s->n_lines; ++i) {
+    if (!key || hid_ascii_eq_ci(s->lines[i].key, key)) {
+      inf_context* c = (inf_context*)ctx_out;
+      c->inf = f;
+      c->current_inf = f;
+      c->section = (u32)(s - f->sections);
+      c->line = (u32)i;
+      return 1;
+    }
+  }
+  hid_set_error(0x800F0102u);  // SPAPI_E_LINE_NOT_FOUND
+  return 0;
+}
+void* inf_open_common(const u16* guest_path, u32* error_line) {
+  if (error_line) *error_line = 0;
+  if (!guest_path || !guest_path[0]) {
+    hid_set_error(87);
+    return (void*)(uintptr_t)-1;
+  }
+  char host[1024];
+  FILE* fp = nullptr;
+  if (trt_vfs_resolve_utf16(guest_path, host, sizeof(host)) == 0)
+    fp = fopen(host, "rb");
+  if (!fp) {
+    // Literal-path fallback (host tests / already-host paths). On console a
+    // guest path that does not resolve simply does not exist here either.
+    char lit[1024];
+    hid_wide_to_ascii(guest_path, lit, sizeof(lit));
+    fp = fopen(lit, "rb");
+  }
+  if (!fp) {
+    hid_set_error(2);  // ERROR_FILE_NOT_FOUND
+    return (void*)(uintptr_t)-1;
+  }
+  size_t cap = 1 << 16, len = 0;
+  char* data = (char*)malloc(cap);
+  if (!data) { fclose(fp); hid_set_error(8); return (void*)(uintptr_t)-1; }
+  for (;;) {
+    if (len == cap) {
+      if (cap >= (8u << 20)) break;  // 8 MiB ceiling, INFs are small
+      cap *= 2;
+      char* nd = (char*)realloc(data, cap);
+      if (!nd) { free(data); fclose(fp); hid_set_error(8);
+                 return (void*)(uintptr_t)-1; }
+      data = nd;
+    }
+    size_t got = fread(data + len, 1, cap - len, fp);
+    if (!got) break;
+    len += got;
+  }
+  fclose(fp);
+  // Normalize to NUL-terminated ANSI/UTF-8 text.
+  char* text = nullptr;
+  if (len >= 2 && (u8)data[0] == 0xFF && (u8)data[1] == 0xFE) {
+    text = (char*)malloc(len / 2 + 1);
+    if (text) {
+      size_t w = 0;
+      for (size_t i = 2; i + 1 < len; i += 2) {
+        u16 ch = (u16)((u8)data[i] | ((u8)data[i + 1] << 8));
+        text[w++] = (ch < 0x80) ? (char)ch : '?';
+      }
+      text[w] = 0;
+    }
+  } else {
+    size_t off = (len >= 3 && (u8)data[0] == 0xEF && (u8)data[1] == 0xBB &&
+                  (u8)data[2] == 0xBF) ? 3 : 0;
+    text = inf_strdup_range(data + off, len - off);
+  }
+  free(data);
+  if (!text) { hid_set_error(8); return (void*)(uintptr_t)-1; }
+  inf_file* f = (inf_file*)calloc(1, sizeof(inf_file));
+  if (!f) { free(text); hid_set_error(8); return (void*)(uintptr_t)-1; }
+  f->magic = kInfMagic;
+  bool ok = inf_parse(f, text);
+  free(text);
+  int slot = -1;
+  for (int i = 0; i < 32; ++i)
+    if (!g_inf_files[i]) { slot = i; break; }
+  if (!ok || slot < 0) {
+    inf_free(f);
+    hid_set_error(ok ? 8u : 13u);  // ERROR_INVALID_DATA for a non-INF file
+    return (void*)(uintptr_t)-1;
+  }
+  g_inf_files[slot] = f;
+  return f;
+}
+void* TRT_GUEST_ABI trt_SetupOpenInfFileW(const u16* file, const u16* cls,
+                                          u32 style, u32* error_line) {
+  (void)cls; (void)style;  // INF_STYLE_* accepted; parsing is style-agnostic
+  return inf_open_common(file, error_line);
+}
+void* TRT_GUEST_ABI trt_SetupOpenInfFileA(const char* file, const char* cls,
+                                          u32 style, u32* error_line) {
+  (void)cls; (void)style;
+  if (!file) { hid_set_error(87); return (void*)(uintptr_t)-1; }
+  u16 wide[1024];
+  u32 i = 0;
+  for (; file[i] && i + 1 < 1024; ++i) wide[i] = (u16)(u8)file[i];
+  wide[i] = 0;
+  return inf_open_common(wide, error_line);
+}
+void TRT_GUEST_ABI trt_SetupCloseInfFile(void* inf) {
+  inf_file* f = inf_from_handle(inf);
+  if (!f) return;
+  for (int i = 0; i < 32; ++i)
+    if (g_inf_files[i] == f) g_inf_files[i] = nullptr;
+  inf_free(f);
+}
+int TRT_GUEST_ABI trt_SetupFindFirstLineW(void* inf, const u16* section,
+                                          const u16* key, void* ctx) {
+  inf_file* f = inf_from_handle(inf);
+  if (!f || !section || !ctx) { hid_set_error(87); return 0; }
+  char sec[256], k[256];
+  hid_wide_to_ascii(section, sec, sizeof(sec));
+  hid_wide_to_ascii(key, k, sizeof(k));
+  return inf_find_line(f, sec, key ? k : nullptr, 0, ctx);
+}
+int TRT_GUEST_ABI trt_SetupFindFirstLineA(void* inf, const char* section,
+                                          const char* key, void* ctx) {
+  inf_file* f = inf_from_handle(inf);
+  if (!f || !section || !ctx) { hid_set_error(87); return 0; }
+  return inf_find_line(f, section, key, 0, ctx);
+}
+int TRT_GUEST_ABI trt_SetupFindNextLine(void* ctx_in, void* ctx_out) {
+  const inf_file* f; const inf_section* s; const inf_line* l;
+  if (!inf_context_line(ctx_in, &f, &s, &l) || !ctx_out) {
+    hid_set_error(87);
+    return 0;
+  }
+  inf_context* c = (inf_context*)ctx_in;
+  if (c->line + 1 >= (u32)s->n_lines) {
+    hid_set_error(0x800F0102u);
+    return 0;
+  }
+  inf_context* o = (inf_context*)ctx_out;
+  *o = *c;
+  o->line = c->line + 1;
+  return 1;
+}
+int TRT_GUEST_ABI trt_SetupFindNextMatchLineW(void* ctx_in, const u16* key,
+                                              void* ctx_out) {
+  const inf_file* f; const inf_section* s; const inf_line* l;
+  if (!inf_context_line(ctx_in, &f, &s, &l) || !ctx_out || !key) {
+    hid_set_error(87);
+    return 0;
+  }
+  char k[256];
+  hid_wide_to_ascii(key, k, sizeof(k));
+  inf_context* c = (inf_context*)ctx_in;
+  return inf_find_line((inf_file*)f, s->name, k, c->line + 1, ctx_out);
+}
+int TRT_GUEST_ABI trt_SetupFindNextMatchLineA(void* ctx_in, const char* key,
+                                              void* ctx_out) {
+  const inf_file* f; const inf_section* s; const inf_line* l;
+  if (!inf_context_line(ctx_in, &f, &s, &l) || !ctx_out || !key) {
+    hid_set_error(87);
+    return 0;
+  }
+  inf_context* c = (inf_context*)ctx_in;
+  return inf_find_line((inf_file*)f, s->name, key, c->line + 1, ctx_out);
+}
+i32 TRT_GUEST_ABI trt_SetupGetLineCountW(void* inf, const u16* section) {
+  inf_file* f = inf_from_handle(inf);
+  if (!f || !section) { hid_set_error(87); return -1; }
+  char sec[256];
+  hid_wide_to_ascii(section, sec, sizeof(sec));
+  const inf_section* s = inf_find_section(f, sec);
+  if (!s) { hid_set_error(0x800F0100u); return -1; }
+  return s->n_lines;
+}
+i32 TRT_GUEST_ABI trt_SetupGetLineCountA(void* inf, const char* section) {
+  inf_file* f = inf_from_handle(inf);
+  if (!f || !section) { hid_set_error(87); return -1; }
+  const inf_section* s = inf_find_section(f, section);
+  if (!s) { hid_set_error(0x800F0100u); return -1; }
+  return s->n_lines;
+}
+u32 TRT_GUEST_ABI trt_SetupGetFieldCount(void* ctx) {
+  const inf_file* f; const inf_section* s; const inf_line* l;
+  if (!inf_context_line(ctx, &f, &s, &l)) { hid_set_error(87); return 0; }
+  return (u32)l->n_fields;
+}
+bool inf_field_expanded(void* ctx, u32 index, char* out, u32 cap) {
+  const inf_file* f; const inf_section* s; const inf_line* l;
+  if (!inf_context_line(ctx, &f, &s, &l)) return false;
+  const char* raw = nullptr;
+  if (index == 0) raw = l->key;
+  else if (index <= (u32)l->n_fields) raw = l->fields[index - 1];
+  else return false;
+  inf_expand(f, raw, out, cap);
+  return true;
+}
+int TRT_GUEST_ABI trt_SetupGetStringFieldA(void* ctx, u32 index, char* buf,
+                                           u32 size, u32* required) {
+  char val[4096];
+  if (!inf_field_expanded(ctx, index, val, sizeof(val))) {
+    hid_set_error(87);
+    return 0;
+  }
+  u32 need = (u32)strlen(val) + 1;
+  if (required) *required = need;
+  if (!buf || size < need) { hid_set_error(122); return 0; }
+  memcpy(buf, val, need);
+  return 1;
+}
+int TRT_GUEST_ABI trt_SetupGetStringFieldW(void* ctx, u32 index, u16* buf,
+                                           u32 size, u32* required) {
+  char val[4096];
+  if (!inf_field_expanded(ctx, index, val, sizeof(val))) {
+    hid_set_error(87);
+    return 0;
+  }
+  u32 need = (u32)strlen(val) + 1;
+  if (required) *required = need;
+  if (!buf || size < need) { hid_set_error(122); return 0; }
+  for (u32 i = 0; i < need; ++i) buf[i] = (u16)(u8)val[i];
+  return 1;
+}
+int TRT_GUEST_ABI trt_SetupGetIntField(void* ctx, u32 index, i32* value) {
+  char val[256];
+  if (!value || !inf_field_expanded(ctx, index, val, sizeof(val))) {
+    hid_set_error(87);
+    return 0;
+  }
+  char* end = nullptr;
+  long v = strtol(val, &end, 0);
+  if (end == val) { hid_set_error(13); return 0; }
+  *value = (i32)v;
+  return 1;
+}
+int inf_line_text(void* ctx, char* out, u32 cap, u32* required) {
+  const inf_file* f; const inf_section* s; const inf_line* l;
+  if (!inf_context_line(ctx, &f, &s, &l)) { hid_set_error(87); return 0; }
+  char joined[4096];
+  u32 w = 0;
+  auto append = [&](const char* t) {
+    for (u32 i = 0; t[i] && w + 1 < sizeof(joined); ++i) joined[w++] = t[i];
+  };
+  if (l->key[0]) { append(l->key); append(" = "); }
+  for (int i = 0; i < l->n_fields; ++i) {
+    if (i) append(", ");
+    append(l->fields[i]);
+  }
+  joined[w] = 0;
+  char expanded[4096];
+  inf_expand(f, joined, expanded, sizeof(expanded));
+  u32 need = (u32)strlen(expanded) + 1;
+  if (required) *required = need;
+  if (!out || cap < need) { hid_set_error(122); return 0; }
+  memcpy(out, expanded, need);
+  return 1;
+}
+int TRT_GUEST_ABI trt_SetupGetLineTextA(void* ctx, void* inf, const char* section,
+                                        const char* key, char* buf, u32 size,
+                                        u32* required) {
+  (void)inf; (void)section; (void)key;  // context form (the common one)
+  return inf_line_text(ctx, buf, size, required);
+}
+int TRT_GUEST_ABI trt_SetupGetLineTextW(void* ctx, void* inf, const u16* section,
+                                        const u16* key, u16* buf, u32 size,
+                                        u32* required) {
+  (void)inf; (void)section; (void)key;
+  char tmp[4096];
+  u32 need = 0;
+  if (!inf_line_text(ctx, tmp, sizeof(tmp), &need)) {
+    if (required) *required = need;
+    return 0;
+  }
+  if (required) *required = need;
+  if (!buf || size < need) { hid_set_error(122); return 0; }
+  for (u32 i = 0; i < need; ++i) buf[i] = (u16)(u8)tmp[i];
+  return 1;
 }
 
 }  // namespace
@@ -1933,6 +2844,24 @@ int trt_bridge_register_hid(void) {
       {"SetupDiGetDeviceInstanceIdW", (void*)&trt_SetupDiGetDeviceInstanceIdW},
       {"SetupDiGetDeviceInstanceIdA", (void*)&trt_SetupDiGetDeviceInstanceIdA},
       {"SetupDiOpenDevRegKey", (void*)&trt_SetupDiOpenDevRegKey},
+      {"SetupDiGetDevicePropertyW", (void*)&trt_SetupDiGetDevicePropertyW},
+      {"SetupDiGetDevicePropertyA", (void*)&trt_SetupDiGetDevicePropertyA},
+      {"SetupOpenInfFileW", (void*)&trt_SetupOpenInfFileW},
+      {"SetupOpenInfFileA", (void*)&trt_SetupOpenInfFileA},
+      {"SetupCloseInfFile", (void*)&trt_SetupCloseInfFile},
+      {"SetupFindFirstLineW", (void*)&trt_SetupFindFirstLineW},
+      {"SetupFindFirstLineA", (void*)&trt_SetupFindFirstLineA},
+      {"SetupFindNextLine", (void*)&trt_SetupFindNextLine},
+      {"SetupFindNextMatchLineW", (void*)&trt_SetupFindNextMatchLineW},
+      {"SetupFindNextMatchLineA", (void*)&trt_SetupFindNextMatchLineA},
+      {"SetupGetLineCountW", (void*)&trt_SetupGetLineCountW},
+      {"SetupGetLineCountA", (void*)&trt_SetupGetLineCountA},
+      {"SetupGetFieldCount", (void*)&trt_SetupGetFieldCount},
+      {"SetupGetStringFieldW", (void*)&trt_SetupGetStringFieldW},
+      {"SetupGetStringFieldA", (void*)&trt_SetupGetStringFieldA},
+      {"SetupGetIntField", (void*)&trt_SetupGetIntField},
+      {"SetupGetLineTextW", (void*)&trt_SetupGetLineTextW},
+      {"SetupGetLineTextA", (void*)&trt_SetupGetLineTextA},
       {"CM_Locate_DevNodeA", (void*)&hid_CM_Locate_DevNodeA},
       {"CM_Locate_DevNodeW", (void*)&hid_CM_Locate_DevNodeW},
       {"CM_Get_Parent", (void*)&hid_CM_Get_Parent},
@@ -1941,6 +2870,12 @@ int trt_bridge_register_hid(void) {
       {"CM_Get_DevNode_PropertyW", (void*)&hid_CM_Get_DevNode_PropertyW},
       {"CM_Get_Device_Interface_List_SizeW", (void*)&hid_CM_Get_Device_Interface_List_SizeW},
       {"CM_Get_Device_Interface_ListW", (void*)&hid_CM_Get_Device_Interface_ListW},
+      {"CM_Get_Device_Interface_List_SizeA", (void*)&hid_CM_Get_Device_Interface_List_SizeA},
+      {"CM_Get_Device_Interface_ListA", (void*)&hid_CM_Get_Device_Interface_ListA},
+      {"CM_Get_DevNode_Status", (void*)&hid_CM_Get_DevNode_Status},
+      {"CM_Get_Child", (void*)&hid_CM_Get_Child},
+      {"CM_Get_Sibling", (void*)&hid_CM_Get_Sibling},
+      {"CM_Get_Device_ID_Size", (void*)&hid_CM_Get_Device_ID_Size},
   };
   static const trt_named_fn k_cfgmgr32_fns[] = {
       {"CM_Locate_DevNodeA", (void*)&hid_CM_Locate_DevNodeA},
@@ -1952,6 +2887,12 @@ int trt_bridge_register_hid(void) {
       {"CM_Get_DevNode_PropertyW", (void*)&hid_CM_Get_DevNode_PropertyW},
       {"CM_Get_Device_Interface_List_SizeW", (void*)&hid_CM_Get_Device_Interface_List_SizeW},
       {"CM_Get_Device_Interface_ListW", (void*)&hid_CM_Get_Device_Interface_ListW},
+      {"CM_Get_Device_Interface_List_SizeA", (void*)&hid_CM_Get_Device_Interface_List_SizeA},
+      {"CM_Get_Device_Interface_ListA", (void*)&hid_CM_Get_Device_Interface_ListA},
+      {"CM_Get_DevNode_Status", (void*)&hid_CM_Get_DevNode_Status},
+      {"CM_Get_Child", (void*)&hid_CM_Get_Child},
+      {"CM_Get_Sibling", (void*)&hid_CM_Get_Sibling},
+      {"CM_Get_Device_ID_Size", (void*)&hid_CM_Get_Device_ID_Size},
   };
   trt_module_register("hid.dll", TRT_ROUTE_BUILTIN, k_hid_fns,
                       (int)(sizeof(k_hid_fns) / sizeof(k_hid_fns[0])));

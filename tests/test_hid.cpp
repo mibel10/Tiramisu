@@ -363,6 +363,233 @@ int main() {
   CHECK(trt_SetupDiDestroyDeviceInfoList(list) == 1,
         "SetupDiDestroyDeviceInfoList succeeds");
 
+
+  // ---- R10 slice 1: cfgmgr32 honesty/tree, interface list, DEVPKEY, INF ----
+  {
+    using u32fn4 = u32 (TRT_GUEST_ABI *)(u32, u32, u32, u32);
+    using cm_locate_t = i32 (TRT_GUEST_ABI *)(u32*, const char*, u32);
+    using cm_id_t = i32 (TRT_GUEST_ABI *)(u32, char*, u32, u32);
+    using cm_status_t = i32 (TRT_GUEST_ABI *)(u32*, u32*, u32, u32);
+    using cm_rel_t = i32 (TRT_GUEST_ABI *)(u32*, u32, u32);
+    using cm_list_size_t = i32 (TRT_GUEST_ABI *)(u32*, const void*, const u16*, u32);
+    using cm_list_t = i32 (TRT_GUEST_ABI *)(const void*, const u16*, u16*, u32, u32);
+    using cm_prop_t = i32 (TRT_GUEST_ABI *)(u32, const void*, u32*, u8*, u32*, u32);
+    auto CM_Locate = (cm_locate_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Locate_DevNodeA", 0);
+    auto CM_GetID = (cm_id_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Get_Device_IDA", 0);
+    auto CM_Status = (cm_status_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Get_DevNode_Status", 0);
+    auto CM_Child = (cm_rel_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Get_Child", 0);
+    auto CM_Sibling = (cm_rel_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Get_Sibling", 0);
+    auto CM_Parent = (cm_rel_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Get_Parent", 0);
+    auto CM_ListSize = (cm_list_size_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Get_Device_Interface_List_SizeW", 0);
+    auto CM_List = (cm_list_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Get_Device_Interface_ListW", 0);
+    auto CM_Prop = (cm_prop_t)trt_resolve_module(nullptr, "cfgmgr32.dll", "CM_Get_DevNode_PropertyW", 0);
+    CHECK(CM_Locate && CM_GetID && CM_Status && CM_Child && CM_Sibling &&
+              CM_Parent && CM_ListSize && CM_List && CM_Prop,
+          "R10 cfgmgr32 exports resolve");
+
+    u32 dn = 0;
+    CHECK(CM_Locate(&dn, "PCI\\VEN_10DE&DEV_2684\\4&1234&0&0008", 0) == 0x0D,
+          "CM_Locate_DevNodeA refuses an absent PCI device (CR_NO_SUCH_DEVNODE)");
+    CHECK(CM_Locate(&dn, "HID\\VID_045E&PID_0B12\\6&2&0&0000", 0) == 0 && dn != 0,
+          "CM_Locate_DevNodeA locates the present pad (case-insensitive ID)");
+    u32 pad_dn = dn;
+    char idbuf[128] = {};
+    CHECK(CM_GetID(pad_dn, idbuf, sizeof(idbuf), 0) == 0 &&
+              strcmp(idbuf, "HID\\VID_045E&PID_0B12\\6&2&0&0000") == 0,
+          "CM_Get_Device_IDA round-trips the pad instance ID");
+    CHECK(CM_GetID(0xDEADBEEF, idbuf, sizeof(idbuf), 0) == 0x05,
+          "CM_Get_Device_IDA refuses an invented devinst (CR_INVALID_DEVINST)");
+    u32 status = 0, problem = 99;
+    CHECK(CM_Status(&status, &problem, pad_dn, 0) == 0 &&
+              (status & 0x8) && !(status & 0x400) && problem == 0,
+          "CM_Get_DevNode_Status: pad started, no problem");
+    CHECK(CM_Status(&status, &problem, 0xDEADBEEF, 0) == 0x05,
+          "CM_Get_DevNode_Status refuses an invented devinst");
+    u32 root = 0, child = 0, sib = 0, parent = 0;
+    CHECK(CM_Locate(&root, "HTREE\\ROOT\\0", 0) == 0 &&
+              CM_Child(&child, root, 0) == 0 && child != 0 &&
+              CM_Parent(&parent, pad_dn, 0) == 0 && parent == root &&
+              CM_Parent(&parent, root, 0) == 0x0D,
+          "CM tree: root -> children, pad parent is root, root has no parent");
+    int sib_count = 0;
+    u32 cur = child;
+    while (CM_Sibling(&sib, cur, 0) == 0 && sib_count < 8) {
+      ++sib_count;
+      cur = sib;
+    }
+    CHECK(sib_count == 2, "CM_Get_Sibling walks keyboard -> mouse -> pad");
+
+    u32 list_len = 0;
+    CHECK(CM_ListSize(&list_len, hid_guid, nullptr, 0) == 0 && list_len > 100,
+          "CM_Get_Device_Interface_List_SizeW sizes the HID interface list");
+    static u16 list_buf[1024];
+    memset(list_buf, 0, sizeof(list_buf));
+    CHECK(CM_List(hid_guid, nullptr, list_buf, list_len, 0) == 0 &&
+              u16_starts_with(list_buf, "\\\\?\\HID#VID_045E"),
+          "CM_Get_Device_Interface_ListW returns present HID paths");
+    int paths = 0;
+    for (u32 i = 0; i + 1 < list_len;) {
+      if (!list_buf[i]) break;
+      ++paths;
+      while (list_buf[i]) ++i;
+      ++i;
+    }
+    CHECK(paths == 3, "interface list holds exactly the 3 present devices");
+    u8 bogus_guid[16] = {1, 2, 3, 4};
+    u32 empty_len = 0;
+    CHECK(CM_ListSize(&empty_len, bogus_guid, nullptr, 0) == 0 && empty_len == 1,
+          "interface list for an unknown class is empty, not invented");
+
+    // DEVPKEY_Device_DeviceDesc {a45c254e-df1c-4efd-8020-67d146a850e0, 2}
+    struct { u32 d1; u16 d2, d3; u8 d4[8]; u32 pid; } key = {
+        0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}, 2};
+    u32 ptype = 0, plen = 0;
+    CHECK(CM_Prop(pad_dn, &key, &ptype, nullptr, &plen, 0) == 0x1A && plen > 2,
+          "CM_Get_DevNode_PropertyW sizes DeviceDesc (CR_BUFFER_SMALL)");
+    u16 desc16[64] = {};
+    plen = sizeof(desc16);
+    CHECK(CM_Prop(pad_dn, &key, &ptype, (u8*)desc16, &plen, 0) == 0 &&
+              ptype == 0x12 && desc16[0] != 0,
+          "CM_Get_DevNode_PropertyW returns DeviceDesc as DEVPROP_TYPE_STRING");
+    key.pid = 999;
+    plen = sizeof(desc16);
+    CHECK(CM_Prop(pad_dn, &key, &ptype, (u8*)desc16, &plen, 0) == 0x25,
+          "CM_Get_DevNode_PropertyW unknown key = CR_NO_SUCH_VALUE");
+
+    // Enumerator filter + DIGCF_ALLCLASSES.
+    u16 usb_enum[4] = {'U', 'S', 'B', 0};
+    void* usb_list = trt_SetupDiGetClassDevsW(hid_guid, usb_enum, nullptr, 0x12u);
+    devinfo_data dd2{};
+    dd2.size = 28;
+    CHECK(!usb_list || usb_list == (void*)-1 ||
+              trt_SetupDiEnumDeviceInfo(usb_list, 0, &dd2) == 0,
+          "SetupDiGetClassDevsW enumerator=USB matches no HID devices");
+    if (usb_list && usb_list != (void*)-1) trt_SetupDiDestroyDeviceInfoList(usb_list);
+    void* all_list = trt_SetupDiGetClassDevsW(bogus_guid, nullptr, nullptr, 0x4u);
+    dd2.size = 28;
+    CHECK(all_list && all_list != (void*)-1 &&
+              trt_SetupDiEnumDeviceInfo(all_list, 0, &dd2) == 1,
+          "DIGCF_ALLCLASSES includes the HID devices whatever GUID was passed");
+    if (all_list && all_list != (void*)-1) trt_SetupDiDestroyDeviceInfoList(all_list);
+
+    // DetailA resolves the enumerated interface, not always device 0.
+    using detail_a_t = int (TRT_GUEST_ABI *)(void*, void*, void*, u32, u32*, void*);
+    auto DetailA = (detail_a_t)trt_resolve_module(nullptr, "setupapi.dll",
+                                                  "SetupDiGetDeviceInterfaceDetailA", 0);
+    void* list3 = trt_SetupDiGetClassDevsW(hid_guid, nullptr, nullptr, 0x12u);
+    iface_data ifs[3] = {};
+    for (int i = 0; i < 3; ++i) {
+      ifs[i].size = 32;
+      trt_SetupDiEnumDeviceInterfaces(list3, nullptr, hid_guid, (u32)i, &ifs[i]);
+    }
+    u8 detail_a[512] = {};
+    *(u32*)detail_a = 5;
+    CHECK(DetailA && DetailA(list3, &ifs[2], detail_a, sizeof(detail_a),
+                             nullptr, nullptr) == 1 &&
+              strstr((const char*)detail_a + 4, "PID_0B12") != nullptr,
+          "SetupDiGetDeviceInterfaceDetailA returns the pad path for interface 2");
+    trt_SetupDiDestroyDeviceInfoList(list3);
+
+    // Registry properties: compatible IDs + DWORD install state.
+    devinfo_data pad_dev{};
+    pad_dev.size = 28;
+    void* list4 = trt_SetupDiGetClassDevsW(hid_guid, nullptr, nullptr, 0x12u);
+    trt_SetupDiEnumDeviceInfo(list4, 2, &pad_dev);
+    u16 compat[256] = {};
+    u32 ctype = 0, creq = 0;
+    CHECK(trt_SetupDiGetDeviceRegistryPropertyW(list4, &pad_dev, 2, &ctype,
+                                                compat, sizeof(compat), &creq) == 1 &&
+              ctype == 7 && u16_starts_with(compat, "HID_DEVICE_UP:0001_U:0005"),
+          "SPDRP_COMPATIBLEIDS reports the gamepad usage compatible ID");
+    u32 install_state = 99, itype = 0, ireq = 0;
+    CHECK(trt_SetupDiGetDeviceRegistryPropertyW(list4, &pad_dev, 34, &itype,
+                                                &install_state, 4, &ireq) == 1 &&
+              itype == 4 && install_state == 0 && ireq == 4,
+          "SPDRP_INSTALL_STATE is REG_DWORD 0 (installed), not widened");
+    trt_SetupDiDestroyDeviceInfoList(list4);
+
+    // INF parser subset over a real file.
+    using open_inf_t = void* (TRT_GUEST_ABI *)(const char*, const char*, u32, u32*);
+    using find_line_t = int (TRT_GUEST_ABI *)(void*, const char*, const char*, void*);
+    using next_line_t = int (TRT_GUEST_ABI *)(void*, void*);
+    using field_count_t = u32 (TRT_GUEST_ABI *)(void*);
+    using str_field_t = int (TRT_GUEST_ABI *)(void*, u32, char*, u32, u32*);
+    using int_field_t = int (TRT_GUEST_ABI *)(void*, u32, i32*);
+    using line_count_t = i32 (TRT_GUEST_ABI *)(void*, const char*);
+    using close_inf_t = void (TRT_GUEST_ABI *)(void*);
+    auto OpenInf = (open_inf_t)trt_resolve_module(nullptr, "setupapi.dll", "SetupOpenInfFileA", 0);
+    auto FindLine = (find_line_t)trt_resolve_module(nullptr, "setupapi.dll", "SetupFindFirstLineA", 0);
+    auto NextLine = (next_line_t)trt_resolve_module(nullptr, "setupapi.dll", "SetupFindNextLine", 0);
+    auto FieldCount = (field_count_t)trt_resolve_module(nullptr, "setupapi.dll", "SetupGetFieldCount", 0);
+    auto StrField = (str_field_t)trt_resolve_module(nullptr, "setupapi.dll", "SetupGetStringFieldA", 0);
+    auto IntField = (int_field_t)trt_resolve_module(nullptr, "setupapi.dll", "SetupGetIntField", 0);
+    auto LineCount = (line_count_t)trt_resolve_module(nullptr, "setupapi.dll", "SetupGetLineCountA", 0);
+    auto CloseInf = (close_inf_t)trt_resolve_module(nullptr, "setupapi.dll", "SetupCloseInfFile", 0);
+    CHECK(OpenInf && FindLine && NextLine && FieldCount && StrField &&
+              IntField && LineCount && CloseInf,
+          "R10 INF exports resolve");
+    const char* inf_path = "/tmp/trt_r10_test.inf";
+    FILE* inf_f = fopen(inf_path, "wb");
+    CHECK(inf_f != nullptr, "write INF fixture");
+    if (inf_f) {
+      fputs("; comment\n"
+            "[Version]\n"
+            "Signature=\"$WINDOWS NT$\"\n"
+            "Class=HIDClass\n"
+            "[Manufacturer]\n"
+            "%Mfg%=Models,NTamd64\n"
+            "[Models.NTamd64]\n"
+            "%PadDesc%=PadInstall,HID\\VID_045E&PID_0B12\n"
+            "[PadInstall]\n"
+            "CopyFiles=PadFiles ; trailing comment\n"
+            "Port=0x2F8, 9600, \"quoted, field\"\n"
+            "[Strings]\n"
+            "Mfg=\"Microsoft\"\n"
+            "PadDesc=\"Xbox Wireless Controller\"\n",
+            inf_f);
+      fclose(inf_f);
+    }
+    u32 err_line = 0;
+    void* inf = OpenInf(inf_path, nullptr, 2, &err_line);
+    CHECK(inf && inf != (void*)-1, "SetupOpenInfFileA opens the INF");
+    CHECK(OpenInf("/tmp/trt_r10_missing.inf", nullptr, 2, nullptr) == (void*)-1,
+          "SetupOpenInfFileA fails honestly for a missing file");
+    if (inf && inf != (void*)-1) {
+      u8 ctx[24] = {};
+      char field[128] = {};
+      CHECK(LineCount(inf, "PadInstall") == 2, "SetupGetLineCountA counts lines");
+      CHECK(FindLine(inf, "Manufacturer", nullptr, ctx) == 1 &&
+                StrField(ctx, 0, field, sizeof(field), nullptr) == 1 &&
+                strcmp(field, "Microsoft") == 0,
+            "INF %Mfg% key expands from [Strings]");
+      CHECK(FindLine(inf, "Models.NTamd64", nullptr, ctx) == 1 &&
+                FieldCount(ctx) == 2 &&
+                StrField(ctx, 0, field, sizeof(field), nullptr) == 1 &&
+                strcmp(field, "Xbox Wireless Controller") == 0 &&
+                StrField(ctx, 2, field, sizeof(field), nullptr) == 1 &&
+                strcmp(field, "HID\\VID_045E&PID_0B12") == 0,
+            "INF model line: expanded desc, install section, hardware ID");
+      CHECK(FindLine(inf, "PadInstall", "Port", ctx) == 1 &&
+                FieldCount(ctx) == 3,
+            "INF quoted comma stays inside one field");
+      i32 port = 0, baud = 0;
+      CHECK(IntField(ctx, 1, &port) == 1 && port == 0x2F8 &&
+                IntField(ctx, 2, &baud) == 1 && baud == 9600 &&
+                StrField(ctx, 3, field, sizeof(field), nullptr) == 1 &&
+                strcmp(field, "quoted, field") == 0,
+            "SetupGetIntField parses hex/dec, quoted field unquoted");
+      CHECK(FindLine(inf, "Version", "Signature", ctx) == 1 &&
+                NextLine(ctx, ctx) == 1 &&
+                StrField(ctx, 0, field, sizeof(field), nullptr) == 1 &&
+                strcmp(field, "Class") == 0,
+            "SetupFindNextLine advances within the section");
+      CHECK(FindLine(inf, "NoSuchSection", nullptr, ctx) == 0,
+            "SetupFindFirstLineA fails for an absent section");
+      CloseInf(inf);
+    }
+    (void)u32fn4{};
+  }
+
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");
   return failures ? 1 : 0;
 }

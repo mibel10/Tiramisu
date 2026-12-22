@@ -3974,6 +3974,39 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     ARGENTRY("urlmon", "IsValidURL", 3)
     ARGENTRY("urlmon", "ObtainUserAgentString", 3)
 
+    // R10 setupapi/cfgmgr32 slice 1 (bridge_hid): stdcall pops. Hand
+    // entries until the next gen_abi regen; hand table wins where both exist.
+    ARGENTRY("setupapi", "SetupDiGetDevicePropertyW", 8)
+    ARGENTRY("setupapi", "SetupDiGetDevicePropertyA", 8)
+    ARGENTRY("setupapi", "SetupOpenInfFileW", 4)
+    ARGENTRY("setupapi", "SetupOpenInfFileA", 4)
+    ARGENTRY("setupapi", "SetupCloseInfFile", 1)
+    ARGENTRY("setupapi", "SetupFindFirstLineW", 4)
+    ARGENTRY("setupapi", "SetupFindFirstLineA", 4)
+    ARGENTRY("setupapi", "SetupFindNextLine", 2)
+    ARGENTRY("setupapi", "SetupFindNextMatchLineW", 3)
+    ARGENTRY("setupapi", "SetupFindNextMatchLineA", 3)
+    ARGENTRY("setupapi", "SetupGetLineCountW", 2)
+    ARGENTRY("setupapi", "SetupGetLineCountA", 2)
+    ARGENTRY("setupapi", "SetupGetFieldCount", 1)
+    ARGENTRY("setupapi", "SetupGetStringFieldW", 5)
+    ARGENTRY("setupapi", "SetupGetStringFieldA", 5)
+    ARGENTRY("setupapi", "SetupGetIntField", 3)
+    ARGENTRY("setupapi", "SetupGetLineTextW", 7)
+    ARGENTRY("setupapi", "SetupGetLineTextA", 7)
+    ARGENTRY("setupapi", "CM_Get_Device_Interface_List_SizeA", 4)
+    ARGENTRY("setupapi", "CM_Get_Device_Interface_ListA", 5)
+    ARGENTRY("setupapi", "CM_Get_DevNode_Status", 4)
+    ARGENTRY("setupapi", "CM_Get_Child", 3)
+    ARGENTRY("setupapi", "CM_Get_Sibling", 3)
+    ARGENTRY("setupapi", "CM_Get_Device_ID_Size", 3)
+    ARGENTRY("cfgmgr32", "CM_Get_Device_Interface_List_SizeA", 4)
+    ARGENTRY("cfgmgr32", "CM_Get_Device_Interface_ListA", 5)
+    ARGENTRY("cfgmgr32", "CM_Get_DevNode_Status", 4)
+    ARGENTRY("cfgmgr32", "CM_Get_Child", 3)
+    ARGENTRY("cfgmgr32", "CM_Get_Sibling", 3)
+    ARGENTRY("cfgmgr32", "CM_Get_Device_ID_Size", 3)
+
     if (symbol && symbol[0] == '?') {
         int mn = 0;
         if (decode_msvc_mangled_abi(symbol, nullptr, &mn)) return mn;
