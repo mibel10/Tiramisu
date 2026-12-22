@@ -44,12 +44,13 @@ __attribute__((dllimport)) i32 GSTD WindowsDeleteString(void* hstr);
 __attribute__((dllimport)) i32 GSTD RegOpenKeyExW(void* key, const u16* sub,
                                                    u32 opts, void* sam,
                                                    void** out);
-// d3dcompiler_47: DELAY-loaded
-__attribute__((dllimport)) void* GSTD D3DCompile(const void* src, u64 len,
+// d3dcompiler_47: DELAY-loaded. Real signature returns HRESULT
+// (ID3DBlob** out-params), so the honest-fail thunk answers E_NOTIMPL.
+__attribute__((dllimport)) i32 GSTD D3DCompile(const void* src, u64 len,
                                                   const void* name,
                                                   void* defines, void* include,
                                                   void* pch, u32 flags,
-                                                  u32* code, void** errors);
+                                                  void** code, void** errors);
 
 // kernel32: DELAY-loaded but resolvable (real bridge implementation)
 __attribute__((dllimport)) void GSTD SetLastError(u32 err);
@@ -78,11 +79,11 @@ u32 GSTD real_load_boot(u64 a, u64 b, u64 c) {
   bits |= (r3 == 6 /*ERROR_INVALID_HANDLE*/) ? 0x4u : 0u;
 
   // 4. delay import: must not kill the load; calling it must be visible
-  u32 code_len = 0;
+  void* code = (void*)0;
   void* errs = (void*)0;
-  void* r4 = D3DCompile(src, 4, (void*)0, (void*)0, (void*)0, (void*)0, 0,
-                        &code_len, &errs);
-  bits |= (r4 == (void*)0) ? 0x8u : 0u;
+  const i32 r4 = D3DCompile(src, 4, (void*)0, (void*)0, (void*)0, (void*)0, 0,
+                            &code, &errs);
+  bits |= (r4 == (i32)0x80004001 /*E_NOTIMPL*/) ? 0x8u : 0u;
 
   // 5. resolvable delay import: must reach the REAL implementation
   SetLastError(0x1234ABCDu);
