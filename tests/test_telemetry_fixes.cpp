@@ -6208,7 +6208,7 @@ static void test_delay_import_handle_binding(const trt_backend* be) {
   //    [0] delay_loaded_guest.dll -> real guest handle
   //    [1] kernel32.dll -> synthetic handle (GetCurrentProcessId callable/resolvable)
   //    [2] api-ms-win-core-synch-l1-2-0.dll -> apiset-redirected synthetic handle
-  //    [3] no_such_delay_xyz.dll -> genuinely absent -> 0x1000 sentinel fallback
+  //    [3] no_such_delay_xyz.dll -> genuinely absent -> NULL handle until called
   std::vector<u8> pe64;
   init_minimal_pe64(pe64, 0x2000);
   auto* nt64 = reinterpret_cast<trt_nt_headers64*>(pe64.data() + 0x80);
@@ -6252,29 +6252,54 @@ static void test_delay_import_handle_binding(const trt_backend* be) {
             exe64 != nullptr,
         "delay-bind: PE64 delay-import test image maps cleanly");
   if (exe64) {
-    const u64 h_guest = rd64_raw(exe64->base + mod_rvas[0]);
+    // Lazy delay-load contract: at map time NOTHING is resolved -- every
+    // module-handle slot is NULL (the old 0x1000 sentinel is gone) and
+    // the IAT slot is armed with a trampoline. The handle binds at
+    // first call, exactly as on Windows.
+    check(rd64_raw(exe64->base + mod_rvas[0]) == 0 &&
+              rd64_raw(exe64->base + mod_rvas[1]) == 0 &&
+              rd64_raw(exe64->base + mod_rvas[2]) == 0 &&
+              rd64_raw(exe64->base + mod_rvas[3]) == 0,
+          "delay-bind PE64: module-handle slots NULL at map (lazy, no sentinel)");
+    const u64 iat_k32 = rd64_raw(exe64->base + iat_rvas[1]);
+    check(iat_k32 != 0,
+          "delay-bind PE64: kernel32 delay IAT armed at map");
+    // First-call binding (via the delayimp helper, the same bind the
+    // trampoline performs; this test backend's protect is a no-op so
+    // the trampoline page itself is NX here) binds the real
+    // implementation and sets the module-handle slot.
+    auto helper = resolve_fn<void*(TRT_STDCALL*)(const void*, void**)>(
+        "delayimp.dll", "__delayLoadHelper2");
+    void* bound = helper ? helper(exe64->base + desc_rva +
+                                      sizeof(trt_delayload_descriptor),
+                                  reinterpret_cast<void**>(
+                                      exe64->base + iat_rvas[1]))
+                         : nullptr;
+    check(bound != nullptr &&
+              bound == trt_resolve_export("kernel32.dll",
+                                          "GetCurrentProcessId", 0),
+          "delay-bind PE64: first-call bind reaches real GetCurrentProcessId");
     const u64 h_k32 = rd64_raw(exe64->base + mod_rvas[1]);
-    const u64 h_apiset = rd64_raw(exe64->base + mod_rvas[2]);
-    const u64 h_missing = rd64_raw(exe64->base + mod_rvas[3]);
-    check(h_guest == (u64)(uintptr_t)expected_guest_handle && h_guest != 0x1000,
-          "delay-bind PE64: loaded guest DLL binds real handle (not 0x1000)");
-    check(h_k32 != 0x1000 &&
+    check(h_k32 != 0 && h_k32 != 0x1000 &&
               trt_images_is_synthetic(reinterpret_cast<void*>(uintptr_t(h_k32))),
-          "delay-bind PE64: known system module binds synthetic handle");
+          "delay-bind PE64: known system module binds synthetic handle at first call");
     auto proc = resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>(
         "kernel32.dll", "GetProcAddress");
     check(proc &&
               proc(reinterpret_cast<void*>(uintptr_t(h_k32)), "GetCurrentProcessId") ==
                   trt_resolve_export("kernel32.dll", "GetCurrentProcessId", 0),
           "delay-bind PE64: bound synthetic slot resolves exports via GetProcAddress");
-    check(h_apiset != 0x1000 &&
-              trt_images_is_synthetic(reinterpret_cast<void*>(uintptr_t(h_apiset))) &&
-              proc &&
-              proc(reinterpret_cast<void*>(uintptr_t(h_apiset)), "WaitOnAddress") ==
-                  trt_resolve_export("kernel32.dll", "WaitOnAddress", 0),
-          "delay-bind PE64: apiset delay import binds synthetic target handle");
-    check(h_missing == 0x1000,
-          "delay-bind PE64: genuinely absent delay DLL keeps 0x1000 fallback");
+    check(rd64_raw(exe64->base + iat_rvas[1]) ==
+              (u64)(uintptr_t)trt_resolve_export("kernel32.dll",
+                                                 "GetCurrentProcessId", 0),
+          "delay-bind PE64: IAT patched to real fn after first call");
+    // Descriptors never called keep NULL handles -- guest DLL, apiset
+    // and genuinely absent alike; no fake/sentinel handle is invented.
+    check(rd64_raw(exe64->base + mod_rvas[0]) == 0 &&
+              rd64_raw(exe64->base + mod_rvas[2]) == 0 &&
+              rd64_raw(exe64->base + mod_rvas[3]) == 0,
+          "delay-bind PE64: uncalled delay DLLs keep NULL handle (no 0x1000)");
+    (void)expected_guest_handle;
     trt_unmap(be, exe64);
   }
 
@@ -6310,10 +6335,11 @@ static void test_delay_import_handle_binding(const trt_backend* be) {
             exe32 != nullptr,
         "delay-bind: PE32 delay-import test image maps cleanly");
   if (exe32) {
-    check(rd32_raw(exe32->base + 0x1100) == 0x12340000u,
-          "delay-bind PE32: known mapped PE32 image binds guest_base (not 0x1000)");
-    check(rd32_raw(exe32->base + 0x1104) == 0x1000u,
-          "delay-bind PE32: genuinely absent delay DLL keeps 0x1000 fallback");
+    // Lazy PE32 contract: module-handle slots start 0 (sentinel gone),
+    // delay traps arm unresolved and bind at first dispatch.
+    check(rd32_raw(exe32->base + 0x1100) == 0u &&
+              rd32_raw(exe32->base + 0x1104) == 0u,
+          "delay-bind PE32: module-handle slots 0 at map (lazy, no sentinel)");
     trt_unmap(be, exe32);
   }
 }
