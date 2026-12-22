@@ -44,6 +44,13 @@
 //           GetCaps BLTSTRETCH|CANCLIP|COLORKEY set, GDI clear
 //   0x8000000 BltFast negative dx/dy, Blt dst rect offscreen + src rect
 //           outside source, same-surface overlapping scroll no smear
+//   0x10000000 desc ABI: dwSize-keyed 108/116/120/124/136 layouts for
+//           CreateSurface/GetSurfaceDesc/Lock/GetDisplayMode, unknown
+//           dwSize DDERR_INVALIDPARAMS, bad Lock leaves surface usable
+//   0x20000000 EnumDisplayModes callback (14 modes, filter, cancel),
+//           DirectDrawEnumerateA callback, GetCaps zero-fill (driver
+//           + HEL), GetAvailableVidMem (caps,total,free) accounting,
+//           GetDeviceIdentifier offsets, surface caps2/3/4 zero
 // Phase 2 (entry arg a==1, host hooks removed): flip chain created,
 // Flip and primary Unlock return DDERR_NODIRECTDRAWSUPPORT and the
 // failed Flip does not rotate. Bits 0x1/0x2/0x4/0x8/0x10.
@@ -65,6 +72,7 @@ __attribute__((dllimport)) u32 GSTD DirectDrawCreateEx(void* guid,
                                                        void** out_dd,
                                                        const void* iid,
                                                        void* unk);
+__attribute__((dllimport)) u32 GSTD DirectDrawEnumerateA(void* cb, void* ctx);
 
 static void* vmethod(void* obj, u32 slot) {
   void** vtbl = *(void***)obj;
@@ -292,6 +300,58 @@ static u32 guest_ddraw_nohost(void) {
   void* out = (void*)0x1;
   if (qi(prim, iid_gamma, &out) == 0x80004002u && !out) bits |= 0x10u;
   return bits;
+}
+
+
+// ---- slice 4 helpers: dwSize-keyed desc layouts + enumeration ----
+static u32 pf_off_for(u32 size) { return (size == 116 || size == 136) ? 80 : 72; }
+static u32 caps_off_for(u32 size) { return (size == 116 || size == 136) ? 112 : 104; }
+static u32 lp_off_for(u32 size) {
+  return size == 120 ? 32 : (size == 116 || size == 136) ? 40 : 36;
+}
+static void make_desc_sized(u8* desc, u32 size, u32 w, u32 h, u32 caps) {
+  for (u32 i = 0; i < size; ++i) desc[i] = 0;
+  *(u32*)(desc + 0) = size;
+  *(u32*)(desc + 4) = 0x00001007u;  // CAPS|HEIGHT|WIDTH|PIXELFORMAT
+  *(u32*)(desc + 8) = h;
+  *(u32*)(desc + 12) = w;
+  const u32 pf = pf_off_for(size);
+  *(u32*)(desc + pf) = 32;
+  *(u32*)(desc + pf + 4) = 0x00000040u;  // DDPF_RGB
+  *(u32*)(desc + pf + 12) = 32;
+  *(u32*)(desc + pf + 16) = 0x00FF0000u;
+  *(u32*)(desc + pf + 20) = 0x0000FF00u;
+  *(u32*)(desc + pf + 24) = 0x000000FFu;
+  *(u32*)(desc + caps_off_for(size)) = caps;
+}
+static u32 g_mode_count, g_mode_ctx_ok, g_mode_saw_lo, g_mode_saw_hi;
+static u32 GSTD mode_cb(void* desc, void* ctx) {
+  const u8* d = (const u8*)desc;
+  ++g_mode_count;
+  if (ctx == (void*)(u64)0x1234) g_mode_ctx_ok = 1;
+  if (*(const u32*)(d + 0) != 136) return 0;
+  const u32 h = *(const u32*)(d + 8), w = *(const u32*)(d + 12);
+  const u32 refresh = *(const u32*)(d + 24);
+  const u32 bits = *(const u32*)(d + 92);  // pf+80, dwRGBBitCount+12
+  if (refresh != 60) return 0;
+  if (w == 640 && h == 480 && bits == 16) g_mode_saw_lo = 1;
+  if (w == 1920 && h == 1080 && bits == 32) g_mode_saw_hi = 1;
+  return 1;  // DDENUMRET_OK
+}
+static u32 g_cancel_count;
+static u32 GSTD mode_cancel_cb(void* desc, void* ctx) {
+  (void)desc; (void)ctx;
+  ++g_cancel_count;
+  return 0;  // DDENUMRET_CANCEL
+}
+static u32 g_enum_count, g_enum_ok;
+static u32 GSTD device_cb(void* guid, const char* desc, const char* name,
+                          void* ctx) {
+  ++g_enum_count;
+  if (!guid && desc && desc[0] && name && name[0] &&
+      ctx == (void*)(u64)0x5678)
+    g_enum_ok = 1;
+  return 1;
 }
 
 u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
@@ -1059,6 +1119,187 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
     if (src) rel(src);
     if (dst) rel(dst);
     if (ok) bits |= 0x8000000u;
+  }
+
+
+  // 29. Desc ABI: dwSize-keyed layouts 108/116/120/124/136 for
+  // CreateSurface/GetSurfaceDesc/Lock/GetDisplayMode; unknown dwSize
+  // named DDERR_INVALIDPARAMS and a bad Lock leaves the surface usable.
+  if (dd) {
+    static const u32 k_sizes[5] = {108, 116, 120, 124, 136};
+    u32 ok = 1;
+    for (u32 si = 0; si < 5; ++si) {
+      const u32 size = k_sizes[si];
+      u8 desc[136];
+      void* surf = 0;
+      make_desc_sized(desc, size, 16, 8, 0x800u);  // SYSTEMMEMORY
+      if (create_surf(dd, desc, &surf) != 0 || !surf) { ok = 0; continue; }
+      u8 sd[136];
+      for (u32 i = 0; i < 136; ++i) sd[i] = 0xA5;
+      *(u32*)(sd + 0) = size;
+      if (((u32 GSTD (*)(void*, void*))vmethod(surf, 22))(surf, sd) != 0)
+        ok = 0;
+      if (*(u32*)(sd + 8) != 8 || *(u32*)(sd + 12) != 16 ||
+          *(u32*)(sd + 16) != 64)
+        ok = 0;
+      if (*(u32*)(sd + pf_off_for(size) + 12) != 32) ok = 0;
+      if (*(u32*)(sd + caps_off_for(size)) != 0x800u) ok = 0;
+      if (*(u32*)(sd + 32) != 0) ok = 0;  // dwReserved zero-filled
+      if (size >= 120 && *(u32*)(sd + caps_off_for(size) + 4) != 0) ok = 0;
+      for (u32 i = 0; i < 136; ++i) sd[i] = 0xA5;
+      *(u32*)(sd + 0) = size;
+      if (((u32 GSTD (*)(void*, void*, void*, u32, void*))vmethod(surf, 25))(
+              surf, 0, sd, 0, 0) != 0)
+        ok = 0;
+      u8* px = *(u8**)(sd + lp_off_for(size));
+      if (!px || !(*(u32*)(sd + 4) & 0x800u)) ok = 0;  // DDSD_LPSURFACE
+      if (px) *(u32*)px = 0xFFABCDEFu;
+      if (((u32 GSTD (*)(void*, void*))vmethod(surf, 32))(surf, 0) != 0)
+        ok = 0;
+      u8 dm[136];
+      for (u32 i = 0; i < 136; ++i) dm[i] = 0xA5;
+      *(u32*)(dm + 0) = size;
+      if (((u32 GSTD (*)(void*, void*))vmethod(dd, 12))(dd, dm) != 0) ok = 0;
+      if (*(u32*)(dm + 12) == 0 || *(u32*)(dm + 16) != *(u32*)(dm + 12) * 4 ||
+          *(u32*)(dm + 24) != 60 ||
+          *(u32*)(dm + pf_off_for(size) + 12) != 32 ||
+          *(u32*)(dm + caps_off_for(size)) != 0x200u)
+        ok = 0;
+      rel(surf);
+    }
+    // unknown dwSize: named everywhere, no guessed offsets
+    {
+      u8 desc[136];
+      void* surf = (void*)(u64)0x1;
+      make_desc_sized(desc, 136, 16, 8, 0x800u);
+      *(u32*)(desc + 0) = 999;
+      if (create_surf(dd, desc, &surf) != 0x80070057u || surf) ok = 0;
+      make_desc_sized(desc, 136, 16, 8, 0x800u);
+      if (create_surf(dd, desc, &surf) != 0 || !surf) ok = 0;
+      if (surf) {
+        u8 sd[136];
+        for (u32 i = 0; i < 136; ++i) sd[i] = 0;
+        *(u32*)(sd + 0) = 999;
+        if (((u32 GSTD (*)(void*, void*))vmethod(surf, 22))(surf, sd) !=
+            0x80070057u)
+          ok = 0;
+        if (((u32 GSTD (*)(void*, void*, void*, u32, void*))vmethod(surf, 25))(
+                surf, 0, sd, 0, 0) != 0x80070057u)
+          ok = 0;
+        // bad Lock did not take the lock: a valid Lock still works
+        *(u32*)(sd + 0) = 136;
+        if (((u32 GSTD (*)(void*, void*, void*, u32, void*))vmethod(surf, 25))(
+                surf, 0, sd, 0, 0) != 0)
+          ok = 0;
+        if (((u32 GSTD (*)(void*, void*))vmethod(surf, 32))(surf, 0) != 0)
+          ok = 0;
+        if (((u32 GSTD (*)(void*, void*))vmethod(dd, 12))(dd, sd) != 0)
+          ok = 0;
+        *(u32*)(sd + 0) = 999;
+        if (((u32 GSTD (*)(void*, void*))vmethod(dd, 12))(dd, sd) !=
+            0x80070057u)
+          ok = 0;
+        rel(surf);
+      }
+    }
+    if (ok) bits |= 0x10000000u;
+  }
+
+  // 30. Enumeration callbacks + caps zero-fill + vidmem signature +
+  // device identifier offsets.
+  if (dd) {
+    u32 ok = 1;
+    g_mode_count = g_mode_ctx_ok = g_mode_saw_lo = g_mode_saw_hi = 0;
+    if (((u32 GSTD (*)(void*, u32, void*, void*, void*))vmethod(dd, 8))(
+            dd, 1, 0, (void*)(u64)0x1234, (void*)mode_cb) != 0)
+      ok = 0;
+    if (g_mode_count != 14 || !g_mode_ctx_ok || !g_mode_saw_lo ||
+        !g_mode_saw_hi)
+      ok = 0;
+    // filter desc (136) for 1024x768: exactly the 16+32bpp pair
+    {
+      u8 f[136];
+      make_desc_sized(f, 136, 1024, 768, 0);
+      *(u32*)(f + 4) = 0x00000006u;  // DDSD_HEIGHT|WIDTH
+      g_mode_count = 0;
+      if (((u32 GSTD (*)(void*, u32, void*, void*, void*))vmethod(dd, 8))(
+              dd, 1, f, (void*)(u64)0x1234, (void*)mode_cb) != 0)
+        ok = 0;
+      if (g_mode_count != 2) ok = 0;
+    }
+    g_cancel_count = 0;
+    if (((u32 GSTD (*)(void*, u32, void*, void*, void*))vmethod(dd, 8))(
+            dd, 1, 0, 0, (void*)mode_cancel_cb) != 0)
+      ok = 0;
+    if (g_cancel_count != 1) ok = 0;
+    if (((u32 GSTD (*)(void*, u32, void*, void*, void*))vmethod(dd, 8))(
+            dd, 1, 0, 0, 0) != 0x80070057u)
+      ok = 0;
+    g_enum_count = g_enum_ok = 0;
+    if (DirectDrawEnumerateA((void*)device_cb, (void*)(u64)0x5678) != 0)
+      ok = 0;
+    if (g_enum_count != 1 || !g_enum_ok) ok = 0;
+    // GetCaps zero-fills the whole DDCAPS (driver + HEL)
+    {
+      u32 caps[64], hel[64];
+      for (u32 i = 0; i < 64; ++i) caps[i] = hel[i] = 0xA5A5A5A5u;
+      caps[0] = hel[0] = 256;
+      if (((u32 GSTD (*)(void*, void*, void*))vmethod(dd, 11))(dd, caps, hel) !=
+          0)
+        ok = 0;
+      if (caps[0] != 256 || !(caps[1] & 0x40u) || (caps[1] & 0x400u) ||
+          caps[2] != 0 || caps[6] == 0)
+        ok = 0;
+      for (u32 i = 3; i < 64; ++i)
+        if (i != 6 && caps[i] != 0) ok = 0;
+      if (hel[0] != 256) ok = 0;
+      for (u32 i = 1; i < 64; ++i)
+        if (hel[i] != 0) ok = 0;
+    }
+    // GetAvailableVidMem(caps,total,free): caps untouched, accounting
+    // total (not invented MB), pure-vidmem query 0/0
+    {
+      u32 capstruct[4] = {0x800u, 0, 0, 0};  // DDSCAPS_SYSTEMMEMORY
+      u32 total = 0xDEADBEEFu, free_ = 0xDEADBEEFu;
+      if (((u32 GSTD (*)(void*, void*, u32*, u32*))vmethod(dd, 23))(
+              dd, capstruct, &total, &free_) != 0)
+        ok = 0;
+      if (capstruct[0] != 0x800u || total == 0 || total >= 64u * 1024 * 1024 ||
+          free_ != 0)
+        ok = 0;
+      capstruct[0] = 0x4000u;  // DDSCAPS_VIDEOMEMORY
+      total = free_ = 0xDEADBEEFu;
+      if (((u32 GSTD (*)(void*, void*, u32*, u32*))vmethod(dd, 23))(
+              dd, capstruct, &total, &free_) != 0)
+        ok = 0;
+      if (total != 0 || free_ != 0) ok = 0;
+    }
+    // GetDeviceIdentifier: strings at +0/+512, vendor id zero at +1032
+    {
+      u8 id[1068];
+      for (u32 i = 0; i < 1068; ++i) id[i] = 0xA5;
+      if (((u32 GSTD (*)(void*, void*, u32))vmethod(dd, 27))(dd, id, 0) != 0)
+        ok = 0;
+      if (id[0] != 't' || id[18] != 0 || id[512] != 'T' ||
+          *(u32*)(id + 1032) != 0 || *(u32*)(id + 1036) != 0 ||
+          *(u32*)(id + 1064) != 0)
+        ok = 0;
+    }
+    // surface GetCaps: DDSCAPS2 caps2/3/4 zero, not guest garbage
+    {
+      u8 desc[136];
+      void* surf = 0;
+      make_desc_sized(desc, 136, 8, 8, 0x800u);
+      if (create_surf(dd, desc, &surf) != 0 || !surf) ok = 0;
+      if (surf) {
+        u32 sc[4] = {0xA5A5A5A5u, 0xA5A5A5A5u, 0xA5A5A5A5u, 0xA5A5A5A5u};
+        if (((u32 GSTD (*)(void*, void*))vmethod(surf, 14))(surf, sc) != 0)
+          ok = 0;
+        if (sc[0] != 0x800u || sc[1] || sc[2] || sc[3]) ok = 0;
+        rel(surf);
+      }
+    }
+    if (ok) bits |= 0x20000000u;
   }
 
   if (back) rel(back);

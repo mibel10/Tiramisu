@@ -43,8 +43,20 @@
 // and format conversion 8/16(555+565 by masks)/24/32 both ways.
 // Unsupported ROP/alpha/z/rotation flags are named DDERR_UNSUPPORTED,
 // never a silent plain copy.
+// Desc ABI / enumeration / caps honesty (R16 slice 4): DDSURFACEDESC
+// parsing and writing is keyed by dwSize -- 108 (v1 x86), 116 (v1 x64),
+// 120 (legacy packed guest corpus), 124 (DESC2 x86), 136 (DESC2 x64);
+// an unknown dwSize is DDERR_INVALIDPARAMS, never a guessed layout.
+// EnumDisplayModes and DirectDrawEnumerate invoke the guest callback
+// (trt_call_guest) with real modes / the one device. GetAvailableVidMem
+// takes the real (caps,total,free) signature and reports surface
+// accounting, not invented VRAM. GetDeviceIdentifier writes the honest
+// Tiramisu identity at the real DDDEVICEIDENTIFIER2 offsets (vendor id
+// at +1032, zero -- no fake NVIDIA). GetCaps zero-fills the whole
+// DDCAPS the guest sized and claims only implemented bits.
 #include "bridge_ddraw.h"
 #include "bridge_d3d9.h"
+#include "images.h"
 #include "telemetry_present.h"
 #include "trt.h"
 #include "thunk.h"
@@ -203,6 +215,65 @@ dd_obj* g_surf[k_max_surf];  // raw pointers; freed on Release
 
 // the primary surface singleton (created lazily on first CreateSurface)
 dd_obj* g_primary = nullptr;
+
+// ---- DDSURFACEDESC layout, keyed by dwSize (R16 slice 4) ----
+// Common head on every layout: dwSize+0 dwFlags+4 dwHeight+8
+// dwWidth+12 lPitch+16 dwBackBufferCount+20 dwRefreshRate+24
+// dwAlphaBitDepth+28 dwReserved+32. Then lpSurface / ddpfPixelFormat /
+// ddsCaps move with pointer width and DESC2's DDSCAPS2+texture stage:
+//   108 v1 x86:    lp+36 pf+72  caps+104 (DDSCAPS, 4 bytes)
+//   116 v1 x64:    lp+40 pf+80  caps+112
+//   120 legacy:    lp+32 pf+72  caps+104 (packed guest corpus)
+//   124 DESC2 x86: lp+36 pf+72  caps+104 (DDSCAPS2, 16 bytes)
+//   136 DESC2 x64: lp+40 pf+80  caps+112
+struct desc_layout {
+  u32 size;
+  u32 lp_off;
+  u32 pf_off;
+  u32 caps_off;
+};
+bool desc_layout_for(u32 size, desc_layout* out) {
+  switch (size) {
+    case 108: *out = {108, 36, 72, 104}; return true;
+    case 116: *out = {116, 40, 80, 112}; return true;
+    case 120: *out = {120, 32, 72, 104}; return true;
+    case 124: *out = {124, 36, 72, 104}; return true;
+    case 136: *out = {136, 40, 80, 112}; return true;
+    default: return false;
+  }
+}
+// DDPIXELFORMAT words for a store format (8bpp honestly palettized).
+void pf_words(u32 bits, u32 rm, u32 gm, u32 bm, u32 am, u32 pf[8]) {
+  pf[0] = 32;  // dwSize
+  pf[2] = 0;   // no FOURCC
+  pf[3] = bits;
+  if (bits == 8) {
+    pf[1] = DDPF_PALETTEINDEXED8_;
+    pf[4] = pf[5] = pf[6] = pf[7] = 0;
+  } else {
+    pf[1] = DDPF_RGB_ | (am ? 0x00000001u : 0u);  // DDPF_ALPHAPIXELS
+    pf[4] = rm; pf[5] = gm; pf[6] = bm; pf[7] = am;
+  }
+}
+// Zero-fill the whole desc at its declared size, then write the fields
+// at that layout's offsets. Nothing of the guest's prior garbage (or
+// a previous layout's fields) survives.
+void desc_write(void* out, const desc_layout& lay, u32 flags, u32 h, u32 w,
+                u32 pitch, u32 back_count, u32 refresh, void* lp, u32 caps,
+                const u32 pf[8]) {
+  memset(out, 0, lay.size);
+  u32* d = (u32*)out;
+  d[0] = lay.size;
+  d[1] = flags;
+  d[2] = h;
+  d[3] = w;
+  d[4] = pitch;
+  d[5] = back_count;
+  d[6] = refresh;  // dwRefreshRate (union with dwMipMapCount)
+  if (lp) *(void**)((u8*)out + lay.lp_off) = lp;
+  memcpy((u8*)out + lay.pf_off, pf, 32);
+  *(u32*)((u8*)out + lay.caps_off) = caps;  // caps2/3/4 stay zero
+}
 static dd_obj* g_dd = nullptr;  // the one DirectDraw object (DD7 vtbl)
 
 // ---- vtables (defined at the bottom, SDK order) ----
@@ -482,15 +553,15 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
                                    void*) {
   if (!desc || !out_surf) return DDERR_INVALIDPARAM_;
   *out_surf = nullptr;
-  // DDSURFACEDESC2 (packed-120 guest layout, slice 4 owns desc ABI):
-  //   +0 dwSize, +4 dwFlags, +8 dwHeight, +12 dwWidth, +16 lPitch,
-  //   +20 dwBackBufferCount, ... +32 lpSurface,
-  //   +72 ddpfPixelFormat (32 bytes), +104 ddsCaps (DDSCAPS2)
+  // DDSURFACEDESC/DESC2 parsed at the layout dwSize declares; an
+  // unknown size is named, never read at guessed offsets.
   const u32* d = (const u32*)desc;
+  desc_layout lay;
+  if (!desc_layout_for(d[0], &lay)) return DDERR_INVALIDPARAM_;
   const u32 flags = d[1];
   const u32 h = d[2];
   const u32 w = d[3];
-  const u32 caps0 = *(const u32*)((const u8*)desc + 104);
+  const u32 caps0 = *(const u32*)((const u8*)desc + lay.caps_off);
   const int is_primary = (caps0 & DDSCAPS_PRIMARYSURFACE_) ? 1 : 0;
 
   // Flip chain validation: FLIP requires COMPLEX, and a complex
@@ -512,7 +583,7 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
   u32 bits = 32;  // default XRGB8888 for the primary
   u32 rmask = 0x00FF0000, gmask = 0x0000FF00, bmask = 0x000000FF, amask = 0;
   if (flags & 0x00001000u) {  // DDSD_PIXELFORMAT
-    const u32* pfd = (const u32*)((const u8*)desc + 72);
+    const u32* pfd = (const u32*)((const u8*)desc + lay.pf_off);
     if (pfd[1] & DDPF_PALETTEINDEXED8_) {
       bits = 8;  // palettized (indices, resolved via palette)
       rmask = gmask = bmask = amask = 0;
@@ -621,59 +692,104 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
 int TRT_GUEST_ABI dd_DuplicateSurface(void*, void*, void**) {
   return E_NOTIMPL_DD;
 }
-int TRT_GUEST_ABI dd_EnumDisplayModes(void*, u32, void*, void*, void* cb,
-                                      void* ctx) {
-  // engines that enumerate want >=1 mode; call the callback once with
-  // the console's display mode (LPDDENUMMODECALLBACK is stdcall(Win64)
-  // guest code — call it through the Win64 ABI via a guest thunk is
-  // overkill; the common pattern (enum to find a mode then SetDisplay)
-  // tolerates "no modes" by falling back to SetDisplayMode directly)
-  (void)cb; (void)ctx;
-  return DD_OK_;  // zero modes: engines fall back to SetDisplayMode
+int TRT_GUEST_ABI dd_EnumDisplayModes(void*, u32 flags, void* filter,
+                                      void* ctx, void* cb) {
+  // Real signature: (dwFlags, lpDDSurfaceDesc filter, lpContext,
+  // lpEnumModesCallback). The callback is guest code: invoke it via
+  // trt_call_guest with a desc in the filter's declared layout (136
+  // DESC2 x64 when no filter is given). DDENUMRET_OK=1 continues,
+  // DDENUMRET_CANCEL=0 stops. DDEDM_REFRESHRATES=1 asks for the
+  // refresh rate to be filled (60 Hz scanout); without it refresh is
+  // reported as 0, as real DirectDraw does.
+  if (!cb) return DDERR_INVALIDPARAM_;
+  desc_layout lay;
+  u32 f_flags = 0, f_w = 0, f_h = 0, f_bits = 0, f_refresh = 0;
+  if (filter) {
+    const u32* f = (const u32*)filter;
+    if (!desc_layout_for(f[0], &lay)) return DDERR_INVALIDPARAM_;
+    f_flags = f[1];
+    f_h = f[2];
+    f_w = f[3];
+    f_refresh = f[6];
+    if (f_flags & 0x00001000u)  // DDSD_PIXELFORMAT
+      f_bits = *(const u32*)((const u8*)filter + lay.pf_off + 12);
+  } else {
+    desc_layout_for(136, &lay);
+  }
+  static const u32 k_modes[][2] = {
+      {640, 480}, {800, 600}, {1024, 768}, {1280, 720},
+      {1280, 1024}, {1600, 900}, {1920, 1080},
+  };
+  const u32 refresh = (flags & 0x00000001u) ? 60 : 0;  // DDEDM_REFRESHRATES
+  for (const auto& mode : k_modes) {
+    for (u32 bits : {16u, 32u}) {
+      if ((f_flags & 0x00000004u) && f_w != mode[0]) continue;   // WIDTH
+      if ((f_flags & 0x00000002u) && f_h != mode[1]) continue;   // HEIGHT
+      if ((f_flags & 0x00001000u) && f_bits && f_bits != bits) continue;
+      if ((f_flags & 0x00040000u) && f_refresh && f_refresh != 60) continue;
+      u8 buf[136];
+      u32 pf[8];
+      if (bits == 16)
+        pf_words(16, 0xF800, 0x07E0, 0x001F, 0, pf);  // RGB565
+      else
+        pf_words(32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0, pf);
+      desc_write(buf, lay,
+                 0x00000001u | 0x00000002u | 0x00000004u | 0x00000008u |
+                     0x00001000u | (refresh ? 0x00040000u : 0u),
+                 mode[1], mode[0], mode[0] * (bits / 8), 0, refresh, nullptr,
+                 DDSCAPS_PRIMARYSURFACE_, pf);
+      const u64 cont =
+          trt_call_guest(cb, (u64)(uintptr_t)buf, (u64)(uintptr_t)ctx, 0, 0);
+      if ((u32)cont == 0) return DD_OK_;  // DDENUMRET_CANCEL
+    }
+  }
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dd_EnumSurfaces(void*, u32, void*, void*, void*) {
   return DD_OK_;
 }
 int TRT_GUEST_ABI dd_FlipToGDISurface(void*) { return DD_OK_; }
-int TRT_GUEST_ABI dd_GetCaps(void*, void* caps, void*) {
-  // DDCAPS: dwSize at +0, dwCaps at +4, dwCaps2 at +8... answer the
-  // Truthful caps (slice 3): BLT, BLTSTRETCH, PALETTE, COLORKEY,
-  // BLTCOLORFILL, CANCLIP, CANBLTSYSMEM. GDI dropped until GetDC is
-  // real (slice 5); no OVERLAY/ALPHA/Z claims.
-  u32* p = (u32*)caps;
-  if (p) {
+int TRT_GUEST_ABI dd_GetCaps(void*, void* caps, void* hel_caps) {
+  // DDCAPS: dwSize at +0, dwCaps at +4, dwCaps2 at +8, dwPalCaps at
+  // +24. Zero-fill the whole struct at the size the guest declared
+  // (no guest garbage left in fields we do not claim), then set only
+  // implemented bits. Truthful caps (slice 3): BLT, BLTSTRETCH,
+  // PALETTE, COLORKEY, BLTCOLORFILL, CANCLIP, CANBLTSYSMEM. GDI
+  // dropped until GetDC is real (slice 5); no OVERLAY/ALPHA/Z claims.
+  // The HEL caps, when asked for, are honestly all-zero: there is no
+  // separate emulation layer to claim capabilities for.
+  auto fill = [](void* c, bool driver) -> bool {
+    if (!c) return true;
+    u32* p = (u32*)c;
     const u32 size = p[0];
-    (void)size;
+    if (size < 8 || size > 4096) return false;
+    memset(c, 0, size);
+    p[0] = size;
+    if (!driver) return true;
     p[1] = 0x94408240;  // dwCaps: BLT(0x40)|BLTSTRETCH(0x200)|
                         //        PALETTE(0x8000)|COLORKEY(0x400000)|
                         //        BLTCOLORFILL(0x4000000)|CANCLIP(0x10000000)|
                         //        CANBLTSYSMEM(0x80000000)
-    // dwPalCaps at +24 (DDCAPS_DX7): 8-bit palettes are real since
-    // slice 2, so PALETTE above is no longer an overclaim.
+    // dwPalCaps at +24: 8-bit palettes are real since slice 2, so
+    // PALETTE above is no longer an overclaim.
     if (size >= 28)
       p[6] = DDPCAPS_8BIT_ | DDPCAPS_ALLOW256_ | DDPCAPS_PRIMARYSURFACE_;
-  }
+    return true;
+  };
+  if (!fill(caps, true) || !fill(hel_caps, false))
+    return DDERR_INVALIDPARAM_;
   return DD_OK_;
 }
 int TRT_GUEST_ABI dd_GetDisplayMode(void*, void* out) {
-  // DDSURFACEDESC2: dwSize/flags/height/width... + pitch + pixelformat
   if (!out) return DDERR_INVALIDPARAM_;
-  u32* d = (u32*)out;
-  const u32 size = d[0];
-  d[1] = 0x00001007;  // DDSD_HEIGHT|WIDTH|PIXELFORMAT|CAPS
-  d[2] = g_disp_h;
-  d[3] = g_disp_w;
-  if (size >= 120) {
-    u32* pfd = (u32*)((u8*)out + 72);
-    pfd[0] = 32;             // dwSize of DDPIXELFORMAT
-    pfd[1] = 0x00000040;     // DDPF_RGB
-    pfd[2] = 0;              // no FOURCC
-    pfd[3] = 32;             // 32 bpp
-    pfd[4] = 0x00FF0000;     // R mask (XRGB8888)
-    pfd[5] = 0x0000FF00;     // G
-    pfd[6] = 0x000000FF;     // B
-    pfd[7] = 0;              // A
-  }
+  desc_layout lay;
+  if (!desc_layout_for(*(const u32*)out, &lay)) return DDERR_INVALIDPARAM_;
+  u32 pf[8];
+  pf_words(32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0, pf);
+  // CAPS|HEIGHT|WIDTH|PITCH|PIXELFORMAT|REFRESHRATE; the display is
+  // the 32bpp XRGB8888 scanout at 60 Hz SetDisplayMode records.
+  desc_write(out, lay, 0x0004100F, g_disp_h, g_disp_w, g_disp_w * 4, 0, 60,
+             nullptr, DDSCAPS_PRIMARYSURFACE_, pf);
   return DD_OK_;
 }
 int TRT_GUEST_ABI dd_GetFourCCCodes(void*, u32* count, void* codes) {
@@ -687,7 +803,8 @@ int TRT_GUEST_ABI dd_GetGDISurface(void*, void** out) {
   return g_primary ? DD_OK_ : DDERR_NOTFOUND_;
 }
 int TRT_GUEST_ABI dd_GetMonitorFrequency(void*, u32* out) {
-  if (out) *out = 60000;  // 60 Hz in Hz units
+  if (!out) return DDERR_INVALIDPARAM_;
+  *out = 60;  // Hz, as documented (not millihertz)
   return DD_OK_;
 }
 int TRT_GUEST_ABI dd_GetScanLine(void*, u32* out) {
@@ -714,9 +831,39 @@ int TRT_GUEST_ABI dd_SetDisplayMode(void*, u32 w, u32 h, u32, u32, u32) {
   return DD_OK_;
 }
 int TRT_GUEST_ABI dd_WaitForVerticalBlank(void*, u32) { return DD_OK_; }
-int TRT_GUEST_ABI dd_GetAvailableVidMem(void*, u32* total, u32* free_) {
-  if (total) *total = 512 * 1024 * 1024;
-  if (free_) *free_ = 256 * 1024 * 1024;
+int TRT_GUEST_ABI dd_GetAvailableVidMem(void*, void* caps, u32* total,
+                                        u32* free_) {
+  // Real DD4/7 signature: (LPDDSCAPS2, LPDWORD total, LPDWORD free).
+  // There is no separate VRAM pool here -- surfaces are heap/system
+  // memory -- so no invented megabytes: total is the surface bytes
+  // actually accounted (primary + flip chain + registered surfaces,
+  // each counted once) and free is 0 beyond that commitment. A pure
+  // DDSCAPS_VIDEOMEMORY query honestly reports 0/0.
+  if (!total || !free_) return DDERR_INVALIDPARAM_;
+  const u32 want = caps ? *(const u32*)caps : 0;
+  if ((want & 0x00004000u) && !(want & 0x00000800u)) {  // VIDEO, not SYSTEM
+    *total = 0;
+    *free_ = 0;
+    return DD_OK_;
+  }
+  u64 used = 0;
+  const dd_obj* seen[512];
+  u32 n_seen = 0;
+  auto account = [&](const dd_obj* head) {
+    for (const dd_obj* s = head; s; s = s->attached) {
+      bool dup = false;
+      for (u32 i = 0; i < n_seen; ++i)
+        if (seen[i] == s) { dup = true; break; }
+      if (dup) continue;
+      if (n_seen < 512) seen[n_seen++] = s;
+      used += (u64)s->pitch * s->h;
+    }
+  };
+  account(g_primary);
+  for (u32 i = 0; i < k_max_surf; ++i)
+    if (g_surf[i]) account(g_surf[i]);
+  *total = used > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)used;
+  *free_ = 0;
   return DD_OK_;
 }
 int TRT_GUEST_ABI dd_GetSurfaceFromDC(void*, u32, void** out) {
@@ -726,15 +873,16 @@ int TRT_GUEST_ABI dd_GetSurfaceFromDC(void*, u32, void** out) {
 int TRT_GUEST_ABI dd_RestoreAllSurfaces(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dd_TestCooperativeLevel(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dd_GetDeviceIdentifier(void*, void* out, u32) {
-  // DDDEVICEIDENTIFIER2: dwSize at +0; leave the rest zeroed by the caller
-  if (out) {
-    u32* p = (u32*)out;
-    if (p[0] >= 8) {
-      // dwVendorId: a plausibly-real PCI id (0x10DE = NVIDIA) so engines
-      // that switch code paths on vendor don't fall into "unknown HW"
-      p[1] = 0x000010DE;
-    }
-  }
+  // DDDEVICEIDENTIFIER2 (1068 bytes, NO dwSize): szDriver[512] at +0,
+  // szDescription[512] at +512, liDriverVersion at +1024, dwVendorId
+  // at +1032, dwDeviceId +1036, dwSubSysId +1040, dwRevision +1044,
+  // guidDeviceIdentifier +1048, dwWHQLLevel +1064. Honest Tiramisu
+  // identity with zero vendor/device ids -- never a fake NVIDIA id
+  // (which also used to land inside szDriver).
+  if (!out) return DDERR_INVALIDPARAM_;
+  memset(out, 0, 1068);
+  memcpy((u8*)out, "tiramisu_ddraw.dll", 19);
+  memcpy((u8*)out + 512, "Tiramisu DirectDraw (Xbox)", 27);
   return DD_OK_;
 }
 int TRT_GUEST_ABI dd_StartModeTest(void*, void*, u32) { return E_NOTIMPL_DD; }
@@ -1223,7 +1371,7 @@ int TRT_GUEST_ABI dds_GetCaps(void* self, void* caps) {
                         : (d && d->is_primary ? DDSCAPS_PRIMARYSURFACE_
                                               : DDSCAPS_OFFSCREENPLAIN_);
   if (d && d->palette) p[0] |= DDSCAPS_PALETTE_;
-  p[1] = 0;
+  p[1] = p[2] = p[3] = 0;  // DDSCAPS2 caps2/3/4: nothing claimed
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetClipper(void* self, void** out) {
@@ -1303,22 +1451,18 @@ int TRT_GUEST_ABI dds_GetPixelFormat(void* self, void* out) {
 }
 int TRT_GUEST_ABI dds_GetSurfaceDesc(void* self, void* out) {
   dd_obj* d = (dd_obj*)self;
-  if (!out) return DDERR_INVALIDPARAM_;
-  u32* dsc = (u32*)out;
-  const u32 size = dsc[0];
-  dsc[1] = 0x0000100F;  // HEIGHT|WIDTH|PITCH|PIXELFORMAT|CAPS
-  if (d) {
-    dsc[2] = d->h;
-    dsc[3] = d->w;
-    dsc[4] = d->pitch;
-  }
-  if (size >= 120) {
-    u32 backs = 0;
-    if (d) for (dd_obj* cur = d->attached; cur; cur = cur->attached) ++backs;
-    dsc[5] = backs;  // dwBackBufferCount (+20)
-    *(u32*)((u8*)out + 104) = d ? d->caps : 0;  // ddsCaps.dwCaps
-    write_pixel_format((u32*)((u8*)out + 72), d);
-  }
+  if (!out || !d) return DDERR_INVALIDPARAM_;
+  desc_layout lay;
+  if (!desc_layout_for(*(const u32*)out, &lay)) return DDERR_INVALIDPARAM_;
+  u32 backs = 0;
+  for (dd_obj* cur = d->attached; cur; cur = cur->attached) ++backs;
+  u32 pf[8];
+  pf_words(d->bits, d->rmask, d->gmask, d->bmask, d->amask, pf);
+  // CAPS|HEIGHT|WIDTH|PITCH|BACKBUFFERCOUNT|PIXELFORMAT, zero-filled
+  // at the guest's declared layout (lpSurface stays null: Lock is
+  // the call that hands out the pixel pointer).
+  desc_write(out, lay, 0x0000102F, d->h, d->w, d->pitch, backs, 0, nullptr,
+             d->caps, pf);
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_Initialize(void*, const void*, void*, u32) {
@@ -1328,19 +1472,21 @@ int TRT_GUEST_ABI dds_IsLost(void*) { return DD_OK_; }  // never lost
 int TRT_GUEST_ABI dds_Lock(void* self, void*, void* desc_out, u32, void*) {
   dd_obj* d = (dd_obj*)self;
   if (!d || !d->pixels || !desc_out) return DDERR_INVALIDPARAM_;
+  desc_layout lay;
+  // Validate the desc layout before taking the lock: a bad dwSize is
+  // named and leaves the surface unlocked, not half-locked.
+  if (!desc_layout_for(*(const u32*)desc_out, &lay))
+    return DDERR_INVALIDPARAM_;
   if (d->locked) return DDERR_WASSTILLDRAWING_;
   d->locked = 1;
-  // DDSURFACEDESC2 out: height/width/pitch + lpSurface + pixelformat
-  u32* dsc = (u32*)desc_out;
-  const u32 size = dsc[0];
-  dsc[1] = 0x0000101F;  // HEIGHT|WIDTH|PITCH|LPSURFACE|PIXELFORMAT|CAPS
-  dsc[2] = d->h;
-  dsc[3] = d->w;
-  dsc[4] = (u32)d->pitch;  // lPitch
-  if (size >= 120) {
-    *(void**)((u8*)desc_out + 32) = d->pixels;  // lpSurface
-    write_pixel_format((u32*)((u8*)desc_out + 72), d);
-  }
+  u32 backs = 0;
+  for (dd_obj* cur = d->attached; cur; cur = cur->attached) ++backs;
+  u32 pf[8];
+  pf_words(d->bits, d->rmask, d->gmask, d->bmask, d->amask, pf);
+  // CAPS|HEIGHT|WIDTH|PITCH|BACKBUFFERCOUNT|LPSURFACE|PIXELFORMAT;
+  // lpSurface lands at the layout's offset (v1 guests included).
+  desc_write(desc_out, lay, 0x0000182F, d->h, d->w, d->pitch, backs, 0,
+             d->pixels, d->caps, pf);
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_ReleaseDC(void*, void*) { return DD_OK_; }
@@ -1471,12 +1617,22 @@ int TRT_GUEST_ABI trt_DirectDrawCreateEx(void* guid, void** out_dd,
   return DD_OK_;
 }
 u32 TRT_GUEST_ABI trt_DirectDrawEnumerateW(void* cb, void* ctx) {
-  // zero devices: engines fall back to DirectDrawCreate's default
-  (void)cb; (void)ctx;
+  // One device, callback actually invoked (guid=null is the primary
+  // device, as in Wine): LPDDENUMCALLBACKW(guid, desc, name, ctx).
+  if (!cb) return (u32)DDERR_INVALIDPARAM_;
+  static const u16 k_desc[] = {'T','i','r','a','m','i','s','u',' ',
+                               'D','i','r','e','c','t','D','r','a','w',0};
+  static const u16 k_name[] = {'d','d','r','a','w','.','d','l','l',0};
+  trt_call_guest(cb, 0, (u64)(uintptr_t)k_desc, (u64)(uintptr_t)k_name,
+                 (u64)(uintptr_t)ctx);
   return DD_OK_;
 }
 u32 TRT_GUEST_ABI trt_DirectDrawEnumerateA(void* cb, void* ctx) {
-  (void)cb; (void)ctx;
+  if (!cb) return (u32)DDERR_INVALIDPARAM_;
+  static const char k_desc[] = "Tiramisu DirectDraw";
+  static const char k_name[] = "ddraw.dll";
+  trt_call_guest(cb, 0, (u64)(uintptr_t)k_desc, (u64)(uintptr_t)k_name,
+                 (u64)(uintptr_t)ctx);
   return DD_OK_;
 }
 int TRT_GUEST_ABI trt_DirectDrawCreateClipper(u32, void** out, void*) {
