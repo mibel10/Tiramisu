@@ -60,6 +60,25 @@ int TRT_GUEST_ABI ole_CoWaitForMultipleHandles(u32 flags, u32 timeout_ms,
                                                u32 count,
                                                const void* handles,
                                                u32* index_out);
+// In-process marshaling + activation (bridge_ole.cpp). Cross-process
+// contexts refuse named (E_NOTIMPL / CO_E_OBJNOTCONNECTED); see the
+// packet comment in bridge_ole.cpp.
+int TRT_GUEST_ABI ole_CoMarshalInterface(void* pStm, const void* riid,
+                                         void* pUnk, u32 dest_context,
+                                         void* dest_context_ptr,
+                                         u32 mshl_flags);
+int TRT_GUEST_ABI ole_CoUnmarshalInterface(void* pStm, const void* riid,
+                                           void** ppv);
+int TRT_GUEST_ABI ole_CoReleaseMarshalData(void* pStm);
+int TRT_GUEST_ABI ole_CoGetMarshalSizeMax(u32* size, const void* riid,
+                                          void* pUnk, u32 dest_context,
+                                          void* dest_context_ptr,
+                                          u32 mshl_flags);
+int TRT_GUEST_ABI ole_CoCreateInstanceEx(const void* clsid, void* outer,
+                                         u32 context, void* server_info,
+                                         u32 count, void* results);
+// The classic COM export table shared by ole32.dll and combase.dll.
+const trt_named_fn* trt_ole_classic_fns(int* count);
 int TRT_GUEST_ABI ole_CoCreateGuid(void* out);
 i32 TRT_GUEST_ABI ole_StringFromGUID2(const void* guid, u16* out, i32 cap);
 

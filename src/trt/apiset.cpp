@@ -13,7 +13,10 @@
 // Rules for this table:
 //   - kernel32-family contracts -> kernel32.dll (our BUILTIN surface first,
 //     then the console's real kernel32 as fallback)
-//   - winrt/com contracts        -> combase.dll
+//   - winrt/com contracts        -> combase.dll (BUILTIN-first: classic
+//     COM resolves to the same bridge_ole table as ole32.dll, WinRT
+//     symbols the bridge lacks fall through to the console combase.
+//     Routing core-com anywhere else re-splits COM into two impls.)
 //   - crt contracts              -> ucrtbase.dll
 //   - graphics contracts         -> the real d3d11/dxgi/gdi32 on the console
 // Unknown contracts are NOT guessed: the resolver falls through to the

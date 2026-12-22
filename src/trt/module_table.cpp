@@ -1229,7 +1229,17 @@ const mod_default k_defaults[] = {
     // ---- COM / OLE / WinRT ----
     {"ole32.dll", TRT_ROUTE_BUILTIN},  // M7: COM boot (bridge_ole)
     {"oleaut32.dll", TRT_ROUTE_BUILTIN},  // M7: BSTR/variant (bridge_ole)
-    {"combase.dll", TRT_ROUTE_SYSTEM},
+    // combase: BUILTIN-first, NOT SYSTEM. Classic COM entry points must
+    // land in bridge_ole (same table as ole32, merged by bridge_winrt)
+    // whichever name the guest imports. The old SYSTEM default was
+    // replaced at boot by bridge_winrt's BUILTIN registration, but any
+    // classic symbol missing from its table fell through to the
+    // console's real combase -- a second COM implementation that knows
+    // nothing of our apartments or CLSID personalities (split-brain),
+    // and the catalog route lied before registration. WinRT symbols
+    // the bridge lacks still reach the real combase via the BUILTIN
+    // system fallback.
+    {"combase.dll", TRT_ROUTE_BUILTIN},
 
     // ---- core runtime / CRT ----
     {"ucrtbase.dll", TRT_ROUTE_SYSTEM},

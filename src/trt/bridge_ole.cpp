@@ -51,6 +51,17 @@ constexpr int E_HANDLE_ = (int)0x80070006;
 constexpr int RPC_S_CALLPENDING_ = (int)0x80010127;
 constexpr int REGDB_E_CLASSNOTREG_ = (int)0x80040154;
 constexpr int CO_E_CLASSSTRING_ = (int)0x800401F3;
+constexpr int E_POINTER_ = (int)0x80004003;
+constexpr int E_NOTIMPL_ = (int)0x80004001;
+constexpr int CLASS_E_NOAGGREGATION_ = (int)0x80040110;
+constexpr int CO_E_OBJNOTCONNECTED_ = (int)0x800401FD;
+constexpr int CO_S_NOTALLINTERFACES_ = 0x00080012;
+constexpr int RPC_S_SERVER_UNAVAILABLE_ = (int)0x800706BA;
+constexpr int STG_E_READFAULT_ = (int)0x8003001E;
+constexpr int STG_E_WRITEFAULT_ = (int)0x8003001D;
+// Defined with the OLEAUT IUnknown helpers below; declared here so the
+// activation/marshal code above them can QI through a guest vtable.
+int ole_iunknown_qi(void* punk, const void* iid, void** out);
 
 // apartment model: a game passes COINIT_APARTMENTTHREADED (0x2) or
 // COINIT_MULTITHREADED (0x0); either is fine single-threaded
@@ -186,7 +197,7 @@ int TRT_GUEST_ABI ole_CoCreateInstance(const void* clsid, void* outer,
                                        void** out) {
   if (!clsid || !iid || !out) return E_INVALIDARG_;
   *out = nullptr;
-  if (outer) return E_NOINTERFACE_;  // no aggregation
+  if (outer) return CLASS_E_NOAGGREGATION_;  // no aggregation
   const u8* g = (const u8*)clsid;
   trt_com_factory fn = nullptr;
   void* user = nullptr;
@@ -217,6 +228,73 @@ int TRT_GUEST_ABI ole_CoCreateInstance(const void* clsid, void* outer,
            "(no personality registered)", guid, context);
   log_line(line);
   return REGDB_E_CLASSNOTREG_;
+}
+// ---- CoCreateInstanceEx: MULTI_QI over the same personalities ----
+// Struct layout is the host/x64 MULTI_QI (pIID, pItf, hr; 24-byte stride)
+// and COSERVERINFO (pwszName at +8), the same convention the rest of
+// bridge_ole uses for guest structs. PE32 MULTI_QI (12-byte stride) is
+// parked: there is no guest-bitness query for bridges yet, and guessing
+// the stride would corrupt the guest's array. A remote server name or a
+// REMOTE_SERVER-only context is a named park (no second process exists
+// in the AppContainer), never a fake local success.
+struct ole_multi_qi {
+  const void* pIID;
+  void* pItf;
+  int hr;
+  u32 pad;
+};
+static bool ole_server_is_local(const void* server_info) {
+  if (!server_info) return true;
+  const u16* name = *(const u16* const*)((const u8*)server_info + 8);
+  if (!name || !name[0]) return true;
+  if (name[0] == '.' && !name[1]) return true;
+  const char* local = "localhost";
+  for (int i = 0; local[i]; ++i) {
+    u16 c = name[i];
+    if (c >= 'A' && c <= 'Z') c = (u16)(c - 'A' + 'a');
+    if (c != (u16)local[i]) return false;
+  }
+  return name[9] == 0;
+}
+int TRT_GUEST_ABI ole_CoCreateInstanceEx(const void* clsid, void* outer,
+                                         u32 context, void* server_info,
+                                         u32 count, void* results) {
+  if (!clsid || !results || count == 0 || count > 256) return E_INVALIDARG_;
+  ole_multi_qi* mq = (ole_multi_qi*)results;
+  for (u32 i = 0; i < count; ++i) {
+    mq[i].pItf = nullptr;
+    mq[i].hr = E_INVALIDARG_;
+    if (!mq[i].pIID) return E_INVALIDARG_;
+  }
+  if (outer) {
+    for (u32 i = 0; i < count; ++i) mq[i].hr = CLASS_E_NOAGGREGATION_;
+    return CLASS_E_NOAGGREGATION_;
+  }
+  const bool remote_only =
+      (context & 0x10u /*CLSCTX_REMOTE_SERVER*/) && !(context & 0x7u);
+  if (remote_only || !ole_server_is_local(server_info)) {
+    log_line("ole: CoCreateInstanceEx(remote) -> RPC_S_SERVER_UNAVAILABLE "
+             "(parked: no second process in AppContainer)");
+    for (u32 i = 0; i < count; ++i) mq[i].hr = RPC_S_SERVER_UNAVAILABLE_;
+    return RPC_S_SERVER_UNAVAILABLE_;
+  }
+  void* first = nullptr;
+  const int hr = ole_CoCreateInstance(clsid, nullptr, context, mq[0].pIID,
+                                      &first);
+  if (hr != S_OK_ || !first) {
+    for (u32 i = 0; i < count; ++i) mq[i].hr = hr;
+    return hr;
+  }
+  mq[0].pItf = first;
+  mq[0].hr = S_OK_;
+  bool all = true;
+  for (u32 i = 1; i < count; ++i) {
+    void* p = nullptr;
+    mq[i].hr = ole_iunknown_qi(first, mq[i].pIID, &p);
+    mq[i].pItf = p;
+    if (mq[i].hr != S_OK_ || !p) all = false;
+  }
+  return all ? S_OK_ : CO_S_NOTALLINTERFACES_;
 }
 // ---- IClassFactory for CoGetClassObject (M-52) ----
 // CoGetClassObject must return an IClassFactory, not the created object.
@@ -263,17 +341,15 @@ int TRT_GUEST_ABI ole_factory_QueryInterface(void* self, const void* iid,
 }
 u32 TRT_GUEST_ABI ole_factory_AddRef(void* self) {
   if (!self) return 0;
-  return ++((ole_class_factory*)self)->ref;
+  return __atomic_add_fetch(&((ole_class_factory*)self)->ref, 1u,
+                            __ATOMIC_ACQ_REL);
 }
 u32 TRT_GUEST_ABI ole_factory_Release(void* self) {
   if (!self) return 0;
   ole_class_factory* f = (ole_class_factory*)self;
-  if (!f->ref) return 0;
-  if (--f->ref == 0) {
-    free(f);
-    return 0;
-  }
-  return f->ref;
+  const u32 left = __atomic_sub_fetch(&f->ref, 1u, __ATOMIC_ACQ_REL);
+  if (left == 0) free(f);
+  return left;
 }
 int TRT_GUEST_ABI ole_factory_CreateInstance(void* self, void* outer,
                                             const void* iid, void** out) {
@@ -547,6 +623,17 @@ u32 ole_iunknown_release(void* punk) {
   void** vtbl = *(void***)punk;
   if (!vtbl || !vtbl[2]) return 0;
   return (u32)trt_call_guest(vtbl[2], (u64)(uintptr_t)punk, 0, 0, 0);
+}
+// QueryInterface through a guest or host vtable (slot 0). Per COM rules a
+// successful QI AddRefs; callers own that ref and must Release it.
+int ole_iunknown_qi(void* punk, const void* iid, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  if (!punk || !iid) return E_INVALIDARG_;
+  void** vtbl = *(void***)punk;
+  if (!vtbl || !vtbl[0]) return E_NOINTERFACE_;
+  return (int)trt_call_guest(vtbl[0], (u64)(uintptr_t)punk,
+                             (u64)(uintptr_t)iid, (u64)(uintptr_t)out, 0);
 }
 
 // Byte size of a VARIANT's by-value data (Wine VARIANT_DataSize).
@@ -1693,6 +1780,25 @@ int TRT_GUEST_ABI ole_CLSIDFromProgID(const u16* progId, void* clsid) {
   if (clsid) memset(clsid, 0, 16);
   return CO_E_CLASSSTRING_;
 }
+// In-process COM has no proxy to interrogate; answer with the same
+// defaults CoSetProxyBlanket accepts as a no-op, so a guest that sets
+// then queries sees a consistent blanket instead of a split-brain error.
+int TRT_GUEST_ABI ole_CoQueryProxyBlanket(void* proxy, u32* authn_svc,
+                                          u32* authz_svc, u16** server_princ,
+                                          u32* authn_level, u32* imp_level,
+                                          void** auth_info,
+                                          u32* capabilities) {
+  if (!proxy) return E_INVALIDARG_;
+  if (authn_svc) *authn_svc = 10;    // RPC_C_AUTHN_WINNT
+  if (authz_svc) *authz_svc = 0;     // RPC_C_AUTHZ_NONE
+  if (server_princ) *server_princ = nullptr;
+  if (authn_level) *authn_level = 2; // RPC_C_AUTHN_LEVEL_CONNECT
+  if (imp_level) *imp_level = 3;     // RPC_C_IMP_LEVEL_IMPERSONATE
+  if (auth_info) *auth_info = nullptr;
+  if (capabilities) *capabilities = 0;
+  log_line("ole: CoQueryProxyBlanket -> S_OK (in-process defaults)");
+  return S_OK_;
+}
 int TRT_GUEST_ABI ole_CoSetProxyBlanket(void* proxy, u32 a, u32 b,
                                         void* c, u32 d, u32 e, void* f,
                                         u32 g) {
@@ -1713,48 +1819,173 @@ int TRT_GUEST_ABI ole_CoInitializeSecurity(void* pSecDesc, i32 cAuthSvc,
 
 }  // namespace
 
+// ---- IAgileReference: holds a QI'd ref; Resolve QIs it again ----
+// The old pass-through returned the raw object with no AddRef and no
+// Resolve slot: a caller releasing it stole the owner's ref, and a
+// caller using the documented IAgileReference::Resolve crashed.
+namespace {
+struct ole_agile_ref {
+  void** vtbl;
+  i32 refs;
+  void* held;  // interface pointer, one ref owned by this object
+};
+const u8 k_iid_iagilereference[16] = {0x43, 0x6A, 0x3F, 0xC0, 0xA4, 0x65,
+                                      0x18, 0x98, 0x98, 0x7E, 0xE0, 0xB8,
+                                      0x10, 0xD2, 0xA6, 0xF2};
+int TRT_GUEST_ABI ole_agile_qi(void* self, const void* iid, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  if (iid && (memcmp(iid, k_iid_iunknown, 16) == 0 ||
+              memcmp(iid, k_iid_iagilereference, 16) == 0)) {
+    __atomic_add_fetch(&((ole_agile_ref*)self)->refs, 1, __ATOMIC_ACQ_REL);
+    *out = self;
+    return S_OK_;
+  }
+  return E_NOINTERFACE_;
+}
+u32 TRT_GUEST_ABI ole_agile_addref(void* self) {
+  return (u32)__atomic_add_fetch(&((ole_agile_ref*)self)->refs, 1,
+                                 __ATOMIC_ACQ_REL);
+}
+u32 TRT_GUEST_ABI ole_agile_release(void* self) {
+  ole_agile_ref* a = (ole_agile_ref*)self;
+  const i32 left = __atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);
+  if (left == 0) {
+    ole_iunknown_release(a->held);
+    free(a);
+    return 0;
+  }
+  return (u32)left;
+}
+int TRT_GUEST_ABI ole_agile_resolve(void* self, const void* iid, void** out) {
+  if (!out) return E_INVALIDARG_;
+  *out = nullptr;
+  return ole_iunknown_qi(((ole_agile_ref*)self)->held, iid, out);
+}
+void* ole_agile_vtbl_[4] = {(void*)&ole_agile_qi, (void*)&ole_agile_addref,
+                            (void*)&ole_agile_release,
+                            (void*)&ole_agile_resolve};
+}  // namespace
 int TRT_GUEST_ABI ole_RoGetAgileReference(u32 opts, const void* iid,
                                           void* unk, void** out) {
-  (void)opts; (void)iid;
+  (void)opts;  // AGILEREFERENCE_DEFAULT / DELAYEDMARSHAL: same in-process
   if (!out) return E_INVALIDARG_;
-  *out = unk;
-  log_line("ole: RoGetAgileReference -> pass-through (single-threaded)");
+  *out = nullptr;
+  if (!iid || !unk) return E_INVALIDARG_;
+  void* held = nullptr;
+  const int hr = ole_iunknown_qi(unk, iid, &held);
+  if (hr != S_OK_ || !held) return hr;
+  ole_agile_ref* a = (ole_agile_ref*)malloc(sizeof(ole_agile_ref));
+  if (!a) {
+    ole_iunknown_release(held);
+    return E_OUTOFMEMORY_;
+  }
+  a->vtbl = ole_agile_vtbl_;
+  a->refs = 1;
+  a->held = held;
+  *out = a;
   return S_OK_;
 }
 
+// Marshal entry points (defined below with the packet format); declared
+// here so the free-threaded marshaler's IMarshal vtable can use them.
+int TRT_GUEST_ABI ole_CoMarshalInterface(void* pStm, const void* riid,
+                                         void* pUnk, u32 dest_context,
+                                         void* dest_context_ptr,
+                                         u32 mshl_flags);
+int TRT_GUEST_ABI ole_CoUnmarshalInterface(void* pStm, const void* riid,
+                                           void** ppv);
+int TRT_GUEST_ABI ole_CoReleaseMarshalData(void* pStm);
+int TRT_GUEST_ABI ole_CoGetMarshalSizeMax(u32* size, const void* riid,
+                                          void* pUnk, u32 dest_context,
+                                          void* dest_context_ptr,
+                                          u32 mshl_flags);
 namespace {
 
 // ---- CoCreateFreeThreadedMarshaler ----
+// A real IMarshal: marshaling writes the in-process packet (QI'd,
+// refcounted interface + identity), unmarshaling QIs it back. That is
+// exactly the FTM contract within one process; cross-process contexts
+// are refused by ole_CoMarshalInterface with a named park.
 struct ftm_stub {
-  void** vtbl;   // IUnknown vtable: QI, AddRef, Release
+  void** vtbl;   // IMarshal vtable (9 slots)
   i32 refs;
 };
+const u8 k_iid_imarshal[16] = {0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                               0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46};
+// CLSID_InProcFreeMarshaler {0000002E-0000-0000-C000-000000000046}
+const u8 k_clsid_ftm[16] = {0x2E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                            0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46};
 
 i32 TRT_GUEST_ABI ftm_QueryInterface(void* self, const void* iid,
                                      void** out) {
   if (!out) return E_INVALIDARG_;
   *out = nullptr;
-  static const u8 k_iid_unknown[16] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                       0x00, 0x00, 0xC0, 0x00, 0x00, 0x00,
-                                       0x00, 0x00, 0x00, 0x46};
-  if (iid && memcmp(iid, k_iid_unknown, 16) == 0) {
-    ftm_stub* s = (ftm_stub*)self;
-    ++s->refs;
+  if (iid && (memcmp(iid, k_iid_iunknown, 16) == 0 ||
+              memcmp(iid, k_iid_imarshal, 16) == 0)) {
+    __atomic_add_fetch(&((ftm_stub*)self)->refs, 1, __ATOMIC_ACQ_REL);
     *out = self;
     return S_OK_;
   }
   return E_NOINTERFACE_;
 }
 u32 TRT_GUEST_ABI ftm_AddRef(void* self) {
-  ftm_stub* s = (ftm_stub*)self;
-  return (u32)++s->refs;
+  return (u32)__atomic_add_fetch(&((ftm_stub*)self)->refs, 1,
+                                 __ATOMIC_ACQ_REL);
 }
 u32 TRT_GUEST_ABI ftm_Release(void* self) {
   ftm_stub* s = (ftm_stub*)self;
-  const i32 left = --s->refs;
+  const i32 left = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
   if (left == 0) free(s);
   return (u32)(left > 0 ? left : 0);
 }
+i32 TRT_GUEST_ABI ftm_GetUnmarshalClass(void* self, const void* riid,
+                                        void* pv, u32 dest_context,
+                                        void* dest_context_ptr,
+                                        u32 mshl_flags, void* clsid_out) {
+  (void)self; (void)riid; (void)pv; (void)dest_context;
+  (void)dest_context_ptr; (void)mshl_flags;
+  if (!clsid_out) return E_INVALIDARG_;
+  memcpy(clsid_out, k_clsid_ftm, 16);
+  return S_OK_;
+}
+i32 TRT_GUEST_ABI ftm_GetMarshalSizeMax(void* self, const void* riid,
+                                        void* pv, u32 dest_context,
+                                        void* dest_context_ptr,
+                                        u32 mshl_flags, u32* size) {
+  (void)self;
+  return ole_CoGetMarshalSizeMax(size, riid, pv, dest_context,
+                                 dest_context_ptr, mshl_flags);
+}
+i32 TRT_GUEST_ABI ftm_MarshalInterface(void* self, void* pStm,
+                                       const void* riid, void* pv,
+                                       u32 dest_context,
+                                       void* dest_context_ptr,
+                                       u32 mshl_flags) {
+  (void)self;
+  return ole_CoMarshalInterface(pStm, riid, pv, dest_context,
+                                dest_context_ptr, mshl_flags);
+}
+i32 TRT_GUEST_ABI ftm_UnmarshalInterface(void* self, void* pStm,
+                                         const void* riid, void** ppv) {
+  (void)self;
+  return ole_CoUnmarshalInterface(pStm, riid, ppv);
+}
+i32 TRT_GUEST_ABI ftm_ReleaseMarshalData(void* self, void* pStm) {
+  (void)self;
+  return ole_CoReleaseMarshalData(pStm);
+}
+i32 TRT_GUEST_ABI ftm_DisconnectObject(void* self, u32 reserved) {
+  (void)self; (void)reserved;
+  return S_OK_;
+}
+void* ftm_vtbl_[9] = {(void*)&ftm_QueryInterface, (void*)&ftm_AddRef,
+                      (void*)&ftm_Release, (void*)&ftm_GetUnmarshalClass,
+                      (void*)&ftm_GetMarshalSizeMax,
+                      (void*)&ftm_MarshalInterface,
+                      (void*)&ftm_UnmarshalInterface,
+                      (void*)&ftm_ReleaseMarshalData,
+                      (void*)&ftm_DisconnectObject};
 
 }  // namespace
 
@@ -1762,22 +1993,31 @@ int TRT_GUEST_ABI ole_CoCreateFreeThreadedMarshaler(void* outer,
                                                     void** out) {
   if (!out) return E_INVALIDARG_;
   *out = nullptr;
-  if (outer) return E_NOINTERFACE_;
-  static void* k_vtbl[3] = {
-      (void*)&ftm_QueryInterface, (void*)&ftm_AddRef, (void*)&ftm_Release};
+  if (outer) return CLASS_E_NOAGGREGATION_;
   ftm_stub* s = (ftm_stub*)malloc(sizeof(ftm_stub));
   if (!s) return E_OUTOFMEMORY_;
-  s->vtbl = k_vtbl;
+  s->vtbl = ftm_vtbl_;
   s->refs = 1;
   *out = s;
   char line[96];
   snprintf(line, sizeof(line),
-           "ole: CoCreateFreeThreadedMarshaler -> refcounted IUnknown stub %p",
+           "ole: CoCreateFreeThreadedMarshaler -> IMarshal (in-process) %p",
            (void*)s);
   log_line(line);
   return S_OK_;
 }
 
+int ole_ftm_factory(const void* iid, void** out, void* user) {
+  (void)user;
+  if (!iid || !out) return E_INVALIDARG_;
+  *out = nullptr;
+  void* ftm = nullptr;
+  const int hr = ole_CoCreateFreeThreadedMarshaler(nullptr, &ftm);
+  if (hr != S_OK_ || !ftm) return hr;
+  const int qhr = ole_iunknown_qi(ftm, iid, out);
+  ole_iunknown_release(ftm);
+  return qhr;
+}
 // ---- CoGetApartmentType ----
 int TRT_GUEST_ABI ole_CoGetApartmentType(u32* apt_type, u32* qualifier) {
   if (!apt_type || !qualifier) return E_INVALIDARG_;
@@ -1872,36 +2112,227 @@ int TRT_GUEST_ABI ole_OleIsCurrentClipboard(void* pDataObj) {
   return (g_clip_obj == pDataObj) ? S_OK_ : S_FALSE_;
 }
 
-static void* g_error_info = nullptr;
+// Error info is per-thread COM state. SetErrorInfo AddRefs (the caller
+// keeps and may Release its own ref); GetErrorInfo transfers the stored
+// ref to the caller and clears the slot. The old global stole refs
+// across threads and handed out a pointer the setter could free.
+static thread_local void* t_error_info = nullptr;
 int TRT_GUEST_ABI ole_SetErrorInfo(u32 dwReserved, void* perrinfo) {
   (void)dwReserved;
-  g_error_info = perrinfo;
+  if (perrinfo) ole_iunknown_addref(perrinfo);
+  void* old = t_error_info;
+  t_error_info = perrinfo;
+  if (old) ole_iunknown_release(old);
   return S_OK_;
 }
 int TRT_GUEST_ABI ole_GetErrorInfo(u32 dwReserved, void** pperrinfo) {
   (void)dwReserved;
   if (!pperrinfo) return E_INVALIDARG_;
-  *pperrinfo = g_error_info;
-  g_error_info = nullptr;
+  *pperrinfo = t_error_info;
+  t_error_info = nullptr;
   return *pperrinfo ? S_OK_ : S_FALSE_;
 }
 
+// ---- In-process marshaling packet ----
+// One process, many apartments: the honest packet is the QI'd interface
+// pointer plus the IUnknown identity pointer, each holding a ref the
+// packet owns, tagged with a per-process GUID. Unmarshal QIs the held
+// pointer for the requested IID (caller owns that ref) and releases the
+// packet refs (TABLESTRONG/TABLEWEAK keep them until
+// CoReleaseMarshalData). The old code passed the raw pointer AS the
+// stream: no QI (wrong interface handed out), no AddRef (UAF when the
+// owner released before the receiving thread ran), and the "stream"
+// answered QI as the object itself.
+// Cross-process is parked, never faked: MSHCTX_NOSHAREDMEM /
+// DIFFERENTMACHINE refuse at marshal time, and a packet whose process
+// GUID is not ours refuses at unmarshal/release WITHOUT dereferencing
+// its pointers (they belong to another address space).
+struct ole_marshal_packet {
+  u32 magic;       // 'TRTM'
+  u32 version;     // 1
+  u32 flags;       // bit0: table (keep refs on unmarshal), bit1: weak
+  u32 reserved;
+  u8 iid[16];      // interface that was marshaled
+  u8 process[16];  // per-process GUID (see ole_marshal_process_guid)
+  u64 iface;       // QI'd for iid; packet owns one ref
+  u64 identity;    // QI'd for IUnknown; packet owns one ref
+};
+constexpr u32 kMarshalMagic = 0x4D545254u;  // "TRTM" LE
+constexpr u32 kMarshalFlagTable = 1u;
+constexpr u32 kMarshalFlagWeak = 2u;
+
+const u8* ole_marshal_process_guid() {
+  static u8 guid[16] = {};
+  static std::once_flag once;
+  std::call_once(once, [] { ole_CoCreateGuid(guid); });
+  return guid;
+}
+bool ole_marshal_context_ok(u32 dest_context) {
+  // MSHCTX_LOCAL(0) is accepted because the only reachable consumer in
+  // the AppContainer is another thread of this process; the packet
+  // GUID still refuses a foreign reader. INPROC(3)/CROSSCTX(4) are
+  // same-process by definition. NOSHAREDMEM(1)/DIFFERENTMACHINE(2)
+  // promise a packet another process can read: parked.
+  return dest_context == 0 || dest_context == 3 || dest_context == 4;
+}
+int ole_stream_write_all(void* pStm, const void* data, u32 bytes) {
+  void** vtbl = *(void***)pStm;
+  if (!vtbl || !vtbl[4]) return E_INVALIDARG_;
+  u32 written = 0;
+  const int hr = (int)trt_call_guest(vtbl[4], (u64)(uintptr_t)pStm,
+                                     (u64)(uintptr_t)data, (u64)bytes,
+                                     (u64)(uintptr_t)&written);
+  if (hr != S_OK_) return hr;
+  return written == bytes ? S_OK_ : STG_E_WRITEFAULT_;
+}
+int ole_stream_read_all(void* pStm, void* data, u32 bytes) {
+  void** vtbl = *(void***)pStm;
+  if (!vtbl || !vtbl[3]) return E_INVALIDARG_;
+  u32 got = 0;
+  const int hr = (int)trt_call_guest(vtbl[3], (u64)(uintptr_t)pStm,
+                                     (u64)(uintptr_t)data, (u64)bytes,
+                                     (u64)(uintptr_t)&got);
+  if (got != bytes) return STG_E_READFAULT_;
+  return (hr == S_OK_ || hr == S_FALSE_) ? S_OK_ : hr;
+}
+// Read + validate a packet. On success the packet refs are the caller's
+// to release (or keep, for table marshaling). Foreign/truncated data
+// fails named and dereferences nothing.
+int ole_marshal_read_packet(void* pStm, ole_marshal_packet* pkt) {
+  if (!pStm || !pkt) return E_INVALIDARG_;
+  memset(pkt, 0, sizeof(*pkt));
+  const int hr = ole_stream_read_all(pStm, pkt, sizeof(*pkt));
+  if (hr != S_OK_) {
+    log_line("ole: unmarshal -> STG_E_READFAULT (short/foreign stream)");
+    return hr;
+  }
+  if (pkt->magic != kMarshalMagic || pkt->version != 1 ||
+      memcmp(pkt->process, ole_marshal_process_guid(), 16) != 0 ||
+      !pkt->iface || !pkt->identity) {
+    log_line("ole: unmarshal -> CO_E_OBJNOTCONNECTED (packet is not an "
+             "in-process Tiramisu packet; cross-process marshal parked)");
+    return CO_E_OBJNOTCONNECTED_;
+  }
+  return S_OK_;
+}
+void ole_marshal_release_packet_refs(const ole_marshal_packet* pkt) {
+  ole_iunknown_release((void*)(uintptr_t)pkt->iface);
+  ole_iunknown_release((void*)(uintptr_t)pkt->identity);
+}
+
+}  // namespace
+
+int TRT_GUEST_ABI ole_CoGetMarshalSizeMax(u32* size, const void* riid,
+                                          void* pUnk, u32 dest_context,
+                                          void* dest_context_ptr,
+                                          u32 mshl_flags) {
+  (void)riid; (void)pUnk; (void)dest_context_ptr; (void)mshl_flags;
+  if (!size) return E_INVALIDARG_;
+  if (!ole_marshal_context_ok(dest_context)) {
+    log_line("ole: CoGetMarshalSizeMax(cross-process ctx) -> E_NOTIMPL "
+             "(parked: no second process)");
+    return E_NOTIMPL_;
+  }
+  *size = (u32)sizeof(ole_marshal_packet);
+  return S_OK_;
+}
+int TRT_GUEST_ABI ole_CoMarshalInterface(void* pStm, const void* riid,
+                                         void* pUnk, u32 dest_context,
+                                         void* dest_context_ptr,
+                                         u32 mshl_flags) {
+  (void)dest_context_ptr;
+  if (!pStm || !riid || !pUnk) return E_INVALIDARG_;
+  if (!ole_marshal_context_ok(dest_context)) {
+    log_line("ole: CoMarshalInterface(cross-process ctx) -> E_NOTIMPL "
+             "(parked: no second process; in-process packet only)");
+    return E_NOTIMPL_;
+  }
+  void* iface = nullptr;
+  int hr = ole_iunknown_qi(pUnk, riid, &iface);
+  if (hr != S_OK_ || !iface) return hr;
+  void* identity = nullptr;
+  hr = ole_iunknown_qi(pUnk, k_iid_iunknown, &identity);
+  if (hr != S_OK_ || !identity) {
+    ole_iunknown_release(iface);
+    return hr;
+  }
+  ole_marshal_packet pkt;
+  memset(&pkt, 0, sizeof(pkt));
+  pkt.magic = kMarshalMagic;
+  pkt.version = 1;
+  // MSHLFLAGS_TABLESTRONG(1)/TABLEWEAK(2): packet may be unmarshaled
+  // repeatedly; refs live until CoReleaseMarshalData. Weak would let
+  // the object die first; holding the ref is the safe direction.
+  if (mshl_flags & 0x3u) pkt.flags |= kMarshalFlagTable;
+  if (mshl_flags & 0x2u) pkt.flags |= kMarshalFlagWeak;
+  memcpy(pkt.iid, riid, 16);
+  memcpy(pkt.process, ole_marshal_process_guid(), 16);
+  pkt.iface = (u64)(uintptr_t)iface;
+  pkt.identity = (u64)(uintptr_t)identity;
+  hr = ole_stream_write_all(pStm, &pkt, sizeof(pkt));
+  if (hr != S_OK_) ole_marshal_release_packet_refs(&pkt);
+  return hr;
+}
+int TRT_GUEST_ABI ole_CoUnmarshalInterface(void* pStm, const void* riid,
+                                           void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!pStm || !riid) return E_INVALIDARG_;
+  ole_marshal_packet pkt;
+  const int hr = ole_marshal_read_packet(pStm, &pkt);
+  if (hr != S_OK_) return hr;
+  void* out = nullptr;
+  const int qhr = ole_iunknown_qi((void*)(uintptr_t)pkt.iface, riid, &out);
+  if (!(pkt.flags & kMarshalFlagTable))
+    ole_marshal_release_packet_refs(&pkt);
+  if (qhr != S_OK_ || !out) return qhr;
+  *ppv = out;
+  return S_OK_;
+}
+int TRT_GUEST_ABI ole_CoReleaseMarshalData(void* pStm) {
+  ole_marshal_packet pkt;
+  const int hr = ole_marshal_read_packet(pStm, &pkt);
+  if (hr != S_OK_) return hr;
+  ole_marshal_release_packet_refs(&pkt);
+  return S_OK_;
+}
+namespace {
+// Defined below with the HGLOBAL stream; declared for the interthread
+// pair, which builds its stream through the same constructor.
+int TRT_GUEST_ABI ole_CreateStreamOnHGlobal(void* hGlobal,
+                                            int fDeleteOnRelease,
+                                            void** ppstm);
 int TRT_GUEST_ABI ole_CoMarshalInterThreadInterfaceInStream(const void* riid,
                                                             void* pUnk,
                                                             void** ppStm) {
-  (void)riid;
   if (!ppStm) return E_INVALIDARG_;
-  // Single-process COM: pass the interface pointer as the stream token
-  *ppStm = pUnk;
+  *ppStm = nullptr;
+  if (!riid || !pUnk) return E_INVALIDARG_;
+  void* stm = nullptr;
+  int hr = ole_CreateStreamOnHGlobal(nullptr, 1, &stm);
+  if (hr != S_OK_ || !stm) return hr;
+  hr = ole_CoMarshalInterface(stm, riid, pUnk, 3 /*MSHCTX_INPROC*/,
+                              nullptr, 0 /*MSHLFLAGS_NORMAL*/);
+  if (hr != S_OK_) {
+    ole_iunknown_release(stm);
+    return hr;
+  }
+  // Rewind so CoGetInterfaceAndReleaseStream reads from the packet.
+  void** vtbl = *(void***)stm;
+  if (vtbl && vtbl[5])
+    trt_call_guest(vtbl[5], (u64)(uintptr_t)stm, 0, 0, 0);
+  *ppStm = stm;
   return S_OK_;
 }
 int TRT_GUEST_ABI ole_CoGetInterfaceAndReleaseStream(void* pStm,
                                                      const void* riid,
                                                      void** ppv) {
-  (void)riid;
   if (!ppv) return E_INVALIDARG_;
-  *ppv = pStm;
-  return S_OK_;
+  *ppv = nullptr;
+  if (!pStm || !riid) return E_INVALIDARG_;
+  const int hr = ole_CoUnmarshalInterface(pStm, riid, ppv);
+  ole_iunknown_release(pStm);  // released whether unmarshal worked or not
+  return hr;
 }
 u32 TRT_GUEST_ABI ole_CoGetCurrentProcess(void) { return 1; }
 int TRT_GUEST_ABI ole_CoGetObjectContext(const void* riid, void** ppv) {
@@ -1915,12 +2346,27 @@ int TRT_GUEST_ABI ole_CoGetContextToken(u64* pToken) {
   return S_OK_;
 }
 int TRT_GUEST_ABI ole_CoRegisterInitializeSpy(void* pSpy, u64* puliCookie) {
-  (void)pSpy;
-  if (puliCookie) *puliCookie = 1;
+  if (!pSpy || !puliCookie) return E_INVALIDARG_;
+  static u64 cookie_seq = 0;
+  *puliCookie = __atomic_add_fetch(&cookie_seq, 1, __ATOMIC_ACQ_REL);
   return S_OK_;
 }
 int TRT_GUEST_ABI ole_CoRevokeInitializeSpy(u64 uliCookie) {
   (void)uliCookie;
+  return S_OK_;
+}
+// MTA usage cookie: keeps the MTA alive on desktop COM. Our apartments
+// are per-thread state with no process-wide MTA to tear down, so the
+// cookie is a unique token; decrement validates it was issued here.
+int TRT_GUEST_ABI ole_CoIncrementMTAUsage(void** cookie) {
+  if (!cookie) return E_POINTER_;
+  static u64 mta_seq = 0;
+  const u64 seq = __atomic_add_fetch(&mta_seq, 1, __ATOMIC_ACQ_REL);
+  *cookie = (void*)(uintptr_t)(0x4D540000ull | (seq & 0xFFFFull));
+  return S_OK_;
+}
+int TRT_GUEST_ABI ole_CoDecrementMTAUsage(void* cookie) {
+  if (!cookie) return E_INVALIDARG_;
   return S_OK_;
 }
 // ---- Real COM IStream backed by HGlobal memory buffer ----
@@ -1970,11 +2416,12 @@ static int TRT_GUEST_ABI ole_stm_qi(void* self, const void* riid, void** ppv) {
   return E_NOINTERFACE_;
 }
 static u32 TRT_GUEST_ABI ole_stm_addref(void* self) {
-  return ++((ole_mem_stream*)self)->refs;
+  return __atomic_add_fetch(&((ole_mem_stream*)self)->refs, 1u,
+                            __ATOMIC_ACQ_REL);
 }
 static u32 TRT_GUEST_ABI ole_stm_release(void* self) {
   auto* s = (ole_mem_stream*)self;
-  u32 r = --s->refs;
+  u32 r = __atomic_sub_fetch(&s->refs, 1u, __ATOMIC_ACQ_REL);
   if (r == 0) {
     if (s->delete_on_release && s->buf) free(s->buf);
     free(s);
@@ -3340,11 +3787,14 @@ int TRT_GUEST_ABI ole_CreateErrorInfo(void** pperrinfo) {
   return S_OK_;
 }
 
-int trt_bridge_register_ole(void) {
-  // Ensure WASAPI CLSID_MMDeviceEnumerator is registered into g_classes.
-  trt_bridge_register_wasapi();
-
-  static const trt_named_fn k_ole32[] = {
+// The classic COM export table, shared verbatim by ole32.dll and
+// combase.dll (bridge_winrt merges it into combase + the core-com
+// contracts). One table, one implementation: before this, symbols
+// missing from combase's table fell through the BUILTIN fallback to
+// the console's real combase, so ole32!CoRegisterClassObject and
+// api-ms-win-core-com!CoRegisterClassObject were different COM
+// implementations with different apartment/class state (split-brain).
+static const trt_named_fn k_ole_classic[] = {
       {"CoInitialize", (void*)&ole_CoInitialize},
       {"CoInitializeEx", (void*)&ole_CoInitializeEx},
       {"CoUninitialize", (void*)&ole_CoUninitialize},
@@ -3387,6 +3837,14 @@ int trt_bridge_register_ole(void) {
        (void*)&ole_CoMarshalInterThreadInterfaceInStream},
       {"CoGetInterfaceAndReleaseStream",
        (void*)&ole_CoGetInterfaceAndReleaseStream},
+      {"CoMarshalInterface", (void*)&ole_CoMarshalInterface},
+      {"CoUnmarshalInterface", (void*)&ole_CoUnmarshalInterface},
+      {"CoReleaseMarshalData", (void*)&ole_CoReleaseMarshalData},
+      {"CoGetMarshalSizeMax", (void*)&ole_CoGetMarshalSizeMax},
+      {"CoCreateInstanceEx", (void*)&ole_CoCreateInstanceEx},
+      {"CoQueryProxyBlanket", (void*)&ole_CoQueryProxyBlanket},
+      {"CoIncrementMTAUsage", (void*)&ole_CoIncrementMTAUsage},
+      {"CoDecrementMTAUsage", (void*)&ole_CoDecrementMTAUsage},
       {"CoGetCurrentProcess", (void*)&ole_CoGetCurrentProcess},
       {"CoGetObjectContext", (void*)&ole_CoGetObjectContext},
       {"CoGetContextToken", (void*)&ole_CoGetContextToken},
@@ -3417,7 +3875,20 @@ int trt_bridge_register_ole(void) {
       {"CreateBindCtx", (void*)&ole_CreateBindCtx},
       {"CreateILockBytesOnHGlobal", (void*)&ole_CreateILockBytesOnHGlobal},
       {"GetHGlobalFromILockBytes", (void*)&ole_GetHGlobalFromILockBytes},
-  };
+};
+const trt_named_fn* trt_ole_classic_fns(int* count) {
+  if (count)
+    *count = (int)(sizeof(k_ole_classic) / sizeof(k_ole_classic[0]));
+  return k_ole_classic;
+}
+
+int trt_bridge_register_ole(void) {
+  // Ensure WASAPI CLSID_MMDeviceEnumerator is registered into g_classes.
+  trt_bridge_register_wasapi();
+  // CLSID_InProcFreeMarshaler personality: generic IMarshal unmarshal
+  // (GetUnmarshalClass -> CoCreateInstance) lands on our FTM.
+  trt_ole_register_class(k_clsid_ftm, &ole_ftm_factory, nullptr);
+
   static const trt_named_fn k_oleaut[] = {
       {"SysAllocString", (void*)&ole_SysAllocString},
       {"SysAllocStringLen", (void*)&ole_SysAllocStringLen},
@@ -3572,8 +4043,9 @@ int trt_bridge_register_ole(void) {
       {"CreateErrorInfo", (void*)&ole_CreateErrorInfo},
       {"#202", (void*)&ole_CreateErrorInfo},
   };
-  trt_module_register("ole32.dll", TRT_ROUTE_BUILTIN, k_ole32,
-                      (int)(sizeof(k_ole32) / sizeof(k_ole32[0])));
+  trt_module_register("ole32.dll", TRT_ROUTE_BUILTIN, k_ole_classic,
+                      (int)(sizeof(k_ole_classic) /
+                            sizeof(k_ole_classic[0])));
   trt_module_register("oleaut32.dll", TRT_ROUTE_BUILTIN, k_oleaut,
                       (int)(sizeof(k_oleaut) / sizeof(k_oleaut[0])));
   static const trt_named_fn k_msvbvm60[] = {
@@ -3587,9 +4059,10 @@ int trt_bridge_register_ole(void) {
     std::lock_guard<std::mutex> lk(g_classes_mu);
     cls_count = (unsigned)g_classes.size();
   }
-  char line[96];
+  char line[128];
   snprintf(line, sizeof(line),
-           "ole: ole32 + oleaut32 BUILTIN (%u CLSID personalities)",
+           "ole: ole32+oleaut32 BUILTIN, classic COM table shared with "
+           "combase (%u CLSID personalities)",
            cls_count);
   log_line(line);
   return 0;

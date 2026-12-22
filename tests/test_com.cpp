@@ -86,6 +86,37 @@ struct fake_unk {
   u32 ref;
 };
 
+// --- fake object with correct COM refcounting (QI AddRefs) -----------------
+// Two interfaces: IUnknown and a custom IID, same pointer (identity).
+static const u8 kIidCustom[16] = {0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x33,
+                                  0x33, 0x44, 0x44, 0x55, 0x55, 0x55, 0x55,
+                                  0x55, 0x55};
+static const u8 kIidBad[16] = {0x99, 0x99, 0x99, 0x99, 0x88, 0x88, 0x77, 0x77,
+                               0x66, 0x66, 0x55, 0x55, 0x44, 0x44, 0x33, 0x33};
+struct fake2 {
+  void** vtbl;
+  i32 ref;
+};
+static u32 TRT_GUEST_ABI fake2_addref(void* self) {
+  return (u32)++((fake2*)self)->ref;
+}
+static u32 TRT_GUEST_ABI fake2_release(void* self) {
+  return (u32)--((fake2*)self)->ref;
+}
+static i32 TRT_GUEST_ABI fake2_qi(void* self, const void* iid, void** out) {
+  if (!out) return kEInvalidArg;
+  *out = nullptr;
+  if (iid && (memcmp(iid, kIidIUnknown, 16) == 0 ||
+              memcmp(iid, kIidCustom, 16) == 0)) {
+    fake2_addref(self);
+    *out = self;
+    return kS_OK;
+  }
+  return kENoInterface;
+}
+static void* g_fake2_vtbl[3] = {(void*)&fake2_qi, (void*)&fake2_addref,
+                                (void*)&fake2_release};
+
 // --- fake IRecordInfo (Wine recinfo.c vtable order) ------------------------
 static u32 g_rec_size = 8;
 static int g_rec_clear_calls = 0;
@@ -1108,6 +1139,299 @@ int main() {
               trt_resolve_export("coresmalls-test.dll", "CASEPROBE", 0) ==
                   (void*)&case_probe_upper,
           "exact symbol wins over case-insensitive fallback");
+  }
+
+  // --- COM routing unification + marshaling (2026-12-22 lane) -------------
+  {
+    // Same entry point, every module name, ONE function pointer.
+    const char* kComModules[] = {"ole32.dll", "combase.dll",
+                                 "api-ms-win-core-com-l1-1-0.dll",
+                                 "api-ms-win-core-marshal-l1-1-0.dll",
+                                 "ext-ms-win-com-combase-l1-1-0.dll",
+                                 "api-ms-win-com-l1-1-0.dll"};
+    const char* kComSymbols[] = {"CoCreateInstance", "CoRegisterClassObject",
+                                 "CoMarshalInterface", "CoCreateInstanceEx",
+                                 "CoGetCurrentProcess", "CoIncrementMTAUsage",
+                                 "CoMarshalInterThreadInterfaceInStream"};
+    for (const char* sym : kComSymbols) {
+      void* first = trt_resolve_export(kComModules[0], sym, 0);
+      bool same = first != nullptr;
+      for (const char* mod : kComModules)
+        if (trt_resolve_export(mod, sym, 0) != first) same = false;
+      char what[96];
+      snprintf(what, sizeof(what), "routing unified: %s one impl", sym);
+      CHECK(same, what);
+    }
+    CHECK(trt_module_route("combase.dll") == TRT_ROUTE_BUILTIN,
+          "combase route BUILTIN-first (not SYSTEM split-brain)");
+
+    using MarshalITFn = i32 (TRT_GUEST_ABI*)(const void*, void*, void**);
+    using GetAndReleaseFn = i32 (TRT_GUEST_ABI*)(void*, const void*, void**);
+    using MarshalFn = i32 (TRT_GUEST_ABI*)(void*, const void*, void*, u32,
+                                           void*, u32);
+    using UnmarshalFn = i32 (TRT_GUEST_ABI*)(void*, const void*, void**);
+    using ReleaseDataFn = i32 (TRT_GUEST_ABI*)(void*);
+    using SizeMaxFn = i32 (TRT_GUEST_ABI*)(u32*, const void*, void*, u32,
+                                           void*, u32);
+    using CreateStreamFn = i32 (TRT_GUEST_ABI*)(void*, i32, void**);
+    using SeekFn = i32 (TRT_GUEST_ABI*)(void*, i64, u32, u64*);
+    using WriteFn = i32 (TRT_GUEST_ABI*)(void*, const void*, u32, u32*);
+    auto MarshalIT = resolve<MarshalITFn>(
+        "ole32.dll", "CoMarshalInterThreadInterfaceInStream");
+    auto GetAndRelease = resolve<GetAndReleaseFn>(
+        "combase.dll", "CoGetInterfaceAndReleaseStream");
+    auto Marshal = resolve<MarshalFn>("ole32.dll", "CoMarshalInterface");
+    auto Unmarshal = resolve<UnmarshalFn>("ole32.dll", "CoUnmarshalInterface");
+    auto ReleaseData =
+        resolve<ReleaseDataFn>("ole32.dll", "CoReleaseMarshalData");
+    auto SizeMax = resolve<SizeMaxFn>("ole32.dll", "CoGetMarshalSizeMax");
+    auto CreateStream =
+        resolve<CreateStreamFn>("ole32.dll", "CreateStreamOnHGlobal");
+    CHECK(MarshalIT && GetAndRelease && Marshal && Unmarshal && ReleaseData &&
+              SizeMax && CreateStream,
+          "resolve marshal fns");
+    auto seek0 = [](void* stm) {
+      void** vtbl = *(void***)stm;
+      ((SeekFn)vtbl[5])(stm, 0, 0, nullptr);
+    };
+    auto release_unk = [](void* p) {
+      void** vtbl = *(void***)p;
+      ((u32(TRT_GUEST_ABI*)(void*))vtbl[2])(p);
+    };
+
+    // Interthread round-trip: QI + refcount + identity, exact counts.
+    fake2 obj = {g_fake2_vtbl, 1};
+    void* stm = nullptr;
+    CHECK(MarshalIT(kIidCustom, &obj, &stm) == kS_OK && stm != nullptr &&
+              stm != (void*)&obj,
+          "interthread marshal returns a real stream, not the object");
+    CHECK(obj.ref == 3, "marshal packet holds iface+identity refs (1->3)");
+    void* got = nullptr;
+    CHECK(GetAndRelease(stm, kIidIUnknown, &got) == kS_OK && got == &obj,
+          "unmarshal QIs identity pointer back");
+    CHECK(obj.ref == 2, "unmarshal: caller ref kept, packet refs released");
+    release_unk(got);
+    CHECK(obj.ref == 1, "caller release balances to owner ref");
+
+    // Marshal of an unsupported IID fails and holds nothing.
+    stm = (void*)0x1;
+    CHECK(MarshalIT(kIidBad, &obj, &stm) == kENoInterface && stm == nullptr,
+          "marshal bad IID -> E_NOINTERFACE, no stream");
+    CHECK(obj.ref == 1, "failed marshal holds no refs");
+
+    // CoMarshalInterface/CoUnmarshalInterface over an HGLOBAL stream.
+    void* stm2 = nullptr;
+    CHECK(CreateStream(nullptr, 1, &stm2) == kS_OK && stm2,
+          "create HGLOBAL stream");
+    u32 sz = 0;
+    CHECK(SizeMax(&sz, kIidCustom, &obj, 3, nullptr, 0) == kS_OK && sz >= 32,
+          "CoGetMarshalSizeMax in-process size");
+    CHECK(SizeMax(&sz, kIidCustom, &obj, 2, nullptr, 0) ==
+              (i32)0x80004001u,
+          "CoGetMarshalSizeMax DIFFERENTMACHINE -> E_NOTIMPL (parked)");
+    CHECK(Marshal(stm2, kIidCustom, &obj, 2, nullptr, 0) ==
+              (i32)0x80004001u,
+          "CoMarshalInterface DIFFERENTMACHINE -> E_NOTIMPL (parked)");
+    CHECK(obj.ref == 1, "parked marshal holds no refs");
+    CHECK(Marshal(stm2, kIidCustom, &obj, 0, nullptr, 0) == kS_OK,
+          "CoMarshalInterface LOCAL ok");
+    seek0(stm2);
+    got = nullptr;
+    CHECK(Unmarshal(stm2, kIidCustom, &got) == kS_OK && got == &obj,
+          "CoUnmarshalInterface round-trip");
+    release_unk(got);
+    CHECK(obj.ref == 1, "stream marshal refs balance");
+    release_unk(stm2);
+
+    // Foreign/garbage packet: named fail, pointers never dereferenced.
+    void* stm3 = nullptr;
+    CreateStream(nullptr, 1, &stm3);
+    u8 garbage[64];
+    memset(garbage, 0xA5, sizeof(garbage));
+    u32 written = 0;
+    void** v3 = *(void***)stm3;
+    ((WriteFn)v3[4])(stm3, garbage, sizeof(garbage), &written);
+    seek0(stm3);
+    got = (void*)0x1;
+    CHECK(Unmarshal(stm3, kIidIUnknown, &got) == (i32)0x800401FDu &&
+              got == nullptr,
+          "foreign packet -> CO_E_OBJNOTCONNECTED");
+    seek0(stm3);
+    CHECK(ReleaseData(stm3) == (i32)0x800401FDu,
+          "CoReleaseMarshalData foreign -> CO_E_OBJNOTCONNECTED");
+    release_unk(stm3);
+
+    // TABLESTRONG: unmarshal twice, refs live until ReleaseMarshalData.
+    void* stm4 = nullptr;
+    CreateStream(nullptr, 1, &stm4);
+    CHECK(Marshal(stm4, kIidCustom, &obj, 3, nullptr, 1) == kS_OK,
+          "TABLESTRONG marshal ok");
+    CHECK(obj.ref == 3, "TABLESTRONG packet holds refs");
+    seek0(stm4);
+    void* got1 = nullptr;
+    CHECK(Unmarshal(stm4, kIidCustom, &got1) == kS_OK && got1 == &obj,
+          "TABLESTRONG unmarshal #1");
+    seek0(stm4);
+    void* got2 = nullptr;
+    CHECK(Unmarshal(stm4, kIidIUnknown, &got2) == kS_OK && got2 == &obj,
+          "TABLESTRONG unmarshal #2");
+    CHECK(obj.ref == 5, "TABLESTRONG keeps packet refs across unmarshal");
+    release_unk(got1);
+    release_unk(got2);
+    seek0(stm4);
+    CHECK(ReleaseData(stm4) == kS_OK, "CoReleaseMarshalData table packet");
+    CHECK(obj.ref == 1, "ReleaseMarshalData drops packet refs");
+    release_unk(stm4);
+  }
+
+  // --- CoCreateInstanceEx / agile / FTM / error-info / blanket -----------
+  {
+    using CreateExFn = i32 (TRT_GUEST_ABI*)(const void*, void*, u32, void*,
+                                            u32, void*);
+    auto CreateEx = resolve<CreateExFn>("ole32.dll", "CoCreateInstanceEx");
+    CHECK(CreateEx != nullptr, "resolve CoCreateInstanceEx");
+    struct multi_qi {
+      const void* pIID;
+      void* pItf;
+      i32 hr;
+      u32 pad;
+    };
+    multi_qi mq[2] = {{kIidIUnknown, nullptr, -1, 0},
+                      {kIidIClassFactory, nullptr, -1, 0}};
+    // Personality (registered above) answers IUnknown only.
+    CHECK(CreateEx(kTestClsid, nullptr, 1, nullptr, 2, mq) ==
+              (i32)0x00080012,
+          "CoCreateInstanceEx partial -> CO_S_NOTALLINTERFACES");
+    CHECK(mq[0].hr == kS_OK && mq[0].pItf != nullptr,
+          "CoCreateInstanceEx MULTI_QI[0] ok");
+    CHECK(mq[1].hr == kENoInterface && mq[1].pItf == nullptr,
+          "CoCreateInstanceEx MULTI_QI[1] E_NOINTERFACE");
+    if (mq[0].pItf) {
+      void** vtbl = *(void***)mq[0].pItf;
+      ((u32(TRT_GUEST_ABI*)(void*))vtbl[2])(mq[0].pItf);
+    }
+    multi_qi mq1[1] = {{kIidIUnknown, nullptr, -1, 0}};
+    CHECK(CreateEx(kTestClsid, nullptr, 1, nullptr, 1, mq1) == kS_OK &&
+              mq1[0].pItf != nullptr,
+          "CoCreateInstanceEx single ok");
+    if (mq1[0].pItf) {
+      void** vtbl = *(void***)mq1[0].pItf;
+      ((u32(TRT_GUEST_ABI*)(void*))vtbl[2])(mq1[0].pItf);
+    }
+    // Remote server name parks named, never fake-local.
+    u16 host[16];
+    wide_from_ascii("otherhost", host, 16);
+    u8 server_info[32] = {};
+    *(u16**)(server_info + 8) = host;
+    multi_qi mq2[1] = {{kIidIUnknown, nullptr, -1, 0}};
+    CHECK(CreateEx(kTestClsid, nullptr, 0x10, server_info, 1, mq2) ==
+              (i32)0x800706BAu,
+          "CoCreateInstanceEx remote -> RPC_S_SERVER_UNAVAILABLE");
+    CHECK(mq2[0].pItf == nullptr, "remote create hands out nothing");
+
+    // Agile reference: distinct object, Resolve QIs with a fresh ref.
+    using AgileFn = i32 (TRT_GUEST_ABI*)(u32, const void*, void*, void**);
+    auto Agile = resolve<AgileFn>("combase.dll", "RoGetAgileReference");
+    fake2 obj = {g_fake2_vtbl, 1};
+    void* agile = nullptr;
+    CHECK(Agile && Agile(0, kIidCustom, &obj, &agile) == kS_OK && agile &&
+              agile != (void*)&obj,
+          "RoGetAgileReference returns IAgileReference object");
+    CHECK(obj.ref == 2, "agile ref holds a QI'd ref");
+    void** av = *(void***)agile;
+    using ResolveFn = i32 (TRT_GUEST_ABI*)(void*, const void*, void**);
+    void* resolved = nullptr;
+    CHECK(((ResolveFn)av[3])(agile, kIidIUnknown, &resolved) == kS_OK &&
+              resolved == &obj,
+          "IAgileReference::Resolve QIs held object");
+    CHECK(obj.ref == 3, "Resolve hands caller its own ref");
+    ((u32(TRT_GUEST_ABI*)(void*))av[2])(agile);
+    CHECK(obj.ref == 2, "agile release drops held ref");
+    fake2_release(resolved);
+    CHECK(obj.ref == 1, "agile refs balance");
+
+    // FTM is a real IMarshal; its CLSID personality resolves too.
+    using FtmFn = i32 (TRT_GUEST_ABI*)(void*, void**);
+    auto Ftm = resolve<FtmFn>("ole32.dll", "CoCreateFreeThreadedMarshaler");
+    void* ftm = nullptr;
+    CHECK(Ftm && Ftm(nullptr, &ftm) == kS_OK && ftm, "create FTM");
+    static const u8 kIidIMarshal[16] = {3, 0, 0, 0, 0, 0, 0, 0,
+                                        0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+    void* marshal_iface = nullptr;
+    void** fv = *(void***)ftm;
+    using QiFn = i32 (TRT_GUEST_ABI*)(void*, const void*, void**);
+    CHECK(((QiFn)fv[0])(ftm, kIidIMarshal, &marshal_iface) == kS_OK &&
+              marshal_iface == ftm,
+          "FTM answers QI(IMarshal)");
+    u8 unmarshal_clsid[16] = {};
+    using GetClassFn = i32 (TRT_GUEST_ABI*)(void*, const void*, void*, u32,
+                                            void*, u32, void*);
+    CHECK(((GetClassFn)fv[3])(ftm, kIidCustom, &obj, 3, nullptr, 0,
+                              unmarshal_clsid) == kS_OK &&
+              unmarshal_clsid[0] == 0x2E,
+          "FTM GetUnmarshalClass -> CLSID_InProcFreeMarshaler");
+    using CreateFn = i32 (TRT_GUEST_ABI*)(const void*, void*, u32,
+                                          const void*, void**);
+    auto Create = resolve<CreateFn>("combase.dll", "CoCreateInstance");
+    void* ftm2 = nullptr;
+    CHECK(Create && Create(unmarshal_clsid, nullptr, 1, kIidIMarshal,
+                           &ftm2) == kS_OK &&
+              ftm2 != nullptr,
+          "CoCreateInstance(CLSID_InProcFreeMarshaler, IMarshal) ok");
+    if (ftm2) {
+      void** v2 = *(void***)ftm2;
+      ((u32(TRT_GUEST_ABI*)(void*))v2[2])(ftm2);
+    }
+    ((u32(TRT_GUEST_ABI*)(void*))fv[2])(marshal_iface);
+    ((u32(TRT_GUEST_ABI*)(void*))fv[2])(ftm);
+
+    // Error info: Set AddRefs, Get transfers, second Get is S_FALSE.
+    using SetErrFn = i32 (TRT_GUEST_ABI*)(u32, void*);
+    using GetErrFn = i32 (TRT_GUEST_ABI*)(u32, void**);
+    auto SetErr = resolve<SetErrFn>("ole32.dll", "SetErrorInfo");
+    auto GetErr = resolve<GetErrFn>("oleaut32.dll", "GetErrorInfo");
+    fake2 err = {g_fake2_vtbl, 1};
+    CHECK(SetErr && GetErr && SetErr(0, &err) == kS_OK && err.ref == 2,
+          "SetErrorInfo AddRefs");
+    fake2_release(&err);  // caller drops its own ref; store keeps it alive
+    void* err_out = nullptr;
+    CHECK(GetErr(0, &err_out) == kS_OK && err_out == &err && err.ref == 1,
+          "GetErrorInfo transfers stored ref");
+    void* err_out2 = (void*)0x1;
+    CHECK(GetErr(0, &err_out2) == kS_FALSE && err_out2 == nullptr,
+          "second GetErrorInfo S_FALSE null");
+    fake2_release(err_out);
+
+    // Proxy blanket query defaults + spy cookies + MTA usage.
+    using QueryBlanketFn = i32 (TRT_GUEST_ABI*)(void*, u32*, u32*, u16**,
+                                                u32*, u32*, void**, u32*);
+    auto QueryBlanket =
+        resolve<QueryBlanketFn>("ole32.dll", "CoQueryProxyBlanket");
+    u32 authn = 0, authz = 9, level = 0, imp = 0, caps = 9;
+    u16* princ = (u16*)0x1;
+    void* auth_info = (void*)0x1;
+    CHECK(QueryBlanket &&
+              QueryBlanket(&obj, &authn, &authz, &princ, &level, &imp,
+                           &auth_info, &caps) == kS_OK &&
+              authn == 10 && level == 2 && imp == 3 && princ == nullptr,
+          "CoQueryProxyBlanket in-process defaults");
+    using SpyFn = i32 (TRT_GUEST_ABI*)(void*, u64*);
+    auto Spy = resolve<SpyFn>("combase.dll", "CoRegisterInitializeSpy");
+    u64 cookie1 = 0, cookie2 = 0;
+    CHECK(Spy && Spy(&obj, &cookie1) == kS_OK &&
+              Spy(&obj, &cookie2) == kS_OK && cookie1 != 0 &&
+              cookie2 != cookie1,
+          "CoRegisterInitializeSpy unique cookies");
+    using MtaIncFn = i32 (TRT_GUEST_ABI*)(void**);
+    using MtaDecFn = i32 (TRT_GUEST_ABI*)(void*);
+    auto MtaInc = resolve<MtaIncFn>("ole32.dll", "CoIncrementMTAUsage");
+    auto MtaDec = resolve<MtaDecFn>("combase.dll", "CoDecrementMTAUsage");
+    void* mta_cookie = nullptr;
+    CHECK(MtaInc && MtaDec && MtaInc(&mta_cookie) == kS_OK && mta_cookie &&
+              MtaDec(mta_cookie) == kS_OK,
+          "CoIncrement/DecrementMTAUsage cookie round-trip");
+    CHECK(MtaDec(nullptr) == kEInvalidArg,
+          "CoDecrementMTAUsage null -> E_INVALIDARG");
   }
 
   printf("test_com: %d checks, %d failures\n", checks, failures);
