@@ -1233,6 +1233,19 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_fmod"
 "$out/test_fmod"
 
+# --- 43a. FMOD Ex C++ mangled table + EventSystem (fmod_event64.dll):
+#          registration/resolution (incl. no Ex names on fmodstudio.dll, no
+#          duplicate System members), wrapper round-trips, EventSystem
+#          lifecycle with named silent-placeholder limits ---
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -no-pie \
+  tests/test_fmod_cpp.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_fmod_cpp"
+"$out/test_fmod_cpp"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -no-pie \
+  tests/test_fmod_event.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_fmod_event"
+"$out/test_fmod_event"
+
 # --- 43b. FMOD Studio engine: real bank parsing (RIFF/FEV + FSB5 Vorbis),
 #          event graph, VCA/bus state, real PCM through the voice hook
 #          (Path B step 4). SKIP when the game banks are absent. ---

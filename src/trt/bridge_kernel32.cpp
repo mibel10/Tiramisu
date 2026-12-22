@@ -72,6 +72,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_gdi.h"
 #include "bridge_gdiplus.h"
 #include "bridge_fmod.h"
+#include "bridge_fmod_event.h"
 #include "bridge_wwise.h"
 #include "bridge_bink.h"
 #include "bridge_criware.h"
@@ -2184,6 +2185,9 @@ void trt_bridge_boot(const trt_backend* be) {
   trt_bridge_register_gdiplus();
   // fmod: FMOD Ex/Studio audio (wav/pcm real through the host mixer)
   trt_bridge_register_fmod();
+  // fmod_event64.dll: FMOD Ex EventSystem C++ members (silent-placeholder
+  // audio, named limits in bridge_fmod_event.cpp)
+  trt_bridge_register_fmod_event();
   // wwise: Audiokinetic Wwise audio middleware (stubs, AK_Success)
   trt_bridge_register_wwise();
   // bink: RAD Game Tools Bink video (stubs, skip)

@@ -968,6 +968,63 @@ def update_legacy_gl(entries):
             entries["opengl32", "gl" + name + suffix] = ("stdcall", slots, 0)
 
 
+
+def fmod_cpp_entries():
+    """Mangled FMOD C++ exports -> ("stdcall", wrapper arity, 0).
+
+    bridge_fmod.cpp maps each mangled Ex export to a generated fmodcpp_*
+    wrapper and bridge_fmod_event.cpp maps the EventSystem members to fe_*
+    implementations; the wrapper's own parameter list is the count the
+    dispatcher must deliver. The x86 dispatcher aliases the FMOD module
+    names onto "fmod"; EventSystem entries key on "fmod_event64".
+    """
+    entries = {}
+    for rel, table_name, mod in (
+            ("bridge_fmod.cpp", "k_fmod_cpp_fns", "fmod"),
+            ("bridge_fmod_event.cpp", "k_event_fns", "fmod_event64")):
+        path = os.path.join(ROOT, "src", "trt", rel)
+        if not os.path.exists(path):
+            continue
+        text = open(path, encoding="utf-8", errors="replace").read()
+        table = re.search(table_name + r"\[\]\s*=\s*\{(.*?)\n\s*\};",
+                          text, re.S)
+        if not table:
+            continue
+        for mangled, fn in re.findall(
+                r'\{\s*"(\?[^"]+)"\s*,\s*\(void\s*\*\)\s*&([A-Za-z0-9_]+)\s*\}',
+                table.group(1)):
+            m = re.search(r"\b" + re.escape(fn) + r"\s*\(", text)
+            if not m:
+                continue
+            i = m.end() - 1
+            depth, j = 0, i
+            while j < len(text):
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            params = text[i + 1:j]
+            params = re.split(r"\b(noexcept|throw)\b", params)[0]
+            parts, cur, depth = [], [], 0
+            for ch in params:
+                if ch in "([<{":
+                    depth += 1
+                elif ch in ")]>}":
+                    depth -= 1
+                if ch == "," and depth == 0:
+                    parts.append("".join(cur).strip())
+                    cur = []
+                else:
+                    cur.append(ch)
+            if "".join(cur).strip():
+                parts.append("".join(cur).strip())
+            entries[(mod, mangled)] = ("stdcall", len(parts), 0)
+    return entries
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--report", action="store_true")
@@ -1056,6 +1113,8 @@ def main() -> int:
             reasons.setdefault(key, []).append(f"{mod}!{sym}")
 
     update_legacy_gl(entries)
+    # FMOD Ex/EventSystem C++ mangled exports: wrapper arity is the ABI.
+    entries.update(fmod_cpp_entries())
     cdecl = [k for k, v in entries.items() if v[0] in ("cdecl", "varargs")]
     stdcall = [k for k, v in entries.items() if v[0] not in ("cdecl", "varargs")]
     remaining = sum(len(v) for v in unresolved.values())
