@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <atomic>
 #include <string>
+#include <time.h>
 #include <vector>
 
 extern "C" {
@@ -903,10 +904,21 @@ void test_wave2f_dxgi_abi() {
   using reg_fn = int (TRT_GUEST_ABI *)(void*, void*, u32*);
   using unreg_fn = int (TRT_GUEST_ABI *)(void*, u32);
   u32 cookie = 0;
-  CHECK(fac && slot<reg_fn>(fac, 30)(fac, nullptr, &cookie) == 0 && cookie != 0,
+  const u64 adapters_ev = trt_CreateEventW(nullptr, 1, 0, nullptr);
+  CHECK(fac && slot<reg_fn>(fac, 30)(fac, (void*)(uintptr_t)adapters_ev,
+                                     &cookie) == 0 && cookie != 0,
         "IDXGIFactory7::RegisterAdaptersChangedEvent(slot 30) S_OK with cookie");
+  CHECK(fac && slot<reg_fn>(fac, 30)(fac, nullptr, &cookie) ==
+                   (int)0x80070057u,
+        "RegisterAdaptersChangedEvent(null event) fails E_INVALIDARG, not fake S_OK");
+  CHECK(fac && slot<reg_fn>(fac, 30)(fac, (void*)(uintptr_t)adapters_ev,
+                                     nullptr) == (int)0x80070057u,
+        "RegisterAdaptersChangedEvent(null cookie) fails E_INVALIDARG");
   CHECK(fac && slot<unreg_fn>(fac, 31)(fac, cookie) == 0,
         "IDXGIFactory7::UnregisterAdaptersChangedEvent(slot 31) S_OK");
+  CHECK(fac && slot<unreg_fn>(fac, 31)(fac, cookie) == (int)0x80070057u,
+        "UnregisterAdaptersChangedEvent(unknown cookie) fails E_INVALIDARG");
+  if (adapters_ev) trt_CloseHandle(adapters_ev);
 
   // (a) adapter QI is version-aware: full chain accepted, garbage rejected
   void* adapter = nullptr;
@@ -1623,6 +1635,217 @@ void test_wave2g_proton_compat() {
         "GetDateFormatA / GetTimeFormatA produce formatted ASCII strings");
 }
 
+// --- DXGI waitable / frame latency / tearing / Factory7 honesty (fix 9) ---
+u32 g_mock_present_flags = 0xffffffffu;
+u32 g_mock_guest_waitable = 0xffffffffu;
+int TRT_GUEST_ABI mock_sc_present(void*, u32, u32 flags) {
+  g_mock_present_flags = flags;
+  return 0;
+}
+int TRT_GUEST_ABI mock_sc_get_desc1(void*, void* desc1) {
+  memset(desc1, 0, 48);
+  return 0;
+}
+int TRT_GUEST_ABI mock_configure_sc(u32, u32, u32, u32, u32, u32, u32) {
+  return 0;
+}
+int TRT_GUEST_ABI mock_set_guest_waitable(u32 waitable) {
+  g_mock_guest_waitable = waitable;
+  return 0;
+}
+long long monotonic_ms() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void test_dxgi_waitable() {
+  trt_d3d12_set_hooks(nullptr);
+  trt_gpu_hooks empty_hooks{};
+  trt_gpu_set_hooks(&empty_hooks);
+
+  const raw_guid iid_fac6 = {0xC1B6694Fu, 0xFF09, 0x44A9, {0xB0,0x3C,0x77,0x90,0x0A,0x0A,0x1D,0x17}};
+  void* fac = nullptr;
+  CHECK(trt_CreateDXGIFactory2(0, (void*)&iid_fac6, &fac) == 0 && fac,
+        "waitable: factory created offline");
+  if (!fac) return;
+  using enum1_fn = int (TRT_GUEST_ABI *)(void*, u32, void**);
+  using rel_fn = u32 (TRT_GUEST_ABI *)(void*);
+  void* adapter = nullptr;
+  slot<enum1_fn>(fac, 12)(fac, 0, &adapter);
+
+  // Offline D3D12 queue for swapchain creation (same path as wave2a).
+  const raw_guid clsid_devfac = {0x114863bfu, 0xc386, 0x4aee, {0xb3,0x9d,0x8f,0x0b,0xbb,0x06,0x29,0x55}};
+  void* devfac = nullptr;
+  void* dev = nullptr;
+  trt_D3D12GetInterface(&clsid_devfac, nullptr, &devfac);
+  using df_create_fn = int (TRT_GUEST_ABI *)(void*, void*, u32, const void*, void**);
+  if (devfac) slot<df_create_fn>(devfac, 9)(devfac, adapter, 0xc000u, nullptr, &dev);
+  struct { u32 type; i32 prio; u32 flags; u32 mask; } qdesc{0, 0, 0, 0};
+  using create_q_fn = int (TRT_GUEST_ABI *)(void*, const void*, const void*, void**);
+  void* queue = nullptr;
+  if (dev) slot<create_q_fn>(dev, 8)(dev, &qdesc, nullptr, &queue);
+  CHECK(queue != nullptr, "waitable: offline D3D12 queue created");
+  if (!queue) return;
+
+  struct sc_desc1 { u32 w, h, fmt, stereo, cnt, qual, usage, bufs, scaling, swap, alpha, flags; };
+  using create_sc_fn = int (TRT_GUEST_ABI *)(void*, void*, void*, void*, void*, void*, void**);
+  using present_fn = int (TRT_GUEST_ABI *)(void*, u32, u32);
+  using set_max_fn = int (TRT_GUEST_ABI *)(void*, u32);
+  using get_max_fn = int (TRT_GUEST_ABI *)(void*, u32*);
+  using waitable_fn = void* (TRT_GUEST_ABI *)(void*);
+  using resize_fn = int (TRT_GUEST_ABI *)(void*, u32, u32, u32, u32, u32);
+  using get_desc_fn = int (TRT_GUEST_ABI *)(void*, void*);
+  auto make_sc = [&](u32 flags) {
+    sc_desc1 d{};
+    d.w = 1920; d.h = 1080; d.fmt = 28; d.cnt = 1; d.usage = 0x20;
+    d.bufs = 2; d.swap = 4; d.flags = flags;
+    void* sc = nullptr;
+    const int hr = slot<create_sc_fn>(fac, 15)(fac, queue, (void*)0x10101, &d,
+                                               nullptr, nullptr, &sc);
+    CHECK(hr == 0 && sc != nullptr, "waitable: swapchain created");
+    return sc;
+  };
+
+  // Non-waitable chain: no waitable object, default latency 3, range checks.
+  void* sc = make_sc(0);
+  u32 max_lat = 0;
+  CHECK(slot<waitable_fn>(sc, 33)(sc) == nullptr,
+        "waitable: GetFrameLatencyWaitableObject is NULL when not created waitable");
+  CHECK(slot<get_max_fn>(sc, 32)(sc, &max_lat) == 0 && max_lat == 3,
+        "waitable: default maximum frame latency is 3 (not hardcoded 2)");
+  CHECK(slot<set_max_fn>(sc, 31)(sc, 0) == (int)0x887A0001u,
+        "waitable: SetMaximumFrameLatency(0) fails DXGI_ERROR_INVALID_CALL");
+  CHECK(slot<set_max_fn>(sc, 31)(sc, 17) == (int)0x887A0001u,
+        "waitable: SetMaximumFrameLatency(17) fails DXGI_ERROR_INVALID_CALL");
+  CHECK(slot<get_max_fn>(sc, 32)(sc, &max_lat) == 0 && max_lat == 3,
+        "waitable: rejected SetMaximumFrameLatency leaves the cap unchanged");
+  CHECK(slot<set_max_fn>(sc, 31)(sc, 2) == 0 &&
+            slot<get_max_fn>(sc, 32)(sc, &max_lat) == 0 && max_lat == 2,
+        "waitable: SetMaximumFrameLatency(2) is stored and reported");
+
+  // ResizeBuffers can enable the waitable object on a non-waitable chain.
+  CHECK(slot<resize_fn>(sc, 13)(sc, 2, 1920, 1080, 28, 0x40u) == 0,
+        "waitable: ResizeBuffers(FRAME_LATENCY_WAITABLE_OBJECT) succeeds");
+  void* ev = slot<waitable_fn>(sc, 33)(sc);
+  CHECK(ev != nullptr, "waitable: waitable object exists after resize-enable");
+  CHECK(ev && trt_WaitForSingleObject((u64)(uintptr_t)ev, 0) == 0,
+        "waitable: event starts signalled (empty queue)");
+
+  // Waitable chain (tearing flag in desc is stripped, never claimed back).
+  sc = make_sc(0x40u | 0x800u);
+  ev = slot<waitable_fn>(sc, 33)(sc);
+  CHECK(ev != nullptr,
+        "waitable: guest FRAME_LATENCY_WAITABLE_OBJECT request honoured (non-null handle)");
+  CHECK(slot<get_max_fn>(sc, 32)(sc, &max_lat) == 0 && max_lat == 1,
+        "waitable: waitable chain default maximum frame latency is 1");
+  u32 desc1[12] = {};
+  CHECK(slot<get_desc_fn>(sc, 18)(sc, desc1) == 0 &&
+            (desc1[11] & 0x40u) && !(desc1[11] & 0x800u),
+        "waitable: GetDesc1 reports waitable flag, never ALLOW_TEARING");
+  CHECK(trt_WaitForSingleObject((u64)(uintptr_t)ev, 0) == 0,
+        "waitable: initial signal consumed by first wait");
+  CHECK(trt_WaitForSingleObject((u64)(uintptr_t)ev, 30) == 258u,
+        "waitable: second wait without a present times out (auto-reset)");
+  // sync=4 queues the frame for ~4 vblanks; tearing present flag stripped.
+  CHECK(slot<present_fn>(sc, 8)(sc, 4, 0x200u) == 0,
+        "waitable: Present(ALLOW_TEARING) presents vsynced instead of failing");
+  CHECK(trt_WaitForSingleObject((u64)(uintptr_t)ev, 0) == 258u,
+        "waitable: event unsignalled while queue is at maximum latency");
+  CHECK(trt_WaitForSingleObject((u64)(uintptr_t)ev, 2000) == 0,
+        "waitable: event signalled when the queued frame completes");
+
+  // Raised cap opens a slot immediately; queue accounting at cap 2.
+  CHECK(slot<present_fn>(sc, 8)(sc, 4, 0) == 0, "waitable: present queues a frame");
+  CHECK(slot<set_max_fn>(sc, 31)(sc, 2) == 0, "waitable: cap raised to 2");
+  CHECK(trt_WaitForSingleObject((u64)(uintptr_t)ev, 0) == 0,
+        "waitable: raising the cap signals the event at once");
+  CHECK(slot<present_fn>(sc, 8)(sc, 4, 0) == 0, "waitable: second frame queued");
+  CHECK(trt_WaitForSingleObject((u64)(uintptr_t)ev, 0) == 258u,
+        "waitable: event unsignalled at cap 2 with two frames queued");
+  CHECK(trt_WaitForSingleObject((u64)(uintptr_t)ev, 2000) == 0,
+        "waitable: event signalled when a cap-2 slot frees");
+
+  // Present gate: at cap 1 a second Present blocks until the slot frees.
+  sc = make_sc(0x40u);
+  ev = slot<waitable_fn>(sc, 33)(sc);
+  trt_WaitForSingleObject((u64)(uintptr_t)ev, 0);
+  slot<present_fn>(sc, 8)(sc, 4, 0);
+  const long long gate_start = monotonic_ms();
+  slot<present_fn>(sc, 8)(sc, 0, 0);
+  const long long gate_ms = monotonic_ms() - gate_start;
+  CHECK(gate_ms >= 40 && gate_ms < 2000,
+        "waitable: Present blocks while queue is at maximum frame latency");
+
+  // HDR/colorspace honesty on the offline chain (parked, not advertised).
+  using set_hdr_fn = int (TRT_GUEST_ABI *)(void*, u32, u32, const void*);
+  using check_cs_fn = int (TRT_GUEST_ABI *)(void*, u32, u32*);
+  using set_cs_fn = int (TRT_GUEST_ABI *)(void*, u32);
+  u32 cs_flags = 0xffffffffu;
+  CHECK(slot<set_hdr_fn>(sc, 40)(sc, 1, 0, nullptr) == (int)0x887A0004u,
+        "waitable: SetHDRMetaData(HDR10) fails DXGI_ERROR_UNSUPPORTED (HDR parked)");
+  CHECK(slot<set_hdr_fn>(sc, 40)(sc, 0, 0, nullptr) == 0,
+        "waitable: SetHDRMetaData(NONE) succeeds");
+  CHECK(slot<check_cs_fn>(sc, 37)(sc, 12, &cs_flags) == 0 && cs_flags == 0,
+        "waitable: CheckColorSpaceSupport(HDR10 colorspace) reports unsupported");
+  CHECK(slot<set_cs_fn>(sc, 38)(sc, 12) == (int)0x887A0004u &&
+            slot<set_cs_fn>(sc, 38)(sc, 0) == 0,
+        "waitable: SetColorSpace1 rejects HDR, accepts SDR default");
+
+  // Factory honesty: no WARP adapter, LUID must match the reported adapter.
+  using warp_fn = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+  using luid_fn = int (TRT_GUEST_ABI *)(void*, u64, const void*, void**);
+  void* warp = (void*)(uintptr_t)0x1;
+  CHECK(slot<warp_fn>(fac, 27)(fac, nullptr, &warp) == (int)0x887A0002u &&
+            warp == nullptr,
+        "waitable: EnumWarpAdapter fails NOT_FOUND (no fake WARP object)");
+  void* by_luid = (void*)(uintptr_t)0x1;
+  CHECK(slot<luid_fn>(fac, 26)(fac, 0x9999u, nullptr, &by_luid) ==
+                (int)0x887A0002u && by_luid == nullptr,
+        "waitable: EnumAdapterByLuid(unknown LUID) fails NOT_FOUND");
+  CHECK(slot<luid_fn>(fac, 26)(fac, 0x1337u, nullptr, &by_luid) == 0 &&
+            by_luid != nullptr,
+        "waitable: EnumAdapterByLuid(reported LUID) returns the adapter");
+
+  // D3D11 path: guest waitable reaches the host hook, tearing stripped
+  // before the host Present, guest event signalled after present.
+  static const void* mock_vtbl_mut[41] = {};
+  mock_vtbl_mut[8] = (const void*)&mock_sc_present;
+  mock_vtbl_mut[18] = (const void*)&mock_sc_get_desc1;
+  struct mock_obj { const void** vtbl; } mock_sc{mock_vtbl_mut};
+  static int mock_device_dummy = 0;
+  trt_gpu_hooks hooks{};
+  hooks.device = &mock_device_dummy;
+  hooks.swapchain = &mock_sc;
+  hooks.feature_level = 0xb100;
+  hooks.width = 1920;
+  hooks.height = 1080;
+  hooks.configure_d3d11_swapchain = &mock_configure_sc;
+  hooks.set_guest_waitable_swapchain = &mock_set_guest_waitable;
+  trt_gpu_set_hooks(&hooks);
+  g_mock_guest_waitable = 0xffffffffu;
+  sc_desc1 d{};
+  d.w = 1920; d.h = 1080; d.fmt = 28; d.cnt = 1; d.usage = 0x20;
+  d.bufs = 2; d.swap = 3; d.flags = 0x40u;
+  void* sc11 = nullptr;
+  CHECK(slot<create_sc_fn>(fac, 15)(fac, &mock_device_dummy, nullptr, &d,
+                                    nullptr, nullptr, &sc11) == 0 && sc11,
+        "waitable: D3D11 waitable swapchain created over mock host chain");
+  CHECK(g_mock_guest_waitable == 1,
+        "waitable: guest waitable flag forwarded to host at configure time");
+  ev = sc11 ? slot<waitable_fn>(sc11, 33)(sc11) : nullptr;
+  CHECK(ev != nullptr && trt_WaitForSingleObject((u64)(uintptr_t)ev, 0) == 0,
+        "waitable: D3D11 waitable event exists and starts signalled");
+  g_mock_present_flags = 0xffffffffu;
+  CHECK(sc11 && slot<present_fn>(sc11, 8)(sc11, 0, 0x200u) == 0 &&
+            g_mock_present_flags == 0,
+        "waitable: ALLOW_TEARING stripped before host Present");
+  CHECK(ev && trt_WaitForSingleObject((u64)(uintptr_t)ev, 2000) == 0,
+        "waitable: D3D11 event signalled after present completes");
+  trt_gpu_set_hooks(&empty_hooks);
+  if (devfac) slot<rel_fn>(devfac, 2)(devfac);
+}
+
 }  // namespace
 
 int main() {
@@ -1634,6 +1857,7 @@ int main() {
   trt_bridge_register_ws2();
   trt_bridge_register_msvcrt();
 
+  test_dxgi_waitable();
   test_wave2a_d3d12();
   test_wave2b_mf();
   test_wave2c_vfs_cow();
