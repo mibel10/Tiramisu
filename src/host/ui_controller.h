@@ -270,12 +270,21 @@ struct title_preview {
   }
 };
 
-// Single source of truth for all 40 settings rows (0..39) across 7 sections,
+// Single source of truth for all 47 settings rows (0..46) across 7 sections,
 // including row 28 ("Play startup animation") in Appearance.
 // - Zone 0 (sidebar): 7 categories + Reset Defaults (index 7)
 // - Zone 1 (rows): scrollable row list with automatic viewport tracking
 inline constexpr int k_title_background_row = 39;
-inline constexpr int k_settings_total_rows = k_title_background_row + 1;
+// Controller remap rows, appended so existing row ids never renumber.
+// Button map and invert-X are profile/web-only (no TV text editor).
+inline constexpr int k_pad_swap_sticks_row = 40;
+inline constexpr int k_pad_invert_ly_row = 41;
+inline constexpr int k_pad_invert_ry_row = 42;
+inline constexpr int k_pad_swap_triggers_row = 43;
+inline constexpr int k_pad_trigger_threshold_row = 44;
+inline constexpr int k_pad_deadzone_row = 45;
+inline constexpr int k_pad_sensitivity_row = 46;
+inline constexpr int k_settings_total_rows = k_pad_sensitivity_row + 1;
 inline constexpr int k_settings_section_count = 7;
 inline constexpr int k_settings_reset_sidebar_idx = k_settings_section_count;  // 7
 inline constexpr int k_settings_sidebar_item_count = k_settings_section_count + 1;  // 8
@@ -291,8 +300,11 @@ inline constexpr std::array<settings_section_def, k_settings_section_count>
     k_settings_section_defs = {{
         {L"Input",
          L"Default controls, cursor speed and controller response.",
-         5,
-         {0, 1, 2, 3, 15}},
+         12,
+         {0, 1, 2, 3, 15, k_pad_swap_sticks_row, k_pad_invert_ly_row,
+          k_pad_invert_ry_row, k_pad_swap_triggers_row,
+          k_pad_trigger_threshold_row, k_pad_deadzone_row,
+          k_pad_sensitivity_row}},
         {L"Display",
          L"Frame pacing, render scale, TFX upscaling, streaming and overlays.",
          15,

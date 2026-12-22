@@ -13,6 +13,8 @@
 #include <string>
 #include <string_view>
 
+#include "../trt/pad_remap.h"  // trt_pad_remap_cfg
+
 namespace longan {
 
 struct host_settings {
@@ -37,6 +39,20 @@ struct host_settings {
   int mouse_speed = 50;                // gamepad-as-mouse speed, 1..100
   int wheel_speed = 50;                // pad dpad wheel speed, 1..100
   bool pad_vibration = true;           // let guests rumble the pad
+
+  // ---- per-title controller remap (identity defaults; see pad_remap.h) ----
+  // Set globally here or per title in tiramisu.profile.ini / title.json.
+  // Guest-facing only: dashboard nav and pad-as-mouse are not remapped.
+  std::string pad_remap;               // button map, e.g. "a=b,b=a,lb=none"
+  bool pad_swap_sticks = false;        // left stick <-> right stick
+  bool pad_swap_triggers = false;      // LT <-> RT
+  bool pad_invert_lx = false;
+  bool pad_invert_ly = false;
+  bool pad_invert_rx = false;
+  bool pad_invert_ry = false;
+  int pad_trigger_threshold = 0;       // 0=off, 1..254 (rescaled above)
+  int pad_deadzone = 0;                // raw-axis deadzone %, 0=off, 0..50
+  int pad_sensitivity = 100;           // raw-axis sensitivity %, 10..200
 
   // ---- OS personality reported to guests (games gate on this) ----
   int os_major = 10;
@@ -219,6 +235,12 @@ bool trt_settings_crash_report();
 bool trt_settings_shader_cache();
 int trt_settings_audio_buffer_ms();
 int trt_settings_input_deadzone();
+// Active title's controller remap profile, built from the pad_* keys
+// above (per-title profile values win via settings_load_profile).
+trt_pad_remap_cfg trt_settings_pad_remap();
+// C-linkage form the trt input layer takes as a weak symbol. Returns 1
+// and fills *out, or 0 when out is null.
+extern "C" int trt_settings_pad_remap_cfg(trt_pad_remap_cfg* out);
 int trt_settings_texture_quality();
 int trt_settings_deferred_vmem_threshold_mb();
 std::string trt_settings_mod_profile();

@@ -118,6 +118,12 @@ struct dashboard_setting {
 };
 constexpr dashboard_setting<bool> dashboard_flags[] = {
     {"pad_vibration", &host_settings::pad_vibration},
+    {"pad_swap_sticks", &host_settings::pad_swap_sticks},
+    {"pad_swap_triggers", &host_settings::pad_swap_triggers},
+    {"pad_invert_lx", &host_settings::pad_invert_lx},
+    {"pad_invert_ly", &host_settings::pad_invert_ly},
+    {"pad_invert_rx", &host_settings::pad_invert_rx},
+    {"pad_invert_ry", &host_settings::pad_invert_ry},
     {"win11_personality", &host_settings::win11_personality},
     {"write_watch", &host_settings::write_watch},
     {"steam_auth", &host_settings::steam_auth},
@@ -148,6 +154,9 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"memory_budget_mb", &host_settings::memory_budget_mb},
     {"deferred_vmem_threshold_mb", &host_settings::deferred_vmem_threshold_mb},
     {"input_deadzone", &host_settings::input_deadzone},
+    {"pad_trigger_threshold", &host_settings::pad_trigger_threshold},
+    {"pad_deadzone", &host_settings::pad_deadzone},
+    {"pad_sensitivity", &host_settings::pad_sensitivity},
     {"audio_buffer_ms", &host_settings::audio_buffer_ms},
     {"texture_quality", &host_settings::texture_quality},
     {"tfx_internal_width", &host_settings::tfx_internal_width},
@@ -164,6 +173,7 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
 };
 constexpr dashboard_setting<std::string> dashboard_text[] = {
     {"default_input", &host_settings::default_input},
+    {"pad_remap", &host_settings::pad_remap},
     {"tfx_mode", &host_settings::tfx_mode},
     {"tfx_frame_gen", &host_settings::tfx_frame_gen},
     {"network_games_root", &host_settings::network_games_root},
@@ -414,6 +424,28 @@ std::string host_settings::to_ini() const {
            mouse_speed, wheel_speed);
   s += buf;
   s += pad_vibration ? "pad_vibration=1\n" : "pad_vibration=0\n";
+  // Controller remap: only non-identity values are written, so a stock
+  // settings.ini stays byte-identical to before remap existed.
+  if (!pad_remap.empty()) s += "pad_remap=" + pad_remap + "\n";
+  if (pad_swap_sticks) s += "pad_swap_sticks=1\n";
+  if (pad_swap_triggers) s += "pad_swap_triggers=1\n";
+  if (pad_invert_lx) s += "pad_invert_lx=1\n";
+  if (pad_invert_ly) s += "pad_invert_ly=1\n";
+  if (pad_invert_rx) s += "pad_invert_rx=1\n";
+  if (pad_invert_ry) s += "pad_invert_ry=1\n";
+  if (pad_trigger_threshold != 0) {
+    snprintf(buf, sizeof(buf), "pad_trigger_threshold=%d\n",
+             pad_trigger_threshold);
+    s += buf;
+  }
+  if (pad_deadzone != 0) {
+    snprintf(buf, sizeof(buf), "pad_deadzone=%d\n", pad_deadzone);
+    s += buf;
+  }
+  if (pad_sensitivity != 100) {
+    snprintf(buf, sizeof(buf), "pad_sensitivity=%d\n", pad_sensitivity);
+    s += buf;
+  }
   snprintf(buf, sizeof(buf), "os_major=%d\nos_minor=%d\nos_build=%d\n",
            os_major, os_minor, os_build);
   s += buf;
@@ -527,6 +559,26 @@ int host_settings::apply_ini(const std::string& text) {
       wheel_speed = clampi(parse_ini_int(val), 1, 100);
     } else if (key == "pad_vibration") {
       pad_vibration = (val == "1" || val == "true");
+    } else if (key == "pad_remap") {
+      pad_remap = val.size() > 512 ? val.substr(0, 512) : val;
+    } else if (key == "pad_swap_sticks") {
+      pad_swap_sticks = (val == "1" || val == "true");
+    } else if (key == "pad_swap_triggers") {
+      pad_swap_triggers = (val == "1" || val == "true");
+    } else if (key == "pad_invert_lx") {
+      pad_invert_lx = (val == "1" || val == "true");
+    } else if (key == "pad_invert_ly") {
+      pad_invert_ly = (val == "1" || val == "true");
+    } else if (key == "pad_invert_rx") {
+      pad_invert_rx = (val == "1" || val == "true");
+    } else if (key == "pad_invert_ry") {
+      pad_invert_ry = (val == "1" || val == "true");
+    } else if (key == "pad_trigger_threshold") {
+      pad_trigger_threshold = clampi(parse_ini_int(val), 0, 254);
+    } else if (key == "pad_deadzone") {
+      pad_deadzone = clampi(parse_ini_int(val), 0, 50);
+    } else if (key == "pad_sensitivity") {
+      pad_sensitivity = clampi(parse_ini_int(val), 10, 200);
     } else if (key == "os_major") {
       os_major = clampi(parse_ini_int(val), 5, 12);
     } else if (key == "os_minor") {
@@ -661,6 +713,10 @@ static std::string settings_environment_ini() {
   static const char* const k_keys[] = {
       "default_input",  "launch_args",        "required_services",
       "mouse_speed",    "wheel_speed",        "pad_vibration",
+      "pad_remap",      "pad_swap_sticks",    "pad_swap_triggers",
+      "pad_invert_lx",  "pad_invert_ly",      "pad_invert_rx",
+      "pad_invert_ry",  "pad_trigger_threshold", "pad_deadzone",
+      "pad_sensitivity",
       "os_major",       "os_minor",           "os_build",
       "win11_personality", "write_watch",     "steam_auth",
       "fsb_decode",     "crash_report",       "resolution_scale",
@@ -1297,6 +1353,16 @@ int settings_write_profile_stub(const std::string& dir,
     text += "# tfx_sharpness=80\n";
     text += "# default_input=auto\n";
     text += "# input_deadzone=15\n";
+    text += "# Controller remap for this title (defaults = no remap):\n";
+    text += "# pad_remap=a=b,b=a  (buttons: a b x y lb rb ls rs start back\n";
+    text += "#   dpad_up/down/left/right guide; target none disables)\n";
+    text += "# pad_swap_sticks=0\n";
+    text += "# pad_invert_ly=0\n";
+    text += "# pad_invert_ry=0\n";
+    text += "# pad_swap_triggers=0\n";
+    text += "# pad_trigger_threshold=0\n";
+    text += "# pad_deadzone=0\n";
+    text += "# pad_sensitivity=100\n";
     text += "# audio_buffer_ms=20\n";
     text += "# vsync=1\n";
     text += "# win11_personality=0\n";
@@ -1395,7 +1461,7 @@ bool settings_store(const host_settings& s, const std::string& local_state) {
   std::lock_guard<std::mutex> lock(g_mu);
   // Persist the same bounded values a reload would produce. One validation
   // path covers settings entered in the TV UI, web UI, and INI file.
-  for (const auto* text : {&s.default_input, &s.launch_args, &s.required_services, &s.network_games_root})
+  for (const auto* text : {&s.default_input, &s.launch_args, &s.required_services, &s.network_games_root, &s.pad_remap})
     if (!valid_ini_text(*text)) return false;
   host_settings c;
   c.apply_ini(s.to_ini());
@@ -1703,6 +1769,26 @@ int trt_settings_input_deadzone() {
   return g_live.input_deadzone;
 }
 
+trt_pad_remap_cfg trt_settings_pad_remap() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  // Built per call from the live (profile-merged) values; the button-map
+  // parse is a short string scan and pad polls already take this mutex
+  // for the deadzone/vibration getters. Clamps repeat apply_ini's so a
+  // dashboard write that bypassed the INI round-trip cannot poison it.
+  trt_pad_remap_cfg cfg = trt_pad_remap_identity();
+  trt_pad_remap_parse_buttons(g_live.pad_remap.c_str(), cfg);
+  cfg.swap_sticks = g_live.pad_swap_sticks;
+  cfg.swap_triggers = g_live.pad_swap_triggers;
+  cfg.invert_lx = g_live.pad_invert_lx;
+  cfg.invert_ly = g_live.pad_invert_ly;
+  cfg.invert_rx = g_live.pad_invert_rx;
+  cfg.invert_ry = g_live.pad_invert_ry;
+  cfg.trigger_threshold = clampi(g_live.pad_trigger_threshold, 0, 254);
+  cfg.deadzone_pct = clampi(g_live.pad_deadzone, 0, 50);
+  cfg.sensitivity_pct = clampi(g_live.pad_sensitivity, 10, 200);
+  return cfg;
+}
+
 int trt_settings_texture_quality() {
   std::lock_guard<std::mutex> lk(g_mu);
   return g_live.texture_quality;
@@ -1856,6 +1942,11 @@ bool trt_settings_pad_vibration() {
 }
 int trt_settings_input_deadzone(void) {
   return longan::trt_settings_input_deadzone();
+}
+int trt_settings_pad_remap_cfg(trt_pad_remap_cfg* out) {
+  if (!out) return 0;
+  *out = longan::trt_settings_pad_remap();
+  return 1;
 }
 int trt_settings_memory_budget_mb(void) {
   return longan::trt_settings_memory_budget_mb();

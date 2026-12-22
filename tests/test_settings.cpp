@@ -572,6 +572,69 @@ int main() {
 #endif
   }
 
+  // Controller remap keys: INI parse/clamp, profile override, dashboard
+  // JSON, and the cfg the input bridge consumes.
+  {
+    longan::host_settings s;
+    CHECK(s.pad_remap.empty() && !s.pad_swap_sticks && s.pad_deadzone == 0 &&
+              s.pad_sensitivity == 100 && s.pad_trigger_threshold == 0,
+          "remap defaults are identity");
+    const int n = s.apply_ini(
+        "pad_remap=a=b,b=a\npad_swap_sticks=1\npad_invert_ry=true\n"
+        "pad_trigger_threshold=999\npad_deadzone=99\npad_sensitivity=1\n");
+    CHECK(n == 6 && s.pad_remap == "a=b,b=a" && s.pad_swap_sticks &&
+              s.pad_invert_ry && s.pad_trigger_threshold == 254 &&
+              s.pad_deadzone == 50 && s.pad_sensitivity == 10,
+          "remap keys parse and clamp");
+    longan::host_settings back;
+    back.apply_ini(s.to_ini());
+    CHECK(back.pad_remap == "a=b,b=a" && back.pad_swap_sticks &&
+              back.pad_invert_ry && back.pad_trigger_threshold == 254 &&
+              back.pad_deadzone == 50 && back.pad_sensitivity == 10,
+          "remap keys round-trip through to_ini");
+    longan::host_settings stock;
+    CHECK(stock.to_ini().find("pad_remap") == std::string::npos &&
+              stock.to_ini().find("pad_deadzone") == std::string::npos &&
+              stock.to_ini().find("pad_swap") == std::string::npos,
+          "identity remap writes no remap keys (stock ini unchanged)");
+
+    const std::string json = longan::dashboard_settings_json(s);
+    CHECK(json.find("\"pad_remap\":\"a=b,b=a\"") != std::string::npos &&
+              json.find("\"pad_swap_sticks\":true") != std::string::npos &&
+              json.find("\"pad_deadzone\":50") != std::string::npos,
+          "dashboard JSON exposes remap keys");
+    longan::host_settings dash;
+    CHECK(longan::apply_dashboard_settings(
+              "{\"pad_remap\":\"x=y\",\"pad_invert_ly\":true,"
+              "\"pad_sensitivity\":150}",
+              dash) &&
+              dash.pad_remap == "x=y" && dash.pad_invert_ly &&
+              dash.pad_sensitivity == 150,
+          "dashboard JSON applies remap keys");
+
+    longan::settings_load(root);
+    const std::string titles = root + "/remap-titles";
+    CHECK(longan::settings_write_profile_stub(titles, "remapdemo") == 1,
+          "remap profile stub written");
+    CHECK(read_file(titles + "/tiramisu.profile.ini")
+                  .find("# pad_remap=") != std::string::npos,
+          "profile stub documents the remap keys");
+    {
+      FILE* f = fopen((titles + "/tiramisu.profile.ini").c_str(), "wb");
+      fputs("pad_remap=a=b,b=a\npad_invert_ry=1\npad_deadzone=20\n", f);
+      fclose(f);
+    }
+    longan::settings_load_profile("", titles);
+    const trt_pad_remap_cfg cfg = longan::trt_settings_pad_remap();
+    CHECK(cfg.button_map[12] == 0x2000 && cfg.button_map[13] == 0x1000 &&
+              cfg.invert_ry && cfg.deadzone_pct == 20 &&
+              cfg.sensitivity_pct == 100,
+          "per-title profile builds the remap cfg");
+    longan::settings_clear_profile();
+    CHECK(trt_pad_remap_is_identity(longan::trt_settings_pad_remap()),
+          "clearing the profile restores identity remap");
+  }
+
 #ifdef _WIN32
   RemoveDirectoryA(root.c_str());
 #else

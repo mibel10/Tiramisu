@@ -245,6 +245,13 @@ constexpr const wchar_t* k_setting_help[] = {
     L"Sets the capture frame rate. Present follows the game's own frame rate.",
     L"Opens a form for feature requests and bug reports.",
     L"Show artwork when you focus or hover over a game. Off keeps your theme.",
+    L"Games see the left and right sticks swapped. Per-title profiles can override.",
+    L"Inverts the left stick vertical axis in games.",
+    L"Inverts the right stick vertical axis in games (camera invert).",
+    L"Games see LT and RT swapped.",
+    L"Trigger pull below this reads as released; above it rescales. 0 is off.",
+    L"Extra stick deadzone games see, for drift or games with none. 0 is off.",
+    L"Stick sensitivity games see. 100 is unchanged.",
 };
 static_assert(std::size(k_setting_help) == k_settings_total_rows);
 

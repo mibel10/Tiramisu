@@ -2,7 +2,7 @@
 // Automated regression tests for controller-first UI overhaul:
 //   1. Launch Failed modal: default Dismiss focus, B/A dismiss, L/R button focus
 //      cycling, focus trap, and game selection focus restoration.
-//   2. Settings two-zone navigation: 100% reachability of all 40 rows (0..39,
+//   2. Settings two-zone navigation: 100% reachability of all 47 rows (0..46,
 //      including previously orphaned row 28 "Play startup animation"), sidebar
 //      category navigation + Reset Defaults reachability, automatic viewport
 //      scrolling across 15-row Display section, and B back-out semantics.
@@ -66,7 +66,7 @@ static void test_launch_failure_modal() {
 static void test_settings_100pct_reachability_and_scroll() {
   using namespace longan;
 
-  // Verify exact bijection: every row 0..39 appears in exactly one section.
+  // Verify exact bijection: every row 0..46 appears in exactly one section.
   std::array<int, k_settings_total_rows> seen{};
   int total_listed = 0;
   for (int s = 0; s < k_settings_section_count; ++s) {
@@ -74,14 +74,14 @@ static void test_settings_100pct_reachability_and_scroll() {
     CHECK(sec.row_count > 0 && sec.row_count <= 16, "section row count valid");
     for (int r = 0; r < sec.row_count; ++r) {
       const int id = sec.rows[r];
-      CHECK(id >= 0 && id < k_settings_total_rows, "row id in bounds 0..39");
+      CHECK(id >= 0 && id < k_settings_total_rows, "row id in bounds 0..46");
       if (id >= 0 && id < k_settings_total_rows) ++seen[id];
       ++total_listed;
     }
   }
-  CHECK(total_listed == k_settings_total_rows, "all 40 settings listed across sections");
+  CHECK(total_listed == k_settings_total_rows, "all 47 settings listed across sections");
   for (int id = 0; id < k_settings_total_rows; ++id) {
-    CHECK(seen[id] == 1, "each setting row 0..39 appears exactly once (incl. row 28)");
+    CHECK(seen[id] == 1, "each setting row 0..46 appears exactly once (incl. row 28)");
   }
 
   // Walk EVERY single setting AND Reset Defaults using ONLY D-pad + A + B!
@@ -125,7 +125,7 @@ static void test_settings_100pct_reachability_and_scroll() {
   }
 
   CHECK(static_cast<int>(visited_rows.size()) == k_settings_total_rows,
-        "100% of all 40 settings reached via D-pad");
+        "100% of all 47 settings reached via D-pad");
 
   // After the 7th section, Down landed directly on Reset Defaults (index 7)!
   CHECK(nav.on_reset_button(), "D-pad reaches Reset Defaults button in sidebar");

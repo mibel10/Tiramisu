@@ -43,6 +43,28 @@ keyboard-backed gamepad when none is connected. In KBM mode the guest
 gamepad route is disabled. Verify the intended input source on the console.
 [Input policy](../src/host/input_policy.h)
 
+## Controller remap
+
+Remap keys work globally in `settings.ini` and per title in a profile;
+defaults are identity, so a title with no remap keys sees the physical
+pad unchanged. Remap is guest-facing only (XInput, DirectInput,
+GameInput, WinRT and Steam pad reads all see the same remapped pad);
+dashboard navigation and pad-as-mouse are not remapped.
+
+| Key | Effect |
+| --- | --- |
+| `pad_remap=a=b,b=a` | Button map. Names: `a b x y lb rb ls rs start back dpad_up dpad_down dpad_left dpad_right guide` (aliases `menu view l3 r3 l1 r1`); target `none` disables a button. Resolved in one step, so swaps do not chain. |
+| `pad_swap_sticks=1` | Left and right sticks swap. |
+| `pad_invert_lx/ly/rx/ry=1` | Invert that guest-visible axis (after the stick swap). |
+| `pad_swap_triggers=1` | LT and RT swap. |
+| `pad_trigger_threshold=0..254` | Pull at or below the threshold reads released; above it rescales so full pull still reads full. `0` is off. |
+| `pad_deadzone=0..50` | Extra axial deadzone (%) on the raw axes games see, rescaled. `0` is off (games apply their own). |
+| `pad_sensitivity=10..200` | Raw-axis sensitivity (%). `100` is unchanged. |
+
+Swap/invert-Y/trigger/deadzone/sensitivity are also rows in the TV
+Input settings and the web dashboard; the button map and invert-X are
+profile/web only.
+
 ## Settings to test on the title's route
 
 | Setting | What to measure |
