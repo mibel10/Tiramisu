@@ -252,6 +252,33 @@ bool telemetry_funnel_audio_started();
 void telemetry_funnel_save();
 void telemetry_funnel_save_ms(int64_t ms);  // test seam
 
+// Hang heartbeat (2026-12-22, telemetry Slice 5): longest stretch with
+// no guest progress (real present / real input / funnel stage mark;
+// frame-gen generated presents and clean_exit are NOT progress) while
+// the session is alive. Once a session began, every launch/crash record
+// always emits the reserved ingest keys hung (0/1), no_progress_secs
+// (longest stretch, whole secs, cap 86400) and heartbeat_stale_secs
+// (0 on a concluded record; >0 is reserved for next-launch
+// reconstruction of an unconcluded session, which is NOT implemented
+// here -- no heartbeat state is persisted, so a host death that never
+// concludes still leaves no record). hung=1 only when a no-progress
+// stretch reaches >=60 s while alive (latched by the watchdog tick or
+// closed by later progress); a clean exit (returned/guest_exit code 0)
+// always reports hung=0, with no_progress_secs still telling the truth
+// about the longest stretch. No-session records carry none of the keys
+// (not measured). The watchdog thread runs ONLY when crash_report
+// opt-in is on at begin_session (and stops if it is turned off, the
+// session concludes, or a new session begins); the in-memory progress
+// timestamps themselves are counts/times only, like the funnel, and
+// records still queue only under the existing opt-in gate.
+inline constexpr int64_t k_telemetry_hang_threshold_ms = 60000;
+inline constexpr int64_t k_telemetry_heartbeat_cap_secs = 86400;
+// Watchdog tick at ms since begin_session: latches longest stretch /
+// hung for the current open stretch. Also the deterministic test seam.
+void telemetry_heartbeat_tick_ms(int64_t ms);
+// True while a watchdog thread is running for the current session.
+bool telemetry_heartbeat_watchdog_running();
+
 // Random per-install UUID v4 at LocalState\telemetry\anon_id.txt.
 // Returns empty when opted_in is false or local_state is empty.
 std::string telemetry_get_or_create_anon_id(const std::string& local_state,
