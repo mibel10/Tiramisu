@@ -280,6 +280,12 @@ void trt_gpu_derive_tfx_camera_from_of(
     u32 row_pitch_bytes, const trt_tfx_rect* hud_rects, u32 hud_rect_count,
     int camera_disabled, int scene_changed, trt_tfx_camera_result* out);
 
+// Create the guest swapchain from a DXGI_SWAP_CHAIN_DESC (the exact
+// call shape D3D11CreateDeviceAndSwapChain uses). Shared with the
+// D3D10 bridge's CreateDeviceAndSwapChain[1].
+int trt_bridge_create_swapchain_from_desc(const void* dxgi_swap_chain_desc,
+                                          void** out_swapchain);
+
 // Register d3d11.dll / dxgi.dll as BUILTIN with the bridge functions.
 int trt_bridge_register_d3d(void);
 

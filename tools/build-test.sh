@@ -671,6 +671,12 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_d3d8"
 "$out/test_d3d8" "$out/guest_d3d8.exe"
 
+# --- 20b. d3d10: D3D10/10.1 -> host D3D11 bridge (R3 slice 1) --------------
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_d3d10.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_d3d10"
+"$out/test_d3d10"
+
 # --- 21. openal: the OpenAL 1.1 -> console sink bridge (M7) ------------------
 rm -f "$out/openal32.lib"
 "$LLD_LINK" /lib /def:src/guest/openal32.def /out:"$out/openal32.lib" /machine:x64 /noentry

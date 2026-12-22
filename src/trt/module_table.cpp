@@ -297,7 +297,8 @@ bool is_overridable_module(const char* name) {
       "bcrypt.dll", "sechost.dll", "rpcrt4.dll", "kernelbase.dll",
       "ucrtbase.dll", "vcruntime140.dll", "vcruntime140_1.dll",
       "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
-      "combase.dll", "dwrite.dll", "d2d1.dll", "d3d10.dll", "d3d12.dll",
+      "combase.dll", "dwrite.dll", "d2d1.dll", "d3d10.dll", "d3d10_1.dll",
+      "d3d10core.dll", "d3d12.dll",
       "dxgi.dll", "steam_api.dll", "steam_api64.dll", "steamclient64.dll",
       "amd_ags_x64.dll", "amd_ags_x86.dll",
   };
@@ -1192,6 +1193,11 @@ struct mod_default { const char* name; trt_route route; };
 const mod_default k_defaults[] = {
     // ---- graphics / presentation (console ships these) ----
     {"d3d11.dll", TRT_ROUTE_SYSTEM},
+    // D3D10/10.1: no console DLL; the bridge translates onto the host
+    // D3D11 device (bridge_d3d10.cpp). BUILTIN, never SYSTEM/STUB.
+    {"d3d10.dll", TRT_ROUTE_BUILTIN},
+    {"d3d10_1.dll", TRT_ROUTE_BUILTIN},
+    {"d3d10core.dll", TRT_ROUTE_BUILTIN},
     // Xbox UWP ships D3D12 (UWP app model; DirectStorage sits on it).
     // Provenance: Xbox UWP D3D12 is exposed through the API set schema and
     // LoadLibrary("d3d12.dll") resolves in the AppContainer.
