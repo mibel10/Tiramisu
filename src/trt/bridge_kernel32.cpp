@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <memory>
 #include "trt.h"
+#include "codepage.h"
 #include "cxx_eh.h"
 #include "pe.h"
 #include "thunk.h"
@@ -5710,32 +5711,58 @@ void trt_fls_on_thread_exit(void) {
 
 // ---- code pages / string type / locale-ish strings (CRT init probes) ----
 int TRT_STDCALL trt_GetCPInfo(u32 codepage, void* cpinfo) {
-  if (!cpinfo) return 0;
-  // Win64 CPINFO is 4+2+12=18 bytes (+2 pad => sizeof 20; winnls.h:
-  // MAX_DEFAULTCHAR=2, MAX_LEADBYTES=12 — NOT 126; 126 is a misread of the
-  // MAX_LEADBYTES=12 — NOT 126; 126 is a misread of the lead-RANGE byte
-  // pairs). Writing more here corrupts the caller's stack: the MSVC CRT
-  // passes a frame-local CPINFO with its /GS cookie 0x18 bytes past the
-  // buffer start, and a 132-byte memset zeroed that cookie — every corpus
-  // DLL + OrTMM died in __raise_securityfailure (int 0x29) at CRT locale
-  // init from exactly this overwrite (pinned live under gdb: watchpoint on
-  // the cookie slot fired inside this bridge at the 0x44-wide movups run).
+  if (!cpinfo) { trt_SetLastError(87); return 0; }
+  // Win64 CPINFO is 4+2+12=18 bytes (+2 pad => sizeof 20). Writing more
+  // corrupts the caller's stack: the MSVC CRT passes a frame-local CPINFO
+  // with its /GS cookie 0x18 bytes past the buffer start, and a wide memset
+  // here once zeroed that cookie (every corpus DLL died in
+  // __raise_securityfailure at CRT locale init).
+  // Honesty (2026-12-22): answers come from the real conversion tables in
+  // codepage.cpp — DBCS max/lead ranges only for codepages that actually
+  // decode as DBCS, DefaultChar '?' (was zeroed), and an unimplemented
+  // codepage FAILS instead of claiming max-char 2.
+  trt_cp_info_out info;
+  if (!trt_cp_get_info(codepage, &info)) { trt_SetLastError(87); return 0; }
   struct cpinfo_x { u32 max_size; u8 default_char[2]; u8 lead[12]; };
   static_assert(sizeof(cpinfo_x) == 20, "CPINFO is 18 bytes + 2 pad on x64");
   cpinfo_x* ci = (cpinfo_x*)cpinfo;
   memset(ci, 0, sizeof(cpinfo_x));
-  ci->max_size = codepage == 65001 ? 4 : (codepage == 0 || codepage == 1252 ? 1 : 2);
-  // .161: fill the LeadByte ranges for DBCS codepages (was: all zeros, so
-  // the CRT saw no lead bytes for Shift-JIS). Writes stay inside the
-  // 12-byte lead array -- the /GS-cookie warning above still holds.
-  if (codepage == 932) {
-    const u8 lead[12] = {0x81, 0x9F, 0xE0, 0xFC, 0, 0, 0, 0, 0, 0, 0, 0};
-    memcpy(ci->lead, lead, sizeof(lead));
-  } else if (codepage == 936 || codepage == 949 || codepage == 950) {
-    const u8 lead[12] = {0x81, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    memcpy(ci->lead, lead, sizeof(lead));
-  }
-  boot_log("kernel32: GetCPInfo answered (single/double-byte by codepage)");
+  ci->max_size = info.max_char_size;
+  memcpy(ci->default_char, info.default_char, 2);
+  memcpy(ci->lead, info.lead_byte, 12);
+  return 1;
+}
+
+// GetCPInfoExW/A(codepage, flags, CPINFOEX*): CPINFO + UnicodeDefaultChar
+// (offset 18) + CodePage (20) + CodePageName[260] (24). W = 544 bytes,
+// A = 284 bytes.
+int TRT_STDCALL trt_GetCPInfoExW(u32 codepage, u32 flags, void* cpinfo) {
+  if (!cpinfo || flags != 0) { trt_SetLastError(87); return 0; }
+  trt_cp_info_out info;
+  if (!trt_cp_get_info(codepage, &info)) { trt_SetLastError(87); return 0; }
+  u8* b = (u8*)cpinfo;
+  memset(b, 0, 544);
+  *(u32*)(b + 0) = info.max_char_size;
+  memcpy(b + 4, info.default_char, 2);
+  memcpy(b + 6, info.lead_byte, 12);
+  *(u16*)(b + 18) = info.unicode_default_char;
+  *(u32*)(b + 20) = info.codepage;
+  for (int i = 0; info.name[i] && i < 259; ++i)
+    *(u16*)(b + 24 + 2 * i) = (u16)(u8)info.name[i];
+  return 1;
+}
+int TRT_STDCALL trt_GetCPInfoExA(u32 codepage, u32 flags, void* cpinfo) {
+  if (!cpinfo || flags != 0) { trt_SetLastError(87); return 0; }
+  trt_cp_info_out info;
+  if (!trt_cp_get_info(codepage, &info)) { trt_SetLastError(87); return 0; }
+  u8* b = (u8*)cpinfo;
+  memset(b, 0, 284);
+  *(u32*)(b + 0) = info.max_char_size;
+  memcpy(b + 4, info.default_char, 2);
+  memcpy(b + 6, info.lead_byte, 12);
+  *(u16*)(b + 18) = info.unicode_default_char;
+  *(u32*)(b + 20) = info.codepage;
+  for (int i = 0; info.name[i] && i < 259; ++i) b[24 + i] = info.name[i];
   return 1;
 }
 
@@ -12061,6 +12088,8 @@ static const trt_named_fn k_kernel32_fns[] = {
   {"FlsSetValue", (void*)&trt_FlsSetValue},
   {"FlsFree", (void*)&trt_FlsFree},
   {"GetCPInfo", (void*)&trt_GetCPInfo},
+  {"GetCPInfoExW", (void*)&trt_GetCPInfoExW},
+  {"GetCPInfoExA", (void*)&trt_GetCPInfoExA},
   {"GetConsoleCP", (void*)&trt_GetConsoleCP},
   {"GetConsoleOutputCP", (void*)&trt_GetConsoleOutputCP},
   {"GetStringTypeW", (void*)&trt_GetStringTypeW},

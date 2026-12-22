@@ -2791,6 +2791,14 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   if (effective_exe != exe) {
     trt_images_register_alias(img, exe.c_str());
   }
+  // Windows loader: the exe's RT_MANIFEST becomes the process-default
+  // activation context before entry runs. This is also where
+  // <activeCodePage>UTF-8</activeCodePage> takes effect (GetACP/CP_ACP);
+  // without it UTF-8-manifest titles mojibake through CP1252. Embedded
+  // manifest only; an external .manifest sidecar is not read yet.
+  if (trt_actctx_install_process_default(trt_images_handle(img))) {
+    longan::log_line("host: process-default manifest installed");
+  }
   if (armed_mods > 0) {
     const auto preload_plugins = longan::mod_mgr_collect_preload_dlls(
         g_local_state, game_dir, name, img->is_pe32 != 0);

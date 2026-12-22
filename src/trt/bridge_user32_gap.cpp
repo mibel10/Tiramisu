@@ -3186,6 +3186,7 @@ int TRT_STDCALL trt_DrawEdge(void* dc, i32* rect, u32 edge, u32 flags) {
 }
 struct text_params { u32 size; i32 tab, left, right; u32 drawn; };
 extern "C" int TRT_STDCALL trt_MultiByteToWideChar(u32,u32,const char*,int,u16*,int);
+extern "C" int TRT_STDCALL trt_WideCharToMultiByte(u32,u32,const u16*,int,char*,int,const char*,void*);
 static int draw_extended(void* dc, const void* text, i32 count, i32* rect,
                          u32 flags, text_params* params, bool wide) {
   if (!rect || !text || count < -1 || count > 32767 ||
@@ -3205,7 +3206,12 @@ static int draw_extended(void* dc, const void* text, i32 count, i32* rect,
   std::vector<u16> tmp;
   if (!wide) {
     tmp.resize(count + 1);
-    if (count && trt_MultiByteToWideChar(0,0,(const char*)text,count,tmp.data(),count) != count) return 0;
+    if (count) {
+      // Wide count can be < byte count under a DBCS/UTF-8 active codepage.
+      const int n = trt_MultiByteToWideChar(0,0,(const char*)text,count,tmp.data(),count);
+      if (n <= 0) return 0;
+      count = n;
+    }
     text = tmp.data();
   }
   const int height = trt_gdi_draw_text(dc,(const u16*)text,count,rc,flags);
@@ -3232,13 +3238,15 @@ void* TRT_STDCALL trt_DialogBoxIndirectParamA(void*,const void* tmpl,void*,void*
 }
 int TRT_STDCALL trt_OemToCharA(const char* src,char* dest) {
   if (!src || !dest) { trt_SetLastError(87); return 0; }
-  // Guest OEM 437 -> ANSI 1252. Unrepresentable glyphs use the ANSI fallback.
-  static constexpr u8 high[] = {199,252,233,226,228,224,229,231,234,235,232,239,238,236,196,197,201,230,198,244,246,242,251,249,255,214,220,162,163,165,63,131,225,237,243,250,241,209,170,186,191,63,172,189,188,161,171,187,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,223,63,63,63,63,181,63,63,63,63,63,63,63,63,63,63,177,63,63,63,63,247,63,176,63,183,63,63,178,63,160};
-  for (;;) {
-    u8 ch=(u8)*src++;
-    *dest++=(char)(ch<128 ? ch : high[ch-128]);
-    if (!ch) return 1;
-  }
+  // OEM 437 -> active ANSI codepage through the real tables (was a
+  // hardcoded 437->1252 byte map, wrong under a UTF-8/DBCS manifest ACP).
+  const int wn = trt_MultiByteToWideChar(437,0,src,-1,nullptr,0);
+  if (wn <= 0) return 0;
+  std::vector<u16> w((size_t)wn);
+  if (trt_MultiByteToWideChar(437,0,src,-1,w.data(),wn) != wn) return 0;
+  const int mn = trt_WideCharToMultiByte(0,0,w.data(),-1,nullptr,0,nullptr,nullptr);
+  if (mn <= 0) return 0;
+  return trt_WideCharToMultiByte(0,0,w.data(),-1,dest,mn,nullptr,nullptr) == mn ? 1 : 0;
 }
 extern "C" int TRT_GUEST_ABI trt_GetTextExtentPoint32W(void*,const u16*,int,void*);
 u32 TRT_STDCALL trt_GetTabbedTextExtentW(void* dc,const u16* s,int n,int tabs,const int* stops) {

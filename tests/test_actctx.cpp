@@ -50,6 +50,7 @@ static const char* kManifest =
     "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>\n"
     "    <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\n"
     "    <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\n"
+    "    <activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>\n"
     "  </windowsSettings></application>\n"
     "</assembly>\n";
 
@@ -121,6 +122,7 @@ int main() {
   trt_actctx_info ai;
   CHECK(trt_actctx_current_info(&ai) == 1);
   CHECK(ai.common_controls_v6 == 1 && ai.long_path_aware == 1);
+  CHECK(ai.active_codepage == 0);  // standalone TU: codepage weak refs absent
   CHECK(ai.run_level == 3 && ai.dependency_count == 1 && ai.dpi_aware == 1);
 
   void* cur = nullptr;
@@ -143,6 +145,8 @@ int main() {
   u64 wr = 0;
   const u16 key[] = {'l','o','n','g','P','a','t','h','A','w','a','r','e',0};
   CHECK(k_QueryActCtxSettingsW(0, nullptr, nullptr, key, val, 16, &wr) == 1 && wr == 5 && val[0] == 't');
+  const u16 acpkey[] = {'a','c','t','i','v','e','C','o','d','e','P','a','g','e',0};
+  CHECK(k_QueryActCtxSettingsW(0, nullptr, nullptr, acpkey, val, 16, &wr) == 1 && wr == 6 && val[0] == 'U');
   const u16 nokey[] = {'n','o','p','e',0};
   CHECK(k_QueryActCtxSettingsW(0, nullptr, nullptr, nokey, val, 16, &wr) == 0 &&
         g_last_error == kErrSxsKeyNotFound);
