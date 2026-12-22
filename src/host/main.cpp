@@ -2400,6 +2400,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
              "No supported Windows executable found for %s", exe.c_str());
     return r;
   }
+  longan::telemetry_perf_mark_phase(longan::perf_phase::synthesize);
   longan::settings_set_game_needs_tfx(
       synth_prof.needs_tfx_upscale, synth_prof.needs_tfx_mode,
       synth_prof.needs_tfx_internal_width, synth_prof.needs_tfx_internal_height,
@@ -2678,6 +2679,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     FNA3D_PrepareWindowAttributes();
     trt_trace("TRACE PrepareWindowAttributes ok");
     checkpoint_phase(longan::launch_phase::managed_runtime);
+    longan::telemetry_perf_mark_phase(longan::perf_phase::load);
     longan::launch_stage_set(longan::launch_stage::starting);
     r.map_rc = trt_mono_run(&mcfg, nullptr, 0, nullptr);
     if (r.map_rc != TRT_OK) {
@@ -2780,6 +2782,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     }
     return r;
   }
+  longan::telemetry_perf_mark_phase(longan::perf_phase::load);
   checkpoint_phase(longan::launch_phase::native_sealing);
   r.map_rc = trt_seal_image(&be, img);
   if (r.map_rc != TRT_OK) {

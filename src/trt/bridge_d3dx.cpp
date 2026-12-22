@@ -40,7 +40,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <new>
+
+extern "C" void trt_telemetry_perf_shader(uint64_t duration_us, int ok)
+    __attribute__((weak));
+
+namespace {
+// Shader-compile counter (perf audit fix #1) for guest D3DX compiles,
+// which bypass the host bytecode cache.
+inline void perf_note_compile(std::chrono::steady_clock::time_point t0,
+                              int hr) {
+  if (!trt_telemetry_perf_shader) return;
+  trt_telemetry_perf_shader(
+      static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - t0)
+              .count()),
+      hr == 0 ? 1 : 0);
+}
+}  // namespace
 
 extern "C" {
 
@@ -505,11 +525,13 @@ int TRT_GUEST_ABI dx11_CompileFromMemory(const char* src_data, size_t src_len,
     if (out_hr) *out_hr = k_e_invalidarg;
     return k_e_invalidarg;
   }
+  const auto perf_t0 = std::chrono::steady_clock::now();
   int hr = g_real_d3dcompile
                ? g_real_d3dcompile(src_data, src_len, src_name, defines,
                                    includes, entry, target, flags1, flags2,
                                    out_code, out_errors)
                : (int)0x80004001u;  // E_NOTIMPL when compiler not bound
+  if (g_real_d3dcompile) perf_note_compile(perf_t0, hr);
   if (out_hr) *out_hr = hr;
   return hr;
 }
@@ -535,9 +557,11 @@ int TRT_GUEST_ABI dx11_CompileFromFileW(const u16* path, const void* defines,
     free(src);
     return k_e_notimpl;
   }
+  const auto perf_t0 = std::chrono::steady_clock::now();
   const int hr = g_real_d3dcompile(src, bytes, defines, includes, nullptr,
                                    entry, target, flags, flags2, out_code,
                                    out_errors);
+  perf_note_compile(perf_t0, hr);
   free(src);
   char line[128];
   snprintf(line, sizeof(line), "d3dx: CompileFromFile(%s) hr=0x%x",

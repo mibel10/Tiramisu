@@ -8,6 +8,7 @@
 #include "settings.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -91,6 +92,67 @@ std::vector<std::string> g_session_progress;
 std::unordered_set<std::string> g_session_progress_seen;
 std::deque<std::string> g_session_events;
 
+// Perf instrumentation state (audit fix #1). Atomics only: present/IO/shader
+// hot paths must not take g_session_mu. Reset by telemetry_begin_session;
+// inactive (summary empty, marks ignored) until the first session begins,
+// so records assembled without a session carry no perf lines.
+// g_perf_start is written only in perf_reset (launch setup, guest not yet
+// running) and read by phase/present marks thereafter.
+std::atomic<bool> g_perf_active{false};
+std::chrono::steady_clock::time_point g_perf_start{};
+std::array<std::atomic<int64_t>, 3> g_perf_phase_ms{};
+std::atomic<int64_t> g_perf_last_present_us{0};
+// Frame-time histogram buckets (us): <8k <17k <25k <34k <50k <100k >=100k
+// (~120fps / 60fps / 40fps / 30fps / 20fps / 10fps / slower).
+constexpr uint64_t k_perf_frame_bucket_us[6] = {8000, 17000, 25000,
+                                                34000, 50000, 100000};
+std::array<std::atomic<uint64_t>, 7> g_perf_frame_buckets{};
+std::atomic<uint64_t> g_perf_frame_count{0};
+std::atomic<uint64_t> g_perf_frame_sum_us{0};
+std::atomic<uint64_t> g_perf_frame_max_us{0};
+std::atomic<uint64_t> g_perf_shader_compiles{0};
+std::atomic<uint64_t> g_perf_shader_fails{0};
+std::atomic<uint64_t> g_perf_shader_us{0};
+std::atomic<uint64_t> g_perf_shader_max_us{0};
+std::atomic<uint64_t> g_perf_cache_hits{0};
+std::atomic<uint64_t> g_perf_cache_misses{0};
+std::atomic<uint64_t> g_perf_io_reads{0};
+std::atomic<uint64_t> g_perf_io_read_bytes{0};
+std::atomic<uint64_t> g_perf_io_writes{0};
+std::atomic<uint64_t> g_perf_io_write_bytes{0};
+std::atomic<uint64_t> g_perf_io_us{0};
+std::atomic<uint64_t> g_perf_io_max_us{0};
+
+void perf_atomic_max(std::atomic<uint64_t>& slot, uint64_t value) {
+  uint64_t cur = slot.load(std::memory_order_relaxed);
+  while (value > cur &&
+         !slot.compare_exchange_weak(cur, value, std::memory_order_relaxed)) {
+  }
+}
+
+void perf_reset() {
+  g_perf_start = std::chrono::steady_clock::now();
+  for (auto& p : g_perf_phase_ms) p.store(-1, std::memory_order_relaxed);
+  g_perf_last_present_us.store(0, std::memory_order_relaxed);
+  for (auto& b : g_perf_frame_buckets) b.store(0, std::memory_order_relaxed);
+  g_perf_frame_count.store(0, std::memory_order_relaxed);
+  g_perf_frame_sum_us.store(0, std::memory_order_relaxed);
+  g_perf_frame_max_us.store(0, std::memory_order_relaxed);
+  g_perf_shader_compiles.store(0, std::memory_order_relaxed);
+  g_perf_shader_fails.store(0, std::memory_order_relaxed);
+  g_perf_shader_us.store(0, std::memory_order_relaxed);
+  g_perf_shader_max_us.store(0, std::memory_order_relaxed);
+  g_perf_cache_hits.store(0, std::memory_order_relaxed);
+  g_perf_cache_misses.store(0, std::memory_order_relaxed);
+  g_perf_io_reads.store(0, std::memory_order_relaxed);
+  g_perf_io_read_bytes.store(0, std::memory_order_relaxed);
+  g_perf_io_writes.store(0, std::memory_order_relaxed);
+  g_perf_io_write_bytes.store(0, std::memory_order_relaxed);
+  g_perf_io_us.store(0, std::memory_order_relaxed);
+  g_perf_io_max_us.store(0, std::memory_order_relaxed);
+  g_perf_active.store(true, std::memory_order_relaxed);
+}
+
 // Diagnostic events that name WHY a launch died. Ordinary api:/ms: noise
 // must never evict these from the 10-event record tail: the Mono (36),
 // invalid-handle (69) and x86 host-fault clusters shipped detail-free
@@ -106,6 +168,7 @@ unsigned diagnostic_kind(const std::string& e) {
   if (e.rfind("exit:err=", 0) == 0) return 128;
   if (e.rfind("exit:", 0) == 0) return 16;
   if (e.rfind("dbg:", 0) == 0) return 32;
+  if (e.rfind("perf:", 0) == 0) return 256;
   return 0;
 }
 bool is_priority_event(const std::string& e) { return diagnostic_kind(e) != 0; }
@@ -434,6 +497,10 @@ std::string sanitize_short_field(std::string_view raw, size_t max_len) {
 // fault_access and fault_regs (2026-12-22 instrumentation) still need the
 // allowlist update; until it lands, the access address also rides the
 // allowlisted last_events as a priority "fault:acc=" event (main.cpp).
+// Perf instrumentation (2026-12-22) adds NO new top-level keys: its
+// "perf:..." summary lines ride the allowlisted progress/last_events
+// arrays (append_perf_summary), so no allowlist change is needed for it.
+// Promoting perf to top-level keys would need the allowlist updated first.
 std::string serialize_record_raw(const telemetry_record_fields& r) {
   std::string json;
   json.reserve(768 + (r.missing_apis.size() + r.missing_imports.size() +
@@ -864,6 +931,7 @@ std::string telemetry_leaf_name(const std::string& path) {
 }
 
 void telemetry_begin_session(const std::string& game, const std::string& exe) {
+  perf_reset();
   g_session_launches.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lk(g_session_mu);
   g_session_game = telemetry_leaf_name(game);
@@ -1045,6 +1113,198 @@ void telemetry_record_exception(uint32_t code) {
     note_event_locked(std::string("exc:") + buf);
   }
 }
+
+void telemetry_perf_mark_phase_ms(perf_phase phase, int64_t ms) {
+  if (!g_perf_active.load(std::memory_order_relaxed) || ms < 0) return;
+  auto& slot = g_perf_phase_ms[static_cast<size_t>(phase)];
+  int64_t expected = -1;
+  slot.compare_exchange_strong(expected, ms, std::memory_order_relaxed);
+}
+
+void telemetry_perf_mark_phase(perf_phase phase) {
+  if (!g_perf_active.load(std::memory_order_relaxed)) return;
+  const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - g_perf_start)
+                         .count();
+  telemetry_perf_mark_phase_ms(phase, ms > 0 ? ms : 0);
+}
+
+void telemetry_perf_frame_us(uint64_t frame_us) {
+  if (!g_perf_active.load(std::memory_order_relaxed)) return;
+  // >10s between presents is a suspend/dashboard pause, not a frame.
+  if (frame_us > 10000000ull) return;
+  size_t bucket = 6;
+  for (size_t i = 0; i < 6; ++i) {
+    if (frame_us < k_perf_frame_bucket_us[i]) { bucket = i; break; }
+  }
+  g_perf_frame_buckets[bucket].fetch_add(1, std::memory_order_relaxed);
+  g_perf_frame_count.fetch_add(1, std::memory_order_relaxed);
+  g_perf_frame_sum_us.fetch_add(frame_us, std::memory_order_relaxed);
+  perf_atomic_max(g_perf_frame_max_us, frame_us);
+}
+
+void telemetry_perf_present() {
+  if (!g_perf_active.load(std::memory_order_relaxed)) return;
+  const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - g_perf_start)
+                             .count();
+  telemetry_perf_mark_phase_ms(perf_phase::first_present, now_us / 1000);
+  const int64_t last =
+      g_perf_last_present_us.exchange(now_us, std::memory_order_relaxed);
+  if (last > 0 && now_us > last)
+    telemetry_perf_frame_us(static_cast<uint64_t>(now_us - last));
+}
+
+void telemetry_perf_shader_compile(uint64_t duration_us, bool ok) {
+  if (!g_perf_active.load(std::memory_order_relaxed)) return;
+  g_perf_shader_compiles.fetch_add(1, std::memory_order_relaxed);
+  if (!ok) g_perf_shader_fails.fetch_add(1, std::memory_order_relaxed);
+  g_perf_shader_us.fetch_add(duration_us, std::memory_order_relaxed);
+  perf_atomic_max(g_perf_shader_max_us, duration_us);
+}
+
+void telemetry_perf_shader_cache(bool hit) {
+  if (!g_perf_active.load(std::memory_order_relaxed)) return;
+  (hit ? g_perf_cache_hits : g_perf_cache_misses)
+      .fetch_add(1, std::memory_order_relaxed);
+}
+
+void telemetry_perf_io(bool write, uint64_t bytes, uint64_t duration_us) {
+  if (!g_perf_active.load(std::memory_order_relaxed)) return;
+  if (write) {
+    g_perf_io_writes.fetch_add(1, std::memory_order_relaxed);
+    g_perf_io_write_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  } else {
+    g_perf_io_reads.fetch_add(1, std::memory_order_relaxed);
+    g_perf_io_read_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
+  g_perf_io_us.fetch_add(duration_us, std::memory_order_relaxed);
+  perf_atomic_max(g_perf_io_max_us, duration_us);
+}
+
+// Line formats (positional, ms unless noted; "-" = phase not reached):
+//   perf:ph=load:<ms>,synth:<ms>,fp:<ms>
+//   perf:ft=n=<samples>,avg10=<avg ms x10>,p95=<bucket-ceiling ms>,mx=<ms>
+//   perf:fh=<b0>,<b1>,<b2>,<b3>,<b4>,<b5>,<b6>  (buckets above)
+//   perf:sh=c=<compiles>,ms=<total>,mx=<ms>,hit=<n>,miss=<n>,fail=<n>
+//   perf:io=r=<n>,rbk=<read KiB>,w=<n>,wbk=<write KiB>,ms=<total>,mx=<ms>
+// Shader cache hit/miss mixes the HLSL bytecode cache and the SPIR-V
+// translation cache (both are "served without compiling" vs not).
+std::vector<std::string> telemetry_perf_summary() {
+  std::vector<std::string> out;
+  if (!g_perf_active.load(std::memory_order_relaxed)) return out;
+  char buf[96];
+  const int64_t load = g_perf_phase_ms[0].load(std::memory_order_relaxed);
+  const int64_t synth = g_perf_phase_ms[1].load(std::memory_order_relaxed);
+  const int64_t fp = g_perf_phase_ms[2].load(std::memory_order_relaxed);
+  if (load >= 0 || synth >= 0 || fp >= 0) {
+    auto ph = [](char* dst, size_t cap, int64_t v) {
+      if (v < 0) snprintf(dst, cap, "-");
+      else snprintf(dst, cap, "%lld", static_cast<long long>(v));
+    };
+    char a[24], b[24], c[24];
+    ph(a, sizeof(a), load); ph(b, sizeof(b), synth); ph(c, sizeof(c), fp);
+    snprintf(buf, sizeof(buf), "perf:ph=load:%s,synth:%s,fp:%s", a, b, c);
+    out.emplace_back(buf);
+  }
+  const uint64_t frames = g_perf_frame_count.load(std::memory_order_relaxed);
+  if (frames > 0) {
+    const uint64_t sum = g_perf_frame_sum_us.load(std::memory_order_relaxed);
+    const uint64_t mx = g_perf_frame_max_us.load(std::memory_order_relaxed);
+    // p95 = ceiling of the bucket where the cumulative count reaches 95%
+    // (exact max when that is the open-ended top bucket).
+    static constexpr uint64_t k_ceiling_ms[6] = {8, 17, 25, 34, 50, 100};
+    const uint64_t need = (frames * 95 + 99) / 100;
+    uint64_t seen = 0, p95 = mx / 1000;
+    for (size_t i = 0; i < 7; ++i) {
+      seen += g_perf_frame_buckets[i].load(std::memory_order_relaxed);
+      if (seen >= need) { if (i < 6) p95 = k_ceiling_ms[i]; break; }
+    }
+    snprintf(buf, sizeof(buf), "perf:ft=n=%llu,avg10=%llu,p95=%llu,mx=%llu",
+             static_cast<unsigned long long>(frames),
+             static_cast<unsigned long long>(sum / frames / 100),
+             static_cast<unsigned long long>(p95),
+             static_cast<unsigned long long>(mx / 1000));
+    out.emplace_back(buf);
+    snprintf(buf, sizeof(buf), "perf:fh=%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+             static_cast<unsigned long long>(g_perf_frame_buckets[0].load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_perf_frame_buckets[1].load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_perf_frame_buckets[2].load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_perf_frame_buckets[3].load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_perf_frame_buckets[4].load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_perf_frame_buckets[5].load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_perf_frame_buckets[6].load(std::memory_order_relaxed)));
+    out.emplace_back(buf);
+  }
+  const uint64_t compiles = g_perf_shader_compiles.load(std::memory_order_relaxed);
+  const uint64_t hits = g_perf_cache_hits.load(std::memory_order_relaxed);
+  const uint64_t misses = g_perf_cache_misses.load(std::memory_order_relaxed);
+  if (compiles > 0 || hits > 0 || misses > 0) {
+    snprintf(buf, sizeof(buf),
+             "perf:sh=c=%llu,ms=%llu,mx=%llu,hit=%llu,miss=%llu,fail=%llu",
+             static_cast<unsigned long long>(compiles),
+             static_cast<unsigned long long>(
+                 g_perf_shader_us.load(std::memory_order_relaxed) / 1000),
+             static_cast<unsigned long long>(
+                 g_perf_shader_max_us.load(std::memory_order_relaxed) / 1000),
+             static_cast<unsigned long long>(hits),
+             static_cast<unsigned long long>(misses),
+             static_cast<unsigned long long>(
+                 g_perf_shader_fails.load(std::memory_order_relaxed)));
+    out.emplace_back(buf);
+  }
+  const uint64_t reads = g_perf_io_reads.load(std::memory_order_relaxed);
+  const uint64_t writes = g_perf_io_writes.load(std::memory_order_relaxed);
+  if (reads > 0 || writes > 0) {
+    snprintf(buf, sizeof(buf),
+             "perf:io=r=%llu,rbk=%llu,w=%llu,wbk=%llu,ms=%llu,mx=%llu",
+             static_cast<unsigned long long>(reads),
+             static_cast<unsigned long long>(
+                 g_perf_io_read_bytes.load(std::memory_order_relaxed) / 1024),
+             static_cast<unsigned long long>(writes),
+             static_cast<unsigned long long>(
+                 g_perf_io_write_bytes.load(std::memory_order_relaxed) / 1024),
+             static_cast<unsigned long long>(
+                 g_perf_io_us.load(std::memory_order_relaxed) / 1000),
+             static_cast<unsigned long long>(
+                 g_perf_io_max_us.load(std::memory_order_relaxed) / 1000));
+    out.emplace_back(buf);
+  }
+  for (auto& line : out) {
+    if (line.size() > 72) line.resize(72);  // server per-event cap
+  }
+  return out;
+}
+
+namespace {
+// Merge the perf summary into a record's progress/last_events within their
+// caps. Progress keeps its earliest milestones; last_events sheds ordinary
+// events first and then trailing perf lines -- priority diagnostics that
+// name why a launch died are never evicted for perf data.
+void append_perf_summary(std::vector<std::string>& progress,
+                         std::vector<std::string>& last_events) {
+  const std::vector<std::string> perf = telemetry_perf_summary();
+  if (perf.empty()) return;
+  while (progress.size() + perf.size() > k_telemetry_max_progress &&
+         !progress.empty())
+    progress.pop_back();
+  progress.insert(progress.end(), perf.begin(), perf.end());
+  std::vector<std::string> perf_events = perf;
+  while (last_events.size() + perf_events.size() >
+         k_telemetry_max_last_events) {
+    auto it = last_events.begin();
+    while (it != last_events.end() && is_priority_event(*it)) ++it;
+    if (it != last_events.end()) {
+      last_events.erase(it);
+    } else if (!perf_events.empty()) {
+      perf_events.pop_back();
+    } else {
+      break;
+    }
+  }
+  last_events.insert(last_events.end(), perf_events.begin(), perf_events.end());
+}
+}  // namespace
 
 std::vector<std::string> telemetry_session_progress(size_t max_items) {
   std::lock_guard<std::mutex> lk(g_session_mu);
@@ -1742,6 +2002,7 @@ bool telemetry_record_crash(const std::string& local_state, bool opted_in,
     r.gfx_errors = telemetry_session_gfx_errors(k_telemetry_max_gfx_errors);
     r.progress = telemetry_session_progress();
     r.last_events = telemetry_session_last_events();
+    append_perf_summary(r.progress, r.last_events);
     r.exc_seen = telemetry_session_exc_seen();
     r.peak_mem_mb = telemetry_session_peak_mem_mb();
     if (r.peak_mem_mb < r.app_mem_mb) r.peak_mem_mb = r.app_mem_mb;
@@ -1864,6 +2125,7 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
     }
     r.progress = telemetry_session_progress();
     r.last_events = telemetry_session_last_events();
+    append_perf_summary(r.progress, r.last_events);
     r.exc_seen = telemetry_session_exc_seen();
     r.peak_mem_mb = telemetry_session_peak_mem_mb();
     if (r.peak_mem_mb < r.app_mem_mb) r.peak_mem_mb = r.app_mem_mb;
@@ -2000,6 +2262,20 @@ void trt_telemetry_progress(const char* name) {
 
 void trt_telemetry_exception(uint32_t code) {
   longan::telemetry_record_exception(code);
+}
+
+void trt_telemetry_perf_present(void) { longan::telemetry_perf_present(); }
+
+void trt_telemetry_perf_io(int write, uint64_t bytes, uint64_t duration_us) {
+  longan::telemetry_perf_io(write != 0, bytes, duration_us);
+}
+
+void trt_telemetry_perf_shader(uint64_t duration_us, int ok) {
+  longan::telemetry_perf_shader_compile(duration_us, ok != 0);
+}
+
+void trt_telemetry_perf_shader_cache(int hit) {
+  longan::telemetry_perf_shader_cache(hit != 0);
 }
 
 void trt_telemetry_guard(const char* validator, uint64_t handle) {

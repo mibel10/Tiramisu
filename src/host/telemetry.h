@@ -172,6 +172,32 @@ std::vector<std::string> telemetry_session_gfx_errors(
 // e127log: last failed GetProcAddress resolutions before the exit.
 std::vector<std::string> telemetry_session_exit_gpa();
 
+// Perf instrumentation (2026-12-22, input/display+perf audit fix #1):
+// launch phase timestamps, guest frame-time histogram, shader-compile and
+// file-IO counters for the current session. Hot paths (present/IO/shader)
+// update atomics only -- no session mutex. The summary rides the existing
+// allowlisted progress/last_events string arrays as short "perf:..." lines
+// (<=72 chars each, the server per-event cap), so NO new top-level record
+// keys are introduced and no ingest allowlist change is needed. If these
+// are ever promoted to top-level keys (e.g. perf_phases/perf_frame_ms),
+// coordinate the ingest allowlist first, exactly as fault_access/fault_regs
+// still require (see FIELD CONTRACT in telemetry.cpp).
+enum class perf_phase { load, synthesize, first_present };
+// First mark wins; timestamps are ms since telemetry_begin_session.
+// load = guest PE mapped (native) / managed runtime starting;
+// synthesize = launch profile synthesized; first_present = first
+// successful guest present (also set by telemetry_perf_present).
+void telemetry_perf_mark_phase(perf_phase phase);
+// Explicit-ms variant: deterministic test seam, same first-wins rule.
+void telemetry_perf_mark_phase_ms(perf_phase phase, int64_t ms);
+void telemetry_perf_present();
+void telemetry_perf_frame_us(uint64_t frame_us);  // one frame-time sample
+void telemetry_perf_shader_compile(uint64_t duration_us, bool ok);
+void telemetry_perf_shader_cache(bool hit);
+void telemetry_perf_io(bool write, uint64_t bytes, uint64_t duration_us);
+// 0-5 "perf:..." lines; empty when the session recorded no perf data.
+std::vector<std::string> telemetry_perf_summary();
+
 // Random per-install UUID v4 at LocalState\telemetry\anon_id.txt.
 // Returns empty when opted_in is false or local_state is empty.
 std::string telemetry_get_or_create_anon_id(const std::string& local_state,
@@ -213,6 +239,10 @@ void trt_telemetry_gfx_shader_fail(void);
 void trt_telemetry_progress(const char* name);
 void trt_telemetry_exception(uint32_t code);
 void trt_telemetry_guard(const char* validator, uint64_t handle);
+void trt_telemetry_perf_present(void);
+void trt_telemetry_perf_io(int write, uint64_t bytes, uint64_t duration_us);
+void trt_telemetry_perf_shader(uint64_t duration_us, int ok);
+void trt_telemetry_perf_shader_cache(int hit);
 }
 
 #endif

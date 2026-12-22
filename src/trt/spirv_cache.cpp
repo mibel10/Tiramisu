@@ -21,6 +21,9 @@
 #include <unistd.h>
 #endif
 
+extern "C" void trt_telemetry_perf_shader_cache(int hit)
+    __attribute__((weak));
+
 namespace {
 
 std::mutex g_mu;
@@ -343,6 +346,7 @@ bool spirv_cache_load(u64 key, spirv_compile_result* out) {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) {
     bump(&spirv_cache_stats::misses);
+    if (trt_telemetry_perf_shader_cache) trt_telemetry_perf_shader_cache(0);
     return false;
   }
   std::string blob;
@@ -361,6 +365,7 @@ bool spirv_cache_load(u64 key, spirv_compile_result* out) {
     return false;
   }
   bump(&spirv_cache_stats::hits);
+  if (trt_telemetry_perf_shader_cache) trt_telemetry_perf_shader_cache(1);
   return true;
 }
 

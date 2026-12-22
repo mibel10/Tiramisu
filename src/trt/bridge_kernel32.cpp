@@ -2910,6 +2910,30 @@ static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
   return 1;
 }
 
+extern "C" void trt_telemetry_perf_io(int write, u64 bytes, u64 duration_us)
+    __attribute__((weak));
+
+// Timed wrapper: IO counters (perf audit fix #1) around the one transfer
+// implementation behind ReadFile/WriteFile/ReadFileEx/WriteFileEx.
+// Duration includes g_files_mu contention inside file_xfer_impl -- that
+// serialization is part of the streaming cost being measured. Bytes are
+// the transferred count on success, 0 on failure.
+static int file_xfer_timed(void* h, void* buf, u32 bytes, int is_write,
+                           void* overlapped, size_t* n_out, u32* io_err_out,
+                           file_completion* completion_out = nullptr) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const int ok = file_xfer_impl(h, buf, bytes, is_write, overlapped, n_out,
+                                io_err_out, completion_out);
+  if (trt_telemetry_perf_io) {
+    const u64 us = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count());
+    trt_telemetry_perf_io(is_write, ok && n_out ? *n_out : 0, us);
+  }
+  return ok;
+}
+
 static void signal_file_completion(void* overlapped, const file_completion& completion,
                                   u32 bytes) {
   extern int TRT_STDCALL trt_SetEvent(u64 handle);
@@ -2927,7 +2951,7 @@ int TRT_STDCALL trt_ReadFile(void* h, void* buf, u32 bytes, u32* read,
   size_t n = 0;
   file_completion completion;
   if (!buf || !trt_va_prepare_data_range(buf, bytes) ||
-      !file_xfer_impl(h, buf, bytes, 0, overlapped, &n, nullptr,
+      !file_xfer_timed(h, buf, bytes, 0, overlapped, &n, nullptr,
                      overlapped ? &completion : nullptr)) {
     if (read) *read = 0;
     return 0;
@@ -2957,7 +2981,7 @@ int TRT_STDCALL trt_WriteFile(void* h, const void* buf, u32 bytes, u32* written,
   size_t n = 0;
   file_completion completion;
   if (!buf || !trt_va_prepare_data_range(buf, bytes) ||
-      !file_xfer_impl(h, (void*)buf, bytes, 1, overlapped, &n, nullptr,
+      !file_xfer_timed(h, (void*)buf, bytes, 1, overlapped, &n, nullptr,
                      overlapped ? &completion : nullptr)) {
     if (written) *written = 0;
     return 0;
@@ -2985,7 +3009,7 @@ int TRT_STDCALL trt_ReadFileEx(void* h, void* buf, u32 bytes, void* overlapped,
   if (!prepare_file_ex(buf, bytes, overlapped, completion_routine)) return 0;
   size_t n = 0;
   u32 io_err = 0;
-  if (!file_xfer_impl(h, buf, bytes, 0, overlapped, &n, &io_err)) return 0;
+  if (!file_xfer_timed(h, buf, bytes, 0, overlapped, &n, &io_err)) return 0;
   trt_publish_overlapped_result(overlapped, io_err == 38u ? 0xC0000011u : 0, n);
   // MSDN: ReadFileEx ignores OVERLAPPED.hEvent; callers store cookies/this there.
   trt_queue_io_apc(completion_routine, io_err, n, overlapped);
@@ -2996,7 +3020,7 @@ int TRT_STDCALL trt_WriteFileEx(void* h, const void* buf, u32 bytes,
                                 void* overlapped, void* completion_routine) {
   if (!prepare_file_ex(buf, bytes, overlapped, completion_routine)) return 0;
   size_t n = 0;
-  if (!file_xfer_impl(h, (void*)buf, bytes, 1, overlapped, &n, nullptr)) return 0;
+  if (!file_xfer_timed(h, (void*)buf, bytes, 1, overlapped, &n, nullptr)) return 0;
   trt_publish_overlapped_result(overlapped, 0, n);
   trt_queue_io_apc(completion_routine, 0, n, overlapped);
   return 1;
