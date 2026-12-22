@@ -249,12 +249,49 @@ bool launch_verdict_read(const std::string& game_dir, launch_verdict* out) {
   return true;
 }
 
+launch_verdict_label launch_verdict_label_of(launch_verdict_state state,
+                                             bool ran_clean_before) {
+  // A clean run is proof; it outranks even a stale blocker. Without it, a
+  // scan can only ever say PROBABLY — never claim boot proof from metadata.
+  if (ran_clean_before) return launch_verdict_label::supported;
+  switch (state) {
+    case launch_verdict_state::may_not_boot:
+      return launch_verdict_label::not_supported;
+    case launch_verdict_state::should_boot:
+      return launch_verdict_label::probably_supported;
+    case launch_verdict_state::unknown:
+      break;
+  }
+  return launch_verdict_label::unknown;
+}
+
+const char* launch_verdict_label_name(launch_verdict_label label) {
+  switch (label) {
+    case launch_verdict_label::supported:
+      return "supported";
+    case launch_verdict_label::probably_supported:
+      return "probably_supported";
+    case launch_verdict_label::not_supported:
+      return "not_supported";
+    case launch_verdict_label::unknown:
+      break;
+  }
+  return "unknown";
+}
+
+bool launch_verdict_scan_caps_ready(const trt_host_caps& caps) {
+  return caps.d3d11_device != 0 && caps.compositor != 0;
+}
+
 std::string launch_verdict_why(const launch_verdict& verdict,
                                const launch_verdict_history& history) {
-  if (verdict.state == launch_verdict_state::unknown) return std::string();
-  if (verdict.state == launch_verdict_state::should_boot) return std::string();
-  // may_not_boot: name the piece, else the crash history, else the honest generic.
-  if (!verdict.detail.empty()) return verdict.detail;
+  const launch_verdict_label label =
+      launch_verdict_label_of(verdict.state, history.ran_clean_before);
+  if (label == launch_verdict_label::supported)
+    return "Booted clean on this console before.";
+  // NOT SUPPORTED names the specific missing piece first.
+  if (label == launch_verdict_label::not_supported && !verdict.detail.empty())
+    return verdict.detail;
   if (history.same_game_failed) {
     if (history.last_code != 0) {
       char buf[160];
@@ -270,20 +307,34 @@ std::string launch_verdict_why(const launch_verdict& verdict,
     }
     return "Crashed on launch the last time here.";
   }
-  return "May not boot — no specific reason recorded yet. Launching will test it.";
-}
-
-std::string launch_verdict_line(const launch_verdict& v) {
-  switch (v.state) {
-    case launch_verdict_state::should_boot:
-      return "Should boot";
-    case launch_verdict_state::may_not_boot:
-      return std::string("May not boot \xE2\x80\x94 ") +
-             (v.reason.empty() ? "the console can't run it as it is" : v.reason);
-    case launch_verdict_state::unknown:
+  switch (label) {
+    case launch_verdict_label::probably_supported:
+      return "The check found no known blocker. It hasn't booted here yet, "
+             "so the first launch is the proof.";
+    case launch_verdict_label::not_supported:
+      return "Not supported — no specific reason recorded yet. Launching "
+             "will test it.";
+    case launch_verdict_label::unknown:
+    case launch_verdict_label::supported:
       break;
   }
-  return "Unknown \xE2\x80\x94 not checked yet";
+  return "Not checked yet — no scan has run for this game. Launching will "
+         "test it.";
+}
+
+std::string launch_verdict_line(const launch_verdict& v, bool ran_clean_before) {
+  switch (launch_verdict_label_of(v.state, ran_clean_before)) {
+    case launch_verdict_label::supported:
+      return "SUPPORTED \xE2\x80\x94 booted clean here before";
+    case launch_verdict_label::probably_supported:
+      return "PROBABLY SUPPORTED \xE2\x80\x94 no known blocker found yet";
+    case launch_verdict_label::not_supported:
+      return std::string("NOT SUPPORTED \xE2\x80\x94 ") +
+             (v.reason.empty() ? "the console can't run it as it is" : v.reason);
+    case launch_verdict_label::unknown:
+      break;
+  }
+  return "Not checked yet";
 }
 
 const char* launch_verdict_state_name(launch_verdict_state state) {

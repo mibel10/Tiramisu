@@ -13,6 +13,8 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cstring>
+#include <vector>
 
 static int failures = 0;
 static int checks = 0;
@@ -30,6 +32,54 @@ static int checks = 0;
 
 static bool contains(const std::string& hay, const char* needle) {
   return hay.find(needle) != std::string::npos;
+}
+
+// Minimal but structurally real PE64 whose import directory names the given
+// modules, so the scan is exercised on an actual import table.
+static void make_pe_with_imports(const std::string& path,
+                                 const std::vector<std::string>& modules) {
+  std::vector<unsigned char> buf(0x600, 0);
+  buf[0] = 'M';
+  buf[1] = 'Z';
+  const uint32_t e_lfanew = 0x80;
+  memcpy(&buf[0x3C], &e_lfanew, 4);
+  buf[e_lfanew] = 'P';
+  buf[e_lfanew + 1] = 'E';
+  const uint16_t machine = 0x8664;  // x64
+  const uint16_t nsec = 1;
+  const uint16_t opt_size = 240;
+  memcpy(&buf[e_lfanew + 4], &machine, 2);
+  memcpy(&buf[e_lfanew + 6], &nsec, 2);
+  memcpy(&buf[e_lfanew + 20], &opt_size, 2);
+  const size_t opt = e_lfanew + 24;
+  const uint16_t magic = 0x20b;  // PE32+
+  memcpy(&buf[opt], &magic, 2);
+  const size_t dirs = opt + 112;
+  const uint32_t dir_count = 16;
+  memcpy(&buf[dirs - 4], &dir_count, 4);
+  const uint32_t imp_rva = 0x1000, imp_size = 3 * 20;
+  memcpy(&buf[dirs + 8], &imp_rva, 4);
+  memcpy(&buf[dirs + 12], &imp_size, 4);
+  const size_t sec = opt + opt_size;
+  memcpy(&buf[sec], ".idata", 6);
+  const uint32_t vsize = 0x200, va = 0x1000, raw_size = 0x200, raw_ptr = 0x400;
+  memcpy(&buf[sec + 8], &vsize, 4);
+  memcpy(&buf[sec + 12], &va, 4);
+  memcpy(&buf[sec + 16], &raw_size, 4);
+  memcpy(&buf[sec + 20], &raw_ptr, 4);
+  const uint32_t name_rva = 0x1050;
+  for (size_t i = 0; i < modules.size() && i < 8; ++i) {
+    const size_t d = 0x400 + i * 20;
+    const uint32_t n = name_rva + static_cast<uint32_t>(i * 16);
+    memcpy(&buf[d + 12], &n, 4);
+    const size_t noff = 0x400 + (n - va);
+    if (noff + modules[i].size() + 1 < buf.size())
+      memcpy(&buf[noff], modules[i].c_str(), modules[i].size());
+  }
+  FILE* f = fopen(path.c_str(), "wb");
+  if (!f) return;
+  fwrite(buf.data(), 1, buf.size(), f);
+  fclose(f);
 }
 
 // Write a profile.json beside a temp game dir. Returns the dir.
@@ -88,23 +138,56 @@ int main() {
   CHECK(!longan::launch_verdict_reason(1u << 20).empty(),
         "an unknown blocker still says something");
 
-  // --- badge wording ------------------------------------------------------
+  // --- badge wording: SUPPORTED / PROBABLY SUPPORTED / NOT SUPPORTED -----
+  using longan::launch_verdict_label;
   launch_verdict boot;
   boot.state = launch_verdict_state::should_boot;
-  CHECK(longan::launch_verdict_line(boot) == "Should boot",
-        "runnable says Should boot");
+  CHECK(contains(longan::launch_verdict_line(boot), "PROBABLY SUPPORTED"),
+        "no known blocker and no clean run is only PROBABLY SUPPORTED");
+  CHECK(!contains(longan::launch_verdict_line(boot), "SUPPORTED \xE2\x80\x94 booted"),
+        "a scan alone never claims SUPPORTED boot proof");
+  CHECK(contains(longan::launch_verdict_line(boot, true),
+                 "SUPPORTED \xE2\x80\x94 booted clean here before"),
+        "a clean run here is SUPPORTED");
 
   launch_verdict never;
-  CHECK(longan::launch_verdict_line(never) == "Unknown \xE2\x80\x94 not checked yet",
-        "no stored verdict says Unknown - not checked yet");
+  CHECK(longan::launch_verdict_line(never) == "Not checked yet",
+        "no stored verdict says Not checked yet, never a guessed label");
 
   launch_verdict blocked;
   blocked.state = launch_verdict_state::may_not_boot;
   blocked.blockers = TRT_PRE_ANTI_CHEAT;
   blocked.reason = longan::launch_verdict_flag_words(TRT_PRE_ANTI_CHEAT);
   CHECK(longan::launch_verdict_line(blocked) ==
-            "May not boot \xE2\x80\x94 uses anti-cheat the console can't run",
-        "blocked says May not boot and the reason");
+            "NOT SUPPORTED \xE2\x80\x94 uses anti-cheat the console can't run",
+        "blocked says NOT SUPPORTED and the reason");
+  CHECK(contains(longan::launch_verdict_line(blocked, true), "SUPPORTED"),
+        "a clean run outranks a stale blocker");
+
+  // --- the mapping itself, every state x clean-run combination ------------
+  CHECK(longan::launch_verdict_label_of(launch_verdict_state::should_boot,
+                                        false) ==
+            launch_verdict_label::probably_supported,
+        "should_boot without proof maps to PROBABLY SUPPORTED");
+  CHECK(longan::launch_verdict_label_of(launch_verdict_state::should_boot,
+                                        true) ==
+            launch_verdict_label::supported,
+        "should_boot with a clean run maps to SUPPORTED");
+  CHECK(longan::launch_verdict_label_of(launch_verdict_state::may_not_boot,
+                                        false) ==
+            launch_verdict_label::not_supported,
+        "may_not_boot maps to NOT SUPPORTED");
+  CHECK(longan::launch_verdict_label_of(launch_verdict_state::may_not_boot,
+                                        true) ==
+            launch_verdict_label::supported,
+        "may_not_boot with a clean run maps to SUPPORTED");
+  CHECK(longan::launch_verdict_label_of(launch_verdict_state::unknown,
+                                        false) ==
+            launch_verdict_label::unknown,
+        "unknown stays unknown, not dressed up as a guess");
+  CHECK(std::string(longan::launch_verdict_label_name(
+            launch_verdict_label::probably_supported)) == "probably_supported",
+        "label machine name for the dashboard JSON");
 
   // --- the stored record --------------------------------------------------
   launch_verdict v;
@@ -259,15 +342,27 @@ int main() {
   CHECK(contains(longan::launch_verdict_why(noline, crashed), "127"),
         "crash history names the exit code");
 
-  // No profile at all: unknown, and no reason line.
+  // Every verdict carries a plain-words reason, including unknown.
   launch_verdict unk;
   CHECK(!longan::launch_verdict_read(empty_root, &unk) &&
             unk.state == launch_verdict_state::unknown,
         "no profile is unknown (reason setup)");
-  CHECK(longan::launch_verdict_why(unk, launch_verdict_history()).empty(),
-        "unknown verdict has no reason line");
-  CHECK(longan::launch_verdict_why(boot, launch_verdict_history()).empty(),
-        "should boot has no reason line without evidence");
+  CHECK(contains(longan::launch_verdict_why(unk, launch_verdict_history()),
+                 "Not checked yet"),
+        "unknown verdict still explains itself in plain words");
+  CHECK(contains(longan::launch_verdict_why(boot, launch_verdict_history()),
+                 "no known blocker"),
+        "probably supported explains the scan found no known blocker");
+  CHECK(contains(longan::launch_verdict_why(boot, launch_verdict_history()),
+                 "first launch is the proof"),
+        "probably supported admits it is not boot proof");
+  {
+    launch_verdict_history clean;
+    clean.ran_clean_before = true;
+    CHECK(contains(longan::launch_verdict_why(blocked, clean),
+                   "Booted clean on this console before"),
+          "supported reason names the clean run");
+  }
 
   // --- the support status: pure decision, tested directly ------------------
   using longan::launch_support_evidence;
@@ -390,6 +485,62 @@ int main() {
           state == longan::launch_failure_state::none &&
           !longan::launch_has_clean_record(local_state, running.game),
           "return with no frames clears running without manufacturing clean evidence");
+  }
+
+  // --- pre-first-launch scan: a real verdict before Play is pressed -------
+  {
+    // A scan before the host can judge must not stamp NOT SUPPORTED.
+    trt_host_caps no_host{};
+    CHECK(!longan::launch_verdict_scan_caps_ready(no_host),
+          "caps without a device/compositor cannot judge a title");
+    trt_host_caps full{};
+    full.d3d11_device = 1;
+    full.d3d12_device = 1;
+    full.mono_host = 1;
+    full.compositor = 1;
+    full.audio_device = 1;
+    CHECK(longan::launch_verdict_scan_caps_ready(full),
+          "full caps can judge a title");
+
+    char scan_root[] = "/tmp/tslv_scan_XXXXXX";
+    CHECK(mkdtemp(scan_root) != nullptr, "temp scan game dir created");
+    const std::string scan_dir = scan_root;
+    make_pe_with_imports(scan_dir + "/Game.exe", {"d3d11.dll"});
+    launch_verdict scanned;
+    CHECK(!longan::launch_verdict_scan(scan_dir, "Game.exe", no_host,
+                                       &scanned) &&
+              scanned.state == launch_verdict_state::unknown,
+          "scan with unready caps leaves the verdict unknown");
+    CHECK(!longan::launch_verdict_read(scan_dir, &scanned),
+          "unready scan stores no verdict to mislead the shelf");
+
+    unsetenv("TRT_SYNTH_DRY_RUN");
+    CHECK(longan::launch_verdict_scan(scan_dir, "Game.exe", full, &scanned),
+          "pre-first-launch scan runs on metadata/imports alone");
+    CHECK(scanned.state == launch_verdict_state::should_boot,
+          "scan of a d3d11 title finds no known blocker");
+    CHECK(contains(longan::launch_verdict_line(scanned),
+                   "PROBABLY SUPPORTED"),
+          "first launch already has a real verdict, not unknown");
+    launch_verdict stored;
+    CHECK(longan::launch_verdict_read(scan_dir, &stored) &&
+              stored.state == launch_verdict_state::should_boot,
+          "scan verdict is stored for the shelf to read back");
+
+    char ac_root[] = "/tmp/tslv_scan_ac_XXXXXX";
+    CHECK(mkdtemp(ac_root) != nullptr, "temp anti-cheat game dir created");
+    const std::string ac_dir = ac_root;
+    make_pe_with_imports(ac_dir + "/Game.exe",
+                         {"d3d11.dll", "easyanticheat_x64.dll"});
+    CHECK(longan::launch_verdict_scan(ac_dir, "Game.exe", full, &scanned) &&
+              scanned.state == launch_verdict_state::may_not_boot,
+          "scan finds the anti-cheat blocker before first launch");
+    CHECK(contains(longan::launch_verdict_line(scanned), "NOT SUPPORTED") &&
+              contains(longan::launch_verdict_line(scanned), "anti-cheat"),
+          "anti-cheat scan verdict is NOT SUPPORTED with the reason");
+    CHECK(!longan::launch_verdict_why(scanned, launch_verdict_history())
+               .empty(),
+          "scan verdict carries a plain-words reason");
   }
 
   printf("\n%d checks, %d failure(s)\n", checks, failures);

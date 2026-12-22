@@ -318,9 +318,9 @@ launch_loader_state g_loader;
 // Pre-launch verdict badge for the selected game (see launch_verdict.h). The
 // shelf presenter reads it once per selection and pushes the finished
 // line here, so no frame ever touches profile.json.
-launch_verdict_state g_verdict_state = launch_verdict_state::unknown;
+launch_verdict_label g_verdict_label = launch_verdict_label::unknown;
 std::wstring g_verdict_line;
-std::wstring g_verdict_reason;  // plain-words reason under the badge; empty when none
+std::wstring g_verdict_reason;  // plain-words reason under the badge; always set with a verdict
 
 // Crash report viewer opened by the card's View log button.
 struct crash_log_state {
@@ -1517,18 +1517,25 @@ void draw_verdict_badge(float x, float y, float h) {
   // end. The shelf's shared brushes are borrowed and must not be released here.
   ID2D1SolidColorBrush* owned = nullptr;
   ID2D1Brush* ink = g_br_sub;
-  switch (g_verdict_state) {
-    case launch_verdict_state::may_not_boot:
+  switch (g_verdict_label) {
+    case launch_verdict_label::not_supported:
       // The failure card's danger red, so both halves of a verdict read alike.
       if (SUCCEEDED(g_ctx->CreateSolidColorBrush(
               D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f), &owned)) &&
           owned)
         ink = owned;
       break;
-    case launch_verdict_state::should_boot:
+    case launch_verdict_label::probably_supported:
+      // Amber: no known blocker, but no boot proof yet either.
+      if (SUCCEEDED(g_ctx->CreateSolidColorBrush(
+              D2D1::ColorF(0.949f, 0.769f, 0.353f, 1.0f), &owned)) &&
+          owned)
+        ink = owned;
+      break;
+    case launch_verdict_label::supported:
       if (g_br_accent) ink = g_br_accent;
       break;
-    case launch_verdict_state::unknown:
+    case launch_verdict_label::unknown:
     default:
       break;
   }
@@ -5817,7 +5824,7 @@ void ui_set_game_selection(int selected) {
   if (prev_sel != g_selected) {
     // The verdict belongs to the game it was read for; the shelf presenter
     // publishes the new one on the same frame, this only avoids a stale badge.
-    g_verdict_state = launch_verdict_state::unknown;
+    g_verdict_label = launch_verdict_label::unknown;
     g_verdict_line.clear();
     g_verdict_reason.clear();
   }
@@ -5840,9 +5847,9 @@ void ui_set_selected_mod_badge(std::wstring badge) {
     g_games[g_selected].mod_badge = std::move(badge);
 }
 
-void ui_set_launch_verdict(launch_verdict_state state, std::wstring line,
+void ui_set_launch_verdict(launch_verdict_label label, std::wstring line,
                            std::wstring reason) {
-  g_verdict_state = state;
+  g_verdict_label = label;
   g_verdict_line = std::move(line);
   g_verdict_reason = std::move(reason);
 }
