@@ -1085,6 +1085,9 @@ const trt_named_fn k_fns[] = {
     {"GetCommTimeouts", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
     {"SetCommTimeouts", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
     {"ClearCommError", (void*)&k_Comm3ArgsFail, TRT_IMPL_NAMED_SILENT},
+    // No serial device is emulated: named-fail so putty-class titles load.
+    {"ClearCommBreak", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
+    {"SetCommBreak", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
     {"GetCommModemStatus", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
     {"PurgeComm", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
     {"EscapeCommFunction", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},

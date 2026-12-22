@@ -1085,6 +1085,72 @@ int TRT_GUEST_ABI dx_CreateSprite(void* dev, void** out_sprite) {
   return 0;
 }
 
+// ---- D3DX8 adapters: same layouts for math/texture, but several entry
+// points differ from D3DX9 and must not share the d3dx9 signature. ----
+// D3DX8 AssembleShader/AssembleVertexShader/AssemblePixelShader:
+// (src, len, flags, ppConstants, ppShader, ppErrors) -- 6 args, no
+// defines/include (d3dx8shader.h). Constants table is not produced.
+int TRT_GUEST_ABI dx8_AssembleShader(const char* src, u32 len, u32 flags,
+                                     void** constants_out, void** code_out,
+                                     void** errors_out) {
+  if (constants_out) *constants_out = nullptr;
+  return dx_AssembleShader(src, len, nullptr, nullptr, flags, code_out,
+                           errors_out);
+}
+int TRT_GUEST_ABI dx8_check_version(u32 d3d_sdk, u32 /*d3dx_sdk*/) {
+  return d3d_sdk == 32 || d3d_sdk == 8;
+}
+// ID3DXSprite8 (12 slots): Begin(3) Draw(4) DrawTransform(5)
+// SetWorldViewLH(6) SetWorldViewRH(7) End(8) GetDevice(9) OnLost(10)
+// OnReset(11). Draw8 carries scaling/rotationCenter/rotation/translation;
+// the batcher honours translation+color (scaling/rotation not applied).
+int TRT_GUEST_ABI dx8s_Draw(void* self, void* tex, const void* src_rect,
+                            const void* /*scaling*/,
+                            const void* /*rot_center*/, float /*rotation*/,
+                            const void* translation, u32 color) {
+  float pos[3] = {0.0f, 0.0f, 0.0f};
+  if (translation) {
+    pos[0] = ((const float*)translation)[0];
+    pos[1] = ((const float*)translation)[1];
+  }
+  return dxs_Draw(self, tex, src_rect, nullptr, pos, color);
+}
+int TRT_GUEST_ABI dx8s_DrawTransform(void* self, void* tex,
+                                     const void* src_rect,
+                                     const void* matrix) {
+  float pos[3] = {0.0f, 0.0f, 0.0f};
+  if (matrix) {
+    pos[0] = ((const float*)matrix)[12];
+    pos[1] = ((const float*)matrix)[13];
+    pos[2] = ((const float*)matrix)[14];
+  }
+  return dxs_Draw(self, tex, src_rect, nullptr, pos, 0xffffffffu);
+}
+int TRT_GUEST_ABI dx8_CreateSprite(void* dev, void** out_sprite) {
+  (void)dev;
+  if (!out_sprite) return (int)0x80070057;
+  static const void* k_sprite8_vtbl[12] = {
+      (const void*)&dxs_QI,             // 0
+      (const void*)&dxs_AR,             // 1
+      (const void*)&dxs_Rel,            // 2
+      (const void*)&dxs_Begin,          // 3
+      (const void*)&dx8s_Draw,          // 4
+      (const void*)&dx8s_DrawTransform, // 5
+      (const void*)&dxs_SetWorldViewLH, // 6
+      (const void*)&dxs_SetWorldViewRH, // 7
+      (const void*)&dxs_End,            // 8
+      (const void*)&dxs_GetDevice,      // 9
+      (const void*)&dxs_OnLostDevice,   // 10
+      (const void*)&dxs_OnResetDevice,  // 11
+  };
+  sprite_obj* sp = (sprite_obj*)malloc(sizeof(sprite_obj));
+  if (!sp) return (int)0x8007000e;
+  sp->vtbl = k_sprite8_vtbl;
+  sp->ref = 1;
+  *out_sprite = sp;
+  return 0;
+}
+
 u32 TRT_GUEST_ABI dx_GetShaderVersion(const u32* fn) {
   return fn ? *fn : 0u;
 }
@@ -2872,7 +2938,58 @@ int TRT_GUEST_ABI dx_CreateFontA_real(void* dev, int height, u32 width, u32 weig
   };
   trt_module_register("d3dxof.dll", TRT_ROUTE_BUILTIN, k_d3dxof_fns,
                       sizeof(k_d3dxof_fns) / sizeof(k_d3dxof_fns[0]));
+  // D3DX8 (d3dx8_92 common, d3dx8_81 older): register only the subset whose
+  // signature/layout is identical in d3dx8 and d3dx9 (math, texture/surface
+  // load, image info, matrix stack, buffer, intersect, bounding, shapes).
+  // Effect/font/mesh-load/SH/PRT differ or are d3dx9-only and stay absent
+  // (named missing) rather than bound with a wrong arity. Differing entry
+  // points get the dx8_* adapters above.
+  {
+    static const char* const k_d3dx8_prefixes[] = {
+        "D3DXMatrix", "D3DXVec", "D3DXQuaternion", "D3DXColor", "D3DXPlane",
+        "D3DXCreateTexture", "D3DXCreateCubeTexture",
+        "D3DXCreateVolumeTexture", "D3DXGetImageInfo", "D3DXFilterTexture",
+        "D3DXLoadSurfaceFrom", "D3DXLoadVolumeFrom", "D3DXSaveTextureToFile",
+        "D3DXSaveSurfaceToFile", "D3DXIntersect", "D3DXComputeBounding",
+        "D3DXCreatePolygon", "D3DXCreateBox", "D3DXCreateCylinder",
+        "D3DXCreateSphere", "D3DXCreateTeapot", "D3DXCreateText",
+    };
+    static const char* const k_d3dx8_exact[] = {
+        "D3DXFresnelTerm", "D3DXCreateMatrixStack", "D3DXCreateBuffer",
+        "D3DXCpuOptimizations", "D3DXGetShaderVersion",
+        "D3DXDisassembleShader",
+    };
+    trt_named_fn filtered[sizeof(k_fns) / sizeof(k_fns[0])];
+    int nf = 0;
+    for (size_t i = 0; i < sizeof(k_fns) / sizeof(k_fns[0]); ++i) {
+      const char* name = k_fns[i].name;
+      bool take = false;
+      for (const char* pre : k_d3dx8_prefixes)
+        if (strncmp(name, pre, strlen(pre)) == 0) take = true;
+      for (const char* ex : k_d3dx8_exact)
+        if (strcmp(name, ex) == 0) take = true;
+      if (take) filtered[nf++] = k_fns[i];
+    }
+    static const trt_named_fn k_d3dx8_adapters[] = {
+        {"D3DXAssembleShader", (void*)&dx8_AssembleShader},
+        {"D3DXAssembleVertexShader", (void*)&dx8_AssembleShader},
+        {"D3DXAssemblePixelShader", (void*)&dx8_AssembleShader},
+        {"D3DXCreateSprite", (void*)&dx8_CreateSprite},
+        {"D3DXCheckVersion", (void*)&dx8_check_version},
+    };
+    for (const char* dll : {"d3dx8_92.dll", "d3dx8_81.dll"}) {
+      trt_module_register(dll, TRT_ROUTE_BUILTIN, filtered, nf);
+      trt_module_register(dll, TRT_ROUTE_BUILTIN, k_d3dx8_adapters,
+                          (int)(sizeof(k_d3dx8_adapters) /
+                                sizeof(k_d3dx8_adapters[0])));
+    }
+  }
   return 0;
 }
+
+// D3DX8 registration rides the d3dx9 registrar (shared subset + adapters
+// above); separate entry so callers/tests can ask for it by name. Safe to
+// call alongside trt_bridge_register_d3dx9 (module tables merge).
+int trt_bridge_register_d3dx8(void) { return trt_bridge_register_d3dx9(); }
 
 }  // extern "C"

@@ -16,6 +16,7 @@
 //   0x200 Flip accepted
 //   0x400 GetCaps reported blit capability
 //   0x800 GetDisplayMode round-trips the mode
+//   0x1000 clipper: CreateClipper + SetHWnd/GetHWnd/SetClipList/GetClipList
 typedef unsigned int u32;
 typedef int i32;
 typedef unsigned char u8;
@@ -183,6 +184,40 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
     if (((u32 GSTD (*)(void*, void*))vmethod(dd, 12))(dd, dm) == 0 &&
         *(u32*)(dm + 8) == 720 && *(u32*)(dm + 12) == 1280)
       bits |= 0x800u;
+  }
+
+  // 13. clipper: full IDirectDrawClipper vtable (ddraw.h order):
+  //     GetClipList(3) GetHWnd(4) Initialize(5) IsClipListChanged(6)
+  //     SetClipList(7) SetHWnd(8, flags+hwnd).
+  if (dd) {
+    void* clip = 0;
+    if (((u32 GSTD (*)(void*, u32, void**, void*))vmethod(dd, 4))(dd, 0, &clip,
+                                                                  0) == 0 &&
+        clip) {
+      u32 ok = 1;
+      if (((u32 GSTD (*)(void*, u32, u64))vmethod(clip, 8))(clip, 0, 0x77) != 0)
+        ok = 0;
+      u64 hwnd = 0;
+      if (((u32 GSTD (*)(void*, u64*))vmethod(clip, 4))(clip, &hwnd) != 0 ||
+          hwnd != 0x77)
+        ok = 0;
+      // RGNDATA: dwSize,iType,nCount,nRgnSize,rcBound[4],rects...
+      u32 rgn[12] = {32, 1, 1, 16, 0, 0, 640, 480, 10, 20, 30, 40};
+      if (((u32 GSTD (*)(void*, const void*, u32))vmethod(clip, 7))(clip, rgn,
+                                                                    0) != 0)
+        ok = 0;
+      u32 changed = 0;
+      if (((u32 GSTD (*)(void*, u32*))vmethod(clip, 6))(clip, &changed) != 0 ||
+          !changed)
+        ok = 0;
+      u32 back[12] = {0};
+      u32 sz = sizeof(back);
+      if (((u32 GSTD (*)(void*, void*, void*, u32*))vmethod(clip, 3))(
+              clip, 0, back, &sz) != 0 ||
+          sz != sizeof(rgn) || back[2] != 1 || back[8] != 10 || back[11] != 40)
+        ok = 0;
+      if (ok) bits |= 0x1000u;
+    }
   }
 
   return bits;

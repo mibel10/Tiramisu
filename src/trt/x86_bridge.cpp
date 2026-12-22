@@ -1144,6 +1144,9 @@ static const char* abi_module_alias(const char* mod) {
         {"shfolder", "shell32"}, {"dbgcore", "dbghelp"},
         {"imagehlp", "dbghelp"}, {"xaudio2_9redist", "xaudio2_9"},
         {"sspicli", "secur32"},
+        // D3DX8 shares the identical-signature subset of D3DX9 (Wine has no
+        // d3dx8 spec); differing entry points are overridden below.
+        {"d3dx8_92", "d3dx9_36"}, {"d3dx8_81", "d3dx9_36"},
     };
     for (const auto& a : k_alias)
         if (strcasecmp(a.from, mod) == 0) return a.to;
@@ -1165,6 +1168,8 @@ static int lookup_generated_abi(const char* module, const char* symbol,
     mod[n] = 0;
     for (size_t i = 0; i <= n; ++i)
         if (mod[i] >= 'A' && mod[i] <= 'Z') mod[i] = (char)(mod[i] - 'A' + 'a');
+    char orig_mod[64];
+    memcpy(orig_mod, mod, sizeof(orig_mod));
     const char* canon = abi_module_alias(mod);
     if (canon != mod) {
         n = strlen(canon);
@@ -1177,19 +1182,26 @@ static int lookup_generated_abi(const char* module, const char* symbol,
         n = strlen(apit);
         memcpy(mod, apit, n + 1);
     }
-    int lo = 0, hi = (int)(sizeof(k_gen_abi) / sizeof(k_gen_abi[0])) - 1;
-    while (lo <= hi) {
-        int mid = lo + (hi - lo) / 2;
-        int c = strcasecmp(k_gen_abi[mid].mod, mod);
-        if (c == 0) c = strcmp(k_gen_abi[mid].sym, symbol);
-        if (c == 0) {
-            if (cdecl_out) *cdecl_out = (int)k_gen_abi[mid].is_cdecl;
-            if (wide_out) *wide_out = k_gen_abi[mid].wide;
-            return k_gen_abi[mid].n;
+    auto search = [&](const char* m) -> int {
+        int lo = 0, hi = (int)(sizeof(k_gen_abi) / sizeof(k_gen_abi[0])) - 1;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            int c = strcasecmp(k_gen_abi[mid].mod, m);
+            if (c == 0) c = strcmp(k_gen_abi[mid].sym, symbol);
+            if (c == 0) {
+                if (cdecl_out) *cdecl_out = (int)k_gen_abi[mid].is_cdecl;
+                if (wide_out) *wide_out = k_gen_abi[mid].wide;
+                return k_gen_abi[mid].n;
+            }
+            if (c < 0) lo = mid + 1; else hi = mid - 1;
         }
-        if (c < 0) lo = mid + 1; else hi = mid - 1;
-    }
-    return -1;
+        return -1;
+    };
+    int hit = search(mod);
+    // Aliased modules may also carry their own pinned entries (d3dx8_92
+    // symbols absent from the d3dx9_36 spec it aliases to).
+    if (hit < 0 && strcmp(orig_mod, mod) != 0) hit = search(orig_mod);
+    return hit;
 }
 
 // Module and symbol strings can originate in transient guest buffers.
@@ -1730,7 +1742,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"kernel32","GetSystemInfo",1},{"kernel32","GetSystemDirectoryA",2},
         {"kernel32","GetWindowsDirectoryA",2},{"kernel32","GetTempPathA",2},
         {"kernel32","SetCurrentDirectoryA",1},{"kernel32","GetCurrentDirectoryA",2},
-        {"kernel32","GetEnvironmentVariableA",2},{"kernel32","SetEnvironmentVariableA",2},
+        {"kernel32","GetEnvironmentVariableA",3},{"kernel32","SetEnvironmentVariableA",2},
         {"kernel32","GetEnvironmentStrings",0},{"kernel32","FreeEnvironmentStringsA",1},
         {"kernel32","FindFirstFileA",2},{"kernel32","FindNextFileA",2},
         {"kernel32","FindClose",1},{"kernel32","CreateDirectoryA",2},
@@ -2042,7 +2054,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"version","GetFileVersionInfoA",4},{"version","GetFileVersionInfoW",4},
         {"version","GetFileVersionInfoExA",5},{"version","GetFileVersionInfoExW",5},
         {"version","VerQueryValueA",4},{"version","VerQueryValueW",4},
-        {"version","VerLanguageNameA",2},{"version","VerLanguageNameW",2},
+        {"version","VerLanguageNameA",3},{"version","VerLanguageNameW",3},
         // activation contexts (kernelbase forwards to kernel32)
         {"kernel32","CreateActCtxA",1},{"kernel32","CreateActCtxW",1},
         {"kernel32","AddRefActCtx",1},{"kernel32","ReleaseActCtx",1},
@@ -2068,7 +2080,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         // d3d / dxgi
         {"d3d9","Direct3DCreate9",1},{"d3d9","Direct3DCreate9Ex",2},
         {"d3d11","D3D11CreateDevice",10},{"d3d11","D3D11CreateDeviceAndSwapChain",12},
-        {"d3d12","D3D12CreateDevice",3},{"dxgi","CreateDXGIFactory",2},
+        {"d3d12","D3D12CreateDevice",4},{"dxgi","CreateDXGIFactory",2},
         {"dxgi","CreateDXGIFactory1",2},{"dxgi","CreateDXGIFactory2",3},
         {"d3dcompiler_47","D3DCompile",10},{"d3dcompiler_47","D3DCompileFromFile",7},
         // input / audio
@@ -3085,7 +3097,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"bink","BinkBufferClose",1},{"bink","BinkBufferLock",1},
         {"bink","BinkBufferOpen",4},{"bink","BinkBufferUnlock",1},
         {"bink","BinkControlBackgroundIO",2},{"bink","BinkCopyToBufferRect",11},
-        {"bink","BinkDoFrameAsyncMulti",2},{"bink","BinkDoFrameAsyncWait",2},
+        {"bink","BinkDoFrameAsyncMulti",3},{"bink","BinkDoFrameAsyncWait",2},
         {"bink","BinkGetFrameBuffersInfo",2},{"bink","BinkOpenDirectSound",2},
         {"bink","BinkOpenWithOptions",3},{"bink","BinkOpenXAudio2",2},
         {"bink","BinkRequestStopAsyncThread",1},{"bink","BinkSetFrameRate",2},
@@ -3748,6 +3760,14 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     // entry so a deliberate correction there is authoritative. The alias
     // rewrites above may have folded the module onto a sibling (mfplat -> mf,
     // winmmbase -> winmm), so try the import's own name too.
+    // D3DX8 Assemble* is 6-arg (src,len,flags,constants,shader,errors),
+    // not D3DX9's 7-arg defines/include form the alias above would give.
+    if (module_in && (mod_eq(module_in, "d3dx8_92") ||
+                      mod_eq(module_in, "d3dx8_81")) &&
+        symbol && (sym_eq(symbol, "D3DXAssembleShader") ||
+                   sym_eq(symbol, "D3DXAssembleVertexShader") ||
+                   sym_eq(symbol, "D3DXAssemblePixelShader")))
+        return 6;
     int gen = lookup_generated_abi(module, symbol, nullptr);
     if (gen < 0 && module_in != module)
         gen = lookup_generated_abi(module_in, symbol, nullptr);

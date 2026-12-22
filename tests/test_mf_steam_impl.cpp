@@ -305,7 +305,7 @@ void test_mfplat() {
 
   // ---- IMFSourceResolver & IMFByteStream ----------------------------------
   using create_resolver_fn = int(TRT_GUEST_ABI*)(void**);
-  using create_file_fn = int(TRT_GUEST_ABI*)(u32, u32, u32, const u16*, void*, void**);
+  using create_file_fn = int(TRT_GUEST_ABI*)(u32, u32, u32, const u16*, void**);
   auto p_res = (create_resolver_fn)resolve("mfplat.dll", "MFCreateSourceResolver");
   auto p_file = (create_file_fn)resolve("mfplat.dll", "MFCreateFile");
   CHECK(p_res && p_file, "mfplat resolves MFCreateSourceResolver and MFCreateFile");
@@ -324,10 +324,10 @@ void test_mfplat() {
   }
   if (p_file) {
     void* bs = nullptr;
-    // MFCreateFile takes SIX arguments: url, attributes, out. A five-argument
-    // bridge would write the object into the caller's attributes slot.
-    CHECK(p_file(1, 0, 0, nullptr, nullptr, &bs) == 0 && bs != nullptr,
-          "MFCreateFile(access, open, flags, url, attributes, out) -> byte stream");
+    // MFCreateFile takes FIVE arguments (mfapi.h): access, open, flags, url,
+    // out. There is no pAttributes parameter.
+    CHECK(p_file(1, 0, 0, nullptr, &bs) == 0 && bs != nullptr,
+          "MFCreateFile(access, open, flags, url, out) -> byte stream");
     if (bs) slot<release_fn>(bs, k_release)(bs);
 
     // A real file: the stream reports its length and hands back its bytes.
@@ -342,7 +342,7 @@ void test_mfplat() {
     for (size_t i = 0; i < sizeof(wurl) / sizeof(wurl[0]) - 1 && probe[i]; ++i)
       wurl[i] = (u16)(unsigned char)probe[i];
     void* fbs = nullptr;
-    CHECK(pf && p_file(1, 0, 0, wurl, nullptr, &fbs) == 0 && fbs != nullptr,
+    CHECK(pf && p_file(1, 0, 0, wurl, &fbs) == 0 && fbs != nullptr,
           "MFCreateFile opens the file the URL names");
     if (fbs) {
       using get_len_fn = int(TRT_GUEST_ABI*)(void*, u64*);
@@ -376,7 +376,7 @@ void test_mfplat() {
     for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]) - 1 && nope[i]; ++i)
       missing[i] = (u16)(unsigned char)nope[i];
     void* none = nullptr;
-    CHECK(p_file(1, 0, 0, missing, nullptr, &none) != 0 && none == nullptr,
+    CHECK(p_file(1, 0, 0, missing, &none) != 0 && none == nullptr,
           "MFCreateFile on a missing file returns a failure and a null stream");
     remove(probe);
   }

@@ -472,6 +472,30 @@ PINNED: dict[str, tuple[str, int, int, str]] = {
 
 # Module-scoped ordinal pins (ordinals are per-DLL, never global).
 PINNED_MOD: dict[tuple[str, str], tuple[str, int, int, str]] = {
+    # D3DX8 subset symbols absent from Wine's d3dx9_36 spec (arity from
+    # d3dx8 headers; identical in d3dx9).
+    **{
+        (m, sym): ("stdcall", n, 0, "d3dx8 headers (shared d3dx9 subset)")
+        for m in ("d3dx8_92", "d3dx8_81")
+        for sym, n in (
+            ("D3DXCreateMatrixStack", 2),
+            ("D3DXCreateTextureFromFileExA", 14),
+            ("D3DXGetShaderVersion", 1),
+            ("D3DXMatrixOrthoOffCenterRH", 7),
+            ("D3DXMatrixPerspectiveOffCenterRH", 7),
+            ("D3DXMatrixPerspectiveRH", 5),
+            ("D3DXPlaneNormalize", 2),
+            ("D3DXPlaneTransform", 3),
+            ("D3DXSaveTextureToFileInMemory", 4),
+            ("D3DXSaveTextureToFileW", 4),
+            ("D3DXVec3TransformCoord", 3),
+            ("D3DXVec4Normalize", 2),
+        )
+    },
+    ("kernel32", "ClearCommBreak"): (
+        "stdcall", 1, 0, "winbase.h ClearCommBreak(HANDLE)"),
+    ("kernel32", "SetCommBreak"): (
+        "stdcall", 1, 0, "winbase.h SetCommBreak(HANDLE)"),
     ("comctl32", "#380"): (
         "stdcall", 1, 0,
         "src/trt/bridge_comctl.cpp:170 (#380 -> trt_InitCommonControlsEx(const void*))"),
@@ -918,12 +942,27 @@ def vulkan_commands() -> dict[str, tuple[str, int]]:
     for cmd in root.iter("command"):
         name = cmd.get("name")
         if not name:
+            # Vulkan-Headers writes the entry point inside <proto><name> for
+            # core commands; the name attribute is only used for aliases and
+            # extension placeholders. Reading only the attribute drops every
+            # core command and lets the empty placeholder overwrite it with 0.
+            proto = cmd.find("proto")
+            if proto is not None:
+                name_el = proto.find("name")
+                if name_el is not None:
+                    name = (name_el.text or "").strip()
+        if not name:
             continue
         target = cmd.get("alias")
         if target:
             alias[name] = target
             continue
         params = cmd.findall("param")
+        if not params:
+            # Extension <require> placeholder (<command name="vkFoo" />) with no
+            # body; the real definition carries the parameters. Emitting the
+            # placeholder would stamp a 0-argument arity over the real entry.
+            continue
         if any((p.findtext("type") or "").strip() in VK_WIDE_PARAM_TYPES
                for p in params):
             continue  # 64-bit by value: the dispatcher cannot marshal it
@@ -1208,6 +1247,24 @@ def main() -> int:
     update_legacy_gl(entries)
     # FMOD Ex/EventSystem C++ mangled exports: wrapper arity is the ABI.
     entries.update(fmod_cpp_entries())
+    # A KHR/EXT alias can be emitted with n=0 when the registry lookup does
+    # not resolve (placeholder/parser gap). Re-assert the arity from the
+    # registry or the bridge prototype before writing so a rebuild cannot
+    # reintroduce the dispatcher's 0-argument pop.
+    for (mod, sym), _val in list(entries.items()):
+        conv, n = _val[0], _val[1]
+        if mod != "vulkan-1" or n != 0:
+            continue
+        if not any(sym.endswith(sfx) for sfx in VK_SUFFIXES):
+            continue
+        hit = vk.get(sym) or sigs.get(sym)
+        if not hit and sym.endswith("KHR"):
+            base = entries.get(("vulkan-1", sym[:-3]))
+            if base and base[1] != 0:
+                hit = base
+        if hit:
+            entries[(mod, sym)] = (hit[0], hit[1], 0)
+
     cdecl = [k for k, v in entries.items() if v[0] in ("cdecl", "varargs")]
     stdcall = [k for k, v in entries.items() if v[0] not in ("cdecl", "varargs")]
     remaining = sum(len(v) for v in unresolved.values())

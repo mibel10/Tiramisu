@@ -34,6 +34,9 @@ namespace {
 constexpr int DD_OK_ = 0;
 constexpr int E_NOTIMPL_DD = (int)0x80004001;
 constexpr int DDERR_INVALIDPARAM_ = (int)0x80070057;
+constexpr int DDERR_OUTOFMEMORY_ = (int)0x88760178;
+constexpr int DDERR_NOCLIPLIST_ = (int)0x88760233;
+constexpr int DDERR_NOCLIPPERATTACHED_ = (int)0x88760234;
 [[maybe_unused]] constexpr int DDERR_UNSUPPORTED_ = (int)0x80004025;
 
 // display mode the console host runs (the swapchain size)
@@ -57,6 +60,12 @@ struct dd_obj {
   u32 pitch;
   u32 is_primary;
   u32 locked;
+  // clipper state (kind 3) + surface's attached clipper (kind 2)
+  u64 hwnd;
+  u8* cliplist;       // owned RGNDATA copy (SetClipList), or nullptr
+  u32 cliplist_size;
+  u32 cliplist_changed;
+  dd_obj* clipper;    // surface only; retained
 };
 
 // ---- surfaces ----
@@ -94,7 +103,13 @@ u32 TRT_GUEST_ABI dd_AR(void* self) { return ++((dd_obj*)self)->refcount; }
 u32 TRT_GUEST_ABI dd_Rel(void* self) {
   dd_obj* o = (dd_obj*)self;
   if (o->refcount) --o->refcount;
+  if (o->refcount == 0 && o->kind == 3) {
+    free(o->cliplist);
+    free(o);
+    return 0;
+  }
   if (o->refcount == 0 && o->kind == 2 && o != g_primary) {
+    if (o->clipper) dd_Rel(o->clipper);
     // offscreen surface: free it now (the primary lives for the process)
     for (u32 i = 0; i < k_max_surf; ++i)
       if (g_surf[i] == o) { g_surf[i] = nullptr; break; }
@@ -104,19 +119,84 @@ u32 TRT_GUEST_ABI dd_Rel(void* self) {
   return o->refcount;
 }
 
+// ---- IDirectDrawClipper (9 slots, ddraw.h order: IUnknown 3, GetClipList,
+// GetHWnd, Initialize, IsClipListChanged, SetClipList, SetHWnd). The old
+// object carried an IUnknown-only table, so the first call past Release read
+// a stale vtable entry. NOTE: b04-t26's 7-slot SetHWnd/GetHWnd/SetRects/
+// GetRects table is not the real interface and was not ported as-is. ----
+int TRT_GUEST_ABI ddcl_GetClipList(void* self, void* /*rect*/, void* list,
+                                   u32* size) {
+  dd_obj* o = (dd_obj*)self;
+  if (!o->cliplist) return DDERR_NOCLIPLIST_;
+  if (size) {
+    if (list && *size >= o->cliplist_size)
+      memcpy(list, o->cliplist, o->cliplist_size);
+    *size = o->cliplist_size;
+  } else if (list) {
+    memcpy(list, o->cliplist, o->cliplist_size);
+  }
+  return DD_OK_;
+}
+int TRT_GUEST_ABI ddcl_GetHWnd(void* self, u64* out) {
+  if (!out) return DDERR_INVALIDPARAM_;
+  *out = ((dd_obj*)self)->hwnd;
+  return DD_OK_;
+}
+int TRT_GUEST_ABI ddcl_Initialize(void*, void*, u32) { return DD_OK_; }
+int TRT_GUEST_ABI ddcl_IsClipListChanged(void* self, u32* out) {
+  dd_obj* o = (dd_obj*)self;
+  if (!out) return DDERR_INVALIDPARAM_;
+  *out = o->cliplist_changed;
+  o->cliplist_changed = 0;
+  return DD_OK_;
+}
+int TRT_GUEST_ABI ddcl_SetClipList(void* self, const void* list, u32 /*flags*/) {
+  dd_obj* o = (dd_obj*)self;
+  free(o->cliplist);
+  o->cliplist = nullptr;
+  o->cliplist_size = 0;
+  o->cliplist_changed = 1;
+  if (!list) return DD_OK_;  // clearing the clip list
+  // RGNDATAHEADER: dwSize, iType, nCount, nRgnSize, rcBound[4]
+  const u32* hdr = (const u32*)list;
+  u32 total = 32 + hdr[3];  // header + nRgnSize bytes of rects
+  if (total < 32 || total > (1u << 20)) return DDERR_INVALIDPARAM_;
+  o->cliplist = (u8*)malloc(total);
+  if (!o->cliplist) return DDERR_OUTOFMEMORY_;
+  memcpy(o->cliplist, list, total);
+  o->cliplist_size = total;
+  return DD_OK_;
+}
+int TRT_GUEST_ABI ddcl_SetHWnd(void* self, u32 /*flags*/, u64 hwnd) {
+  ((dd_obj*)self)->hwnd = hwnd;
+  return DD_OK_;
+}
+static const void* k_clipper_vtbl[9] = {
+    (const void*)&dd_QI,                    // 0
+    (const void*)&dd_AR,                    // 1
+    (const void*)&dd_Rel,                   // 2
+    (const void*)&ddcl_GetClipList,         // 3
+    (const void*)&ddcl_GetHWnd,             // 4
+    (const void*)&ddcl_Initialize,          // 5
+    (const void*)&ddcl_IsClipListChanged,   // 6
+    (const void*)&ddcl_SetClipList,         // 7
+    (const void*)&ddcl_SetHWnd,             // 8
+};
+static dd_obj* dd_new_clipper() {
+  dd_obj* c = (dd_obj*)calloc(1, sizeof(dd_obj));
+  if (!c) return nullptr;
+  c->vtbl = k_clipper_vtbl;
+  c->refcount = 1;
+  c->kind = 3;
+  return c;
+}
+
 // ---- IDirectDraw7 (27 slots) ----
 int TRT_GUEST_ABI dd_Compact(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dd_CreateClipper(void*, u32, void** out, void*) {
   if (!out) return DDERR_INVALIDPARAM_;
-  // a bare clipper object: IUnknown-only vtable is enough for engines
-  // that just create one and hand it to SetClipper
-  static const void* k_unk_vtbl[3] = {
-      (const void*)&dd_QI, (const void*)&dd_AR, (const void*)&dd_Rel};
-  dd_obj* c = (dd_obj*)malloc(sizeof(dd_obj));
-  c->vtbl = k_unk_vtbl;
-  c->refcount = 1;
-  c->kind = 3;
-  c->pixels = nullptr;
+  dd_obj* c = dd_new_clipper();
+  if (!c) return DDERR_OUTOFMEMORY_;
   *out = c;
   return DD_OK_;
 }
@@ -154,7 +234,7 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
     }
   }
 
-  dd_obj* s = (dd_obj*)malloc(sizeof(dd_obj));
+  dd_obj* s = (dd_obj*)calloc(1, sizeof(dd_obj));
   s->vtbl = g_dds7_vtbl;
   s->refcount = 1;
   s->kind = 2;
@@ -460,9 +540,13 @@ int TRT_GUEST_ABI dds_GetCaps(void* self, void* caps) {
   }
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_GetClipper(void*, void** out) {
-  if (out) *out = nullptr;
-  return (int)0x88760233;
+int TRT_GUEST_ABI dds_GetClipper(void* self, void** out) {
+  if (!out) return DDERR_INVALIDPARAM_;
+  dd_obj* clip = ((dd_obj*)self)->clipper;
+  if (!clip) { *out = nullptr; return DDERR_NOCLIPPERATTACHED_; }
+  dd_AR(clip);
+  *out = clip;
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetColorKey(void*, u32, void*) {
   return (int)0x88760233;  // no color key set
@@ -557,7 +641,13 @@ int TRT_GUEST_ABI dds_Lock(void* self, void*, void* desc_out, u32, void*) {
 }
 int TRT_GUEST_ABI dds_ReleaseDC(void*, void*) { return DD_OK_; }
 int TRT_GUEST_ABI dds_Restore(void*) { return DD_OK_; }
-int TRT_GUEST_ABI dds_SetClipper(void*, void*) { return DD_OK_; }
+int TRT_GUEST_ABI dds_SetClipper(void* self, void* clip) {
+  dd_obj* o = (dd_obj*)self;
+  if (clip) dd_AR(clip);
+  if (o->clipper) dd_Rel(o->clipper);
+  o->clipper = (dd_obj*)clip;
+  return DD_OK_;
+}
 int TRT_GUEST_ABI dds_SetColorKey(void*, u32, void*) { return DD_OK_; }
 int TRT_GUEST_ABI dds_SetOverlayPosition(void*, i32, i32) {
   return (int)0x887601e2;
@@ -624,7 +714,7 @@ int TRT_GUEST_ABI trt_DirectDrawCreate(void* guid, void** out_dd, void*) {
   (void)guid;
   if (!out_dd) return DDERR_INVALIDPARAM_;
   if (!g_dd1) {
-    g_dd1 = (dd_obj*)malloc(sizeof(dd_obj));
+    g_dd1 = (dd_obj*)calloc(1, sizeof(dd_obj));
     g_dd1->vtbl = g_dd1_vtbl;
     g_dd1->refcount = 1;
     g_dd1->kind = 1;
@@ -641,7 +731,7 @@ int TRT_GUEST_ABI trt_DirectDrawCreateEx(void* guid, void** out_dd,
   (void)guid; (void)iid;
   if (!out_dd) return DDERR_INVALIDPARAM_;
   if (!g_dd7) {
-    g_dd7 = (dd_obj*)malloc(sizeof(dd_obj));
+    g_dd7 = (dd_obj*)calloc(1, sizeof(dd_obj));
     g_dd7->vtbl = g_dd7_vtbl;
     g_dd7->refcount = 1;
     g_dd7->kind = 1;
@@ -663,15 +753,9 @@ u32 TRT_GUEST_ABI trt_DirectDrawEnumerateA(void* cb, void* ctx) {
   return DD_OK_;
 }
 int TRT_GUEST_ABI trt_DirectDrawCreateClipper(u32, void** out, void*) {
-  // same bare clipper as the object method
   if (!out) return DDERR_INVALIDPARAM_;
-  static const void* k_unk_vtbl[3] = {
-      (const void*)&dd_QI, (const void*)&dd_AR, (const void*)&dd_Rel};
-  dd_obj* c = (dd_obj*)malloc(sizeof(dd_obj));
-  c->vtbl = k_unk_vtbl;
-  c->refcount = 1;
-  c->kind = 3;
-  c->pixels = nullptr;
+  dd_obj* c = dd_new_clipper();
+  if (!c) return DDERR_OUTOFMEMORY_;
   *out = c;
   return DD_OK_;
 }
