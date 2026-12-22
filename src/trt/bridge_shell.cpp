@@ -1965,9 +1965,13 @@ void* TRT_GUEST_ABI shell_SHBrowseForFolderA(const void* browse_info) {
 int TRT_GUEST_ABI shell_SHGetPathFromIDListW(const void* pidl, u16* path) {
   if (!path) return 0;
   path[0] = 0;
-  char p8[k_max_path];
+  char p8[1024];
   if (pidl_to_path(pidl, p8, sizeof(p8)) != 0) return 0;
-  utf8_to_utf16(p8, path, k_max_path);
+  // proper UTF-8 decode; byte-wise widening mangled non-ASCII names
+  const std::vector<u16> wide = fileop::utf8_to_utf16_str(p8);
+  const size_t n = wide.size() < k_max_path ? wide.size() : k_max_path;
+  memcpy(path, wide.data(), n * sizeof(u16));
+  path[k_max_path - 1] = 0;
   return 1;
 }
 
@@ -1980,13 +1984,12 @@ int TRT_GUEST_ABI shell_SHGetPathFromIDListA(const void* pidl, char* path) {
   return 1;
 }
 
-int TRT_GUEST_ABI shell_SHCreateItemFromParsingName(const u16* path, void* pbc,
+// Real implementation in the IShellItem section below
+// (shellitem-pidl lane); forward-declared for the registry.
+int TRT_GUEST_ABI shell_SHCreateItemFromParsingName(const u16* path,
+                                                   void* pbc,
                                                    const void* riid,
-                                                   void** ppv) {
-  (void)path; (void)pbc; (void)riid;
-  if (ppv) *ppv = nullptr;
-  return (int)0x80004001u;  // E_NOTIMPL (fail-visible)
-}
+                                                   void** ppv);
 
 int TRT_GUEST_ABI shell_SHGetPropertyStoreForWindow(void* hwnd,
                                                     const void* riid,
@@ -2229,17 +2232,17 @@ constexpr u8 k_pidl_file = 0x31;
 constexpr u8 k_pidl_csidl = 0x32;
 
 void* pidl_from_path(const char* utf8_path) {
-  u16 wide[k_max_path];
-  u32 n = 0;
-  for (; utf8_path[n] && n < k_max_path - 1; ++n) wide[n] = (u16)(u8)utf8_path[n];
-  wide[n] = 0;
-  const u16 cb = (u16)(2 + 1 + (n + 1) * 2);
+  // Proper UTF-8 decode (the old byte-wise widening mangled non-ASCII
+  // names); payload is the UTF-16 guest path, NUL-terminated.
+  const std::vector<u16> wide = fileop::utf8_to_utf16_str(utf8_path);
+  if (wide.size() > 4000) return nullptr;  // cb is a u16
+  const u16 cb = (u16)(2 + 1 + wide.size() * 2);
   const size_t total = (size_t)cb + 2;
   u8* pidl = (u8*)malloc(total);
   if (!pidl) return nullptr;
   memcpy(pidl, &cb, 2);
   pidl[2] = k_pidl_file;
-  memcpy(pidl + 3, wide, (n + 1) * 2);
+  memcpy(pidl + 3, wide.data(), wide.size() * 2);
   pidl[cb] = 0; pidl[cb + 1] = 0;
   return pidl;
 }
@@ -2256,32 +2259,81 @@ void* pidl_from_csidl(u32 csidl) {
   return pidl;
 }
 
-// Decode a Tiramisu PIDL into a UTF-8 path. Returns 0 on success.
+// Decode a Tiramisu PIDL into a UTF-8 path. Multi-item PIDLs (ILCombine /
+// ILAppendID results) join their segments: a CSIDL segment resolves to its
+// folder path, a relative file segment appends under the previous segment,
+// an absolute file segment resets the base. Returns 0 on success.
 int pidl_to_path(const void* pidl, char* out, u32 cap) {
-  if (!pidl || !out) return 1;
+  if (!pidl || !out || cap == 0) return 1;
+  out[0] = 0;
+  std::string result;
   const u8* p = (const u8*)pidl;
-  u16 cb = 0;
-  memcpy(&cb, p, 2);
-  if (cb < 3) return 1;
-  if (p[2] == k_pidl_file) {
-    const u32 max_chars = (cb - 3) / 2;
-    u32 i = 0;
-    for (; i < max_chars && i + 1 < cap; ++i) {
-      u16 ch = 0;  // unaligned: the string starts at odd offset 3
-      memcpy(&ch, p + 3 + 2 * i, 2);
-      if (!ch) break;
-      out[i] = (char)ch;
+  bool any = false;
+  for (u32 guard = 0; guard < 4096; ++guard) {
+    u16 cb = 0;
+    memcpy(&cb, p, 2);
+    if (cb == 0) break;
+    if (cb < 3) return 1;
+    std::string segment;
+    if (p[2] == k_pidl_file) {
+      const u32 max_chars = (cb - 3) / 2;
+      std::vector<u16> wide;
+      for (u32 i = 0; i < max_chars; ++i) {
+        u16 ch = 0;  // unaligned: the string starts at odd offset 3
+        memcpy(&ch, p + 3 + 2 * i, 2);
+        wide.push_back(ch);
+        if (!ch) break;
+      }
+      if (wide.empty() || wide.back() != 0) wide.push_back(0);
+      char buf[1024];
+      if (trt_utf16_to_utf8(wide.data(), buf, sizeof(buf)) != 0) return 1;
+      segment = buf;
+    } else if (p[2] == k_pidl_csidl) {
+      if (cb < 7) return 1;
+      u32 csidl = 0;
+      memcpy(&csidl, p + 3, 4);
+      char buf[k_max_path];
+      if (csidl_path(csidl, buf, sizeof(buf)) != 0) return 1;
+      segment = buf;
+    } else {
+      return 1;
     }
-    out[i] = 0;
-    return 0;
+    if (!any || (segment.size() >= 2 && segment[1] == ':')) {
+      result = segment;
+    } else {
+      while (!segment.empty() && (segment[0] == '\\' || segment[0] == '/'))
+        segment.erase(0, 1);
+      if (!result.empty() && result.back() != '\\' && result.back() != '/')
+        result += '\\';
+      result += segment;
+    }
+    any = true;
+    p += cb;
   }
-  if (p[2] == k_pidl_csidl) {
-    u32 csidl = 0;
-    memcpy(&csidl, p + 3, 4);
-    return csidl_path(csidl, out, cap);
-  }
-  return 1;
+  if (!any) return 1;
+  if (result.size() + 1 > cap) return 1;
+  memcpy(out, result.c_str(), result.size() + 1);
+  return 0;
 }
+
+// Shared IShellFolder implementation (IShellItem section below); the
+// desktop folder delegates to it with the Desktop folder path.
+namespace shellitem {
+int folder_parse_impl(const std::string& folder, const u16* name,
+                      u32* eaten, void** ppidl, u32* attrs);
+int make_enum_idlist(const std::string& guest_dir, u32 contf, void** ppv);
+int folder_bind_impl(const std::string& folder, const void* pidl,
+                     const void* riid, void** ppv);
+int folder_compare_impl(const std::string& folder, const void* a,
+                        const void* b);
+int folder_attrs_impl(const std::string& folder, u32 cidl,
+                      const void** apidl, u32* attrs);
+int folder_display_impl(const std::string& folder, const void* pidl,
+                        u32 flags, void* strret);
+int folder_set_name_impl(const std::string& folder, const void* pidl,
+                         const u16* name, u32 flags, void** ppidl);
+}  // namespace shellitem
+constexpr const char* k_desktop_path = "C:\\users\\player\\Desktop";
 
 // ---- SHGetDesktopFolder / SHOpenFolderAndSelectItems (run111) -------------
 // The desktop folder is the root of the Tiramisu PIDL namespace: parsing a
@@ -2308,73 +2360,49 @@ static u32 TRT_GUEST_ABI desk_Release(void*) { return 1; }
 static int TRT_GUEST_ABI desk_ParseDisplayName(void*, void*, void*,
                                                const u16* name, u32* eaten,
                                                void** ppidl, u32* attrs) {
-  if (!name || !ppidl) return E_INVALIDARG_;
-  *ppidl = nullptr;
-  char p8[k_max_path];
-  u32 i = 0;
-  for (; name[i] && i + 1 < k_max_path; ++i) p8[i] = (char)name[i];
-  p8[i] = 0;
-  void* pidl = pidl_from_path(p8);
-  if (!pidl) return (int)0x8007000Eu;  // E_OUTOFMEMORY
-  *ppidl = pidl;
-  if (eaten) *eaten = i;
-  if (attrs) *attrs = 0;
-  return S_OK_;
+  return shellitem::folder_parse_impl(k_desktop_path, name, eaten, ppidl,
+                                      attrs);
 }
-static int TRT_GUEST_ABI desk_EnumObjects(void*, void*, u32, void** ppenum) {
-  if (ppenum) *ppenum = nullptr;
-  return (int)0x80004001u;  // E_NOTIMPL
+static int TRT_GUEST_ABI desk_EnumObjects(void*, void*, u32 flags,
+                                          void** ppenum) {
+  if (!ppenum) return E_INVALIDARG_;
+  *ppenum = nullptr;
+  // The desktop folder enumerates the Desktop directory for real.
+  ensure_dir(k_desktop_path);
+  return shellitem::make_enum_idlist(k_desktop_path, flags, ppenum);
 }
-static int TRT_GUEST_ABI desk_BindToObject(void*, const void*, void*,
-                                           const void*, void** ppv) {
-  if (ppv) *ppv = nullptr;
-  return (int)0x80004001u;
+static int TRT_GUEST_ABI desk_BindToObject(void*, const void* pidl, void*,
+                                           const void* riid, void** ppv) {
+  return shellitem::folder_bind_impl(k_desktop_path, pidl, riid, ppv);
 }
 static int TRT_GUEST_ABI desk_CompareIDs(void*, i64, const void* a,
                                          const void* b) {
-  char pa[k_max_path], pb[k_max_path];
-  if (pidl_to_path(a, pa, sizeof(pa)) != 0 ||
-      pidl_to_path(b, pb, sizeof(pb)) != 0)
-    return E_INVALIDARG_;
-  const int c = strcmp(pa, pb);
-  if (c == 0) return S_OK_;
-  // Sign lives in the HRESULT code field (low 16 bits).
-  return c < 0 ? 0x0000FFFF : 0x00000001;
+  return shellitem::folder_compare_impl(k_desktop_path, a, b);
 }
 static int TRT_GUEST_ABI desk_CreateViewObject(void*, void*, const void*,
                                                void** ppv) {
   if (ppv) *ppv = nullptr;
   return (int)0x80004002u;  // E_NOINTERFACE: no Explorer view on console
 }
-static int TRT_GUEST_ABI desk_GetAttributesOf(void*, u32, const void**, u32* attrs) {
-  if (!attrs) return E_INVALIDARG_;
-  *attrs = 0;  // no SFGAO attributes claimed
-  return S_OK_;
+static int TRT_GUEST_ABI desk_GetAttributesOf(void*, u32 cidl,
+                                              const void** apidl,
+                                              u32* attrs) {
+  return shellitem::folder_attrs_impl(k_desktop_path, cidl, apidl, attrs);
 }
 static int TRT_GUEST_ABI desk_GetUIObjectOf(void*, void*, u32, const void**,
                                            const void*, u32*, void** ppv) {
   if (ppv) *ppv = nullptr;
   return (int)0x80004002u;
 }
-static int TRT_GUEST_ABI desk_GetDisplayNameOf(void*, const void* pidl, u32,
-                                               void* strret) {
-  if (!strret) return E_INVALIDARG_;
-  char p8[k_max_path];
-  if (pidl_to_path(pidl, p8, sizeof(p8)) != 0) return E_INVALIDARG_;
-  const u32 len = (u32)strlen(p8);
-  u16* wide = (u16*)malloc(((size_t)len + 1) * sizeof(u16));
-  if (!wide) return (int)0x8007000Eu;
-  utf8_to_utf16(p8, wide, len + 1);
-  u8* sr = (u8*)strret;  // STRRET: u32 uType, padding, union ptr at +8
-  const u32 strret_wstr = 0;
-  memcpy(sr, &strret_wstr, 4);
-  memcpy(sr + 8, &wide, sizeof(wide));
-  return S_OK_;
+static int TRT_GUEST_ABI desk_GetDisplayNameOf(void*, const void* pidl,
+                                               u32 flags, void* strret) {
+  return shellitem::folder_display_impl(k_desktop_path, pidl, flags, strret);
 }
-static int TRT_GUEST_ABI desk_SetNameOf(void*, void*, const void*, const u16*,
-                                        u32, void** ppidl) {
-  if (ppidl) *ppidl = nullptr;
-  return (int)0x80004001u;  // E_NOTIMPL: desktop namespace is read-only
+static int TRT_GUEST_ABI desk_SetNameOf(void*, void*, const void* pidl,
+                                        const u16* name, u32 flags,
+                                        void** ppidl) {
+  return shellitem::folder_set_name_impl(k_desktop_path, pidl, name, flags,
+                                         ppidl);
 }
 struct desk_vt { void* fns[13]; };
 static desk_vt g_desk_vt = {
@@ -2602,13 +2630,16 @@ u64 TRT_GUEST_ABI shell_SHGetFileInfoW(const u16* path, u32 file_attrs,
   memcpy(s + 8, &zero, 4);
   if (flags & SHGFI_ATTRIBUTES) memcpy(s + 12, &f.attributes, 4);
   if (flags & SHGFI_DISPLAYNAME) {
-    u16 w[260];
-    utf8_to_utf16(f.display, w, 260);
+    u16 w[260] = {};
+    const std::vector<u16> wd = fileop::utf8_to_utf16_str(f.display);
+    memcpy(w, wd.data(),
+           (wd.size() < 260 ? wd.size() : 260) * sizeof(u16));
     memcpy(s + 16, w, 520);
   }
   if (flags & SHGFI_TYPENAME) {
-    u16 w[80];
-    utf8_to_utf16(f.type, w, 80);
+    u16 w[80] = {};
+    const std::vector<u16> wt = fileop::utf8_to_utf16_str(f.type);
+    memcpy(w, wt.data(), (wt.size() < 80 ? wt.size() : 80) * sizeof(u16));
     memcpy(s + 536, w, 160);
   }
   return 1;
@@ -2988,10 +3019,8 @@ int TRT_GUEST_ABI shell_ILIsParent(const void* parent, const void* child,
 
 void* TRT_GUEST_ABI shell_ILCreateFromPathW(const u16* path) {
   if (!path || !path[0]) return nullptr;
-  char p8[k_max_path];
-  u32 i = 0;
-  for (; path[i] && i + 1 < k_max_path; ++i) p8[i] = (char)(path[i] & 0x7Fu);
-  p8[i] = 0;
+  char p8[1024];
+  if (trt_utf16_to_utf8(path, p8, sizeof(p8)) != 0) return nullptr;
   return pidl_from_path(p8);
 }
 
@@ -3079,9 +3108,12 @@ int TRT_GUEST_ABI shell_SHGetPathFromIDListEx(const void* pidl, u16* path,
   (void)opts;
   if (!pidl || !path || cch == 0) return 0;
   path[0] = 0;
-  char p8[k_max_path];
+  char p8[1024];
   if (pidl_to_path(pidl, p8, sizeof(p8)) != 0) return 0;
-  utf8_to_utf16(p8, path, cch);
+  const std::vector<u16> wide = fileop::utf8_to_utf16_str(p8);
+  const size_t n = wide.size() < cch ? wide.size() : cch;
+  memcpy(path, wide.data(), n * sizeof(u16));
+  path[cch - 1] = 0;
   return 1;
 }
 
@@ -3307,6 +3339,1516 @@ int TRT_GUEST_ABI shell_SHGetSpecialFolderLocation(void* hwnd, int csidl,
   return shell_SHGetFolderLocation(hwnd, csidl, nullptr, 0, ppidl);
 }
 
+
+// ---- IShellItem / PIDL depth (shellitem-pidl lane) ------------------------
+// Real path-backed shell items over the VFS guest namespace (C:\... maps
+// through trt_vfs_resolve_utf16 exactly like SHGetFolderPath/SHFileOperation)
+// plus the virtual CSIDL folders SHGetFolderLocation already mints PIDLs
+// for (Desktop/This PC/Network/...). Existence is enforced at the
+// SHCreateItemFromParsingName / SHParseDisplayName layer (real Windows
+// fails those for a missing file with ERROR_FILE_NOT_FOUND); PIDL-based
+// creation (SHCreateItemFromIDList/SHCreateShellItem) is lexical, matching
+// Windows, because the PIDL was already validated when it was minted.
+// Parked with named failures, never fake success:
+//   - unknown "::{CLSID}" namespace extensions -> E_NOTIMPL (no CLSID
+//     shell namespace on console; the classic virtual folders above are
+//     mapped both ways)
+//   - UNC parsing names -> E_NOTIMPL (no network shares exist)
+//   - relative parsing names -> E_INVALIDARG (the shell bridge models no
+//     guest current directory to resolve against)
+//   - IShellItem2 / IPropertyStore / BHID_DataObject etc -> E_NOINTERFACE
+//   - BindToHandler(BHID_EnumItems) on non-desktop virtual folders ->
+//     E_NOTIMPL (nothing to enumerate)
+namespace shellitem {
+
+constexpr int E_NOTIMPL_ = (int)0x80004001;
+constexpr int E_NOINTERFACE_ = (int)0x80004002;
+constexpr int S_FALSE_ = 1;
+constexpr int HR_FILE_NOT_FOUND = (int)0x80070002;  // HRESULT_FROM_WIN32(2)
+constexpr int HR_PATH_NOT_FOUND = (int)0x80070003;  // HRESULT_FROM_WIN32(3)
+constexpr int HR_ALREADY_EXISTS = (int)0x800700B7;  // HRESULT_FROM_WIN32(183)
+constexpr int HR_OOM = (int)0x8007000E;
+
+// SFGAO_* (shobjidl.h)
+constexpr u32 SFGAO_CANCOPY = 0x00000001;
+constexpr u32 SFGAO_CANMOVE = 0x00000002;
+constexpr u32 SFGAO_CANLINK = 0x00000004;
+constexpr u32 SFGAO_STORAGE = 0x00000008;
+constexpr u32 SFGAO_CANRENAME = 0x00000010;
+constexpr u32 SFGAO_CANDELETE = 0x00000020;
+constexpr u32 SFGAO_DROPTARGET = 0x00000100;
+constexpr u32 SFGAO_READONLY = 0x00040000;
+constexpr u32 SFGAO_STREAM = 0x00400000;
+constexpr u32 SFGAO_STORAGEANCESTOR = 0x00800000;
+constexpr u32 SFGAO_BROWSABLE = 0x08000000;
+constexpr u32 SFGAO_FILESYSANCESTOR = 0x10000000;
+constexpr u32 SFGAO_FOLDER = 0x20000000;
+constexpr u32 SFGAO_FILESYSTEM = 0x40000000;
+
+// SIGDN_* (shobjidl.h)
+constexpr u32 SIGDN_NORMALDISPLAY = 0x00000000;
+constexpr u32 SIGDN_PARENTRELATIVEPARSING = 0x80018001;
+constexpr u32 SIGDN_DESKTOPABSOLUTEPARSING = 0x80028000;
+constexpr u32 SIGDN_PARENTRELATIVEEDITING = 0x80031001;
+constexpr u32 SIGDN_DESKTOPABSOLUTEEDITING = 0x8004C000;
+constexpr u32 SIGDN_FILESYSPATH = 0x80058000;
+constexpr u32 SIGDN_URL = 0x80068000;
+constexpr u32 SIGDN_PARENTRELATIVEFORADDRESSBAR = 0x8007C001;
+constexpr u32 SIGDN_PARENTRELATIVE = 0x80080001;
+
+// SHGDN_* (shobjidl.h)
+constexpr u32 SHGDN_INFOLDER = 0x0001;
+constexpr u32 SHGDN_FORPARSING = 0x8000;
+
+// SHCONTF_* (shobjidl.h)
+constexpr u32 SHCONTF_FOLDERS = 0x0020;
+constexpr u32 SHCONTF_NONFOLDERS = 0x0040;
+constexpr u32 SHCONTF_INCLUDEHIDDEN = 0x0080;
+
+bool guid_eq(const void* a, const u8 b[16]) {
+  return a && memcmp(a, b, 16) == 0;
+}
+// IID_IUnknown {00000000-0000-0000-C000-000000000046} is NOT all-zero; the
+// desktop folder above historically also accepted all-zero. Accept both
+// spellings everywhere so a guest passing either form works.
+bool is_iunknown(const void* riid) {
+  static const u8 iid[16] = {0, 0, 0, 0, 0, 0, 0, 0,
+                             0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+  static const u8 zero[16] = {0};
+  return guid_eq(riid, iid) || guid_eq(riid, zero);
+}
+// IID_IShellItem {43826D1E-E718-42EE-BC55-A1E261C37BFE}
+bool is_ishell_item(const void* riid) {
+  static const u8 iid[16] = {0x1E, 0x6D, 0x82, 0x43, 0x18, 0xE7, 0xEE, 0x42,
+                             0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE};
+  return guid_eq(riid, iid);
+}
+// IID_IShellFolder {000214E6-0000-0000-C000-000000000046}
+bool is_ishell_folder(const void* riid) {
+  static const u8 iid[16] = {0xE6, 0x14, 0x02, 0x00, 0, 0, 0, 0,
+                             0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+  return guid_eq(riid, iid);
+}
+// IID_IEnumShellItems {70629033-E363-4A28-A567-0DB78006E6D7}
+bool is_ienum_shell_items(const void* riid) {
+  static const u8 iid[16] = {0x33, 0x90, 0x62, 0x70, 0x63, 0xE3, 0x28, 0x4A,
+                             0xA5, 0x67, 0x0D, 0xB7, 0x80, 0x06, 0xE6, 0xD7};
+  return guid_eq(riid, iid);
+}
+// IID_IEnumIDList {000214F2-0000-0000-C000-000000000046}
+bool is_ienum_idlist(const void* riid) {
+  static const u8 iid[16] = {0xF2, 0x14, 0x02, 0x00, 0, 0, 0, 0,
+                             0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+  return guid_eq(riid, iid);
+}
+// BHID_SFObject {3981E225-F559-11D3-8E3A-00C04F6837D5}
+bool is_bhid_sfobject(const void* bhid) {
+  static const u8 iid[16] = {0x25, 0xE2, 0x81, 0x39, 0x59, 0xF5, 0xD3, 0x11,
+                             0x8E, 0x3A, 0x00, 0xC0, 0x4F, 0x68, 0x37, 0xD5};
+  return guid_eq(bhid, iid);
+}
+// BHID_EnumItems {94F60519-2850-4924-AA5A-D15E84868039}
+bool is_bhid_enum_items(const void* bhid) {
+  static const u8 iid[16] = {0x19, 0x05, 0xF6, 0x94, 0x50, 0x28, 0x24, 0x49,
+                             0xAA, 0x5A, 0xD1, 0x5E, 0x84, 0x86, 0x80, 0x39};
+  return guid_eq(bhid, iid);
+}
+
+char lower_c(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+int ci_compare(const std::string& a, const std::string& b) {
+  const size_t n = a.size() < b.size() ? a.size() : b.size();
+  for (size_t i = 0; i < n; ++i) {
+    const char ca = lower_c(a[i]), cb = lower_c(b[i]);
+    if (ca != cb) return ca < cb ? -1 : 1;
+  }
+  if (a.size() == b.size()) return 0;
+  return a.size() < b.size() ? -1 : 1;
+}
+bool ci_equal(const std::string& a, const std::string& b) {
+  return ci_compare(a, b) == 0;
+}
+bool is_sep_c(char c) { return c == '\\' || c == '/'; }
+bool is_alpha_c(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+bool is_absolute_drive(const std::string& p) {
+  return p.size() >= 2 && is_alpha_c(p[0]) && p[1] == ':' &&
+         (p.size() == 2 || is_sep_c(p[2]));
+}
+
+// Lexical normalization: backslash separators, collapse repeats, resolve
+// "." / ".." without touching the filesystem, no trailing separator except
+// a drive root ("C:\"). Drive-relative "C:foo" becomes "C:\foo" (no
+// per-drive current directory is modeled).
+std::string normalize_path(const std::string& in) {
+  std::string p = in;
+  for (char& c : p)
+    if (c == '/') c = '\\';
+  std::string root;
+  size_t pos = 0;
+  if (p.size() >= 2 && is_alpha_c(p[0]) && p[1] == ':') {
+    root = p.substr(0, 2) + "\\";
+    pos = 2;
+    while (pos < p.size() && p[pos] == '\\') ++pos;
+  } else if (!p.empty() && p[0] == '\\') {
+    root = "\\";
+    while (pos < p.size() && p[pos] == '\\') ++pos;
+  }
+  std::vector<std::string> parts;
+  while (pos < p.size()) {
+    size_t next = p.find('\\', pos);
+    if (next == std::string::npos) next = p.size();
+    const std::string part = p.substr(pos, next - pos);
+    if (part == "..") {
+      if (!parts.empty()) parts.pop_back();
+    } else if (!part.empty() && part != ".") {
+      parts.push_back(part);
+    }
+    pos = next + 1;
+  }
+  std::string out = root;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i) out += '\\';
+    out += parts[i];
+  }
+  return out;
+}
+
+std::string path_basename(const std::string& p) {
+  const std::string t = normalize_path(p);
+  if (t.size() == 3 && t[1] == ':') return t;  // drive root
+  const size_t pos = t.find_last_of('\\');
+  return pos == std::string::npos ? t : t.substr(pos + 1);
+}
+std::string path_parent(const std::string& p) {
+  const std::string t = normalize_path(p);
+  if (t.size() <= 3 && t.size() >= 2 && t[1] == ':') return "";
+  const size_t pos = t.find_last_of('\\');
+  if (pos == std::string::npos) return "";
+  if (pos == 2 && t[1] == ':') return t.substr(0, 3);
+  return t.substr(0, pos);
+}
+std::string join_path(const std::string& dir, const std::string& name) {
+  if (dir.empty()) return normalize_path(name);
+  if (is_absolute_drive(name)) return normalize_path(name);
+  std::string n = name;
+  while (!n.empty() && is_sep_c(n[0])) n.erase(0, 1);
+  std::string d = normalize_path(dir);
+  if (!d.empty() && d.back() != '\\') d += '\\';
+  return normalize_path(d + n);
+}
+
+bool guest_stat(const std::string& guest, bool* is_dir, bool* readonly) {
+  std::string host;
+  if (!fileop::resolve_guest(guest, host)) return false;
+  return shfi_stat(host.c_str(), is_dir, readonly);
+}
+bool sfgao_for_path(const std::string& guest, u32* out) {
+  bool is_dir = false, readonly = false;
+  if (!guest_stat(guest, &is_dir, &readonly)) return false;
+  u32 a = SFGAO_FILESYSTEM | SFGAO_CANCOPY | SFGAO_CANMOVE |
+          SFGAO_CANRENAME | SFGAO_CANDELETE | SFGAO_CANLINK;
+  if (is_dir) {
+    a |= SFGAO_FOLDER | SFGAO_STORAGE | SFGAO_STORAGEANCESTOR |
+         SFGAO_FILESYSANCESTOR | SFGAO_BROWSABLE | SFGAO_DROPTARGET;
+  } else {
+    a |= SFGAO_STREAM;
+  }
+  if (readonly) a |= SFGAO_READONLY;
+  *out = a;
+  return true;
+}
+
+// Virtual CSIDL folders (the set SHGetFolderLocation mints CSIDL PIDLs for).
+struct virtual_folder {
+  u32 csidl;
+  const char* name;
+  const char* clsid;  // parsing-name form "::{CLSID}"
+};
+const virtual_folder k_virtual[] = {
+    {0x0000, "Desktop", "{00021400-0000-0000-C000-000000000046}"},
+    {0x0001, "Internet Explorer", "{871C5380-42A0-1069-A2EA-08002B30309D}"},
+    {0x0003, "Control Panel", "{21EC2020-3AEA-1069-A2DD-08002B30309D}"},
+    {0x0004, "Printers", "{2227A280-3AEA-1069-A2DE-08002B30309D}"},
+    {0x000A, "Recycle Bin", "{645FF040-5081-101B-9F08-00AA002F954E}"},
+    {0x0011, "This PC", "{20D04FE0-3AEA-1069-A2D8-08002B30309D}"},
+    {0x0012, "Network", "{208D2C60-3AEA-1069-A2D7-08002B30309D}"},
+    {0x0031, "Network Connections",
+     "{992CFFA0-F557-101A-88EC-00DD010CCC48}"},
+};
+const virtual_folder* virtual_by_csidl(u32 csidl) {
+  for (const virtual_folder& v : k_virtual)
+    if (v.csidl == (csidl & 0xFF)) return &v;
+  return nullptr;
+}
+const virtual_folder* virtual_by_clsid(const std::string& clsid) {
+  for (const virtual_folder& v : k_virtual)
+    if (ci_equal(clsid, v.clsid)) return &v;
+  return nullptr;
+}
+u32 sfgao_for_virtual(u32 csidl) {
+  (void)csidl;
+  return SFGAO_FOLDER | SFGAO_BROWSABLE | SFGAO_CANLINK;
+}
+
+std::string expand_env(const std::string& in) {
+  std::string out;
+  for (size_t i = 0; i < in.size();) {
+    if (in[i] == '%') {
+      const size_t end = in.find('%', i + 1);
+      if (end != std::string::npos && end > i + 1 && end - i < 128) {
+        const std::string var = in.substr(i + 1, end - i - 1);
+        char val[k_max_path];
+        if (lookup_msix_env(var.c_str(), val, sizeof(val))) {
+          out += val;
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    out.push_back(in[i++]);
+  }
+  return out;
+}
+
+// "shell:Name" / "shell:Name\sub" known-folder parsing names.
+bool shell_uri_base(const std::string& name, std::string* base,
+                    std::string* rest) {
+  struct entry { const char* name; u32 csidl; const char* path; };
+  static const entry table[] = {
+      {"Desktop", 0x0010, nullptr},
+      {"Documents", 0x0005, nullptr},
+      {"MyDocuments", 0x0005, nullptr},
+      {"Personal", 0x0005, nullptr},
+      {"Downloads", 0, "C:\\users\\player\\Downloads"},
+      {"Pictures", 0x0027, nullptr},
+      {"MyPictures", 0x0027, nullptr},
+      {"Music", 0x000D, nullptr},
+      {"MyMusic", 0x000D, nullptr},
+      {"Videos", 0x000E, nullptr},
+      {"MyVideo", 0x000E, nullptr},
+      {"AppData", 0x001A, nullptr},
+      {"LocalAppData", 0x001C, nullptr},
+      {"Profile", 0x0028, nullptr},
+      {"UserProfile", 0x0028, nullptr},
+      {"SavedGames", 0, "C:\\users\\player\\Saved Games"},
+      {"ProgramFiles", 0x0026, nullptr},
+      {"ProgramFilesX86", 0x002A, nullptr},
+      {"Windows", 0x0024, nullptr},
+      {"System", 0x0025, nullptr},
+      {"Recent", 0x0008, nullptr},
+      {"SendTo", 0x0009, nullptr},
+      {"StartMenu", 0x000B, nullptr},
+      {"Programs", 0x0002, nullptr},
+      {"Startup", 0x0007, nullptr},
+      {"Favorites", 0x0006, nullptr},
+      {"History", 0x0022, nullptr},
+      {"Cookies", 0x0021, nullptr},
+      {"Cache", 0x0020, nullptr},
+      {"CommonAppData", 0x0023, nullptr},
+      {"ProgramData", 0x0023, nullptr},
+      {"Public", 0, "C:\\Users\\Public"},
+      {"CommonDocuments", 0x002E, nullptr},
+      {"CommonDesktop", 0x0019, nullptr},
+      {"Fonts", 0x0014, nullptr},
+      {"Templates", 0x0015, nullptr},
+  };
+  const size_t sep = name.find_first_of("\\/");
+  const std::string head =
+      sep == std::string::npos ? name : name.substr(0, sep);
+  for (const entry& e : table) {
+    if (!ci_equal(head, e.name)) continue;
+    if (e.path) {
+      *base = e.path;
+    } else {
+      char p8[k_max_path];
+      if (csidl_path(e.csidl, p8, sizeof(p8)) != 0) return false;
+      *base = p8;
+    }
+    *rest = sep == std::string::npos ? "" : name.substr(sep + 1);
+    return true;
+  }
+  return false;
+}
+
+// Syntax-only parsing-name resolution. Existence is the caller's check.
+int resolve_parsing_name(const std::string& raw, std::string* path,
+                         u32* csidl, bool* is_virtual) {
+  *is_virtual = false;
+  *csidl = 0;
+  std::string name = expand_env(raw);
+  while (!name.empty() && (name.back() == ' ' || name.back() == '\t'))
+    name.pop_back();
+  if (name.empty()) return E_INVALIDARG_;
+  // \\?\C:\... extended-length prefix
+  if (name.size() > 4 && name[0] == '\\' && name[1] == '\\' &&
+      name[2] == '?' && name[3] == '\\')
+    name = name.substr(4);
+  if (name.size() >= 3 && name[0] == ':' && name[1] == ':' && name[2] == '{') {
+    const size_t close = name.find('}');
+    if (close == std::string::npos) return E_INVALIDARG_;
+    const std::string clsid = name.substr(2, close - 1);
+    const virtual_folder* v = virtual_by_clsid(clsid);
+    if (!v) {
+      char line[256];
+      snprintf(line, sizeof(line),
+               "shell: parsing name %s -> E_NOTIMPL (no CLSID shell "
+               "namespace extension on console)",
+               name.c_str());
+      log_line(line);
+      return E_NOTIMPL_;
+    }
+    if (close + 1 < name.size()) {
+      // "::{CLSID}\sub" under a virtual folder: only Desktop has a real
+      // filesystem backing here.
+      if (v->csidl != 0x0000) {
+        log_line("shell: subpath under virtual folder -> E_NOTIMPL "
+                 "(virtual folder has no filesystem backing)");
+        return E_NOTIMPL_;
+      }
+      char p8[k_max_path];
+      if (csidl_path(0x0010, p8, sizeof(p8)) != 0) return E_FAIL_;
+      *path = join_path(p8, name.substr(close + 2));
+      return S_OK_;
+    }
+    *is_virtual = true;
+    *csidl = v->csidl;
+    return S_OK_;
+  }
+  if (name.size() > 6 && ci_equal(name.substr(0, 6), "shell:")) {
+    std::string base, rest;
+    if (!shell_uri_base(name.substr(6), &base, &rest)) {
+      char line[256];
+      snprintf(line, sizeof(line),
+               "shell: parsing name %s -> E_NOTIMPL (unknown shell: "
+               "known-folder name)",
+               name.c_str());
+      log_line(line);
+      return E_NOTIMPL_;
+    }
+    if (should_create_folder(base.c_str(), false, false))
+      ensure_dir(base.c_str());
+    *path = rest.empty() ? normalize_path(base) : join_path(base, rest);
+    return S_OK_;
+  }
+  if (name.size() >= 2 && is_sep_c(name[0]) && is_sep_c(name[1])) {
+    char line[256];
+    snprintf(line, sizeof(line),
+             "shell: parsing name %s -> E_NOTIMPL (UNC/network paths do "
+             "not exist on console)",
+             name.c_str());
+    log_line(line);
+    return E_NOTIMPL_;
+  }
+  if (is_absolute_drive(name) ||
+      (name.size() >= 2 && is_alpha_c(name[0]) && name[1] == ':')) {
+    *path = normalize_path(name);
+    return S_OK_;
+  }
+  char line[256];
+  snprintf(line, sizeof(line),
+           "shell: relative parsing name %s -> E_INVALIDARG (shell bridge "
+           "models no guest current directory)",
+           name.c_str());
+  log_line(line);
+  return E_INVALIDARG_;
+}
+
+u16* alloc_wide(const std::string& utf8) {
+  const std::vector<u16> wide = fileop::utf8_to_utf16_str(utf8);
+  u16* out = (u16*)malloc(wide.size() * sizeof(u16));
+  if (!out) return nullptr;
+  memcpy(out, wide.data(), wide.size() * sizeof(u16));
+  return out;
+}
+
+int display_name_for(const std::string& path, u32 csidl, bool is_virtual,
+                     u32 sigdn, std::string* out) {
+  if (is_virtual) {
+    const virtual_folder* v = virtual_by_csidl(csidl);
+    if (!v) return E_FAIL_;
+    switch (sigdn) {
+      case SIGDN_NORMALDISPLAY:
+      case SIGDN_PARENTRELATIVE:
+      case SIGDN_PARENTRELATIVEEDITING:
+      case SIGDN_PARENTRELATIVEFORADDRESSBAR:
+      case SIGDN_PARENTRELATIVEPARSING:
+        *out = v->name;
+        return S_OK_;
+      case SIGDN_DESKTOPABSOLUTEPARSING:
+      case SIGDN_DESKTOPABSOLUTEEDITING:
+        *out = std::string("::") + v->clsid;
+        return S_OK_;
+      case SIGDN_FILESYSPATH:
+      case SIGDN_URL:
+        return E_FAIL_;  // virtual folder has no filesystem path
+      default:
+        return E_INVALIDARG_;
+    }
+  }
+  switch (sigdn) {
+    case SIGDN_NORMALDISPLAY:
+    case SIGDN_PARENTRELATIVE:
+    case SIGDN_PARENTRELATIVEEDITING:
+    case SIGDN_PARENTRELATIVEFORADDRESSBAR:
+    case SIGDN_PARENTRELATIVEPARSING:
+      *out = path_basename(path);
+      return S_OK_;
+    case SIGDN_DESKTOPABSOLUTEPARSING:
+    case SIGDN_DESKTOPABSOLUTEEDITING:
+    case SIGDN_FILESYSPATH:
+      *out = normalize_path(path);
+      return S_OK_;
+    case SIGDN_URL: {
+      std::string p = normalize_path(path);
+      for (char& c : p)
+        if (c == '\\') c = '/';
+      *out = "file:///" + p;
+      return S_OK_;
+    }
+    default:
+      return E_INVALIDARG_;
+  }
+}
+
+std::string parsing_key(const std::string& path, u32 csidl, bool is_virtual) {
+  std::string out;
+  if (display_name_for(path, csidl, is_virtual,
+                       SIGDN_DESKTOPABSOLUTEPARSING, &out) != S_OK_)
+    return path;
+  return out;
+}
+
+struct shell_item {
+  void* vtbl;
+  u32 magic;  // 'SHIT'
+  volatile long ref;
+  std::string path;  // guest path; empty when virtual
+  u32 csidl;
+  bool is_virtual;
+};
+struct shell_folder {
+  void* vtbl;
+  u32 magic;  // 'SHFL'
+  volatile long ref;
+  std::string path;  // guest folder path
+  bool is_desktop;
+};
+constexpr u32 k_item_magic = 0x54494853;    // "SHIT"
+constexpr u32 k_folder_magic = 0x4C464853;  // "SHFL"
+constexpr u32 k_enum_items_magic = 0x4E454853;  // "SHEN"
+constexpr u32 k_enum_idlist_magic = 0x4C454853;  // "SHEL"
+
+shell_item* as_item(void* p) {
+  if (!p) return nullptr;
+  shell_item* it = (shell_item*)p;
+  return it->magic == k_item_magic ? it : nullptr;
+}
+shell_folder* as_folder(void* p) {
+  if (!p) return nullptr;
+  shell_folder* f = (shell_folder*)p;
+  return f->magic == k_folder_magic ? f : nullptr;
+}
+
+extern void* g_item_vtbl[8];
+extern void* g_folder_vtbl[13];
+extern void* g_enum_items_vtbl[7];
+extern void* g_enum_idlist_vtbl[7];
+
+int make_item(const std::string& path, u32 csidl, bool is_virtual,
+              const void* riid, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (riid && !is_iunknown(riid) && !is_ishell_item(riid))
+    return E_NOINTERFACE_;
+  shell_item* it = new shell_item();
+  it->vtbl = g_item_vtbl;
+  it->magic = k_item_magic;
+  it->ref = 1;
+  it->path = is_virtual ? std::string() : normalize_path(path);
+  it->csidl = csidl;
+  it->is_virtual = is_virtual;
+  *ppv = it;
+  return S_OK_;
+}
+int make_folder(const std::string& path, bool is_desktop, const void* riid,
+                void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (riid && !is_iunknown(riid) && !is_ishell_folder(riid))
+    return E_NOINTERFACE_;
+  shell_folder* f = new shell_folder();
+  f->vtbl = g_folder_vtbl;
+  f->magic = k_folder_magic;
+  f->ref = 1;
+  f->path = normalize_path(path);
+  f->is_desktop = is_desktop;
+  *ppv = f;
+  return S_OK_;
+}
+
+struct enum_items {
+  void* vtbl;
+  u32 magic;
+  volatile long ref;
+  std::vector<std::string> children;  // full guest paths
+  size_t index;
+};
+struct enum_idlist {
+  void* vtbl;
+  u32 magic;
+  volatile long ref;
+  std::vector<std::string> names;  // child basenames (relative PIDLs)
+  size_t index;
+};
+
+// Sorted child listing of a guest folder. Returns false when the folder
+// cannot be listed (missing / not a directory / unmounted drive).
+bool list_children(const std::string& guest_dir, u32 contf, bool filter,
+                   std::vector<std::string>* names,
+                   std::vector<bool>* is_dirs) {
+  std::string host;
+  if (!fileop::resolve_guest(guest_dir, host)) return false;
+  bool is_dir = false, readonly = false;
+  if (!shfi_stat(host.c_str(), &is_dir, &readonly) || !is_dir) return false;
+  std::vector<std::string> all;
+  if (!fileop::host_list_dir(host, all)) return false;
+  const bool want_folders = !filter || (contf & SHCONTF_FOLDERS) ||
+                            !(contf & SHCONTF_NONFOLDERS);
+  const bool want_files = !filter || (contf & SHCONTF_NONFOLDERS) ||
+                          !(contf & SHCONTF_FOLDERS);
+  const bool want_hidden = !filter || (contf & SHCONTF_INCLUDEHIDDEN);
+  std::vector<std::pair<std::string, bool>> kept;
+  for (const std::string& name : all) {
+    if (!want_hidden && !name.empty() && name[0] == '.') continue;
+    std::string child_host = host;
+    if (!child_host.empty() && child_host.back() != '/' &&
+        child_host.back() != '\\')
+      child_host += '/';
+    child_host += name;
+    bool child_dir = false, child_ro = false;
+    if (!shfi_stat(child_host.c_str(), &child_dir, &child_ro)) continue;
+    if (child_dir && !want_folders) continue;
+    if (!child_dir && !want_files) continue;
+    kept.push_back({name, child_dir});
+  }
+  // Deterministic order: folders first, then case-insensitive name (the
+  // order Explorer presents and games' save lists expect).
+  for (size_t i = 1; i < kept.size(); ++i) {
+    for (size_t j = i; j > 0; --j) {
+      const auto& a = kept[j - 1];
+      const auto& b = kept[j];
+      const bool swap = (a.second != b.second)
+                            ? (!a.second && b.second)
+                            : ci_compare(a.first, b.first) > 0;
+      if (!swap) break;
+      std::swap(kept[j - 1], kept[j]);
+    }
+  }
+  names->clear();
+  if (is_dirs) is_dirs->clear();
+  for (const auto& k : kept) {
+    names->push_back(k.first);
+    if (is_dirs) is_dirs->push_back(k.second);
+  }
+  return true;
+}
+
+int make_enum_items(const std::string& guest_dir, const void* riid,
+                    void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (riid && !is_iunknown(riid) && !is_ienum_shell_items(riid))
+    return E_NOINTERFACE_;
+  std::vector<std::string> names;
+  if (!list_children(guest_dir, 0, false, &names, nullptr)) return E_FAIL_;
+  enum_items* e = new enum_items();
+  e->vtbl = g_enum_items_vtbl;
+  e->magic = k_enum_items_magic;
+  e->ref = 1;
+  e->index = 0;
+  for (const std::string& n : names)
+    e->children.push_back(join_path(guest_dir, n));
+  *ppv = e;
+  return S_OK_;
+}
+int make_enum_idlist(const std::string& guest_dir, u32 contf, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  std::vector<std::string> names;
+  if (!list_children(guest_dir, contf, true, &names, nullptr)) return E_FAIL_;
+  enum_idlist* e = new enum_idlist();
+  e->vtbl = g_enum_idlist_vtbl;
+  e->magic = k_enum_idlist_magic;
+  e->ref = 1;
+  e->index = 0;
+  e->names = names;
+  *ppv = e;
+  return S_OK_;
+}
+
+// ---- IShellItem vtable -----------------------------------------------------
+u32 TRT_GUEST_ABI item_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return (u32)E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!riid) return (u32)E_INVALIDARG_;
+  if (is_iunknown(riid) || is_ishell_item(riid)) {
+    shell_item* it = (shell_item*)self;
+    __sync_add_and_fetch(&it->ref, 1);
+    *ppv = self;
+    return 0;
+  }
+  return (u32)E_NOINTERFACE_;
+}
+u32 TRT_GUEST_ABI item_addref(void* self) {
+  return (u32)__sync_add_and_fetch(&((shell_item*)self)->ref, 1);
+}
+u32 TRT_GUEST_ABI item_release(void* self) {
+  shell_item* it = (shell_item*)self;
+  const long r = __sync_sub_and_fetch(&it->ref, 1);
+  if (r == 0) delete it;
+  return (u32)(r < 0 ? 0 : r);
+}
+int TRT_GUEST_ABI item_bind_to_handler(void* self, void* /*pbc*/,
+                                       const void* bhid, const void* riid,
+                                       void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  shell_item* it = (shell_item*)self;
+  if (is_bhid_sfobject(bhid)) {
+    if (it->is_virtual) {
+      if (it->csidl == 0x0000) {  // Desktop folder object
+        char p8[k_max_path];
+        if (csidl_path(0x0010, p8, sizeof(p8)) != 0) return E_FAIL_;
+        return make_folder(p8, true, riid, ppv);
+      }
+      log_line("shell: BindToHandler(BHID_SFObject) on virtual folder -> "
+               "E_NOTIMPL (no shell folder object for it on console)");
+      return E_NOTIMPL_;
+    }
+    bool is_dir = false, readonly = false;
+    if (!guest_stat(it->path, &is_dir, &readonly)) return HR_FILE_NOT_FOUND;
+    if (!is_dir) {
+      log_line("shell: BindToHandler(BHID_SFObject) on a file -> E_FAIL");
+      return E_FAIL_;
+    }
+    if (riid && is_ishell_item(riid)) return make_item(it->path, 0, false, riid, ppv);
+    return make_folder(it->path, false, riid, ppv);
+  }
+  if (is_bhid_enum_items(bhid)) {
+    std::string dir;
+    if (it->is_virtual) {
+      if (it->csidl != 0x0000) {
+        log_line("shell: BindToHandler(BHID_EnumItems) on virtual folder "
+                 "-> E_NOTIMPL (nothing to enumerate)");
+        return E_NOTIMPL_;
+      }
+      char p8[k_max_path];
+      if (csidl_path(0x0010, p8, sizeof(p8)) != 0) return E_FAIL_;
+      dir = p8;
+    } else {
+      bool is_dir = false, readonly = false;
+      if (!guest_stat(it->path, &is_dir, &readonly))
+        return HR_FILE_NOT_FOUND;
+      if (!is_dir) {
+        log_line("shell: BindToHandler(BHID_EnumItems) on a file -> E_FAIL");
+        return E_FAIL_;
+      }
+      dir = it->path;
+    }
+    return make_enum_items(dir, riid, ppv);
+  }
+  u32 bhid0 = 0;
+  if (bhid) memcpy(&bhid0, bhid, 4);
+  char line[192];
+  snprintf(line, sizeof(line),
+           "shell: BindToHandler BHID %08x... -> E_NOINTERFACE "
+           "(handler not modeled on console)",
+           bhid0);
+  log_line(line);
+  return E_NOINTERFACE_;
+}
+int TRT_GUEST_ABI item_get_parent(void* self, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  shell_item* it = (shell_item*)self;
+  if (it->is_virtual) {
+    if (it->csidl == 0x0000) return E_FAIL_;  // Desktop has no parent
+    return make_item("", 0x0000, true, nullptr, ppv);
+  }
+  const std::string parent = path_parent(it->path);
+  if (parent.empty()) {
+    // Drive root: parent is This PC.
+    return make_item("", 0x0011, true, nullptr, ppv);
+  }
+  return make_item(parent, 0, false, nullptr, ppv);
+}
+int TRT_GUEST_ABI item_get_display_name(void* self, u32 sigdn, u16** name) {
+  if (!name) return E_INVALIDARG_;
+  *name = nullptr;
+  shell_item* it = (shell_item*)self;
+  std::string out;
+  const int hr = display_name_for(it->path, it->csidl, it->is_virtual, sigdn,
+                                  &out);
+  if (hr != S_OK_) return hr;
+  *name = alloc_wide(out);
+  return *name ? S_OK_ : HR_OOM;
+}
+int TRT_GUEST_ABI item_get_attributes(void* self, u32 mask, u32* attrs) {
+  if (!attrs) return E_INVALIDARG_;
+  *attrs = 0;
+  shell_item* it = (shell_item*)self;
+  u32 all = 0;
+  if (it->is_virtual) {
+    all = sfgao_for_virtual(it->csidl);
+  } else if (!sfgao_for_path(it->path, &all)) {
+    return HR_FILE_NOT_FOUND;
+  }
+  *attrs = all & mask;
+  return S_OK_;
+}
+int TRT_GUEST_ABI item_compare(void* self, void* other, u32 /*hint*/,
+                               int* order) {
+  if (!order) return E_INVALIDARG_;
+  *order = 0;
+  if (!other) return E_INVALIDARG_;
+  shell_item* it = (shell_item*)self;
+  std::string other_key;
+  if (shell_item* o = as_item(other)) {
+    other_key = parsing_key(o->path, o->csidl, o->is_virtual);
+  } else {
+    // Foreign IShellItem: ask it for its parsing name through its vtable
+    // (slot 5 = GetDisplayName).
+    void** vt = *(void***)other;
+    typedef int(TRT_GUEST_ABI * get_name_fn)(void*, u32, u16**);
+    u16* wide = nullptr;
+    const int hr = ((get_name_fn)vt[5])(
+        other, SIGDN_DESKTOPABSOLUTEPARSING, &wide);
+    if (hr != S_OK_ || !wide) return E_INVALIDARG_;
+    char buf[1024];
+    const int conv = trt_utf16_to_utf8(wide, buf, sizeof(buf));
+    free(wide);
+    if (conv != 0) return E_INVALIDARG_;
+    other_key = buf;
+  }
+  const std::string self_key =
+      parsing_key(it->path, it->csidl, it->is_virtual);
+  const int c = ci_compare(normalize_path(self_key),
+                           normalize_path(other_key));
+  *order = c < 0 ? -1 : (c > 0 ? 1 : 0);
+  return c == 0 ? S_OK_ : S_FALSE_;
+}
+void* g_item_vtbl[8] = {(void*)&item_qi,
+                        (void*)&item_addref,
+                        (void*)&item_release,
+                        (void*)&item_bind_to_handler,
+                        (void*)&item_get_parent,
+                        (void*)&item_get_display_name,
+                        (void*)&item_get_attributes,
+                        (void*)&item_compare};
+
+// ---- IShellFolder vtable (path-backed; desktop uses the wrappers below) ---
+// Decode a (possibly relative) child PIDL against a folder path.
+bool folder_child_path(const std::string& folder, const void* pidl,
+                       std::string* out, u32* csidl, bool* is_virtual) {
+  *is_virtual = false;
+  *csidl = 0;
+  if (!pidl) return false;
+  const u8* p = (const u8*)pidl;
+  u16 cb = 0;
+  memcpy(&cb, p, 2);
+  if (cb >= 3 && p[2] == k_pidl_csidl && shell_ILGetSize(pidl) == cb + 2) {
+    memcpy(csidl, p + 3, 4);
+    *is_virtual = true;
+    return true;
+  }
+  char p8[1024];
+  if (pidl_to_path(pidl, p8, sizeof(p8)) != 0) return false;
+  if (is_absolute_drive(p8))
+    *out = normalize_path(p8);
+  else
+    *out = join_path(folder, p8);
+  return true;
+}
+
+int folder_parse_impl(const std::string& folder, const u16* name,
+                      u32* eaten, void** ppidl, u32* attrs) {
+  if (!name || !ppidl) return E_INVALIDARG_;
+  *ppidl = nullptr;
+  char buf[1024];
+  if (trt_utf16_to_utf8(name, buf, sizeof(buf)) != 0) return E_INVALIDARG_;
+  u32 name_len = 0;
+  while (name[name_len]) ++name_len;
+  std::string path;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  const std::string raw = buf;
+  int hr;
+  if (is_absolute_drive(raw) ||
+      (raw.size() >= 2 && is_alpha_c(raw[0]) && raw[1] == ':') ||
+      (raw.size() >= 3 && raw[0] == ':' && raw[1] == ':') ||
+      (raw.size() > 6 && ci_equal(raw.substr(0, 6), "shell:")) ||
+      (raw.size() >= 2 && is_sep_c(raw[0]) && is_sep_c(raw[1]))) {
+    hr = resolve_parsing_name(raw, &path, &csidl, &is_virtual);
+    if (hr != S_OK_) return hr;
+  } else {
+    path = join_path(folder, raw);
+  }
+  // Lexical PIDL minting (see section header): existence is not enforced
+  // here, but attributes are truthful -- 0 when the target is missing.
+  *ppidl = is_virtual ? pidl_from_csidl(csidl) : pidl_from_path(path.c_str());
+  if (!*ppidl) return HR_OOM;
+  if (eaten) *eaten = name_len;
+  if (attrs) {
+    u32 all = 0;
+    if (is_virtual)
+      all = sfgao_for_virtual(csidl);
+    else
+      sfgao_for_path(path, &all);
+    *attrs = all & *attrs;
+  }
+  return S_OK_;
+}
+int folder_bind_impl(const std::string& folder, const void* pidl,
+                     const void* riid, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  std::string path;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  if (!folder_child_path(folder, pidl, &path, &csidl, &is_virtual))
+    return E_INVALIDARG_;
+  if (riid && is_ishell_item(riid))
+    return make_item(path, csidl, is_virtual, riid, ppv);
+  if (is_virtual) {
+    if (csidl == 0x0000) {
+      char p8[k_max_path];
+      if (csidl_path(0x0010, p8, sizeof(p8)) != 0) return E_FAIL_;
+      return make_folder(p8, true, riid, ppv);
+    }
+    log_line("shell: IShellFolder::BindToObject on virtual folder -> "
+             "E_NOTIMPL (no shell folder object for it on console)");
+    return E_NOTIMPL_;
+  }
+  bool is_dir = false, readonly = false;
+  if (!guest_stat(path, &is_dir, &readonly)) return HR_FILE_NOT_FOUND;
+  if (!is_dir) return E_FAIL_;
+  return make_folder(path, false, riid, ppv);
+}
+int folder_attrs_impl(const std::string& folder, u32 cidl,
+                      const void** apidl, u32* attrs) {
+  if (!attrs) return E_INVALIDARG_;
+  const u32 mask = *attrs;
+  u32 result = 0xFFFFFFFFu;
+  if (cidl == 0) {
+    if (!sfgao_for_path(folder, &result)) result = 0;
+  } else {
+    if (!apidl) return E_INVALIDARG_;
+    for (u32 i = 0; i < cidl; ++i) {
+      std::string path;
+      u32 csidl = 0;
+      bool is_virtual = false;
+      u32 one = 0;
+      if (folder_child_path(folder, apidl[i], &path, &csidl, &is_virtual)) {
+        if (is_virtual)
+          one = sfgao_for_virtual(csidl);
+        else
+          sfgao_for_path(path, &one);
+      }
+      result &= one;
+    }
+  }
+  *attrs = result & mask;
+  return S_OK_;
+}
+int folder_display_impl(const std::string& folder, const void* pidl,
+                        u32 flags, void* strret) {
+  if (!strret) return E_INVALIDARG_;
+  std::string path;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  if (!folder_child_path(folder, pidl, &path, &csidl, &is_virtual))
+    return E_INVALIDARG_;
+  std::string out;
+  if (is_virtual) {
+    const int hr = display_name_for("", csidl, true,
+                                    (flags & SHGDN_FORPARSING)
+                                        ? SIGDN_DESKTOPABSOLUTEPARSING
+                                        : SIGDN_NORMALDISPLAY,
+                                    &out);
+    if (hr != S_OK_) return hr;
+  } else if (flags & SHGDN_INFOLDER) {
+    out = path_basename(path);
+  } else {
+    out = normalize_path(path);
+  }
+  u16* wide = alloc_wide(out);
+  if (!wide) return HR_OOM;
+  u8* sr = (u8*)strret;  // STRRET: u32 uType, padding, union ptr at +8
+  const u32 strret_wstr = 0;
+  memcpy(sr, &strret_wstr, 4);
+  memcpy(sr + 8, &wide, sizeof(wide));
+  return S_OK_;
+}
+int folder_set_name_impl(const std::string& folder, const void* pidl,
+                         const u16* name, u32 /*flags*/, void** ppidl) {
+  if (ppidl) *ppidl = nullptr;
+  if (!name) return E_INVALIDARG_;
+  std::string path;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  if (!folder_child_path(folder, pidl, &path, &csidl, &is_virtual) ||
+      is_virtual)
+    return E_INVALIDARG_;
+  char buf[512];
+  if (trt_utf16_to_utf8(name, buf, sizeof(buf)) != 0) return E_INVALIDARG_;
+  const std::string new_name = buf;
+  if (new_name.empty() || new_name.find_first_of("\\/") != std::string::npos)
+    return E_INVALIDARG_;
+  const std::string dest = join_path(path_parent(path), new_name);
+  std::string host_src, host_dest;
+  if (!fileop::resolve_guest(path, host_src) ||
+      !fileop::resolve_guest(dest, host_dest))
+    return HR_PATH_NOT_FOUND;
+  bool is_dir = false, readonly = false;
+  if (!shfi_stat(host_src.c_str(), &is_dir, &readonly))
+    return HR_FILE_NOT_FOUND;
+  if (shfi_stat(host_dest.c_str(), &is_dir, &readonly))
+    return HR_ALREADY_EXISTS;
+  if (rename(host_src.c_str(), host_dest.c_str()) != 0) return E_FAIL_;
+  if (ppidl) {
+    *ppidl = pidl_from_path(new_name.c_str());
+    if (!*ppidl) return HR_OOM;
+  }
+  return S_OK_;
+}
+
+int folder_compare_impl(const std::string& folder, const void* a,
+                        const void* b) {
+  std::string pa, pb;
+  u32 ca = 0, cb = 0;
+  bool va = false, vb = false;
+  if (!folder_child_path(folder, a, &pa, &ca, &va) ||
+      !folder_child_path(folder, b, &pb, &cb, &vb))
+    return E_INVALIDARG_;
+  const int c = ci_compare(parsing_key(pa, ca, va), parsing_key(pb, cb, vb));
+  if (c == 0) return S_OK_;
+  return c < 0 ? 0x0000FFFF : 0x00000001;  // sign in HRESULT code field
+}
+u32 TRT_GUEST_ABI folder_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return (u32)E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!riid) return (u32)E_INVALIDARG_;
+  if (is_iunknown(riid) || is_ishell_folder(riid)) {
+    __sync_add_and_fetch(&((shell_folder*)self)->ref, 1);
+    *ppv = self;
+    return 0;
+  }
+  return (u32)E_NOINTERFACE_;
+}
+u32 TRT_GUEST_ABI folder_addref(void* self) {
+  return (u32)__sync_add_and_fetch(&((shell_folder*)self)->ref, 1);
+}
+u32 TRT_GUEST_ABI folder_release(void* self) {
+  shell_folder* f = (shell_folder*)self;
+  const long r = __sync_sub_and_fetch(&f->ref, 1);
+  if (r == 0) delete f;
+  return (u32)(r < 0 ? 0 : r);
+}
+int TRT_GUEST_ABI folder_parse(void* self, void*, void*, const u16* name,
+                               u32* eaten, void** ppidl, u32* attrs) {
+  return folder_parse_impl(((shell_folder*)self)->path, name, eaten, ppidl,
+                           attrs);
+}
+int TRT_GUEST_ABI folder_enum(void* self, void*, u32 flags, void** ppenum) {
+  if (!ppenum) return E_INVALIDARG_;
+  *ppenum = nullptr;
+  return make_enum_idlist(((shell_folder*)self)->path, flags, ppenum);
+}
+int TRT_GUEST_ABI folder_bind(void* self, const void* pidl, void*,
+                              const void* riid, void** ppv) {
+  return folder_bind_impl(((shell_folder*)self)->path, pidl, riid, ppv);
+}
+int TRT_GUEST_ABI folder_compare(void* self, i64, const void* a,
+                                 const void* b) {
+  return folder_compare_impl(((shell_folder*)self)->path, a, b);
+}
+int TRT_GUEST_ABI folder_view(void*, void*, const void*, void** ppv) {
+  if (ppv) *ppv = nullptr;
+  return E_NOINTERFACE_;  // no Explorer view on console
+}
+int TRT_GUEST_ABI folder_attrs(void* self, u32 cidl, const void** apidl,
+                               u32* attrs) {
+  return folder_attrs_impl(((shell_folder*)self)->path, cidl, apidl, attrs);
+}
+int TRT_GUEST_ABI folder_ui_object(void*, void*, u32, const void**,
+                                   const void*, u32*, void** ppv) {
+  if (ppv) *ppv = nullptr;
+  log_line("shell: IShellFolder::GetUIObjectOf -> E_NOINTERFACE "
+           "(no Explorer UI objects on console)");
+  return E_NOINTERFACE_;
+}
+int TRT_GUEST_ABI folder_display(void* self, const void* pidl, u32 flags,
+                                 void* strret) {
+  return folder_display_impl(((shell_folder*)self)->path, pidl, flags, strret);
+}
+int TRT_GUEST_ABI folder_set_name(void* self, void*, const void* pidl,
+                                  const u16* name, u32 flags, void** ppidl) {
+  return folder_set_name_impl(((shell_folder*)self)->path, pidl, name, flags,
+                              ppidl);
+}
+void* g_folder_vtbl[13] = {(void*)&folder_qi,
+                           (void*)&folder_addref,
+                           (void*)&folder_release,
+                           (void*)&folder_parse,
+                           (void*)&folder_enum,
+                           (void*)&folder_bind,
+                           (void*)&folder_bind,  // BindToStorage: same subset
+                           (void*)&folder_compare,
+                           (void*)&folder_view,
+                           (void*)&folder_attrs,
+                           (void*)&folder_ui_object,
+                           (void*)&folder_display,
+                           (void*)&folder_set_name};
+
+// ---- IEnumShellItems / IEnumIDList vtables ---------------------------------
+u32 TRT_GUEST_ABI enum_items_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return (u32)E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!riid) return (u32)E_INVALIDARG_;
+  if (is_iunknown(riid) || is_ienum_shell_items(riid)) {
+    __sync_add_and_fetch(&((enum_items*)self)->ref, 1);
+    *ppv = self;
+    return 0;
+  }
+  return (u32)E_NOINTERFACE_;
+}
+u32 TRT_GUEST_ABI enum_items_addref(void* self) {
+  return (u32)__sync_add_and_fetch(&((enum_items*)self)->ref, 1);
+}
+u32 TRT_GUEST_ABI enum_items_release(void* self) {
+  enum_items* e = (enum_items*)self;
+  const long r = __sync_sub_and_fetch(&e->ref, 1);
+  if (r == 0) delete e;
+  return (u32)(r < 0 ? 0 : r);
+}
+int TRT_GUEST_ABI enum_items_next(void* self, u32 celt, void** rgelt,
+                                  u32* fetched) {
+  if (!rgelt) return E_INVALIDARG_;
+  enum_items* e = (enum_items*)self;
+  u32 n = 0;
+  while (n < celt && e->index < e->children.size()) {
+    void* item = nullptr;
+    if (make_item(e->children[e->index], 0, false, nullptr, &item) != S_OK_)
+      break;
+    rgelt[n++] = item;
+    ++e->index;
+  }
+  if (fetched) *fetched = n;
+  return n == celt ? S_OK_ : S_FALSE_;
+}
+int TRT_GUEST_ABI enum_items_skip(void* self, u32 celt) {
+  enum_items* e = (enum_items*)self;
+  const size_t avail = e->children.size() - e->index;
+  if (celt > avail) {
+    e->index = e->children.size();
+    return S_FALSE_;
+  }
+  e->index += celt;
+  return S_OK_;
+}
+int TRT_GUEST_ABI enum_items_reset(void* self) {
+  ((enum_items*)self)->index = 0;
+  return S_OK_;
+}
+int TRT_GUEST_ABI enum_items_clone(void* self, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  enum_items* src = (enum_items*)self;
+  enum_items* e = new enum_items();
+  e->vtbl = g_enum_items_vtbl;
+  e->magic = k_enum_items_magic;
+  e->ref = 1;
+  e->children = src->children;
+  e->index = src->index;
+  *ppv = e;
+  return S_OK_;
+}
+void* g_enum_items_vtbl[7] = {(void*)&enum_items_qi,
+                              (void*)&enum_items_addref,
+                              (void*)&enum_items_release,
+                              (void*)&enum_items_next,
+                              (void*)&enum_items_skip,
+                              (void*)&enum_items_reset,
+                              (void*)&enum_items_clone};
+
+u32 TRT_GUEST_ABI enum_idlist_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return (u32)E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!riid) return (u32)E_INVALIDARG_;
+  if (is_iunknown(riid) || is_ienum_idlist(riid)) {
+    __sync_add_and_fetch(&((enum_idlist*)self)->ref, 1);
+    *ppv = self;
+    return 0;
+  }
+  return (u32)E_NOINTERFACE_;
+}
+u32 TRT_GUEST_ABI enum_idlist_addref(void* self) {
+  return (u32)__sync_add_and_fetch(&((enum_idlist*)self)->ref, 1);
+}
+u32 TRT_GUEST_ABI enum_idlist_release(void* self) {
+  enum_idlist* e = (enum_idlist*)self;
+  const long r = __sync_sub_and_fetch(&e->ref, 1);
+  if (r == 0) delete e;
+  return (u32)(r < 0 ? 0 : r);
+}
+int TRT_GUEST_ABI enum_idlist_next(void* self, u32 celt, void** rgelt,
+                                   u32* fetched) {
+  if (!rgelt) return E_INVALIDARG_;
+  enum_idlist* e = (enum_idlist*)self;
+  u32 n = 0;
+  while (n < celt && e->index < e->names.size()) {
+    void* pidl = pidl_from_path(e->names[e->index].c_str());
+    if (!pidl) break;
+    rgelt[n++] = pidl;
+    ++e->index;
+  }
+  if (fetched) *fetched = n;
+  return n == celt ? S_OK_ : S_FALSE_;
+}
+int TRT_GUEST_ABI enum_idlist_skip(void* self, u32 celt) {
+  enum_idlist* e = (enum_idlist*)self;
+  const size_t avail = e->names.size() - e->index;
+  if (celt > avail) {
+    e->index = e->names.size();
+    return S_FALSE_;
+  }
+  e->index += celt;
+  return S_OK_;
+}
+int TRT_GUEST_ABI enum_idlist_reset(void* self) {
+  ((enum_idlist*)self)->index = 0;
+  return S_OK_;
+}
+int TRT_GUEST_ABI enum_idlist_clone(void* self, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  enum_idlist* src = (enum_idlist*)self;
+  enum_idlist* e = new enum_idlist();
+  e->vtbl = g_enum_idlist_vtbl;
+  e->magic = k_enum_idlist_magic;
+  e->ref = 1;
+  e->names = src->names;
+  e->index = src->index;
+  *ppv = e;
+  return S_OK_;
+}
+void* g_enum_idlist_vtbl[7] = {(void*)&enum_idlist_qi,
+                               (void*)&enum_idlist_addref,
+                               (void*)&enum_idlist_release,
+                               (void*)&enum_idlist_next,
+                               (void*)&enum_idlist_skip,
+                               (void*)&enum_idlist_reset,
+                               (void*)&enum_idlist_clone};
+
+// Existence gate shared by the parsing-name creators.
+int check_exists(const std::string& path, bool is_virtual) {
+  if (is_virtual) return S_OK_;
+  std::string host;
+  if (!fileop::resolve_guest(path, host)) return HR_PATH_NOT_FOUND;
+  bool is_dir = false, readonly = false;
+  if (!shfi_stat(host.c_str(), &is_dir, &readonly)) {
+    char line[320];
+    snprintf(line, sizeof(line),
+             "shell: parsing name %s -> ERROR_FILE_NOT_FOUND "
+             "(target does not exist in the VFS)",
+             path.c_str());
+    log_line(line);
+    return HR_FILE_NOT_FOUND;
+  }
+  return S_OK_;
+}
+
+}  // namespace shellitem
+
+int TRT_GUEST_ABI shell_SHCreateItemFromParsingName(const u16* path, void* pbc,
+                                                   const void* riid,
+                                                   void** ppv) {
+  (void)pbc;  // bind-context parse options are not modeled
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!path || !path[0]) return E_INVALIDARG_;
+  char buf[1024];
+  if (trt_utf16_to_utf8(path, buf, sizeof(buf)) != 0) return E_INVALIDARG_;
+  std::string guest;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  const int hr =
+      shellitem::resolve_parsing_name(buf, &guest, &csidl, &is_virtual);
+  if (hr != S_OK_) return hr;
+  const int exists = shellitem::check_exists(guest, is_virtual);
+  if (exists != S_OK_) return exists;
+  return shellitem::make_item(guest, csidl, is_virtual, riid, ppv);
+}
+
+int TRT_GUEST_ABI shell_SHCreateItemFromIDList(const void* pidl,
+                                               const void* riid, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!pidl) return E_INVALIDARG_;
+  std::string path;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  if (!shellitem::folder_child_path("", pidl, &path, &csidl, &is_virtual))
+    return E_INVALIDARG_;
+  return shellitem::make_item(path, csidl, is_virtual, riid, ppv);
+}
+
+int TRT_GUEST_ABI shell_SHCreateItemInKnownFolder(const u8* rfid, u32 flags,
+                                                  const u16* name,
+                                                  const void* riid,
+                                                  void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!rfid) return E_INVALIDARG_;
+  char p8[k_max_path];
+  if (knownfolder_path(rfid, p8, sizeof(p8)) != 0) {
+    log_line("shell: SHCreateItemInKnownFolder unknown FOLDERID -> E_FAIL");
+    return E_FAIL_;
+  }
+  // KF_FLAG_CREATE 0x8000, KF_FLAG_DEFAULT_PATH 0x400 (same rule as
+  // SHGetKnownFolderPath).
+  if (should_create_folder(p8, (flags & 0x8000u) != 0,
+                           (flags & 0x0400u) != 0))
+    ensure_dir(p8);
+  std::string guest = p8;
+  if (name && name[0]) {
+    char buf[512];
+    if (trt_utf16_to_utf8(name, buf, sizeof(buf)) != 0) return E_INVALIDARG_;
+    guest = shellitem::join_path(guest, buf);
+  }
+  const int exists = shellitem::check_exists(guest, false);
+  if (exists != S_OK_) return exists;
+  return shellitem::make_item(guest, 0, false, riid, ppv);
+}
+
+int TRT_GUEST_ABI shell_SHCreateItemFromRelativeName(void* parent,
+                                                     const u16* name,
+                                                     void* pbc,
+                                                     const void* riid,
+                                                     void** ppv) {
+  (void)pbc;
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!parent || !name || !name[0]) return E_INVALIDARG_;
+  char buf[512];
+  if (trt_utf16_to_utf8(name, buf, sizeof(buf)) != 0) return E_INVALIDARG_;
+  std::string base;
+  if (shellitem::shell_item* it = shellitem::as_item(parent)) {
+    if (it->is_virtual) {
+      if (it->csidl != 0x0000) return shellitem::E_NOTIMPL_;
+      char p8[k_max_path];
+      if (csidl_path(0x0010, p8, sizeof(p8)) != 0) return E_FAIL_;
+      base = p8;
+    } else {
+      base = it->path;
+    }
+  } else {
+    // Foreign IShellItem: ask for its filesystem path (vtable slot 5).
+    void** vt = *(void***)parent;
+    typedef int(TRT_GUEST_ABI * get_name_fn)(void*, u32, u16**);
+    u16* wide = nullptr;
+    if (((get_name_fn)vt[5])(parent, shellitem::SIGDN_FILESYSPATH, &wide) !=
+            S_OK_ ||
+        !wide)
+      return E_INVALIDARG_;
+    char pbuf[1024];
+    const int conv = trt_utf16_to_utf8(wide, pbuf, sizeof(pbuf));
+    free(wide);
+    if (conv != 0) return E_INVALIDARG_;
+    base = pbuf;
+  }
+  const std::string guest = shellitem::join_path(base, buf);
+  const int exists = shellitem::check_exists(guest, false);
+  if (exists != S_OK_) return exists;
+  return shellitem::make_item(guest, 0, false, riid, ppv);
+}
+
+int TRT_GUEST_ABI shell_SHCreateShellItem(const void* pidl_parent,
+                                          void* psf_parent, const void* pidl,
+                                          const void* riid, void** ppv) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (!pidl) return E_INVALIDARG_;
+  std::string base;
+  if (pidl_parent) {
+    u32 csidl = 0;
+    bool is_virtual = false;
+    if (!shellitem::folder_child_path("", pidl_parent, &base, &csidl,
+                                      &is_virtual))
+      return E_INVALIDARG_;
+    if (is_virtual) {
+      if (csidl != 0x0000) return shellitem::E_NOTIMPL_;
+      char p8[k_max_path];
+      if (csidl_path(0x0010, p8, sizeof(p8)) != 0) return E_FAIL_;
+      base = p8;
+    }
+  } else if (shellitem::shell_folder* f = shellitem::as_folder(psf_parent)) {
+    base = f->path;
+  }
+  std::string path;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  if (!shellitem::folder_child_path(base, pidl, &path, &csidl, &is_virtual))
+    return E_INVALIDARG_;
+  return shellitem::make_item(path, csidl, is_virtual, riid, ppv);
+}
+
+int TRT_GUEST_ABI shell_SHGetIDListFromObject(void* punk, void** ppidl) {
+  if (!ppidl) return E_INVALIDARG_;
+  *ppidl = nullptr;
+  if (!punk) return E_INVALIDARG_;
+  if (shellitem::shell_item* it = shellitem::as_item(punk)) {
+    *ppidl = it->is_virtual ? pidl_from_csidl(it->csidl)
+                            : pidl_from_path(it->path.c_str());
+    return *ppidl ? S_OK_ : shellitem::HR_OOM;
+  }
+  if (shellitem::shell_folder* f = shellitem::as_folder(punk)) {
+    *ppidl = f->is_desktop ? pidl_from_csidl(0x0000)
+                           : pidl_from_path(f->path.c_str());
+    return *ppidl ? S_OK_ : shellitem::HR_OOM;
+  }
+  log_line("shell: SHGetIDListFromObject on a foreign object -> "
+           "E_NOINTERFACE (only Tiramisu shell items/folders carry PIDLs)");
+  return shellitem::E_NOINTERFACE_;
+}
+
+int TRT_GUEST_ABI shell_SHParseDisplayName(const u16* name, void* pbc,
+                                           void** ppidl, u32 sfgao_in,
+                                           u32* sfgao_out) {
+  (void)pbc;
+  if (!ppidl) return E_INVALIDARG_;
+  *ppidl = nullptr;
+  if (sfgao_out) *sfgao_out = 0;
+  if (!name || !name[0]) return E_INVALIDARG_;
+  char buf[1024];
+  if (trt_utf16_to_utf8(name, buf, sizeof(buf)) != 0) return E_INVALIDARG_;
+  std::string guest;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  const int hr =
+      shellitem::resolve_parsing_name(buf, &guest, &csidl, &is_virtual);
+  if (hr != S_OK_) return hr;
+  const int exists = shellitem::check_exists(guest, is_virtual);
+  if (exists != S_OK_) return exists;
+  *ppidl = is_virtual ? pidl_from_csidl(csidl) : pidl_from_path(guest.c_str());
+  if (!*ppidl) return shellitem::HR_OOM;
+  if (sfgao_out) {
+    u32 all = 0;
+    if (is_virtual)
+      all = shellitem::sfgao_for_virtual(csidl);
+    else
+      shellitem::sfgao_for_path(guest, &all);
+    *sfgao_out = all & sfgao_in;
+  }
+  return S_OK_;
+}
+
+int TRT_GUEST_ABI shell_SHGetNameFromIDList(const void* pidl, u32 sigdn,
+                                            u16** name) {
+  if (!name) return E_INVALIDARG_;
+  *name = nullptr;
+  if (!pidl) return E_INVALIDARG_;
+  std::string path;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  if (!shellitem::folder_child_path("", pidl, &path, &csidl, &is_virtual))
+    return E_INVALIDARG_;
+  std::string out;
+  const int hr =
+      shellitem::display_name_for(path, csidl, is_virtual, sigdn, &out);
+  if (hr != S_OK_) return hr;
+  *name = shellitem::alloc_wide(out);
+  return *name ? S_OK_ : shellitem::HR_OOM;
+}
+
+int TRT_GUEST_ABI shell_SHBindToParent(const void* pidl, const void* riid,
+                                       void** ppv, const void** ppidl_last) {
+  if (!ppv) return E_INVALIDARG_;
+  *ppv = nullptr;
+  if (ppidl_last) *ppidl_last = nullptr;
+  if (!pidl) return E_INVALIDARG_;
+  std::string path;
+  u32 csidl = 0;
+  bool is_virtual = false;
+  if (!shellitem::folder_child_path("", pidl, &path, &csidl, &is_virtual))
+    return E_INVALIDARG_;
+  int hr;
+  std::string last;
+  if (is_virtual) {
+    if (csidl == 0x0000) return E_FAIL_;  // Desktop has no parent
+    char p8[k_max_path];
+    if (csidl_path(0x0010, p8, sizeof(p8)) != 0) return E_FAIL_;
+    hr = shellitem::make_folder(p8, true, riid, ppv);
+    if (hr == S_OK_ && ppidl_last) {
+      *ppidl_last = pidl_from_csidl(csidl);
+      if (!*ppidl_last) hr = shellitem::HR_OOM;
+    }
+    return hr;
+  }
+  const std::string parent = shellitem::path_parent(path);
+  if (parent.empty()) {
+    // Drive root: parent folder is the Desktop namespace root here (This
+    // PC has no IShellFolder object; see BindToHandler parking note).
+    char p8[k_max_path];
+    if (csidl_path(0x0010, p8, sizeof(p8)) != 0) return E_FAIL_;
+    hr = shellitem::make_folder(p8, true, riid, ppv);
+    last = path;
+  } else {
+    hr = shellitem::make_folder(parent, false, riid, ppv);
+    last = shellitem::path_basename(path);
+  }
+  if (hr == S_OK_ && ppidl_last) {
+    *ppidl_last = pidl_from_path(last.c_str());
+    if (!*ppidl_last) hr = shellitem::HR_OOM;
+  }
+  return hr;
+}
+
+// ILAppendID: appends (or prepends) one SHITEMID. The original PIDL is
+// consumed/freed, matching the documented `pidl = ILAppendID(pidl, ...)`
+// usage; the returned PIDL is freed with ILFree like every PIDL here.
+void* TRT_GUEST_ABI shell_ILAppendID(void* pidl, const void* pmkid,
+                                     int f_append) {
+  if (!pmkid) return pidl;
+  u16 mk_cb = 0;
+  memcpy(&mk_cb, pmkid, 2);
+  if (mk_cb < 2) return pidl;
+  if (!pidl) {
+    u8* out = (u8*)malloc((size_t)mk_cb + 2);
+    if (!out) return nullptr;
+    memcpy(out, pmkid, mk_cb);
+    out[mk_cb] = 0;
+    out[mk_cb + 1] = 0;
+    return out;
+  }
+  const u32 sz = shell_ILGetSize(pidl);
+  const u32 prefix = sz >= 2 ? sz - 2 : 0;
+  u8* out = (u8*)malloc((size_t)prefix + mk_cb + 2);
+  if (!out) return nullptr;
+  if (f_append) {
+    if (prefix) memcpy(out, pidl, prefix);
+    memcpy(out + prefix, pmkid, mk_cb);
+  } else {
+    memcpy(out, pmkid, mk_cb);
+    if (prefix) memcpy(out + mk_cb, pidl, prefix);
+  }
+  out[prefix + mk_cb] = 0;
+  out[prefix + mk_cb + 1] = 0;
+  free(pidl);
+  return out;
+}
+
 }  // namespace
 
 extern "C" {
@@ -3412,6 +4954,16 @@ int trt_bridge_register_shell(void) {
       {"FindExecutableA", (void*)&shell_FindExecutableA},
       {"SHQueryRecycleBinW", (void*)&shell_SHQueryRecycleBinW},
       {"SHQueryRecycleBinA", (void*)&shell_SHQueryRecycleBinA},
+      {"SHCreateItemFromIDList", (void*)&shell_SHCreateItemFromIDList},
+      {"SHCreateItemInKnownFolder", (void*)&shell_SHCreateItemInKnownFolder},
+      {"SHCreateItemFromRelativeName",
+       (void*)&shell_SHCreateItemFromRelativeName},
+      {"SHCreateShellItem", (void*)&shell_SHCreateShellItem},
+      {"SHGetIDListFromObject", (void*)&shell_SHGetIDListFromObject},
+      {"SHParseDisplayName", (void*)&shell_SHParseDisplayName},
+      {"SHGetNameFromIDList", (void*)&shell_SHGetNameFromIDList},
+      {"SHBindToParent", (void*)&shell_SHBindToParent},
+      {"ILAppendID", (void*)&shell_ILAppendID},
   };
   trt_module_register("shell32.dll", TRT_ROUTE_BUILTIN, k_shell_only,
                       (int)(sizeof(k_shell_only) / sizeof(k_shell_only[0])));
