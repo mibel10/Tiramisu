@@ -35,6 +35,7 @@
 #include "bridge_oodle.h"
 #include "bridge_dstorage.h"
 #include "bridge_eos.h"
+#include "bridge_vivox_playfab.h"
 #include "bridge_gameinput.h"
 #include "bridge_xinput.h"
 #include "bridge_hid.h"
@@ -2275,6 +2276,7 @@ int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_pro
   trt_bridge_register_winrt();
   trt_bridge_register_steam();
   trt_bridge_register_eos();
+  trt_bridge_register_vivox_playfab();
   trt_bridge_register_comctl();
   trt_bridge_register_msi();
   trt_bridge_register_ktmw32();

@@ -85,6 +85,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_miles.h"
 #include "bridge_dstorage.h"
 #include "bridge_eos.h"
+#include "bridge_vivox_playfab.h"
 #include "bridge_oodle.h"
 #include "bridge_urlmon.h"
 #include "bridge_wininet.h"
@@ -2214,6 +2215,7 @@ void trt_bridge_boot(const trt_backend* be) {
   trt_bridge_register_steam();
   // Epic Online Services & GOG Galaxy: offline-safe lifecycle (no DRM/AC bypass)
   trt_bridge_register_eos();
+  trt_bridge_register_vivox_playfab();
   // comctl32: common-controls acceptance (OrTMM imports ordinal #380)
   trt_bridge_register_comctl();
   trt_bridge_register_msi();

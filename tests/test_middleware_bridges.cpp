@@ -5,6 +5,7 @@
 #include "../src/trt/bridge_audio.h"
 #include "../src/trt/bridge_wwise.h"
 #include "../src/trt/bridge_eos.h"
+#include "../src/trt/bridge_vivox_playfab.h"
 #include "../src/trt/bridge_bink.h"
 #include "../src/trt/bridge_miles.h"
 #include "../src/trt/bridge_criware.h"
@@ -42,6 +43,88 @@ int TRT_GUEST_ABI wwise_AK_SoundEngine_LoadBankMemoryView(const void* buf, unsig
 int TRT_GUEST_ABI wwise_AK_SoundEngine_RenderAudio(int allow_sync);
 int TRT_GUEST_ABI wwise_AK_SoundEngine_SetRTPCValue(const char* name, float val, unsigned game_obj, int dur, int curve);
 
+int TRT_GUEST_ABI vx_get_default_config3(void* config, size_t config_size);
+int TRT_GUEST_ABI vx_initialize3(void* config, size_t config_size);
+int TRT_GUEST_ABI vx_uninitialize(void);
+int TRT_GUEST_ABI vx_is_initialized(void);
+int TRT_GUEST_ABI vx_get_message(void** message);
+void* TRT_GUEST_ABI vx_wait_for_message(int ms_timeout);
+int TRT_GUEST_ABI vx_destroy_message(void* message);
+int TRT_GUEST_ABI vx_issue_request3(void* request, int* request_count);
+int TRT_GUEST_ABI vx_req_connector_create_create(void** req);
+int TRT_GUEST_ABI vx_req_account_anonymous_login_create(void** req);
+int TRT_GUEST_ABI vx_req_sessiongroup_add_session_create(void** req);
+int TRT_GUEST_ABI vx_req_connector_mute_local_mic_create(void** req);
+int TRT_GUEST_ABI vx_req_connector_get_local_audio_info_create(void** req);
+int TRT_GUEST_ABI vx_req_aux_get_capture_devices_create(void** req);
+const char* TRT_GUEST_ABI vx_get_error_string(int code);
+const char* TRT_GUEST_ABI vx_get_sdk_version_info(void);
+char* TRT_GUEST_ABI vx_get_random_user_id(const char* prefix);
+int TRT_GUEST_ABI vx_free(char* p);
+char* TRT_GUEST_ABI vx_debug_generate_token(const char*, long long, const char*,
+                                            unsigned long long, const char*,
+                                            const char*, const char*,
+                                            const unsigned char*, size_t);
+int TRT_GUEST_ABI PFInitialize(void* queue);
+int TRT_GUEST_ABI PFServiceConfigCreateHandle(const char* endpoint,
+                                              const char* title_id, void** out);
+int TRT_GUEST_ABI PFServiceConfigDuplicateHandle(void* handle, void** out);
+int TRT_GUEST_ABI PFServiceConfigCloseHandle(void* handle);
+int TRT_GUEST_ABI PFAuthenticationLoginWithCustomIDAsync(void* config,
+                                                         const void* request,
+                                                         void* async_block);
+int TRT_GUEST_ABI PFAuthenticationLoginWithCustomIDGetResultSize(
+    void* async_block, size_t* size_out);
+int TRT_GUEST_ABI PFAuthenticationLoginWithCustomIDGetResult(
+    void* async_block, void** entity_out, size_t buffer_size, void* buffer,
+    const void** result_out, size_t* used_out);
+int TRT_GUEST_ABI PFEntityGetEntityTokenAsync(void* handle, void* async_block);
+int TRT_GUEST_ABI XAsyncGetStatus(void* block, int wait);
+int TRT_GUEST_ABI PFMultiplayerInitialize(const void* config, void** handle_out);
+int TRT_GUEST_ABI PFMultiplayerUninitialize(void* handle);
+int TRT_GUEST_ABI PFMultiplayerSetEntityToken(void* handle,
+                                              const void* entity_key,
+                                              const char* token);
+int TRT_GUEST_ABI PFMultiplayerCreateAndJoinLobby(
+    void* handle, const void* creator, const void* create_config,
+    const void* join_config, void* async_context, void** lobby_out);
+int TRT_GUEST_ABI PFMultiplayerJoinLobby(void* handle, const void* new_member,
+                                         const char* connection_string,
+                                         const void* join_config,
+                                         void* async_context, void** lobby_out);
+int TRT_GUEST_ABI PFMultiplayerFindLobbies(void* handle,
+                                           const void* searching_entity,
+                                           const void* search_config,
+                                           void* async_context);
+int TRT_GUEST_ABI PFMultiplayerStartProcessingLobbyStateChanges(
+    void* handle, unsigned* count_out, const void* const** changes_out);
+int TRT_GUEST_ABI PFMultiplayerFinishProcessingLobbyStateChanges(
+    void* handle, unsigned count, const void* const* changes);
+int TRT_GUEST_ABI PFMultiplayerCreateMatchmakingTicket(
+    void* handle, const void* creator, const void* config, void* async_context,
+    void** ticket_out);
+int TRT_GUEST_ABI PFLobbyGetConnectionString(void* lobby, const char** out);
+int TRT_GUEST_ABI PFLobbyGetMembers(void* lobby, unsigned* count_out,
+                                    const void** members_out);
+int TRT_GUEST_ABI PFLobbySetCustomContext(void* lobby, void* context);
+int TRT_GUEST_ABI PFLobbyGetCustomContext(void* lobby, void** context_out);
+void* TRT_GUEST_ABI party_GetSingleton(void);
+unsigned TRT_GUEST_ABI party_Initialize_title(void* self, const char* title_id);
+unsigned TRT_GUEST_ABI party_Initialize_config(void* self, const void* config);
+void TRT_GUEST_ABI party_Cleanup(void* self);
+unsigned TRT_GUEST_ABI party_CreateLocalUser_v1(void* self,
+                                                const char* entity_id,
+                                                const char* entity_token,
+                                                void** user_out);
+unsigned TRT_GUEST_ABI party_CreateNewNetwork(
+    void* self, const void* local_user, const void* network_config,
+    unsigned region_count, const void* regions, const void* invitation_config,
+    void* async_identifier, void* network_descriptor,
+    char* applied_invitation_id);
+unsigned TRT_GUEST_ABI party_StartProcessingStateChanges(
+    void* self, unsigned* count_out, const void* const** changes_out);
+unsigned TRT_GUEST_ABI party_GetErrorMessage(unsigned error,
+                                            const char** message_out);
 int TRT_GUEST_ABI eos_Initialize(const void* options);
 int TRT_GUEST_ABI eos_Shutdown(void);
 const char* TRT_GUEST_ABI eos_GetVersion(void);
@@ -1720,6 +1803,341 @@ int main() {
   galaxy_Init(nullptr);
   CHECK(galaxy_IsSignedIn() == 0, "GOG Galaxy reports offline (not signed in)");
   galaxy_Shutdown();
+
+  // 8. Vivox + PlayFab honest-offline (bridge_vivox_playfab)
+  printf("-- Vivox + PlayFab honest-offline\n");
+  CHECK(trt_bridge_register_vivox_playfab() == 0,
+        "trt_bridge_register_vivox_playfab succeeds");
+  CHECK(trt_resolve_export("vx_sdk.dll", "vx_initialize3", 0) != nullptr &&
+            trt_resolve_export("vivoxsdk.dll", "vx_get_message", 0) != nullptr &&
+            trt_resolve_export("PlayFabCore.dll", "PFInitialize", 0) != nullptr &&
+            trt_resolve_export("PlayFabMultiplayer.dll",
+                               "PFMultiplayerInitialize", 0) != nullptr &&
+            trt_resolve_export("Party.dll",
+                               "?GetSingleton@PartyManager@Party@@SAAEAV12@XZ",
+                               0) != nullptr &&
+            trt_resolve_export("xgameruntime.dll", "XAsyncGetStatus", 0) !=
+                nullptr,
+        "Vivox/PlayFab/Party/XAsync exports resolve on their DLL names");
+  {
+    // Vivox: init succeeds locally, connector/login/join fail named with
+    // delivered response + login-state event, local mute state is real.
+    CHECK(vx_is_initialized() == 0, "Vivox starts uninitialized");
+    void* msg = reinterpret_cast<void*>(1);
+    CHECK(vx_get_message(&msg) == -2 && msg == nullptr,
+          "vx_get_message before init returns VX_GET_MESSAGE_FAILURE");
+    static unsigned char vx_config[1024];
+    CHECK(vx_get_default_config3(vx_config, sizeof(vx_config)) == 0,
+          "vx_get_default_config3 succeeds");
+    static int vx_notify_calls = 0;
+    auto vx_cb = +[](void* handle) TRT_GUEST_ABI {
+      if (handle == reinterpret_cast<void*>(0x1234)) ++vx_notify_calls;
+    };
+    void* cb_handle = reinterpret_cast<void*>(0x1234);
+    memcpy(vx_config + 384, &cb_handle, sizeof(cb_handle));
+    void* cb_fn = reinterpret_cast<void*>(vx_cb);
+    memcpy(vx_config + 400, &cb_fn, sizeof(cb_fn));
+    CHECK(vx_initialize3(vx_config, sizeof(vx_config)) == 0,
+          "vx_initialize3 succeeds (local lifecycle)");
+    CHECK(vx_is_initialized() == 1, "vx_is_initialized reports 1");
+    CHECK(vx_initialize3(vx_config, sizeof(vx_config)) == 1085,
+          "second vx_initialize3 returns VxErrorAlreadyInitialized");
+    CHECK(strstr(vx_get_sdk_version_info(), "offline") != nullptr,
+          "vx_get_sdk_version_info is truthful about offline surface");
+    CHECK(strstr(vx_get_error_string(5003), "ConnectionTerminated") != nullptr,
+          "vx_get_error_string names VxErrorConnectionTerminated");
+
+    auto vx_drain_resp = [](int want_type) -> int {
+      void* m = nullptr;
+      if (vx_get_message(&m) != 0 || !m) return -999;
+      const unsigned char* b = static_cast<const unsigned char*>(m);
+      int msg_type, resp_type, return_code, status_code;
+      memcpy(&msg_type, b, 4);
+      memcpy(&resp_type, b + 4, 4);
+      memcpy(&return_code, b + 8, 4);
+      memcpy(&status_code, b + 12, 4);
+      vx_destroy_message(m);
+      if (msg_type != 2 || resp_type != want_type) return -998;
+      return return_code == 0 ? status_code : -status_code;
+    };
+
+    void* req = nullptr;
+    CHECK(vx_req_connector_create_create(&req) == 0 && req != nullptr,
+          "vx_req_connector_create_create allocates request");
+    int req_count = -1;
+    CHECK(vx_issue_request3(req, &req_count) == 0 && req_count >= 1,
+          "vx_issue_request3 queues connector response");
+    CHECK(vx_notify_calls >= 1,
+          "pf_sdk_message_callback fired for queued Vivox message");
+    CHECK(vx_drain_resp(1) == -5003,
+          "connector_create fails VxErrorConnectionTerminated (no fake connector)");
+
+    CHECK(vx_req_account_anonymous_login_create(&req) == 0,
+          "vx_req_account_anonymous_login_create allocates request");
+    CHECK(vx_issue_request3(req, nullptr) == 0, "login request issued");
+    CHECK(vx_drain_resp(131) == -5003,
+          "anonymous login fails named, never fake logged-in");
+    msg = nullptr;
+    CHECK(vx_get_message(&msg) == 0 && msg != nullptr,
+          "login failure event delivered (no hang waiting on login state)");
+    {
+      const unsigned char* b = static_cast<const unsigned char*>(msg);
+      int msg_type, evt_type, state, status_code;
+      void* account_handle;
+      memcpy(&msg_type, b, 4);
+      memcpy(&evt_type, b + 4, 4);
+      memcpy(&state, b + 8, 4);
+      memcpy(&account_handle, b + 16, sizeof(account_handle));
+      memcpy(&status_code, b + 24, 4);
+      CHECK(msg_type == 3 && evt_type == 2 && state == 0 &&
+                account_handle == nullptr && status_code == 5003,
+            "evt_account_login_state_change: logged_out + 5003 + no account");
+      vx_destroy_message(msg);
+    }
+
+    CHECK(vx_req_sessiongroup_add_session_create(&req) == 0,
+          "vx_req_sessiongroup_add_session_create allocates request");
+    CHECK(vx_issue_request3(req, nullptr) == 0, "channel join issued");
+    CHECK(vx_drain_resp(8) == -5003,
+          "channel join fails named (no fake voice session)");
+
+    CHECK(vx_req_connector_mute_local_mic_create(&req) == 0,
+          "mute request allocates");
+    {
+      int mute = 1;
+      memcpy(static_cast<unsigned char*>(req) + 32, &mute, 4);
+    }
+    CHECK(vx_issue_request3(req, nullptr) == 0, "local mic mute issued");
+    CHECK(vx_drain_resp(61) == 0, "local mic mute succeeds (real local state)");
+    CHECK(vx_req_connector_get_local_audio_info_create(&req) == 0,
+          "audio info request allocates");
+    CHECK(vx_issue_request3(req, nullptr) == 0, "audio info issued");
+    msg = nullptr;
+    CHECK(vx_get_message(&msg) == 0 && msg != nullptr,
+          "local audio info response delivered");
+    {
+      int mic_muted = -1;
+      memcpy(&mic_muted, static_cast<unsigned char*>(msg) + 40, 4);
+      CHECK(mic_muted == 1, "local audio info reports the real mute state");
+      vx_destroy_message(msg);
+    }
+    CHECK(vx_req_aux_get_capture_devices_create(&req) == 0,
+          "capture devices request allocates");
+    CHECK(vx_issue_request3(req, nullptr) == 0, "capture enumeration issued");
+    msg = nullptr;
+    CHECK(vx_get_message(&msg) == 0 && msg != nullptr,
+          "capture enumeration response delivered");
+    {
+      int count = -1;
+      memcpy(&count, static_cast<unsigned char*>(msg) + 40, 4);
+      CHECK(count == 0, "capture device enumeration truthfully empty (no fake mic)");
+      vx_destroy_message(msg);
+    }
+    msg = reinterpret_cast<void*>(1);
+    CHECK(vx_get_message(&msg) == -1 && msg == nullptr,
+          "vx_get_message on empty queue returns VX_GET_MESSAGE_NO_MESSAGE");
+    CHECK(vx_wait_for_message(20) == nullptr,
+          "vx_wait_for_message times out instead of hanging");
+    char* random_id = vx_get_random_user_id("guest-");
+    CHECK(random_id != nullptr && strncmp(random_id, "guest-", 6) == 0,
+          "vx_get_random_user_id formats a local guest id");
+    vx_free(random_id);
+    CHECK(vx_debug_generate_token("issuer", 0, "login", 1, "sub", "from",
+                                  "to", nullptr, 0) == nullptr,
+          "vx_debug_generate_token mints nothing offline");
+    CHECK(vx_uninitialize() == 0 && vx_is_initialized() == 0,
+          "vx_uninitialize tears down local state");
+  }
+  {
+    // PlayFab Core: init/config local, login completes async named.
+    void* config = reinterpret_cast<void*>(1);
+    CHECK(PFServiceConfigCreateHandle("https://ABCDEF.playfabapi.com",
+                                      "ABCDEF", &config) ==
+                  static_cast<int>(0x89235400u) &&
+              config == nullptr,
+          "PFServiceConfigCreateHandle before init -> E_PF_CORE_NOT_INITIALIZED");
+    CHECK(PFInitialize(nullptr) == 0, "PFInitialize succeeds (local)");
+    CHECK(PFServiceConfigCreateHandle("https://ABCDEF.playfabapi.com",
+                                      "ABCDEF", &config) == 0 &&
+              config != nullptr,
+          "PFServiceConfigCreateHandle returns a real local handle");
+    void* config2 = nullptr;
+    CHECK(PFServiceConfigDuplicateHandle(config, &config2) == 0 &&
+              config2 == config,
+          "PFServiceConfigDuplicateHandle refcounts the handle");
+    CHECK(PFServiceConfigCloseHandle(config2) == 0,
+          "PFServiceConfigCloseHandle releases one reference");
+
+    struct XAsyncBlock {
+      void* queue;
+      void* context;
+      void* callback;
+      unsigned char internal[32];
+    };
+    static int pf_cb_calls = 0;
+    auto pf_cb = +[](void* block) TRT_GUEST_ABI {
+      (void)block;
+      ++pf_cb_calls;
+    };
+    XAsyncBlock async{};
+    async.callback = reinterpret_cast<void*>(pf_cb);
+    int request = 0;
+    CHECK(PFAuthenticationLoginWithCustomIDAsync(config, &request, &async) ==
+              0,
+          "login Async starts (failure is delivered async)");
+    const int login_status = XAsyncGetStatus(&async, 1);
+    CHECK(login_status == static_cast<int>(0x89235006u),
+          "login completes E_HC_NO_NETWORK, no hang, no fake entity");
+    for (int i = 0; i < 200 && pf_cb_calls == 0; ++i) usleep(5000);
+    CHECK(pf_cb_calls >= 1, "XAsync completion callback fired");
+    size_t result_size = 123;
+    CHECK(PFAuthenticationLoginWithCustomIDGetResultSize(&async,
+                                                         &result_size) ==
+                  static_cast<int>(0x89235006u) &&
+              result_size == 0,
+          "login GetResultSize mirrors the failure with size 0");
+    void* entity = reinterpret_cast<void*>(1);
+    const void* result = reinterpret_cast<const void*>(1);
+    size_t used = 123;
+    CHECK(PFAuthenticationLoginWithCustomIDGetResult(
+              &async, &entity, 0, nullptr, &result, &used) ==
+                  static_cast<int>(0x89235006u) &&
+              entity == nullptr && result == nullptr && used == 0,
+          "login GetResult yields no entity handle or session ticket");
+    XAsyncBlock token_async{};
+    CHECK(PFEntityGetEntityTokenAsync(nullptr, &token_async) == 0,
+          "entity token Async starts");
+    CHECK(XAsyncGetStatus(&token_async, 1) ==
+              static_cast<int>(0x89235411u),
+          "entity token completes E_PF_NOENTITYTOKEN");
+    CHECK(PFServiceConfigCloseHandle(config) == 0,
+          "PFServiceConfigCloseHandle releases the last reference");
+  }
+  {
+    // PlayFab Multiplayer: lobby create/join deliver Completed state
+    // changes with the failure; matchmaking/find fail sync named.
+    void* mp = nullptr;
+    CHECK(PFMultiplayerInitialize("ABCDEF", &mp) == 0 && mp != nullptr,
+          "PFMultiplayerInitialize succeeds (local)");
+    struct EntityKey { const char* id; const char* type; };
+    EntityKey creator{"player1", "title_player_account"};
+    int create_cfg = 0, join_cfg = 0;
+    void* lobby = reinterpret_cast<void*>(1);
+    CHECK(PFMultiplayerCreateAndJoinLobby(mp, &creator, &create_cfg,
+                                           &join_cfg, nullptr, &lobby) ==
+                  static_cast<int>(0x89236402u) &&
+              lobby == nullptr,
+          "create lobby without entity token fails sync 0x89236402");
+    CHECK(PFMultiplayerSetEntityToken(mp, &creator, "presented-token") == 0,
+          "PFMultiplayerSetEntityToken records token presence locally");
+    int async_marker = 42;
+    CHECK(PFMultiplayerCreateAndJoinLobby(mp, &creator, &create_cfg,
+                                           &join_cfg, &async_marker,
+                                           &lobby) == 0 &&
+              lobby != nullptr,
+          "create lobby starts async with a lobby handle");
+    unsigned change_count = 0;
+    const void* const* changes = nullptr;
+    CHECK(PFMultiplayerStartProcessingLobbyStateChanges(
+              mp, &change_count, &changes) == 0 &&
+              change_count == 1 && changes != nullptr,
+          "lobby Completed state change delivered (no hang)");
+    {
+      const unsigned char* b =
+          static_cast<const unsigned char*>(changes[0]);
+      unsigned change_type;
+      int result;
+      void* ctx;
+      memcpy(&change_type, b, 4);
+      memcpy(&result, b + 4, 4);
+      memcpy(&ctx, b + 8, sizeof(ctx));
+      CHECK(change_type == 0 &&
+                result == static_cast<int>(0x89235006u) &&
+                ctx == &async_marker,
+            "CreateAndJoinLobbyCompleted: E_HC_NO_NETWORK + asyncContext");
+    }
+    CHECK(PFMultiplayerFinishProcessingLobbyStateChanges(mp, change_count,
+                                                          changes) == 0,
+          "FinishProcessingLobbyStateChanges releases the batch");
+    const char* connection = reinterpret_cast<const char*>(1);
+    CHECK(PFLobbyGetConnectionString(lobby, &connection) ==
+                  static_cast<int>(0x89235006u) &&
+              connection == nullptr,
+          "no lobby connection string is invented");
+    unsigned member_count = 99;
+    const void* members = reinterpret_cast<const void*>(1);
+    CHECK(PFLobbyGetMembers(lobby, &member_count, &members) == 0 &&
+              member_count == 0 && members == nullptr,
+          "failed lobby truthfully has no members");
+    int ctx_marker = 7;
+    void* ctx_out = nullptr;
+    CHECK(PFLobbySetCustomContext(lobby, &ctx_marker) == 0 &&
+              PFLobbyGetCustomContext(lobby, &ctx_out) == 0 &&
+              ctx_out == &ctx_marker,
+          "lobby custom context is real local state");
+    void* lobby2 = nullptr;
+    CHECK(PFMultiplayerJoinLobby(mp, &creator, "connection-string",
+                                  &join_cfg, nullptr, &lobby2) == 0 &&
+              lobby2 != nullptr,
+          "join lobby starts async");
+    change_count = 0;
+    changes = nullptr;
+    CHECK(PFMultiplayerStartProcessingLobbyStateChanges(
+              mp, &change_count, &changes) == 0 &&
+              change_count == 1,
+          "join lobby Completed state change delivered");
+    {
+      unsigned change_type;
+      int result;
+      memcpy(&change_type, changes[0], 4);
+      memcpy(&result, static_cast<const unsigned char*>(changes[0]) + 4, 4);
+      CHECK(change_type == 1 && result == static_cast<int>(0x89235006u),
+            "JoinLobbyCompleted: E_HC_NO_NETWORK");
+    }
+    PFMultiplayerFinishProcessingLobbyStateChanges(mp, change_count, changes);
+    CHECK(PFMultiplayerFindLobbies(mp, &creator, &create_cfg, nullptr) ==
+              static_cast<int>(0x89235006u),
+          "FindLobbies fails sync named offline");
+    void* ticket = reinterpret_cast<void*>(1);
+    CHECK(PFMultiplayerCreateMatchmakingTicket(mp, &creator, &create_cfg,
+                                                nullptr, &ticket) ==
+                  static_cast<int>(0x89235006u) &&
+              ticket == nullptr,
+          "matchmaking ticket fails sync named, no ticket invented");
+    CHECK(PFMultiplayerUninitialize(mp) == 0,
+          "PFMultiplayerUninitialize tears down local state");
+  }
+  {
+    // Party: manager lifecycle local, user/network fail named.
+    void* party = party_GetSingleton();
+    CHECK(party != nullptr, "PartyManager::GetSingleton returns the manager");
+    CHECK(party_Initialize_title(party, "ABCDEF") == 0,
+          "PartyManager::Initialize succeeds (local)");
+    void* user = reinterpret_cast<void*>(1);
+    CHECK(party_CreateLocalUser_v1(party, "entity1", "token", &user) == 34 &&
+              user == nullptr,
+          "CreateLocalUser fails named (no entity token offline)");
+    int network_cfg = 0;
+    CHECK(party_CreateNewNetwork(party, &user, &network_cfg, 0, nullptr,
+                                  nullptr, nullptr, nullptr, nullptr) == 58,
+          "CreateNewNetwork fails network-not-ready, no descriptor invented");
+    unsigned party_count = 99;
+    const void* const* party_changes =
+        reinterpret_cast<const void* const*>(1);
+    CHECK(party_StartProcessingStateChanges(party, &party_count,
+                                            &party_changes) == 0 &&
+              party_count == 0 && party_changes == nullptr,
+          "Party state-change processing drains empty (no hang)");
+    const char* party_msg = nullptr;
+    CHECK(party_GetErrorMessage(58, &party_msg) == 0 &&
+              party_msg != nullptr && strstr(party_msg, "offline") != nullptr,
+          "PartyManager::GetErrorMessage names the offline failure");
+    party_Cleanup(party);
+    int party_config = 0;
+    CHECK(party_Initialize_config(party, &party_config) == 0,
+          "PartyManager::Initialize(config) succeeds after Cleanup");
+    party_Cleanup(party);
+  }
 
   printf("RESULT: ALL PASS\n");
   return 0;
