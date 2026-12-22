@@ -13,7 +13,7 @@
 //   0x040 DrawPrimitiveUP + Present OK
 //   0x080 BeginScene/EndScene/Clear OK
 //   0x100 CreateIndexBuffer + SetIndices + DrawIndexedPrimitive OK
-//   0x200 GetDeviceCaps sane (MaxTextureWidth >= 2048)
+//   0x200 GetDeviceCaps sane (MaxTextureWidth >= 2048 at SDK offset 0x58)
 //   0x400 D3D9Ex path (Direct3DCreate9Ex -> CreateDeviceEx -> ResetEx ->
 //         PresentEx -> CheckDeviceState -> GetDisplayModeEx)
 //   0x800 Render target (CreateRenderTarget -> Set/GetRenderTarget ->
@@ -22,6 +22,8 @@
 //          SetVertex/PixelShader, SetVertex/PixelShaderConstantF,
 //          CreateVertexDeclaration, SetVertexDeclaration)
 //   0x2000 Sampler state + scissor rect (SetSamplerState, Set/GetScissorRect)
+//   0x4000 Caps detail matches backend truth (MRT4, 8 streams, SM3.0
+//          version encoding, aniso 16, honest zeros, no struct overrun)
 typedef unsigned int u32;
 typedef int i32;
 typedef unsigned char u8;
@@ -191,13 +193,33 @@ u32 GSTD guest_d3d9_main(u64 a, u64 b, u64 c) {
   }
 
   // ---- 9. caps look sane (IDirect3D9::GetDeviceCaps = slot 14;
-  //         D3DCAPS9 MaxTextureWidth at 0x54) ----
+  //         D3DCAPS9 MaxTextureWidth at SDK offset 0x58) ----
   if (d3d) {
     u32 caps[128];
     for (u32 i = 0; i < 128; ++i) caps[i] = 0;
+    caps[0x128 / 4] = 0xDEADBEEFu;  // sentinel past sizeof(D3DCAPS9)=0x128
     const u32 hr = ((u32 GSTD (*)(void*, u32, u32, void*))
                     vmethod(d3d, 14))(d3d, 0, 1 /*HAL*/, caps);
-    if (hr == 0 && caps[0x54 / 4] >= 2048) bits |= 0x200u;
+    if (hr == 0 && caps[0x58 / 4] >= 2048) bits |= 0x200u;
+    // caps detail = backend truth, honest zeros where unimplemented
+    if (hr == 0 && caps[0xE8 / 4] == 4 /*NumSimultaneousRTs*/ &&
+        caps[0xBC / 4] == 8 /*MaxStreams*/ &&
+        caps[0xC0 / 4] >= 255 /*MaxStreamStride*/ &&
+        caps[0xC4 / 4] == 0xFFFE0300u /*VS 3.0*/ &&
+        caps[0xCC / 4] == 0xFFFF0300u /*PS 3.0*/ &&
+        caps[0x6C / 4] == 16 /*MaxAnisotropy*/ &&
+        (caps[0x3C / 4] & 0x100u) /*TextureCaps CUBEMAP*/ &&
+        (caps[0x24 / 4] & 0x01000000u) /*RasterCaps SCISSORTEST*/ &&
+        (caps[0x20 / 4] & 0x4000u) /*PrimitiveMiscCaps BLENDOP*/ &&
+        (caps[0xD4 / 4] & 0x1u) /*DevCaps2 STREAMOFFSET*/ &&
+        caps[0xE4 / 4] != 0 /*DeclTypes*/ &&
+        caps[0xA4 / 4] == 0 /*MaxUserClipPlanes: not implemented*/ &&
+        caps[0x88 / 4] == 1 /*StencilCaps: KEEP only*/ &&
+        caps[0x128 / 4] == 0xDEADBEEFu /*no write past the struct*/ &&
+        dev &&
+        ((u32 GSTD (*)(void*))vmethod(dev, 4))(dev) > 0 &&
+        ((u32 GSTD (*)(void*))vmethod(dev, 4))(dev) < 0x80000000u)
+      bits |= 0x4000u;
   }
 
   // ---- 10. D3D9Ex: the path XNA 4.0 takes on Vista+ (Direct3DCreate9Ex ->

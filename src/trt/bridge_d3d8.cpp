@@ -425,23 +425,87 @@ int TRT_GUEST_ABI d8_CheckDeviceMultiSampleType(void*, u32 adapter, u32 type,
 int TRT_GUEST_ABI d8_CheckDepthStencilMatch(void*, u32, u32, u32, u32, u32) {
   return D3D_OK_;
 }
-int TRT_GUEST_ABI d8_GetDeviceCaps(void*, u32, u32, void* out) {
+int TRT_GUEST_ABI d8_GetDeviceCaps(void*, u32 adapter, u32 devtype,
+                                   void* out) {
   if (!out) return D3DERR_INVALIDCALL_;
-  // D3DCAPS8 (d3d8caps.h): the fields games gate features on
-  memset(out, 0, 0x100);
+  // D3DCAPS8 (d3d8caps.h, 212 bytes; same head layout as D3DCAPS9 through
+  // MaxPixelShaderValue) filled to backend truth. The old version wrote
+  // ~12 fields at shifted offsets (DevCaps landed in PrimitiveMiscCaps,
+  // MaxTextureWidth in LineCaps, shader versions past the end of the
+  // struct, versions encoded 0x00010000/0x00010400 instead of
+  // D3DVS_VERSION(1,1)=0xFFFE0101 / D3DPS_VERSION(1,4)=0xFFFF0104) and
+  // memset 0x100 bytes over a 0xD4 struct. Same backend as D3D9
+  // (src/host/d3d9_backend.hpp), so the shared fields match bridge_d3d9;
+  // differences are D3D8-era: VS1.1/PS1.4, no MRT/scissor caps, and
+  // MaxStreams=1 because only stream 0's buffer reaches the backend draw
+  // (streams 1..15 are stored in g_d8_streams but never bound).
+  memset(out, 0, 0xD4);  // sizeof(D3DCAPS8); never write past the struct
   u32* p = (u32*)out;
-  p[0x08 / 4] = 0x0000FFFF;  // Caps: everything basic
-  p[0x20 / 4] = 0x00002027;  // DevCaps: HW T&L, drawing, TLVERTEX systems
-  p[0x30 / 4] = 0x00020000;  // RasterCaps: ZTEST + D3DPRASTERCAPS_FOGRANGE-ish
-  p[0x54 / 4] = 8192;        // MaxTextureWidth (0x54 in D3DCAPS8)
-  p[0x58 / 4] = 8192;        // MaxTextureHeight
-  p[0x8C / 4] = 65535;       // MaxPrimitiveCount
-  p[0x90 / 4] = 0xFFFF;      // MaxVertexIndex
+  float* f = (float*)out;
+  p[0x00 / 4] = devtype ? devtype : 1u;  // DeviceType (HAL)
+  p[0x04 / 4] = adapter;                 // AdapterOrdinal
+  p[0x08 / 4] = 0x00020000;  // Caps: READ_SCANLINE
+  p[0x0C / 4] = 0x30080000;  // Caps2: CANRENDERWINDOWED|MANAGERESOURCE|
+                             //        DYNAMICTEXTURES
+  p[0x10 / 4] = 0x00000020;  // Caps3: ALPHA_FULLSCREEN_FLIP_OR_DISCARD
+  p[0x14 / 4] = 0x80000001;  // PresentationIntervals: IMMEDIATE|ONE
+  p[0x18 / 4] = 0;           // CursorCaps: no hardware cursor
+  p[0x1C / 4] = 0x0009AE90;  // DevCaps: as D3D9 (HW transform+shaders;
+                             //   FFP lighting not computed, see below)
+  p[0x20 / 4] = 0x00005872;  // PrimitiveMiscCaps: MASKZ|CULLNONE|CULLCW|
+                             //   CULLCCW|COLORWRITEENABLE|CLIPTLVERTS|BLENDOP
+  p[0x24 / 4] = 0x00400110;  // RasterCaps: ZTEST|ANISOTROPY|
+                             //   COLORPERSPECTIVE (no fog/W-buffer/scissor)
+  p[0x28 / 4] = 0xFF;        // ZCmpCaps: all 8 compares (w2b_cmp)
+  p[0x2C / 4] = 0x7FF;       // SrcBlendCaps: ZERO..SRCALPHASAT (map_blend)
+  p[0x30 / 4] = 0x3FF;       // DestBlendCaps: ZERO..INVDESTCOLOR
+  p[0x34 / 4] = 0;           // AlphaCmpCaps: no alpha test in backend
+  p[0x38 / 4] = 0x8;         // ShadeCaps: COLORGOURAUDRGB
+  p[0x3C / 4] = 0x1E95;      // TextureCaps: PERSPECTIVE|ALPHA|
+                             //   TEXREPEATNOTSCALEDBYSIZE|PROJECTED|CUBEMAP|
+                             //   VOLUMEMAP|MIPMAP|MIPCUBEMAP|MIPVOLUMEMAP
+  p[0x40 / 4] = 0x03070700;  // TextureFilterCaps: MINF/MAGF point+linear+
+  p[0x44 / 4] = 0x03070700;  // CubeTextureFilterCaps   aniso, MIPF point+
+  p[0x48 / 4] = 0x03070700;  // VolumeTextureFilterCaps linear (one sampler)
+  p[0x4C / 4] = 0x3F;        // TextureAddressCaps: WRAP|MIRROR|CLAMP|
+                             //   BORDER|INDEPENDENTUV|MIRRORONCE
+  p[0x50 / 4] = 0x3F;        // VolumeTextureAddressCaps
+  p[0x54 / 4] = 0x7;         // LineCaps: TEXTURE|ZTEST|BLEND
+  p[0x58 / 4] = 8192;        // MaxTextureWidth
+  p[0x5C / 4] = 8192;        // MaxTextureHeight
+  p[0x60 / 4] = 2048;        // MaxVolumeExtent
+  p[0x64 / 4] = 8192;        // MaxTextureRepeat
+  p[0x68 / 4] = 8192;        // MaxTextureAspectRatio
+  p[0x6C / 4] = 16;          // MaxAnisotropy
+  f[0x70 / 4] = 1.0e10f;     // MaxVertexW
+  f[0x74 / 4] = -32768.0f;   // GuardBandLeft
+  f[0x78 / 4] = -32768.0f;   // GuardBandTop
+  f[0x7C / 4] = 32768.0f;    // GuardBandRight
+  f[0x80 / 4] = 32768.0f;    // GuardBandBottom
+  f[0x84 / 4] = 0.0f;        // ExtentsAdjust
+  p[0x88 / 4] = 0x1;         // StencilCaps: KEEP only (ops dropped)
+  p[0x8C / 4] = 8;           // FVFCaps: 8 texcoord sets
+  p[0x90 / 4] = 0xF;         // TextureOpCaps: DISABLE|SELECTARG1|SELECTARG2|
+                             //   MODULATE (FFP is diffuse*tex0 only)
+  // Retained at 8 like D3D9: TSS state stored for 8 stages but FFP stage
+  // compositing beyond stage 0 is not done; 1 makes era titles refuse to
+  // start. Known retained overclaim, flagged in the finish-everything log.
   p[0x94 / 4] = 8;           // MaxTextureBlendStages
   p[0x98 / 4] = 8;           // MaxSimultaneousTextures
-  p[0xE4 / 4] = 0x00010000;  // VertexShaderVersion 1_1
-  p[0xE8 / 4] = 256;         // MaxVertexShaderConst
-  p[0xEC / 4] = 0x00010400;  // PixelShaderVersion 1_4
+  p[0x9C / 4] = 0;           // VertexProcessingCaps: no FFP texgen/fog/lights
+  p[0xA0 / 4] = 0;           // MaxActiveLights: FFP lighting not computed
+  p[0xA4 / 4] = 0;           // MaxUserClipPlanes: stored, never consumed
+  p[0xA8 / 4] = 0;           // MaxVertexBlendMatrices: no FFP skinning
+  p[0xAC / 4] = 0;           // MaxVertexBlendMatrixIndex
+  f[0xB0 / 4] = 1.0f;        // MaxPointSize: point size not honoured
+  p[0xB4 / 4] = 0x00FFFFFF;  // MaxPrimitiveCount
+  p[0xB8 / 4] = 0x00FFFFFF;  // MaxVertexIndex (32-bit indices supported)
+  p[0xBC / 4] = 1;           // MaxStreams: only stream 0 reaches the draw
+  p[0xC0 / 4] = 2048;        // MaxStreamStride
+  p[0xC4 / 4] = 0xFFFE0101;  // VertexShaderVersion: D3DVS_VERSION(1,1)
+  p[0xC8 / 4] = 96;          // MaxVertexShaderConst (VS1.1 spec)
+  p[0xCC / 4] = 0xFFFF0104;  // PixelShaderVersion: D3DPS_VERSION(1,4)
+  f[0xD0 / 4] = 1.0f;        // MaxPixelShaderValue (PS1.x range)
   return D3D_OK_;
 }
 void* TRT_GUEST_ABI d8_GetAdapterMonitor(void*, u32) { return (void*)0x11; }
@@ -1251,7 +1315,16 @@ int TRT_GUEST_ABI dev8_ShowCursor(void*, int b) { return b; }
 int TRT_GUEST_ABI dev8_SetCursorProperties(void*, u32, u32, void*) {
   return D3D_OK_;
 }
-u32 TRT_GUEST_ABI dev8_GetAvailableTextureMem(void*) { return 0x10000000; }
+u32 TRT_GUEST_ABI dev8_GetAvailableTextureMem(void*) {
+  // Governor-consistent like D3D9, capped at 512MiB: D3D8-era titles size
+  // pools (and signed-int math) for 64-128MB cards.
+  const u64 dedicated = trt_adapter_dedicated_bytes();
+  const u64 committed = trt_mem_budget_committed();
+  u64 avail = dedicated > committed ? dedicated - committed : 0;
+  if (avail < (64ULL << 20)) avail = 64ULL << 20;
+  if (avail > (512ULL << 20)) avail = 512ULL << 20;
+  return (u32)avail;
+}
 int TRT_GUEST_ABI dev8_ResourceManagerDiscardBytes(void*, u32) {
   return D3D_OK_;
 }

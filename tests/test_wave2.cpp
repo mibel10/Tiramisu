@@ -187,9 +187,48 @@ void test_wave2a_d3d12() {
     u32 flags;
   } ad{};
   using get_desc1_fn = int (TRT_GUEST_ABI *)(void*, void*);
+  // Adapter memory honesty: desc must report the governor-derived split
+  // (dedicated 70% + shared 20% of the package budget, sum under budget),
+  // not the old 8 GiB dedicated + 4 GiB shared fiction.
   CHECK(slot<get_desc1_fn>(adapter, 10)(adapter, &ad) == 0 &&
-            ad.vendor == 0x1002u && ad.vram == 8ULL * 1024 * 1024 * 1024,
-        "IDXGIAdapter4::GetDesc1 reports 8 GiB AMD RDNA2 class GPU");
+            ad.vendor == 0x1002u &&
+            ad.vram == trt_adapter_dedicated_bytes() &&
+            ad.sysmem == 0 &&
+            ad.shared == trt_adapter_shared_bytes() &&
+            ad.vram + ad.shared < trt_mem_budget_bytes(),
+        "IDXGIAdapter4::GetDesc1 reports governor-derived VRAM split");
+
+  // QueryVideoMemoryInfo (slot 14) / SetVideoMemoryReservation (slot 15):
+  // budget = segment budget, usage capped at budget, reservation recorded
+  // and clamped, invalid segment rejected.
+  {
+    using query_vram_fn = int (TRT_GUEST_ABI *)(void*, u32, u32, void*);
+    using set_res_fn = int (TRT_GUEST_ABI *)(void*, u32, u32, u64);
+    u64 vmi[4] = {};
+    CHECK(slot<query_vram_fn>(adapter, 14)(adapter, 0, 0, vmi) == 0 &&
+              vmi[0] == trt_adapter_dedicated_bytes() &&
+              vmi[1] <= vmi[0] && vmi[2] == vmi[0] - vmi[1] &&
+              vmi[3] == 0,
+          "QueryVideoMemoryInfo(LOCAL) budget = dedicated, usage capped");
+    u64 vmi_nl[4] = {};
+    CHECK(slot<query_vram_fn>(adapter, 14)(adapter, 0, 1, vmi_nl) == 0 &&
+              vmi_nl[0] == trt_adapter_shared_bytes() &&
+              vmi_nl[1] <= vmi_nl[0],
+          "QueryVideoMemoryInfo(NON_LOCAL) budget = shared");
+    CHECK(slot<query_vram_fn>(adapter, 14)(adapter, 0, 7, vmi) ==
+              (int)0x887A0001u,
+          "QueryVideoMemoryInfo(bad segment) -> DXGI_ERROR_INVALID_CALL");
+    const u64 res = 256ULL << 20;
+    CHECK(slot<set_res_fn>(adapter, 15)(adapter, 0, 0, res) == 0 &&
+              slot<query_vram_fn>(adapter, 14)(adapter, 0, 0, vmi) == 0 &&
+              vmi[3] == res,
+          "SetVideoMemoryReservation recorded in CurrentReservation");
+    CHECK(slot<set_res_fn>(adapter, 15)(adapter, 0, 0, 64ULL << 30) == 0 &&
+              slot<query_vram_fn>(adapter, 14)(adapter, 0, 0, vmi) == 0 &&
+              vmi[3] == trt_adapter_dedicated_bytes(),
+          "oversize reservation clamped to segment budget");
+    slot<set_res_fn>(adapter, 15)(adapter, 0, 0, 0);  // restore
+  }
 
   u32 tearing = 1;
   using check_feat_fn = int (TRT_GUEST_ABI *)(void*, u32, void*, u32);

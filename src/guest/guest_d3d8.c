@@ -18,6 +18,8 @@
 //   0x200 GetDeviceCaps sane (MaxTextureWidth >= 2048, slot 7)
 //   0x400 CreateVertexShader (75) returns a DWORD handle
 //   0x800 CopyRects (28) OK
+//   0x1000 Caps detail matches backend truth (VS1.1/PS1.4 encoding,
+//          MaxStreams=1, aniso 16, no struct overrun)
 typedef unsigned int u32;
 typedef int i32;
 typedef unsigned char u8;
@@ -145,14 +147,25 @@ u32 GSTD guest_d3d8_main(u64 a, u64 b, u64 c) {
     }
   }
 
-  // ---- 9. caps (slot 7): MaxTextureWidth at 0x54 (D3DCAPS8) ----
+  // ---- 9. caps (slot 7): D3DCAPS8 SDK offsets (MaxTextureWidth 0x58,
+  //         PixelShaderVersion 0xCC) ----
   if (dev) {
     u8 caps[0x100];
     for (u32 i = 0; i < 0x100; ++i) caps[i] = 0;
+    *(u32*)(caps + 0xD4) = 0xDEADBEEFu;  // sentinel past sizeof(D3DCAPS8)
     ((u32 GSTD (*)(void*, void*))vmethod(dev, 7))(dev, caps);
-    const u32 maxw = *(u32*)(caps + 0x54);
-    const u32 psv = *(u32*)(caps + 0xEC);
-    if (maxw >= 2048 && (psv >> 8) >= 1) bits |= 0x200u;
+    const u32 maxw = *(u32*)(caps + 0x58);
+    const u32 psv = *(u32*)(caps + 0xCC);
+    if (maxw >= 2048 && psv == 0xFFFF0104u) bits |= 0x200u;
+    if (*(u32*)(caps + 0xC4) == 0xFFFE0101u /*VS 1.1*/ &&
+        *(u32*)(caps + 0xC8) == 96 /*MaxVertexShaderConst*/ &&
+        *(u32*)(caps + 0xBC) == 1 /*MaxStreams: stream 0 only*/ &&
+        *(u32*)(caps + 0x6C) == 16 /*MaxAnisotropy*/ &&
+        *(u32*)(caps + 0xA4) == 0 /*MaxUserClipPlanes: not implemented*/ &&
+        *(u32*)(caps + 0xD4) == 0xDEADBEEFu /*no write past the struct*/ &&
+        ((u32 GSTD (*)(void*))vmethod(dev, 4))(dev) > 0 &&
+        ((u32 GSTD (*)(void*))vmethod(dev, 4))(dev) <= (512u << 20))
+      bits |= 0x1000u;
   }
 
   // ---- 10. shaders are DWORD handles (CreateVertexShader = 75) ----

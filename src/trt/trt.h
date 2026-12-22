@@ -549,6 +549,12 @@ void trt_syscall_trap_install(void);
 
 // Memory budget governor surface (bridge_membudget.cpp)
 u64 trt_mem_budget_bytes(void);
+// Governor-consistent adapter memory advertisement (bridge_membudget.cpp):
+// the slice of the package budget DXGI/D3D8/D3D9 may report as dedicated
+// video memory / shared system memory, so engines size texture pools
+// against the 5120MB governor instead of an 8GB fiction.
+u64 trt_adapter_dedicated_bytes(void);
+u64 trt_adapter_shared_bytes(void);
 void trt_mem_budget_set_mb(u32 mb);
 u32 trt_mem_budget_get_mb(void);
 u64 trt_mem_budget_committed(void);
