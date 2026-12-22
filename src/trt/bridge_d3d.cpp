@@ -222,7 +222,10 @@ struct sc_latency_state {
   u64 event = 0;             // guest auto-reset event handle (synthetic id)
   bool thread_started = false;
 };
-sc_latency_state g_sc_latency;
+// Leaked on purpose: the detached latency timer thread waits on this
+// condition_variable forever, and destroying a static cv with a live
+// waiter hangs process exit (glibc pthread_cond_destroy blocks).
+sc_latency_state& g_sc_latency = *new sc_latency_state();
 std::atomic<bool> g_tearing_strip_logged{false};
 std::atomic<bool> g_latency_gate_cap_logged{false};
 
