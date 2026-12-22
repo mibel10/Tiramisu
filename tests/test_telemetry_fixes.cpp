@@ -169,6 +169,137 @@ static void test_pe32_graphics_wide_arguments() {
   x86_cpu_reset(&ctx);
 }
 
+// x86 variadic bridges (wsprintf/printf family): the arity table lists
+// only named args, so variadic arguments used to never reach the 64-bit
+// bridge and the first %s dereferenced garbage host-side (CurseForge /
+// SteamSetup wsprintfW, Half-Life wsprintfA host faults). These run
+// through x86_dispatch_import with arguments on the guest stack, the
+// exact trap path that was broken; direct bridge calls always passed.
+static void test_pe32_variadic_bridge() {
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (x86_mem_commit(&ctx, 0x10000, 0x10000) != 0) {
+    check(false, "PE32 variadic test memory");
+    x86_cpu_reset(&ctx);
+    return;
+  }
+  const u32 stack = 0x1f000, out = 0x11000, fmt = 0x12000;
+  const u32 str = 0x13000, wstr = 0x13800, arglist = 0x14000;
+  ctx.regs.esp = stack;
+  int nargs = -1, is_cdecl = -1;
+  auto put_a = [&](u32 va, const char* text) {
+    memcpy(ctx.mem.base + va, text, strlen(text) + 1);
+  };
+  auto put_w = [&](u32 va, const char* text) {
+    for (int i = 0;; ++i) {
+      x86_mem_write16(&ctx, va + 2 * i, (u16)(u8)text[i]);
+      if (!text[i]) break;
+    }
+  };
+  auto call = [&](const char* module, const char* symbol,
+                  std::initializer_list<u32> words) {
+    int i = 0;
+    for (u32 w : words) x86_mem_write32(&ctx, stack + 4 + 4 * i++, w);
+    memset(ctx.mem.base + out, 0, 256);
+    return x86_dispatch_import(&ctx, -1, module, symbol, &nargs, &is_cdecl);
+  };
+  auto out_is_a = [&](const char* expect) {
+    return strcmp((const char*)ctx.mem.base + out, expect) == 0;
+  };
+  auto out_is_w = [&](const char* expect) {
+    for (int i = 0;; ++i) {
+      if (x86_mem_read16(&ctx, out + 2 * i) != (u16)(u8)expect[i])
+        return false;
+      if (!expect[i]) return true;
+    }
+  };
+  put_a(str, "hi");
+  put_w(wstr, "hi");
+
+  // The queued host fault itself: wsprintfW with %s past the named args.
+  put_w(fmt, "%s %d %x");
+  u32 rc = call("user32", "wsprintfW", {out, fmt, wstr, 42, 0xAB});
+  check(rc == 8 && out_is_w("hi 42 ab") && nargs == 2 && is_cdecl,
+        "PE32 wsprintfW receives variadic %s/%d/%x through dispatch");
+  // %S is the narrow string in wsprintfW; %% consumes nothing; %*d
+  // consumes the width argument before the value.
+  put_a(str, "yo");
+  put_w(fmt, "%S %% %*d");
+  rc = call("user32", "wsprintfW", {out, fmt, str, 5, 7});
+  check(out_is_w("yo %     7"),
+        "PE32 wsprintfW %S, %%%% and %*d argument counting");
+  // wsprintfW's formatter consumes a slot even for an unknown spec.
+  put_w(fmt, "%q %d");
+  rc = call("user32", "wsprintfW", {out, fmt, 111, 42});
+  check(out_is_w("%q 42"),
+        "PE32 wsprintfW unknown specifier still consumes its slot");
+  // wvsprintfW: arglist is a guest pointer to 4-byte guest slots.
+  put_w(fmt, "%s %d");
+  x86_mem_write32(&ctx, arglist, wstr);
+  x86_mem_write32(&ctx, arglist + 4, 123);
+  rc = call("user32", "wvsprintfW", {out, fmt, arglist});
+  check(rc == 6 && out_is_w("hi 123"),
+        "PE32 wvsprintfW expands the guest arglist");
+
+  put_a(str, "ab");
+  put_a(fmt, "%s %lld %c");
+  rc = call("user32", "wsprintfA",
+            {out, fmt, str, 0xFFFFFFFEu, 0xFFFFFFFFu, 'Z'});
+  check(out_is_a("ab -2 Z"),
+        "PE32 wsprintfA rejoins a 64-bit variadic argument");
+  // CRT core prints an unknown specifier literally, consuming nothing.
+  put_a(fmt, "%q %d");
+  rc = call("msvcrt", "sprintf", {out, fmt, 42});
+  check(out_is_a("q 42"),
+        "PE32 sprintf unknown specifier consumes no argument");
+  // Double variadic: two guest slots become one host slot, and the
+  // argument after it must still land in order.
+  put_a(str, "pi");
+  put_a(fmt, "%s %.2f %u");
+  double pi = 3.14159;
+  u64 pi_bits;
+  memcpy(&pi_bits, &pi, sizeof(pi_bits));
+  rc = call("msvcrt", "sprintf",
+            {out, fmt, str, (u32)pi_bits, (u32)(pi_bits >> 32), 7});
+  check(out_is_a("pi 3.14 7"),
+        "PE32 sprintf double variadic plus trailing argument");
+  put_a(fmt, "%s-%d");
+  put_a(str, "abcdef");
+  rc = call("msvcrt", "snprintf", {out, 6, fmt, str, 9});
+  check(out_is_a("abcde") && rc > 5,
+        "PE32 snprintf variadic with truncation");
+  put_a(str, "hi");
+  put_a(fmt, "%s %d");
+  rc = call("msvcrt", "_snprintf", {out, 64, fmt, str, 8});
+  check(out_is_a("hi 8"), "PE32 _snprintf variadic through dispatch");
+  // vsprintf guest arglist expansion.
+  put_a(fmt, "%s %x");
+  x86_mem_write32(&ctx, arglist, str);
+  x86_mem_write32(&ctx, arglist + 4, 0xFF);
+  rc = call("msvcrt", "vsprintf", {out, fmt, arglist});
+  check(out_is_a("hi ff"), "PE32 vsprintf expands the guest arglist");
+  // printf: format is argument 0, variadic tail follows it.
+  put_a(fmt, "n=%d %s\n");
+  rc = call("msvcrt", "printf", {fmt, 5, str});
+  check(rc == 7 && nargs == 1 && is_cdecl,
+        "PE32 printf receives variadic arguments");
+  put_w(fmt, "w=%d %s\n");
+  rc = call("msvcrt", "wprintf", {fmt, 6, wstr});
+  check(rc == 7 && nargs == 1 && is_cdecl,
+        "PE32 wprintf receives variadic arguments");
+  // %p prints the guest VA the caller passed, not a host address.
+  put_a(fmt, "%p");
+  rc = call("msvcrt", "sprintf", {out, fmt, 0x1234ABCDu});
+  check(strstr((const char*)ctx.mem.base + out, "1234abcd") != nullptr,
+        "PE32 sprintf %p prints the raw guest address");
+  // Wide CRT: swprintf named args are (out, count, fmt).
+  put_w(fmt, "%s %d");
+  rc = call("msvcrt", "swprintf", {out, 64, fmt, wstr, 3});
+  check(out_is_w("hi 3") && nargs == 3 && is_cdecl,
+        "PE32 swprintf receives variadic arguments");
+  x86_cpu_reset(&ctx);
+}
+
 static void test_pe32_wgl_proc_address() {
   x86_context ctx{};
   x86_cpu_init(&ctx);
@@ -14026,6 +14157,7 @@ int main(int argc, char** argv) {
     }
   }
   test_pe32_graphics_wide_arguments();
+  test_pe32_variadic_bridge();
   test_legacy_dispatch();
   test_pe32_wgl_proc_address();
   test_net_bridges();

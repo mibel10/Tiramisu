@@ -78,6 +78,12 @@ extern "C" int TRT_STDCALL trt_QueryPerformanceFrequency(i64* out);
 #include <new>
 #include <unordered_map>
 
+// Defined with the sweep-3 CRT helpers below; msvcrt.dll exports
+// printf/wprintf too and they were missing from k_msvcrt_fns, so a
+// PE32 caller got a synthesized return and no output at all.
+static i32 TRT_GUEST_ABI crt_s3_printf(const char* fmt, ...);
+static i32 TRT_GUEST_ABI crt_s3_wprintf(const u16* wfmt, ...);
+
 namespace {
 
 // ---------- kernel32 resolution helpers -----------------------------------
@@ -4558,6 +4564,8 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"sscanf",             (void*)&crt_sscanf},
     {"sscanf_s",           (void*)&crt_sscanf_s},
     {"vfprintf",           (void*)&crt_vfprintf},
+    {"printf",             (void*)&crt_s3_printf},
+    {"wprintf",            (void*)&crt_s3_wprintf},
     {"fprintf",            (void*)&crt_fprintf},
     {"fwprintf",           (void*)&crt_fwprintf},
     // Math
