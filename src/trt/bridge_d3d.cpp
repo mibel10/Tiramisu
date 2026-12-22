@@ -17,6 +17,7 @@
 #include "bridge_d3d12.h"
 #include "bridge_esram.h"
 #include "tfx_policy.h"
+#include "quality_policy.h"
 #include "input.h"
 #include "thunk.h"
 #include "trt_trace.h"
@@ -59,6 +60,7 @@ extern "C" int trt_settings_tfx_profile_depth_int(void) __attribute__((weak));
 extern "C" const char* trt_settings_tfx_profile_reason_str(void) __attribute__((weak));
 extern "C" int trt_settings_frame_rate_cap_int(void) __attribute__((weak));
 extern "C" int trt_settings_vsync_int(void) __attribute__((weak));
+extern "C" int trt_settings_texture_quality_int(void) __attribute__((weak));
 #endif
 extern "C" {
 const void* volatile g_trt_inflight_shader_ptr = nullptr;
@@ -3199,7 +3201,24 @@ public:
     if (SUCCEEDED(hr) && a && b && *b) tfx_track_create_rs(*b, a);
     return hr;
   }
-  HRESULT STDMETHODCALLTYPE CreateSamplerState(const D3D11_SAMPLER_DESC* a, ID3D11SamplerState** b) override { ScopedNativeTls tls; return m_real->CreateSamplerState(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateSamplerState(const D3D11_SAMPLER_DESC* a, ID3D11SamplerState** b) override {
+    ScopedNativeTls tls;
+    // texture_quality caps guest anisotropy (quality_policy.h): it can only
+    // lower what the title asked for, never raise it, and the default tier
+    // (high = 16) leaves every request untouched. This is the sampler path
+    // rendered D3D11 titles take; the D3D12 record clamp alone left the
+    // setting dead for them.
+    if (a && trt_settings_texture_quality_int) {
+      const u32 clamped = trt_quality_clamp_aniso(
+          trt_settings_texture_quality_int(), a->MaxAnisotropy);
+      if (clamped != a->MaxAnisotropy) {
+        D3D11_SAMPLER_DESC desc = *a;
+        desc.MaxAnisotropy = clamped;
+        return m_real->CreateSamplerState(&desc, b);
+      }
+    }
+    return m_real->CreateSamplerState(a, b);
+  }
   HRESULT STDMETHODCALLTYPE CreateQuery(const D3D11_QUERY_DESC* a, ID3D11Query** b) override { ScopedNativeTls tls; return m_real->CreateQuery(a, b); }
   HRESULT STDMETHODCALLTYPE CreatePredicate(const D3D11_QUERY_DESC* a, ID3D11Predicate** b) override { ScopedNativeTls tls; return m_real->CreatePredicate(a, b); }
   HRESULT STDMETHODCALLTYPE CreateCounter(const D3D11_COUNTER_DESC* a, ID3D11Counter** b) override { ScopedNativeTls tls; return m_real->CreateCounter(a, b); }

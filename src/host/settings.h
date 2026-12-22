@@ -66,15 +66,15 @@ struct host_settings {
   bool quick_menu_enabled = true;      // Shift+Tab opens quick menu
 
   // ---- performance & tuning ----
-  int resolution_scale = 100;          // render resolution %, 50..200
+  int resolution_scale = 100;          // render resolution %, 50..200; ignored while tfx_upscale is on (no double-scale)
   int frame_rate_cap = 60;             // 0=unlimited, 30, 60, 120
   int memory_budget_mb = 4096;         // guest heap cap, 1024..8192
   int deferred_vmem_threshold_mb = 16; // deferred virtual commit threshold, 1..512
   bool vsync = true;                   // present with VSync
-  bool shader_cache = true;             // cache compiled SPIR-V->HLSL
+  bool shader_cache = true;             // cache SPIR-V->HLSL translations and HLSL->DXBC bytecode on disk
   int audio_buffer_ms = 20;            // WASAPI buffer, 10..50
   int input_deadzone = 15;             // gamepad deadzone %, 0..50
-  int texture_quality = 2;             // 0=low, 1=med, 2=high, 3=ultra
+  int texture_quality = 2;             // 0=low, 1=med, 2=high, 3=ultra; caps guest anisotropy (1/4/16/16), never raises it
 
   // ---- TFX (Tiramisu Flux) spatial upscaling (off by default) ----
   bool tfx_upscale = false;            // FSR 1 / integer / RCAS per-game toggle
