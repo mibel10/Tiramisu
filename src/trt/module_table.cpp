@@ -16,6 +16,22 @@
 #include "dynamic_api.h"
 #include "delay_load.h"
 
+// weak delayimp references: test_mscoree links module_table.cpp alone
+// (no pe_loader.cpp), so the delayimp registration below must not hard-
+// reference loader symbols. Weak + a presence guard keeps that link
+// working; in the full runtime pe_loader is always present and the
+// registration is unchanged.
+extern "C" {
+void* TRT_STDCALL trt_delay_load_helper2(const void*, void**)
+    __attribute__((weak));
+int TRT_STDCALL trt_f_unload_delay_loaded_dll2(const char*)
+    __attribute__((weak));
+int TRT_STDCALL trt_hr_load_all_imports_for_dll(const char*)
+    __attribute__((weak));
+extern void* trt_pfn_dli_notify_hook2 __attribute__((weak));
+extern void* trt_pfn_dli_failure_hook2 __attribute__((weak));
+}
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1579,8 +1595,9 @@ void trt_modules_register_defaults(void) {
       {"__pfnDliNotifyHook2", (void*)&trt_pfn_dli_notify_hook2},
       {"__pfnDliFailureHook2", (void*)&trt_pfn_dli_failure_hook2},
   };
-  trt_module_register("delayimp.dll", TRT_ROUTE_BUILTIN, k_delayimp_fns,
-                      (int)(sizeof(k_delayimp_fns) / sizeof(k_delayimp_fns[0])));
+  if (&trt_delay_load_helper2 != nullptr)
+    trt_module_register("delayimp.dll", TRT_ROUTE_BUILTIN, k_delayimp_fns,
+                        (int)(sizeof(k_delayimp_fns) / sizeof(k_delayimp_fns[0])));
 }
 
 } // extern "C"
