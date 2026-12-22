@@ -1694,6 +1694,68 @@ int main() {
           "serviceable: alias-serviced CRT modules do not count as unmet");
   }
 
+  printf("== 24b. Verdict honesty: anti-cheat/DRM/DirectPlay bits + stamp ==\n");
+  {
+    const std::string dir = "tests/out/verdict_honesty";
+    mkdir(dir.c_str(), 0755);
+    make_pe_with_imports(dir + "/Honest.exe", 0x20b, {"d3d11.dll"});
+    trt_engine_profile prof;
+    CHECK(trt_synthesize_engine(dir.c_str(), "Honest.exe", &prof),
+          "verdict-honesty: fixture synthesizes");
+    trt_host_caps caps{};
+    caps.d3d11_device = 1;
+    caps.compositor = 1;
+    caps.audio_device = 1;
+    trt_preflight_report rep;
+    trt_engine_launch_preflight(&prof, &caps, &rep);
+    CHECK((rep.blockers & (TRT_PRE_ANTI_CHEAT | TRT_PRE_COPY_PROTECTION |
+                           TRT_PRE_DIRECTPLAY)) == 0,
+          "verdict-honesty: clean title gets no honesty blocker");
+
+    trt_engine_profile ac = prof;
+    ac.imported_modules.push_back("vanguard.dll");
+    trt_engine_launch_preflight(&ac, &caps, &rep);
+    CHECK((rep.blockers & TRT_PRE_ANTI_CHEAT) != 0,
+          "verdict-honesty: Vanguard import blocks as anti-cheat");
+    ac = prof;
+    ac.anti_cheat_files.push_back("XIGNCODE3.xem");
+    trt_engine_launch_preflight(&ac, &caps, &rep);
+    CHECK((rep.blockers & TRT_PRE_ANTI_CHEAT) != 0,
+          "verdict-honesty: XIGNCODE folder file blocks as anti-cheat");
+    ac = prof;
+    ac.copy_protection_markers.push_back("section .vmp0");
+    trt_engine_launch_preflight(&ac, &caps, &rep);
+    CHECK((rep.blockers & TRT_PRE_COPY_PROTECTION) != 0 &&
+              std::string(trt_preflight_blocker_name(
+                              TRT_PRE_COPY_PROTECTION)) == "copy_protection",
+          "verdict-honesty: protector marker blocks as copy protection");
+    ac = prof;
+    ac.imported_modules.push_back("dpnet.dll");
+    trt_engine_launch_preflight(&ac, &caps, &rep);
+    CHECK((rep.blockers & TRT_PRE_DIRECTPLAY) != 0 &&
+              std::string(trt_preflight_blocker_name(TRT_PRE_DIRECTPLAY)) ==
+                  "directplay",
+          "verdict-honesty: DirectPlay import blocks by name");
+
+    // The stamp lands in profile.json with build + feed + detector.
+    trt_preflight_set_build_version("0.0.0-test");
+    trt_engine_launch_preflight(&prof, &caps, &rep);
+    trt_preflight_set_build_version("");
+    std::string text;
+    if (FILE* pj = fopen((dir + "/.tiramisu/profile.json").c_str(), "r")) {
+      char buf[1024];
+      size_t got;
+      while ((got = fread(buf, 1, sizeof(buf), pj)) > 0) text.append(buf, got);
+      fclose(pj);
+    }
+    CHECK(text.find("\"stamp\"") != std::string::npos &&
+              text.find("\"build\": \"0.0.0-test\"") != std::string::npos &&
+              text.find("\"feed\"") != std::string::npos &&
+              text.find("\"detector\"") != std::string::npos &&
+              text.find("\"exe_size\"") != std::string::npos,
+          "verdict-honesty: profile.json preflight carries the stamp");
+  }
+
   printf("== 25. Live needs feed (fetched, overrides baked table) ==\n");
   {
     std::ifstream published("data/game-needs-feed.json", std::ios::binary);
@@ -1731,6 +1793,8 @@ int main() {
       fclose(f);
     }
     trt_needs_live_set_cache_path(feed.c_str());
+    CHECK(trt_needs_live_generation().rfind("feed-", 0) == 0,
+          "live-feed: generation identifies the loaded feed for verdict stamps");
     trt_game_needs n;
     CHECK(trt_game_needs_lookup("Muck", nullptr, &n) && n.found &&
               std::string(n.runtimes).find("physx") != std::string::npos,
@@ -1750,7 +1814,11 @@ int main() {
     CHECK(trt_game_needs_lookup("Muck", nullptr, &n) && n.found &&
               std::string(n.runtimes).find("vcrun2022") != std::string::npos,
           "live-feed: a corrupt live file falls back to the baked table");
+    CHECK(trt_needs_live_generation() == "baked",
+          "live-feed: corrupt feed generation falls back to baked");
     trt_needs_live_reset_for_test();
+    CHECK(trt_needs_live_generation() == "baked",
+          "live-feed: reset generation is baked");
   }
 
   printf("== 26. Per-game TFX defaults in needs DB + live feed ==\n");

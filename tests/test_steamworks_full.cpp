@@ -304,6 +304,18 @@ int main() {
         "createinterface SteamParties002");
   CHECK(trt_SteamInternal_CreateInterface("SteamMatchmaking009") == &g_steam_matchmaking_obj,
         "createinterface SteamMatchmaking009");
+  {
+    // Invites cannot reach Steam from here: InviteUserToLobby (slot 16)
+    // must return its documented failure, never fake a sent invite — even
+    // for a lobby this process created locally (CreateLobby, slot 13).
+    const u64 lobby = ((ms_fn<u64, void*, int, int>)slot_of(
+        g_steam_matchmaking_obj, 13))(nullptr, 2, 4);
+    CHECK(lobby != 0, "local lobby record is created");
+    const int invited = ((ms_fn<int, void*, u64, u64>)slot_of(
+        g_steam_matchmaking_obj, 16))(nullptr, lobby, 76561198000000000ULL);
+    CHECK(invited == 0,
+          "InviteUserToLobby fails honestly instead of faking a sent invite");
+  }
   CHECK(trt_SteamInternal_CreateInterface("SteamNetworking006") == &g_steam_networking_obj,
         "createinterface SteamNetworking006");
   CHECK(trt_SteamInternal_CreateInterface("SteamRemoteStorage016") == &g_steam_rs_obj,

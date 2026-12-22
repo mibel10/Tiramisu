@@ -1206,6 +1206,13 @@ const mod_default k_defaults[] = {
     // server exists on a console, so STUB binds them fail-visible instead
     // of killing the load. Any call names itself in the log.
     {"wldap32.dll", TRT_ROUTE_STUB},
+    // DirectPlay: NOT SUPPORTED. BUILTIN honest-fail exports
+    // (bridge_directplay) so imports bind and fail named, and the verdict
+    // can name DirectPlay instead of a generic missing module.
+    {"dplayx.dll", TRT_ROUTE_BUILTIN},
+    {"dpnet.dll", TRT_ROUTE_BUILTIN},
+    {"dpnhpast.dll", TRT_ROUTE_BUILTIN},
+    {"dpvoice.dll", TRT_ROUTE_BUILTIN},
 
     // ---- crypto / security / services ----
     {"bcrypt.dll", TRT_ROUTE_SYSTEM},

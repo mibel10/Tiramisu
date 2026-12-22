@@ -47,6 +47,7 @@ std::mutex g_cache_lock;
 std::filesystem::file_time_type g_mtime{};
 uintmax_t g_size = 0;
 bool g_loaded = false;
+std::string g_generation = "baked";
 
 std::string live_norm(const char* s) {
   std::string out;
@@ -193,24 +194,41 @@ bool reload_if_changed() {
   if (ec) {
     g_rows.clear();
     g_loaded = false;
+    g_generation = "baked";
     return false;
   }
   const auto sz = std::filesystem::file_size(g_cache_path, ec);
   if (ec) {
     g_rows.clear();
     g_loaded = false;
+    g_generation = "baked";
     return false;
   }
   if (g_loaded && mt == g_mtime && sz == g_size) return !g_rows.empty();
   std::vector<live_row> rows;
+  std::string generation = "baked";
   if (sz <= trt_needs_live_max_bytes) {
     std::ifstream file(g_cache_path, std::ios::binary);
     std::string text(sz, '\0');
     if (!file.read(text.data(), static_cast<std::streamsize>(sz)) ||
-        file.peek() != std::char_traits<char>::eof() || !parse_feed(text, rows))
+        file.peek() != std::char_traits<char>::eof() || !parse_feed(text, rows)) {
       rows.clear();
+    } else {
+      // FNV-1a over the exact feed bytes: any edit is a new generation.
+      uint64_t hash = 1469598103934665603ull;
+      for (unsigned char c : text) {
+        hash ^= c;
+        hash *= 1099511628211ull;
+      }
+      char buf[40];
+      snprintf(buf, sizeof(buf), "feed-%016llx-%llu",
+               static_cast<unsigned long long>(hash),
+               static_cast<unsigned long long>(sz));
+      generation = buf;
+    }
   }
   g_rows.swap(rows);
+  g_generation = generation;
   g_mtime = mt;
   g_size = sz;
   g_loaded = true;
@@ -228,6 +246,13 @@ void trt_needs_live_set_cache_path(const char* path) {
   g_cache_path = path ? path : "";
   g_rows.clear();
   g_loaded = false;
+  g_generation = "baked";
+}
+
+std::string trt_needs_live_generation() {
+  std::lock_guard<std::mutex> lock(g_cache_lock);
+  reload_if_changed();
+  return g_generation;
 }
 
 void trt_needs_live_reset_for_test() {

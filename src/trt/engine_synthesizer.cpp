@@ -51,6 +51,7 @@
 #include "bridge_msi.h"
 #include "bridge_ktmw32.h"
 #include "bridge_wldap32.h"
+#include "bridge_directplay.h"
 #include "bridge_sys_extras.h"
 #include "bridge_psapi.h"
 #include "bridge_ws2.h"
@@ -78,6 +79,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -220,6 +222,111 @@ bool ends_with_ci(const std::string& s, const std::string& suffix) {
   if (s.size() < suffix.size()) return false;
   return lower_str(s.substr(s.size() - suffix.size())) == lower_str(suffix);
 }
+
+// ---------------------------------------------------------------------------
+// Verdict detection lists (audit 2026-12-22 #1/#12). Detection only: kernel
+// anti-cheat and copy protection are NOT SUPPORTED plainly; nothing here
+// emulates, stubs around, or bypasses either. The runtime list matches the
+// tools' lists (tools/auto-compat.py, tools/titlebuild.py) widened with the
+// helper/driver file names titles actually ship in the folder, because the
+// main exe frequently never imports the anti-cheat directly.
+// ---------------------------------------------------------------------------
+bool contains_any(const std::string& lower, const char* const* needles,
+                  size_t count) {
+  for (size_t i = 0; i < count; ++i)
+    if (lower.find(needles[i]) != std::string::npos) return true;
+  return false;
+}
+
+std::string base_name_lower(const std::string& path) {
+  const size_t slash = path.find_last_of("/\\");
+  return lower_str(slash == std::string::npos ? path : path.substr(slash + 1));
+}
+
+std::string stem_of(const std::string& base_lower) {
+  const size_t dot = base_lower.find_last_of('.');
+  return dot == std::string::npos ? base_lower : base_lower.substr(0, dot);
+}
+
+// Import-module names (already lower-case). Substring match on the vendor
+// name; VAC is exact-stem only ("vac" as a substring false-positives on
+// unrelated modules, and user-mode VAC alone is not a kernel blocker).
+bool anti_cheat_module_lower(const std::string& m) {
+  static const char* const k_names[] = {
+      "easyanticheat", "battleye", "beclient",   "vanguard",
+      "ricochet",      "xigncode", "nprotect",   "gameguard",
+      "punkbuster",    "fairfight",
+  };
+  if (contains_any(m, k_names, sizeof(k_names) / sizeof(k_names[0])))
+    return true;
+  const std::string stem = stem_of(base_name_lower(m));
+  return stem == "vac" || stem == "pbcl" || stem == "pbsv" ||
+         stem == "pnkbstr" || stem.rfind("pnkbstra", 0) == 0 ||
+         stem.rfind("pnkbstrb", 0) == 0;
+}
+
+// Install-folder files: helper exes, services and kernel drivers shipped
+// beside the game (EasyAntiCheat_Setup.exe, BEService.exe/BEDaisy.sys,
+// vgc.exe/vgk.sys, XIGNCODE3.xem, GameGuard.des, ...). Exact-stem matches
+// for the short Vanguard names so unrelated files cannot trip them.
+bool anti_cheat_file_lower(const std::string& rel_lower) {
+  const std::string base = base_name_lower(rel_lower);
+  // Helpers/services/drivers only: a data file that merely mentions a
+  // vendor (vanguard_level.pak, battleye_splash.png) is not anti-cheat.
+  if (!ends_with_ci(base, ".exe") && !ends_with_ci(base, ".dll") &&
+      !ends_with_ci(base, ".sys") && !ends_with_ci(base, ".xem") &&
+      !ends_with_ci(base, ".des"))
+    return false;
+  static const char* const k_names[] = {
+      "easyanticheat", "battleye",  "beservice", "beclient", "bedaisy",
+      "vanguard",      "ricochet",  "xigncode",  "nprotect", "gameguard",
+      "punkbuster",    "pnkbstr",   "fairfight",
+  };
+  if (contains_any(base, k_names, sizeof(k_names) / sizeof(k_names[0])))
+    return true;
+  const std::string stem = stem_of(base);
+  return stem == "vgc" || stem == "vgk" || stem == "pbcl" || stem == "pbsv";
+}
+
+// Protector section names on the main exe (already lower-case). Only
+// high-confidence signatures: a false NOT SUPPORTED is its own honesty bug,
+// so generic packer sections (.upx0 and friends) are deliberately absent.
+bool copy_protection_section_lower(const std::string& section) {
+  static const char* const k_prefixes[] = {
+      ".vmp",     // VMProtect (.vmp0/.vmp1/.vmp2)
+      ".themida", ".winlicense",  // Themida / WinLicense
+      ".enigma",  // Enigma Protector (.enigma1/.enigma2)
+      ".securom", ".denuvo", ".sforce",  // SecuROM / Denuvo / StarForce
+      ".armadillo",
+  };
+  for (const char* p : k_prefixes)
+    if (section.rfind(p, 0) == 0) return true;
+  return false;
+}
+
+// Protector binaries in the folder. Restricted to executable/driver
+// extensions so a readme mentioning a protector cannot block a title.
+bool copy_protection_file_lower(const std::string& rel_lower) {
+  const std::string base = base_name_lower(rel_lower);
+  if (!ends_with_ci(base, ".dll") && !ends_with_ci(base, ".exe") &&
+      !ends_with_ci(base, ".sys"))
+    return false;
+  static const char* const k_names[] = {
+      "denuvo", "vmprotect", "themida", "winlicense", "securom",
+      "starforce", "safedisc", "secdrv",
+  };
+  return contains_any(base, k_names, sizeof(k_names) / sizeof(k_names[0]));
+}
+
+bool directplay_module_lower(const std::string& m) {
+  const std::string base = base_name_lower(m);
+  return base == "dplayx.dll" || base == "dplay.dll" ||
+         base == "dpnet.dll" || base == "dpnhpast.dll" ||
+         base == "dpvoice.dll" || base == "dpnlobby.dll";
+}
+
+// Build version for the verdict staleness stamp; set by the host.
+std::string g_preflight_build_version;
 
 const char* import_probe_name(trt_import_probe probe) {
   switch (probe) {
@@ -412,6 +519,18 @@ bool write_profile_json(const std::string& base_dir,
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->imported_modules[i]).c_str());
   }
   fprintf(pf, "],\n");
+  fprintf(pf, "  \"anti_cheat_files\": [");
+  for (size_t i = 0; i < p->anti_cheat_files.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "",
+            json_escape(p->anti_cheat_files[i]).c_str());
+  }
+  fprintf(pf, "],\n");
+  fprintf(pf, "  \"copy_protection_markers\": [");
+  for (size_t i = 0; i < p->copy_protection_markers.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "",
+            json_escape(p->copy_protection_markers[i]).c_str());
+  }
+  fprintf(pf, "],\n");
   if (p->import_roles_scanned) {
     fprintf(pf, "  \"startup_imports\": [");
     for (size_t i = 0; i < p->startup_modules.size(); ++i) {
@@ -523,7 +642,35 @@ bool write_profile_json(const std::string& base_dir,
     for (size_t i = 0; i < rep->notes.size(); ++i) {
       fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(rep->notes[i]).c_str());
     }
-    fprintf(pf, "]\n  }\n");
+    fprintf(pf, "],\n");
+    // Staleness stamp: what this verdict was judged against. The library
+    // scan expires and rescans a stored verdict whose exe (size+mtime),
+    // Tiramisu build, needs-feed generation, or detector version no longer
+    // matches, instead of showing a stale badge until first launch.
+    uint64_t exe_size = 0;
+    int64_t exe_mtime = 0;
+    {
+      const std::string exe_path =
+          !p->main_exe_abs.empty()
+              ? p->main_exe_abs
+              : path_join(p->game_dir, p->main_exe_rel);
+      std::error_code ec;
+      const auto sz = std::filesystem::file_size(exe_path, ec);
+      if (!ec) exe_size = static_cast<uint64_t>(sz);
+      const auto mt = std::filesystem::last_write_time(exe_path, ec);
+      if (!ec)
+        exe_mtime = static_cast<int64_t>(mt.time_since_epoch().count());
+    }
+    fprintf(pf,
+            "    \"stamp\": {\"exe\": \"%s\", \"exe_size\": %llu, "
+            "\"exe_mtime\": %lld, \"build\": \"%s\", \"feed\": \"%s\", "
+            "\"detector\": %u}\n  }\n",
+            json_escape(p->main_exe_rel).c_str(),
+            static_cast<unsigned long long>(exe_size),
+            static_cast<long long>(exe_mtime),
+            json_escape(g_preflight_build_version).c_str(),
+            json_escape(trt_needs_live_generation()).c_str(),
+            trt_verdict_detector_version);
   }
   fprintf(pf, "}\n");
   fclose(pf);
@@ -570,7 +717,14 @@ bool is_junk_executable(const std::string& name) {
          s.find("unins0") != std::string::npos ||
          s.find("uninstall") != std::string::npos ||
          s.find("easyanticheat") != std::string::npos ||
-         s.find("battleye") != std::string::npos;
+         s.find("battleye") != std::string::npos ||
+         s.find("beservice") != std::string::npos ||
+         s.find("vanguard") != std::string::npos ||
+         s.find("ricochet") != std::string::npos ||
+         s.find("xigncode") != std::string::npos ||
+         s.find("nprotect") != std::string::npos ||
+         s.find("gameguard") != std::string::npos ||
+         s.find("punkbuster") != std::string::npos;
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +768,7 @@ struct pe_scan {
   uint16_t machine = 0;
   std::vector<std::string> modules;  // lower-case, unique, sorted
   std::vector<std::string> startup_modules;
+  std::vector<std::string> section_names;  // lower-case PE section names
 };
 
 struct file_range {
@@ -686,6 +841,12 @@ bool scan_pe_file(const std::string& path, pe_scan* out) {
   if (!file.read(section_offset, sections.data(),
                  sections.size() * sizeof(trt_section_header))) return false;
 
+  for (const auto& section : sections) {
+    std::string name;
+    for (int i = 0; i < 8 && section.name[i]; ++i)
+      name += lower_char(static_cast<char>(section.name[i]));
+    if (!name.empty()) out->section_names.push_back(name);
+  }
   out->machine = header.machine;
   out->is_pe32 = pe32;
   out->is_pe64 = pe64;
@@ -1355,6 +1516,23 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   out_profile->dependencies = std::move(imports.dependencies);
   out_profile->dependency_edges_omitted = imports.edges_omitted;
   out_profile->import_roles_scanned = true;
+  // Verdict detection markers: anti-cheat helpers/drivers and protector
+  // binaries in the folder, protector sections on the main exe. Capped so
+  // profile.json stays small; presence is the signal, not the full list.
+  for (const auto& f : all_files) {
+    const std::string rel_lower = lower_str(f);
+    if (out_profile->anti_cheat_files.size() < 8 &&
+        anti_cheat_file_lower(rel_lower))
+      out_profile->anti_cheat_files.push_back(f);
+    if (out_profile->copy_protection_markers.size() < 8 &&
+        copy_protection_file_lower(rel_lower))
+      out_profile->copy_protection_markers.push_back(f);
+  }
+  for (const auto& section : scan.section_names) {
+    if (out_profile->copy_protection_markers.size() < 8 &&
+        copy_protection_section_lower(section))
+      out_profile->copy_protection_markers.push_back("section " + section);
+  }
   auto mod_is = [&](const char* name) {
     const std::string want = lower_str(name);
     return std::binary_search(out_profile->imported_modules.begin(),
@@ -2061,6 +2239,7 @@ int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_pro
   trt_bridge_register_msi();
   trt_bridge_register_ktmw32();
   trt_bridge_register_wldap32();
+  trt_bridge_register_directplay();
   trt_bridge_register_sys_extras();
   trt_bridge_register_avifil32();
 
@@ -2215,8 +2394,32 @@ extern "C" const char* trt_preflight_blocker_name(unsigned flag) {
     case TRT_PRE_ANTI_CHEAT: return "anti_cheat";
     case TRT_PRE_UNMET_NEEDS: return "unmet_needs";
     case TRT_PRE_STUB_MODULES: return "stub_modules";
+    case TRT_PRE_COPY_PROTECTION: return "copy_protection";
+    case TRT_PRE_DIRECTPLAY: return "directplay";
     default: return "unknown";
   }
+}
+
+extern "C" void trt_preflight_set_build_version(const char* version) {
+  g_preflight_build_version = version ? version : "";
+}
+
+extern "C" bool trt_anti_cheat_module_name(const char* module_name) {
+  return module_name && anti_cheat_module_lower(lower_str(module_name));
+}
+extern "C" bool trt_anti_cheat_file_name(const char* relative_path) {
+  return relative_path && anti_cheat_file_lower(lower_str(relative_path));
+}
+extern "C" bool trt_copy_protection_section_name(const char* section_name) {
+  return section_name &&
+         copy_protection_section_lower(lower_str(section_name));
+}
+extern "C" bool trt_copy_protection_file_name(const char* relative_path) {
+  return relative_path &&
+         copy_protection_file_lower(lower_str(relative_path));
+}
+extern "C" bool trt_directplay_module_name(const char* module_name) {
+  return module_name && directplay_module_lower(lower_str(module_name));
 }
 
 extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
@@ -2369,13 +2572,11 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
                          std::to_string(prof->dependency_edges_omitted));
   }
 
+  std::vector<std::string> directplay;
   for (const auto& m : prof->imported_modules) {
     if (m.empty()) continue;
-    if (m.find("easyanticheat") != std::string::npos ||
-        m.find("battleye") != std::string::npos ||
-        m.find("beclient") != std::string::npos) {
-      ac.push_back(m);
-    }
+    if (anti_cheat_module_lower(m)) ac.push_back(m);
+    if (directplay_module_lower(m)) directplay.push_back(m);
     if (trt_runtime_depot_has_source(m.c_str()) && !on_disk(m)) {
       char path[1024];
       if (trt_runtime_find_depot_dll(m.c_str(), path, sizeof(path)) == 0 &&
@@ -2397,8 +2598,26 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
     block(TRT_PRE_ANTI_CHEAT,
           "anti-cheat imported (" + join(ac, 3) +
               "): the kernel-level driver cannot exist here, the title refuses to start");
+  } else if (!prof->anti_cheat_files.empty()) {
+    block(TRT_PRE_ANTI_CHEAT,
+          "anti-cheat present in the game folder (" +
+              join(prof->anti_cheat_files, 3) +
+              "): the kernel-level driver cannot exist here, the title refuses to start");
   }
-  if (ac.empty() && prof->needs_anticheat) {
+  if (!prof->copy_protection_markers.empty()) {
+    // Detection only. Copy protection is NOT SUPPORTED; there is no
+    // circumvention path and none will be built.
+    block(TRT_PRE_COPY_PROTECTION,
+          "copy protection detected (" +
+              join(prof->copy_protection_markers, 3) +
+              "): the console cannot run it");
+  }
+  if (!directplay.empty()) {
+    block(TRT_PRE_DIRECTPLAY,
+          "DirectPlay multiplayer imported (" + join(directplay, 3) +
+              "): DirectPlay is not supported here");
+  }
+  if (ac.empty() && prof->anti_cheat_files.empty() && prof->needs_anticheat) {
     block(TRT_PRE_ANTI_CHEAT,
           "anti-cheat known from the game-needs database (not an import of "
           "the main executable): the kernel-level driver cannot exist here, "

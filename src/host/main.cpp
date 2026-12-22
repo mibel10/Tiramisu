@@ -2583,6 +2583,8 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     // registered before this point); the offline harness passes 0.
     caps.audio_device = 1;
     trt_preflight_report pre{};
+    trt_preflight_set_build_version(
+        longan::update_current_version().c_str());
     const int blockers = trt_engine_launch_preflight(&synth_prof, &caps, &pre);
     char pl[640];
     if (blockers > 0) {

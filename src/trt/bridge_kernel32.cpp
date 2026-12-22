@@ -95,6 +95,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_mf.h"
 #include "bridge_gameinput.h"
 #include "bridge_wldap32.h"
+#include "bridge_directplay.h"
 #include "bridge_ktmw32.h"
 
 // ---- 5 GB memory-budget governor (bridge_membudget.cpp): every host-side
@@ -2241,6 +2242,7 @@ void trt_bridge_boot(const trt_backend* be) {
   trt_bridge_register_mf();
   trt_bridge_register_gameinput();
   trt_bridge_register_wldap32();
+  trt_bridge_register_directplay();
   // ktmw32: transaction handles (discord_game_sdk imports 2 at LOAD time)
   trt_bridge_register_ktmw32();
   trt_bridge_set_cmd_args("");

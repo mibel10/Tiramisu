@@ -1428,6 +1428,7 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_launch_verdict.cpp src/host/launch_verdict.cpp \
   src/host/launch_verdict_scan.cpp src/host/launch_failure.cpp \
+  src/host/update_check.cpp \
   "$out/libtrt.a" -lpthread \
   -o "$out/test_launch_verdict"
 "$out/test_launch_verdict"

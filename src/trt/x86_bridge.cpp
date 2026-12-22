@@ -3910,6 +3910,20 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         }
     }
 
+    // DirectPlay honest-fail exports (bridge_directplay): stdcall pops.
+    ARGENTRY("dplayx", "DirectPlayCreate", 3)
+    ARGENTRY("dplayx", "DirectPlayEnumerateA", 2)
+    ARGENTRY("dplayx", "DirectPlayEnumerateW", 2)
+    ARGENTRY("dplayx", "DirectPlayLobbyCreateA", 5)
+    ARGENTRY("dplayx", "DirectPlayLobbyCreateW", 5)
+    ARGENTRY("dpnet", "DirectPlay8PeerCreate", 3)
+    ARGENTRY("dpnet", "DirectPlay8ClientCreate", 3)
+    ARGENTRY("dpnet", "DirectPlay8ServerCreate", 3)
+    ARGENTRY("dpnet", "DirectPlay8AddressCreate", 3)
+    ARGENTRY("dpnet", "DirectPlay8LobbiedApplicationCreate", 3)
+    ARGENTRY("dpnhpast", "DirectPlay8NATResolverCreate", 3)
+    ARGENTRY("dpvoice", "DirectPlayVoiceCreate", 3)
+
     if (symbol && symbol[0] == '?') {
         int mn = 0;
         if (decode_msvc_mangled_abi(symbol, nullptr, &mn)) return mn;

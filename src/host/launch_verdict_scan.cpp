@@ -17,6 +17,7 @@
 #include "../trt/bridge_opengl32.h"
 #include "../trt/engine_synthesizer.h"
 #include "../trt/mono_host.h"
+#include "update_check.h"
 
 namespace longan {
 
@@ -40,6 +41,9 @@ bool launch_verdict_scan_profile(const trt_engine_profile& prof,
                                  launch_verdict* out) {
   if (out) *out = {};
   if (!out || !launch_verdict_scan_caps_ready(caps)) return false;
+  // Stamp the verdict with the running build so a later Tiramisu release
+  // expires it and the shelf rescans (launch_verdict_stamp_current).
+  trt_preflight_set_build_version(update_current_version().c_str());
   trt_preflight_report report{};
   trt_engine_launch_preflight(&prof, &caps, &report);
   // The preflight stored the verdict in profile.json; read it back through

@@ -9,6 +9,8 @@
 #include "steam_install.h"
 #include "usb_storage.h"
 #include "../trt/engine_synthesizer.h"
+#include "../trt/needs_live.h"
+#include "update_check.h"
 #include "../trt/trt.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -48,7 +50,14 @@ bool is_junk_exe(const std::string& fname) {
          s.find("unins0") != std::string::npos ||
          s.find("uninstall") != std::string::npos ||
          s.find("easyanticheat") != std::string::npos ||
-         s.find("battleye") != std::string::npos;
+         s.find("battleye") != std::string::npos ||
+         s.find("beservice") != std::string::npos ||
+         s.find("vanguard") != std::string::npos ||
+         s.find("ricochet") != std::string::npos ||
+         s.find("xigncode") != std::string::npos ||
+         s.find("nprotect") != std::string::npos ||
+         s.find("gameguard") != std::string::npos ||
+         s.find("punkbuster") != std::string::npos;
 }
 
 void collect_exes_rec(const std::string& base_dir, const std::string& rel_dir,
@@ -242,7 +251,15 @@ void scan_compat_stream(std::istream& f, char* out, unsigned cap) {
       else if (!_strnicmp(nm, "unityplayer", 11)) mark = "[unity OK]";
       else if (!_strnicmp(nm, "easyanticheat", 13) ||
                !_strnicmp(nm, "battleye", 8) ||
-               !_strnicmp(nm, "beclient", 8)) mark = "[anti-cheat BLOCKED]";
+               !_strnicmp(nm, "beclient", 8) ||
+               !_strnicmp(nm, "vanguard", 8) ||
+               !_strnicmp(nm, "ricochet", 8) ||
+               !_strnicmp(nm, "xigncode", 8) ||
+               !_strnicmp(nm, "nprotect", 8) ||
+               !_strnicmp(nm, "gameguard", 9) ||
+               !_strnicmp(nm, "punkbuster", 10) ||
+               !_strnicmp(nm, "fairfight", 9))
+        mark = "[anti-cheat BLOCKED]";
       o += (size_t)snprintf(mods + o, sizeof(mods) - o, " %s%s", nm, mark);
     }
   }
@@ -741,14 +758,20 @@ void scan_game_entry(
   // PROBABLY SUPPORTED / NOT SUPPORTED verdict stored now, from the same
   // metadata/imports read above, instead of staying unknown until it has
   // been launched once. Metadata and catalog only — no provisioning, so
-  // nothing here races a launch. Skipped when a verdict is already stored
-  // (launch refreshes it) or the host cannot judge yet (caps guard inside
-  // the scan); disc images keep their honest unknown.
+  // nothing here races a launch. Skipped when a stored verdict's stamp is
+  // still current (same exe, Tiramisu build, needs feed, detector) or the
+  // host cannot judge yet (caps guard inside the scan); a stale stamp
+  // expires and rescans here instead of keeping a wrong badge until first
+  // launch. Disc images keep their honest unknown.
   if (need_synth) {
     launch_verdict stored;
     const trt_host_caps caps = launch_verdict_host_caps();
-    if (!launch_verdict_read(ge.dir, &stored) &&
-        launch_verdict_scan_caps_ready(caps)) {
+    const bool have_current_verdict =
+        launch_verdict_read(ge.dir, &stored) &&
+        launch_verdict_stamp_current(stored, ge.dir,
+                                     update_current_version(),
+                                     trt_needs_live_generation());
+    if (!have_current_verdict && launch_verdict_scan_caps_ready(caps)) {
       bool already_attempted = false;
       {
         std::lock_guard<std::mutex> lk(g_synth_cache_mu);

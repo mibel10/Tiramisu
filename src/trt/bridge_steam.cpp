@@ -17,6 +17,11 @@
 //     correct, VISIBLE failure, not a bypass.
 //
 // Everything is fail-visible: an unimplemented callback names itself.
+// Stats, achievements and RemoteStorage ("cloud") are stored on this
+// console only — they do not upload to or sync with Steam, and the log
+// says so the first time a title stores them. Lobby invites cannot reach
+// Steam either, so InviteUserToLobby returns its documented failure
+// instead of simulating a sent invite.
 #include "bridge_steam.h"
 #include <atomic>
 #include "input.h"
@@ -659,6 +664,15 @@ static void steam_queue_overlay_cycle(void) {
   steam_queue_event(331, ev, sizeof(ev));
 }
 
+// One plain-words honesty line per topic per session, so the log (and any
+// support bundle) never implies Steam received something it did not.
+void steam_honesty_log_once(std::atomic<bool>* flag, const char* line) {
+  if (!flag->exchange(true)) trt_core_log(line);
+}
+static std::atomic<bool> g_logged_invite_unsupported{false};
+static std::atomic<bool> g_logged_stats_local{false};
+static std::atomic<bool> g_logged_cloud_local{false};
+
 void trt_steam_trigger_overlay(void) {
   g_steam_overlay_flag.store(1);
   steam_queue_overlay_cycle();
@@ -682,6 +696,10 @@ static void TRT_GUEST_ABI st_friends_ActivateGameOverlayToUser(void* self, const
 
 static void TRT_GUEST_ABI st_friends_ActivateGameOverlayInviteDialog(void* self, u64 lobby) {
   (void)self; (void)lobby;
+  steam_honesty_log_once(
+      &g_logged_invite_unsupported,
+      "trt: steam overlay invite dialog -> local overlay only; invites "
+      "cannot be sent to Steam from this console");
   trt_steam_trigger_overlay();
 }
 static std::mutex g_rich_presence_mu;
@@ -2790,6 +2808,11 @@ int TRT_GUEST_ABI st_userstats_StoreStats(void*) {
       if (f) fclose(f);
     }
   }
+  if (ok)
+    steam_honesty_log_once(
+        &g_logged_stats_local,
+        "trt: steam stats/achievements stored on this console only; they "
+        "do not upload to your Steam account");
   // UserStatsStored_t (1102): uint64 m_nGameID @0; EResult m_eResult @8.
   unsigned char ev[16] = {};
   u64 gid = (u64)g_app_id;
@@ -3060,7 +3083,16 @@ void TRT_GUEST_ABI st_mm_LeaveLobby(void*, u64 lobby_id) {
     }
   }
 }
-int TRT_GUEST_ABI st_mm_InviteUserToLobby(void*, u64, u64) { return 1; }
+int TRT_GUEST_ABI st_mm_InviteUserToLobby(void*, u64, u64) {
+  // Lobbies here are local records; there is no Steam session to carry an
+  // invite, so returning success would tell the game (and the player) an
+  // invite was sent when nothing arrives. Return the documented failure.
+  steam_honesty_log_once(
+      &g_logged_invite_unsupported,
+      "trt: steam InviteUserToLobby -> 0 (invites cannot be sent to Steam "
+      "from this console)");
+  return 0;
+}
 int TRT_GUEST_ABI st_mm_GetNumLobbyMembers(void*, u64 lobby_id) {
   std::lock_guard<std::mutex> lk(g_mm_mu);
   auto* l = mm_find_locked(lobby_id);
@@ -3495,6 +3527,10 @@ int TRT_GUEST_ABI st_rs_FileWrite(void*, const char* pchFile,
   fclose(f);
   if (wrote != (size_t)cubData) return 0;
   rs_index_add_locked(norm);
+  steam_honesty_log_once(
+      &g_logged_cloud_local,
+      "trt: steam cloud save stored on this console only; it does not "
+      "sync to Steam or your PC");
   return 1;
 }
 

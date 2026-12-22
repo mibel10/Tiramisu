@@ -44,9 +44,24 @@ enum class launch_verdict_label {
   not_supported = 3
 };
 
+// What a stored verdict was judged against (profile.json "preflight.stamp").
+// A verdict whose stamp no longer matches the exe on disk, the running
+// Tiramisu build, the needs-feed generation, or the detector version is
+// stale: the library scan expires it and rescans instead of showing it.
+struct launch_verdict_stamp {
+  bool present = false;
+  std::string exe;        // main exe, relative to the game dir
+  uint64_t exe_size = 0;
+  int64_t exe_mtime = 0;  // filesystem clock ticks, as stamped
+  std::string build;      // Tiramisu build version that judged it
+  std::string feed;       // needs-feed generation ("baked" or feed hash)
+  unsigned detector = 0;  // trt_verdict_detector_version at stamp time
+};
+
 struct launch_verdict {
   launch_verdict_state state = launch_verdict_state::unknown;
   unsigned blockers = 0;  // OR of trt_preflight_blocker, from profile.json
+  launch_verdict_stamp stamp;
   std::string reason;     // plain words for the first blocker; empty if none
   // The named preflight line (the specific missing piece), e.g.
   // "game-needs database: no provider candidates for required runtimes
@@ -99,6 +114,16 @@ std::string launch_verdict_reason(unsigned blockers);
 // Returns false, leaving *out unknown, when the file is missing or carries no
 // "preflight" verdict (a game that was never checked).
 bool launch_verdict_read(const std::string& game_dir, launch_verdict* out);
+
+// Whether a stored verdict's stamp still describes reality: same exe
+// (size+mtime under `game_dir`), same Tiramisu `build`, same needs-feed
+// `feed` generation, same detector version. False when there is no stamp
+// (verdicts stored before stamping expire on first sight) or anything
+// moved — the caller rescans rather than trusting the badge.
+bool launch_verdict_stamp_current(const launch_verdict& verdict,
+                                  const std::string& game_dir,
+                                  const std::string& build,
+                                  const std::string& feed);
 
 // "should_boot" | "may_not_boot" | "unknown" — the machine name for the
 // stored check state.
