@@ -212,7 +212,13 @@ std::vector<std::string> telemetry_perf_summary();
 // rides perf:ph / session_secs; funnel_stage still records reach.
 // Sustained = >=300 REAL counted presents spanning >=10 s from the first
 // real present; frame-gen generated presents are excluded (the bridge
-// tags them, see record_present in bridge_d3d.cpp).
+// tags them, see record_present in bridge_d3d.cpp). Since Slice 4 the
+// present funnel covers every graphics path (DXGI D3D11/D3D10/D3D12,
+// FNA, D3D9, D3D8, DDraw, Vulkan, OpenGL -- layering analysis in
+// src/trt/telemetry_present.h; GDI parked, no path to screen), and the
+// record carries the per-backend breakdown + presents_generated +
+// res_w/res_h alongside the funnel keys. `presents` is the real total
+// (sum of the breakdown, generated excluded).
 enum class funnel_stage {
   process_start = 0,
   loader_done,

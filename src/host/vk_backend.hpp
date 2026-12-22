@@ -9,6 +9,7 @@
 #include <dxgi1_5.h>
 
 #include "../trt/bridge_vulkan.h"
+#include "../trt/telemetry_present.h"
 #include "../trt/spirv_hlsl.h"
 #include "../trt/thunk.h"
 #include "../trt/bridge_esram.h"
@@ -1861,7 +1862,9 @@ inline void hk_present(u64, u32, void*) {
     longan::draw_guest_pointer();
     ++g_d3d11c.pres_c;  // .244 DIAG: D3D11 call/ret pair (a returned Present = the D3D12 queue drained at least this far)
     d3d11_note_last("Present");
-    g_vkrt.swap->Present(1, 0);
+    const HRESULT pres_hr = g_vkrt.swap->Present(1, 0);
+    trt_telemetry_note_present_backend(TRT_PRESENT_VK, (int)pres_hr,
+                                       g_vkrt.width, g_vkrt.height);
     ++g_d3d11c.pres_r;
     if (g_vkrt.ctx && g_vkrt.main_rtv) {
       ++g_d3d11c.state_c;  // .245 DIAG: D3D11 call/ret pair (draw/state)

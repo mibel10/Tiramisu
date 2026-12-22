@@ -86,6 +86,11 @@ static int g_test_vsync = 1;
 extern "C" {
 u64 trt_telemetry_presents(void);
 void trt_telemetry_note_present(int hr);
+void trt_telemetry_note_present_backend(int backend, int hr, u32 w, u32 h);
+void trt_telemetry_present_source(int backend);
+int trt_telemetry_take_present_source(void);
+void trt_telemetry_present_breakdown(u64* by_backend, u64* generated,
+                                     u32* res_w, u32* res_h);
 int trt_settings_tfx_upscale_int(void) { return g_test_tfx_upscale; }
 int trt_settings_tfx_mode_int(void) { return g_test_tfx_mode; }
 int trt_settings_tfx_internal_width_int(void) { return g_test_tfx_w; }
@@ -684,6 +689,50 @@ int main(int argc, char** argv) {
   trt_gpu_get_render_stats(&stats);
   CHECK(stats.d3d11_successful_presents == 3,
         "a failed present does not increment successful presents");
+  // --- render completeness (Slice 4): every backend into one funnel ---
+  // Backend ids mirror trt_present_backend (telemetry_present.h):
+  // 0 d3d11, 1 d3d12, 2 d3d9, 3 d3d8, 4 ddraw, 5 vk, 6 gl.
+  trt_gpu_reset_render_stats();
+  trt_telemetry_note_present_backend(2, 0, 1280, 720);        // d3d9
+  trt_telemetry_note_present_backend(2, 0, 1280, 720);
+  trt_telemetry_note_present_backend(5, 0, 1920, 1080);       // vk
+  trt_telemetry_note_present_backend(6, 0, 800, 600);         // gl
+  trt_telemetry_note_present_backend(1, 0, 2560, 1440);       // d3d12
+  trt_telemetry_note_present_backend(3, (int)0x887A0005, 0, 0);  // failed
+  trt_telemetry_note_present(0);                              // FNA -> d3d11
+  {
+    u64 by[7] = {}; u64 gen = 99; u32 rw = 0, rh = 0;
+    trt_telemetry_present_breakdown(by, &gen, &rw, &rh);
+    CHECK(by[0] == 1 && by[1] == 1 && by[2] == 2 && by[3] == 0 &&
+              by[4] == 0 && by[5] == 1 && by[6] == 1,
+          "render: per-backend real presents counted once each");
+    CHECK(trt_telemetry_presents() == 6,
+          "render: presents total is the real sum across backends");
+    CHECK(gen == 0, "render: no generated presents without frame-gen");
+    CHECK(rw == 2560 && rh == 1440,
+          "render: res is the last present reporting a size");
+  }
+  // Source tag: D3D8/DDraw layering onto the shared d3d9 host hook.
+  CHECK(trt_telemetry_take_present_source() == 2,
+        "render: untagged d3d9-hook present defaults to d3d9");
+  trt_telemetry_present_source(3);
+  CHECK(trt_telemetry_take_present_source() == 3,
+        "render: d3d8 source tag consumed by host present");
+  CHECK(trt_telemetry_take_present_source() == 2,
+        "render: source tag does not leak into the next present");
+  trt_telemetry_present_source(4);
+  trt_telemetry_present_source(-1);  // caller clears after the hook
+  CHECK(trt_telemetry_take_present_source() == 2,
+        "render: cleared source tag falls back to d3d9");
+  // Reset clears the breakdown (per-launch counters).
+  trt_gpu_reset_render_stats();
+  {
+    u64 by[7] = {}; u64 gen = 99; u32 rw = 9, rh = 9;
+    trt_telemetry_present_breakdown(by, &gen, &rw, &rh);
+    CHECK(trt_telemetry_presents() == 0 && by[2] == 0 && gen == 0 &&
+              rw == 0 && rh == 0,
+          "render: reset clears breakdown, generated and res");
+  }
   desc[15] = 3;  // DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
   hr = trt_D3D11CreateDeviceAndSwapChain(nullptr, 1, nullptr, 0, req_asc, 2, 7,
                                          desc, &sc, &dev, &got_level, &ctx);

@@ -49,9 +49,13 @@ const NUM_FIELDS = ["v", "os_build", "code", "session_launches", "ts",
   // timestamps/labels only, per the privacy rail): stage_*_ms = ms since
   // session begin when the stage was first reached (absent = measured,
   // not reached; counters always emitted once a session began).
-  // presents_* split the D3D11/FNA-only "presents" by backend plus
-  // generated frames (render slice, reserved); res_w/res_h = swapchain
-  // resolution.
+  // presents_* split "presents" by guest backend plus generated frames
+  // (Slice 4 guest emit; presents_d3d11 presence marks the schema where
+  // presents = real total = sum of the breakdown, generated apart.
+  // Older records: presents is D3D11/FNA-only including generated, and
+  // no breakdown keys exist). presents_gdi stays reserved/unemitted:
+  // GDI window-DC pixels have no path to screen (no compositor), so
+  // absent = not measured. res_w/res_h = last present resolution.
   "stage_window_ms", "stage_input_ms", "stage_audio_ms", "stage_save_ms",
   "stage_sustained_ms", "input_count", "audio_started", "save_count",
   // RESERVED heartbeat keys (Slice 5 guest emit; reserved here BEFORE the
@@ -59,7 +63,8 @@ const NUM_FIELDS = ["v", "os_build", "code", "session_launches", "ts",
   // no_progress_secs / heartbeat_stale_secs 0..86400, always emitted once
   // the heartbeat schema ships (0 = measured, no hang).
   "hung", "no_progress_secs", "heartbeat_stale_secs",
-  "presents_d3d9", "presents_vk", "presents_gdi", "presents_d3d12",
+  "presents_d3d11", "presents_d3d9", "presents_vk", "presents_gdi",
+  "presents_d3d12", "presents_d3d8", "presents_ddraw", "presents_gl",
   "presents_generated", "res_w", "res_h"];
 
 // transient per-IP rate limit (memory only, IPs are never written to disk)
@@ -162,6 +167,18 @@ function cleanRecord(obj) {
   for (const k of ["no_progress_secs", "heartbeat_stale_secs"]) {
     if (k in out && (!Number.isInteger(out[k]) || out[k] < 0 ||
                      out[k] > 86400)) delete out[k];
+  }
+  // Render counters (Slice 4): non-negative integers only; resolution
+  // bounded to a plausible swapchain size.
+  for (const k of ["presents", "presents_d3d11", "presents_d3d12",
+                   "presents_d3d9", "presents_d3d8", "presents_ddraw",
+                   "presents_vk", "presents_gl", "presents_gdi",
+                   "presents_generated"]) {
+    if (k in out && (!Number.isInteger(out[k]) || out[k] < 0)) delete out[k];
+  }
+  for (const k of ["res_w", "res_h"]) {
+    if (k in out && (!Number.isInteger(out[k]) || out[k] <= 0 ||
+                     out[k] > 16384)) delete out[k];
   }
   // fault_regs (2026-12-22 instrumentation): guest caps at 512 chars, so it
   // cannot ride the generic 160-char STR_FIELDS cap without truncation.

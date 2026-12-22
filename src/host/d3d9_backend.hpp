@@ -6,6 +6,7 @@
 #define TIRAMISU_D3D9_BACKEND_HPP
 
 #include "../trt/bridge_d3d9.h"
+#include "../trt/telemetry_present.h"
 #include "../trt/bridge_d3d9_meta.h"
 #include "../trt/bridge_esram.h"
 #include "shader_cache_util.h"
@@ -1541,9 +1542,13 @@ inline void hk_clear(u32 flags, u32 color, float z, u32 stencil, void*) {
 }
 
 inline void hk_present(void*) {
+  // Consume the guest-API tag even when nothing can present, so it can
+  // never leak into a later unrelated present (telemetry_present.h).
+  const int backend = trt_telemetry_take_present_source();
   if (!g_rt.initialized || !g_rt.swap) return;
   longan::draw_guest_pointer();
-  g_rt.swap->Present(1, 0);
+  const HRESULT hr = g_rt.swap->Present(1, 0);
+  trt_telemetry_note_present_backend(backend, (int)hr, g_rt.sc_w, g_rt.sc_h);
 }
 
 inline void hk_set_viewport(const d3d9_viewport* vp, void*) {

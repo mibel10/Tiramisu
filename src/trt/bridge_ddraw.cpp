@@ -22,6 +22,7 @@
 // between them copies pixels (stretch not needed for v1: same size).
 #include "bridge_ddraw.h"
 #include "bridge_d3d9.h"
+#include "telemetry_present.h"
 #include "trt.h"
 #include "thunk.h"
 
@@ -523,7 +524,12 @@ int TRT_GUEST_ABI dds_Flip(void* self, void*, u32) {
                   2, hk->user);
     }
   }
-  if (hk && hk->present) hk->present(hk->user);
+  if (hk && hk->present) {
+    // Shared d3d9 host present hook: tag as DDraw (telemetry_present.h).
+    trt_telemetry_present_source(TRT_PRESENT_DDRAW);
+    hk->present(hk->user);
+    trt_telemetry_present_source(-1);
+  }
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetAttachedSurface(void*, void*, void** out) {
@@ -664,7 +670,11 @@ int TRT_GUEST_ABI dds_Unlock(void* self, void*) {
   // "the pixels are final", which on console is the swapchain Present.
   if (d->is_primary) {
     const d3d9_hooks* hk = trt_d3d9_hooks_get();
-    if (hk && hk->present) hk->present(hk->user);
+    if (hk && hk->present) {
+      trt_telemetry_present_source(TRT_PRESENT_DDRAW);
+      hk->present(hk->user);
+      trt_telemetry_present_source(-1);
+    }
   }
   return DD_OK_;
 }
