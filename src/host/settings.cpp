@@ -1012,9 +1012,18 @@ std::string settings_title_preset_ini(uint32_t app_id, const std::string& title_
   }
 
   // 3. Portal (AppID 400, Source)
-  if (app_id == 400 || contains("portal")) {
+  // Guard against Portal 2 (AppID 620) matching the generic "portal" substring.
+  if (app_id == 400 || (contains("portal") && !contains("portal 2") && !contains("portal2"))) {
     return "default_input=pad2kbm\n"
            "launch_args=\"-game portal -condebug -novid\"\n";
+  }
+
+  // 3b. Portal 2 (AppID 620, Source, PE32) — Xbox fork addition.
+  // 30 fps cap is the One S target; override in tiramisu.profile.ini on Series S/X.
+  if (app_id == 620 || contains("portal 2") || contains("portal2")) {
+    return "default_input=pad2kbm\n"
+           "launch_args=\"-novid -condebug -w 1280 -h 720\"\n"
+           "frame_rate_cap=30\n";
   }
 
   // 4. Garry's Mod (AppID 4000, Source)

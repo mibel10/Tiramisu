@@ -32,7 +32,7 @@
 | Go Next! Demo | Tier C (offline) | Reaches UnityMain2, dies in SEH unwinding |
 | OrTMM | Tier C (offline) | Boots through CRT + WinMain, EH livelock |
 
-## Built-in title tweak & preset database (24 titles)
+## Built-in title tweak & preset database (25 titles)
 
 These have a config preset applied automatically on detection. A preset is not a promise the game works — see the console-verified table above.
 
@@ -62,6 +62,7 @@ These have a config preset applied automatically on detection. A preset is not a
 | 22 | Celeste v1.4.0.0 | — | XNA / Mono (FNA3D) | `fsb_decode=1`, `default_input=controller` |
 | 23 | Cuphead | — | Unity (D3D11) | `default_input=kbm`, `resolution_scale=100` |
 | 24 | Ultra Pool | — | Godot 4.3 + GodotSteam (Vulkan) | `frame_rate_cap=60`, `resolution_scale=100` |
+| 25 | Portal 2 | 620 | Source (PE32, D3D9) | `default_input=pad2kbm`, `launch_args="-novid -condebug -w 1280 -h 720"`, `frame_rate_cap=30` (fork addition) |
 
 ## Additional supported / in-progress titles
 
@@ -78,6 +79,6 @@ These have a config preset applied automatically on detection. A preset is not a
 
 ---
 
-Titles with a preset or verified evidence: **30** (24 built-in presets + 6 measured/in-progress). Only the console-verified table above is tested working — a preset does not mean the game boots.
+Titles with a preset or verified evidence: **31** (25 built-in presets + 6 measured/in-progress). Only the console-verified table above is tested working — a preset does not mean the game boots.
 
 Generated from `src/host/settings.cpp` (`settings_title_preset_ini`) and `docs/title-matrix.md`.

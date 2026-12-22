@@ -354,6 +354,14 @@ int main() {
     CHECK(hl2_ini.find("default_input=pad2kbm") != std::string::npos, "HL2 preset sets pad2kbm");
     CHECK(hl2_ini.find("launch_args=\"-game hl2 -condebug -novid\"") != std::string::npos, "HL2 preset sets launch_args");
 
+    // Portal 2 (AppID 620) must not fall through to the Portal 1 preset.
+    std::string p2_ini = longan::settings_title_preset_ini(620, "Portal 2");
+    CHECK(p2_ini.find("default_input=pad2kbm") != std::string::npos, "Portal 2 preset sets pad2kbm");
+    CHECK(p2_ini.find("frame_rate_cap=30") != std::string::npos, "Portal 2 preset caps at 30 fps");
+    CHECK(p2_ini.find("-game portal\"") == std::string::npos, "Portal 2 preset does not reuse Portal 1 args");
+    std::string p1_ini = longan::settings_title_preset_ini(400, "Portal");
+    CHECK(p1_ini.find("launch_args=\"-game portal -condebug -novid\"") != std::string::npos, "Portal 1 preset still resolves");
+
     std::string fac_ini = longan::settings_title_preset_ini(427520, "Factorio");
     CHECK(fac_ini.find("frame_rate_cap=60") != std::string::npos, "Factorio preset sets 60 fps cap");
     CHECK(fac_ini.find("default_input=controller") != std::string::npos, "Factorio preset sets controller");
