@@ -34,14 +34,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <chrono>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <ctime>
 #include <string>
 #include <vector>
 
+extern "C" {
+int TRT_STDCALL trt_SetEvent(u64 handle);
+const char* trt_gap_env_get(const char* name);
+}
+
 namespace {
 
+// R14_ADVAPI_MARKER
 // ---- registry error codes the guest checks ----
 constexpr int REG_SUCCESS = 0;
 constexpr int REG_ERROR_FILE_NOT_FOUND = 2;
@@ -115,6 +123,43 @@ u16 g_hive_path[260] = {0};
 bool g_hive_loaded = false;
 bool g_hive_dirty = false;
 
+// R14: one-shot registry change watches. A watch fires (signals the guest
+// event, or wakes the synchronous waiter) on the first matching mutation
+// made through this bridge in this process -- value set/delete is
+// REG_NOTIFY_CHANGE_LAST_SET (4), subkey create/delete is
+// REG_NOTIFY_CHANGE_NAME (1). After firing the watch is gone, exactly like
+// Windows: the caller must re-register. Mutations by another process are
+// not observable here (the hive is per-process until flushed), so no
+// cross-process notification is claimed.
+struct reg_watch {
+  bool used = false;
+  reg_key* key = nullptr;
+  bool subtree = false;
+  u32 filter = 0;
+  void* event = nullptr;
+  std::atomic<bool> fired{false};
+};
+reg_watch g_reg_watches[32];
+std::mutex g_reg_watch_mu;
+
+void reg_notify_change(reg_key* changed, u32 kind) {
+  if (!changed) return;
+  std::lock_guard<std::mutex> guard(g_reg_watch_mu);
+  for (auto& w : g_reg_watches) {
+    if (!w.used || !(w.filter & kind)) continue;
+    bool hit = (changed == w.key);
+    if (!hit && w.subtree) {
+      for (reg_key* a = changed->parent; a; a = a->parent) {
+        if (a == w.key) { hit = true; break; }
+      }
+    }
+    if (!hit) continue;
+    w.used = false;
+    w.fired.store(true);
+    if (w.event) trt_SetEvent((u64)(uintptr_t)w.event);
+  }
+}
+
 // ------------------------------------------------------------------ helpers
 
 // Registry key/value names are case-insensitive on Windows
@@ -144,6 +189,7 @@ reg_key* create_child(reg_key* parent, const char* name) {
   k->next_sibling = parent->child;
   parent->child = k;
   ++parent->child_count;
+  reg_notify_change(parent, 1u);  // REG_NOTIFY_CHANGE_NAME
   return k;
 }
 
@@ -257,6 +303,7 @@ bool set_value(reg_key* key, const char* name, u32 type, const void* data,
   v->type = type;
   v->size = size;
   g_hive_dirty = true;
+  reg_notify_change(key, 4u);  // REG_NOTIFY_CHANGE_LAST_SET
   return true;
 }
 
@@ -271,6 +318,7 @@ void delete_value(reg_key* key, const char* name) {
     free(v);
     --key->value_count;
     g_hive_dirty = true;
+    reg_notify_change(key, 4u);  // REG_NOTIFY_CHANGE_LAST_SET
     return;
   }
 }
@@ -797,6 +845,8 @@ int TRT_GUEST_ABI trt_RegDeleteValueW(u64 hkey, const u16* name) {
 
 void free_subtree(reg_key* key) {
   if (!key || key->is_root) return;
+  reg_notify_change(key, 1u);  // REG_NOTIFY_CHANGE_NAME (watched key gone)
+  if (key->parent) reg_notify_change(key->parent, 1u);
   while (key->child) {
     free_subtree(key->child);
   }
@@ -919,7 +969,11 @@ int TRT_GUEST_ABI trt_RegEnumKeyExW(u64 hkey, u32 index, u16* name,
   while (child && index) { --index; child = child->next_sibling; }
   if (!child) return REG_ERROR_NO_MORE_ITEMS;
   const u32 len = (u32)strlen(child->name);
-  if (*name_len <= len || (cls && !*class_len)) return REG_ERROR_MORE_DATA;
+  if (*name_len <= len || (cls && !*class_len)) {
+    *name_len = len + 1;  // required capacity incl. terminator
+    if (cls && class_len && !*class_len) *class_len = 1;
+    return REG_ERROR_MORE_DATA;
+  }
   for (u32 i = 0; i <= len; ++i) name[i] = (u16)(u8)child->name[i];
   *name_len = len;  // Capacity includes terminator. Success count excludes it.
   if (cls) *cls = 0;
@@ -969,7 +1023,10 @@ static int enum_value(u64 hkey, u32 index, void* name, u32* chars, u32* reserved
   if (!v) return REG_ERROR_NO_MORE_ITEMS;
   const char* value_name = !strcmp(v->name, "(Default)") ? "" : v->name;
   const u32 len = (u32)strlen(value_name);
-  if (*chars <= len) return REG_ERROR_MORE_DATA;
+  if (*chars <= len) {
+    *chars = len + 1;  // required capacity incl. terminator
+    return REG_ERROR_MORE_DATA;
+  }
   if (ansi) memcpy(name, value_name, len+1);
   else for (u32 i=0; i<=len; ++i) ((u16*)name)[i] = (u8)value_name[i];
   *chars = len;
@@ -1008,7 +1065,47 @@ static int get_value(u64 hkey, const u16* subkey, const u16* value, u32 flags,
   if (filter && filter != 0xffff && !(filter & bit)) return failure(1630);
   if (v->type == 3 && ((filter == 0x18 && v->size != 4) ||
                        (filter == 0x48 && v->size != 8))) return failure(1629);
-  if (v->type == TRT_REG_EXPAND_SZ && !(flags & 0x10000000u)) return failure(50);
+  if (v->type == TRT_REG_EXPAND_SZ && !(flags & 0x10000000u)) {
+    // RRF_NOEXPAND not set: expand %VAR% against the guest environment
+    // (same source ExpandEnvironmentStrings uses) and report REG_SZ, as
+    // Windows does. Unknown/unterminated tokens pass through verbatim.
+    if (v->size & 1) return failure(13);  // malformed UTF-16
+    std::string src;
+    src.reserve(v->size / 2);
+    for (u32 i = 0; i + 1 < v->size; i += 2) {
+      const u16 c = (u16)(v->data[i] | (v->data[i + 1] << 8));
+      if (!c) break;
+      src.push_back(c < 128 ? (char)c : '?');
+    }
+    std::string dst;
+    for (size_t i = 0; i < src.size();) {
+      if (src[i] != '%') { dst.push_back(src[i++]); continue; }
+      const size_t close = src.find('%', i + 1);
+      if (close == std::string::npos) { dst.push_back(src[i++]); continue; }
+      const std::string name = src.substr(i + 1, close - i - 1);
+      const char* val = name.empty() ? nullptr : trt_gap_env_get(name.c_str());
+      if (!val && !name.empty()) val = getenv(name.c_str());
+      if (val) dst += val;
+      else dst.append(src, i, close - i + 1);  // verbatim %NAME%
+      i = close + 1;
+    }
+    if (type) *type = TRT_REG_SZ;
+    if (!bytes) return REG_SUCCESS;
+    const u32 width = ansi ? 1u : 2u;
+    const u32 need = ((u32)dst.size() + 1u) * width;
+    *bytes = need;
+    if (!data) return REG_SUCCESS;
+    if (cap < need) return failure(REG_ERROR_MORE_DATA);
+    if (ansi) {
+      memcpy(data, dst.c_str(), dst.size() + 1);
+    } else {
+      for (size_t i = 0; i <= dst.size(); ++i) {
+        const u16 c = i < dst.size() ? (u16)(u8)dst[i] : (u16)0;
+        memcpy(data + i * 2, &c, 2);
+      }
+    }
+    return REG_SUCCESS;
+  }
   return failure(read_value_bytes(*v,ansi,true,type,data,bytes));
 }
 int TRT_GUEST_ABI trt_RegGetValueW(u64 hkey, const u16* subkey, const u16* value,
@@ -1517,10 +1614,6 @@ void ascii_to_u16(const char* a, u16* w, size_t cap) {
   if (cap) w[i] = 0;
 }
 
-bool bytes_look_utf16_sz(const u8* d, u32 sz) {
-  return sz >= 2 && (sz % 2) == 0 && d[1] == 0;
-}
-
 struct crypt_hash_handle {
   bool used;
   trt_hash_ctx ctx;
@@ -1552,20 +1645,10 @@ int TRT_GUEST_ABI trt_RegQueryValueExA(u64 hkey, const char* name, u32* reserved
   const char* vname = (name && name[0]) ? name : "(Default)";
   reg_value* v = find_value(key, vname);
   if (!v) return REG_ERROR_FILE_NOT_FOUND;
-  if (type) *type = v->type;
-  const bool conv_sz = (v->type == TRT_REG_SZ || v->type == TRT_REG_EXPAND_SZ) &&
-                       bytes_look_utf16_sz(v->data, v->size);
-  const u32 need = conv_sz ? (v->size / 2) : v->size;
-  const u32 avail = lpcbData ? *lpcbData : 0;
-  if (lpcbData) *lpcbData = need;
-  if (!data) return REG_SUCCESS;
-  if (avail < need) return REG_ERROR_MORE_DATA;
-  if (conv_sz) {
-    for (u32 i = 0; i < need; ++i) data[i] = v->data[i * 2];
-  } else if (v->size) {
-    memcpy(data, v->data, v->size);
-  }
-  return REG_SUCCESS;
+  // Shared reader: REG_SZ/EXPAND_SZ/MULTI_SZ stored UTF-16 convert to ANSI
+  // (MULTI_SZ previously leaked raw UTF-16 bytes to ANSI callers). No
+  // terminator is invented: exact stored size, like Windows.
+  return read_value_bytes(*v, true, false, type, data, lpcbData);
 }
 
 // Legacy RegQueryValueA/W: default value of a subkey, as a string.
@@ -1612,7 +1695,7 @@ int TRT_GUEST_ABI trt_RegSetValueExA(u64 hkey, const char* name, u32 reserved,
   const char* vname = (name && name[0]) ? name : "(Default)";
   if (cbData > REG_MAX_VALUE_DATA) return 87;
   bool stored;
-  if ((type == TRT_REG_SZ || type == TRT_REG_EXPAND_SZ) && data && cbData > 0 &&
+  if ((type == TRT_REG_SZ || type == TRT_REG_EXPAND_SZ || type == 7u) && data && cbData > 0 &&
       cbData <= REG_MAX_VALUE_DATA / 2) {
     std::vector<u16> wbuf(cbData);
     for (u32 i = 0; i < cbData; ++i) wbuf[i] = (u16)data[i];
@@ -1910,31 +1993,119 @@ int TRT_GUEST_ABI trt_GetCurrentHwProfileA(void* info) {
 }
 
 // ---------------- CryptoAPI (advapi32) backed by bridge_crypt32 ----------
+// R14: the legacy provider is real for what backs it -- hash (bridge_crypt32
+// engine) and CSPRNG -- and honest about the rest: there is no key-container
+// storage on the console, so named containers, NEWKEYSET/DELETEKEYSET and
+// key operations fail with their NTE_* codes instead of fake-succeeding.
+// PROV_RSA_FULL (1) and PROV_RSA_AES (24) are the provider types served;
+// the R12 crypt slice owns hash-algorithm depth behind CryptCreateHash.
+namespace {
+struct crypt_prov_slot { bool used = false; u32 type = 0; u32 refs = 0; };
+crypt_prov_slot g_crypt_provs[32];
+std::mutex g_crypt_prov_mu;
+bool crypt_prov_valid(void* h, int* idx_out = nullptr) {
+  const u32 v = (u32)(uintptr_t)h;
+  if (v < 0xC4190001u || v > 0xC4190020u) return false;
+  std::lock_guard<std::mutex> guard(g_crypt_prov_mu);
+  const int idx = (int)(v - 0xC4190001u);
+  if (!g_crypt_provs[idx].used) return false;
+  if (idx_out) *idx_out = idx;
+  return true;
+}
+bool crypt_ieq(const char* a, const char* b) {
+  while (*a && *b) {
+    char ca = *a, cb = *b;
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+    ++a; ++b;
+  }
+  return *a == *b;
+}
+int crypt_acquire(void** phProv, const char* container, const char* provider,
+                  u32 prov_type, u32 flags) {
+  if (!phProv) { token_set_last_error(87); return 0; }
+  *phProv = nullptr;
+  constexpr u32 kVerify = 0xF0000000u;  // CRYPT_VERIFYCONTEXT
+  constexpr u32 kKnown = kVerify | 0x8u | 0x10u | 0x20u | 0x40u | 0x80u;
+  if (flags & ~kKnown) { token_set_last_error(0x80090009u); return 0; }  // NTE_BAD_FLAGS
+  if ((flags & kVerify) && container && container[0]) {
+    token_set_last_error(0x80090009u); return 0;  // NTE_BAD_FLAGS
+  }
+  u32 type = prov_type;
+  if (provider && provider[0]) {
+    u32 named = 0;
+    if (crypt_ieq(provider, "Microsoft Base Cryptographic Provider v1.0") ||
+        crypt_ieq(provider, "Microsoft Enhanced Cryptographic Provider v1.0") ||
+        crypt_ieq(provider, "Microsoft Strong Cryptographic Provider"))
+      named = 1;  // PROV_RSA_FULL
+    else if (crypt_ieq(provider,
+                       "Microsoft Enhanced RSA and AES Cryptographic Provider"))
+      named = 24;  // PROV_RSA_AES
+    if (!named) { token_set_last_error(0x80090017u); return 0; }  // NTE_PROV_TYPE_NOT_DEF
+    if (type && type != named) {
+      token_set_last_error(0x80090014u); return 0;  // NTE_BAD_PROV_TYPE
+    }
+    type = named;
+  }
+  if (!type) type = 1;  // default PROV_RSA_FULL
+  if (type != 1 && type != 24) {
+    token_set_last_error(0x80090017u); return 0;  // NTE_PROV_TYPE_NOT_DEF
+  }
+  if (flags & (0x8u | 0x10u)) {  // CRYPT_NEWKEYSET / CRYPT_DELETEKEYSET
+    trt_core_log("advapi32: CryptAcquireContext NEWKEYSET/DELETEKEYSET -> "
+                 "NTE_BAD_KEYSET (no key-container storage)");
+    token_set_last_error(0x80090016u); return 0;  // NTE_BAD_KEYSET
+  }
+  if (container && container[0]) {
+    trt_core_log("advapi32: CryptAcquireContext named container -> "
+                 "NTE_BAD_KEYSET (no key-container storage)");
+    token_set_last_error(0x80090016u); return 0;  // NTE_BAD_KEYSET
+  }
+  std::lock_guard<std::mutex> guard(g_crypt_prov_mu);
+  for (int i = 0; i < 32; ++i) {
+    if (!g_crypt_provs[i].used) {
+      g_crypt_provs[i] = {true, type, 1};
+      *phProv = (void*)(uintptr_t)(0xC4190001u + (u32)i);
+      return 1;
+    }
+  }
+  token_set_last_error(0x8009000Eu);  // NTE_NO_MEMORY
+  return 0;
+}
+}  // namespace
+
 int TRT_GUEST_ABI trt_CryptAcquireContextW(void** phProv, const u16* container,
                                            const u16* provider, u32 prov_type,
                                            u32 flags) {
-  (void)container; (void)provider; (void)prov_type; (void)flags;
-  if (!phProv) { token_set_last_error(87); return 0; }
-  *phProv = (void*)(uintptr_t)0xC4190001u;
-  return 1;
+  char cbuf[256] = {}, pbuf[256] = {};
+  if (container) trt_utf16_to_utf8(container, cbuf, sizeof(cbuf));
+  if (provider) trt_utf16_to_utf8(provider, pbuf, sizeof(pbuf));
+  return crypt_acquire(phProv, container ? cbuf : nullptr,
+                       provider ? pbuf : nullptr, prov_type, flags);
 }
 
 int TRT_GUEST_ABI trt_CryptAcquireContextA(void** phProv, const char* container,
                                            const char* provider, u32 prov_type,
                                            u32 flags) {
-  (void)container; (void)provider; (void)prov_type; (void)flags;
-  if (!phProv) { token_set_last_error(87); return 0; }
-  *phProv = (void*)(uintptr_t)0xC4190001u;
-  return 1;
+  return crypt_acquire(phProv, container, provider, prov_type, flags);
 }
 
 int TRT_GUEST_ABI trt_CryptReleaseContext(void* hProv, u32 flags) {
-  (void)hProv; (void)flags;
+  if (flags) { token_set_last_error(0x80090009u); return 0; }  // NTE_BAD_FLAGS
+  int idx = -1;
+  if (!crypt_prov_valid(hProv, &idx)) {
+    token_set_last_error(0x80090001u); return 0;  // NTE_BAD_UID
+  }
+  std::lock_guard<std::mutex> guard(g_crypt_prov_mu);
+  if (--g_crypt_provs[idx].refs == 0) g_crypt_provs[idx].used = false;
   return 1;
 }
 
 int TRT_GUEST_ABI trt_CryptGenRandom(void* hProv, u32 len, u8* buf) {
-  (void)hProv;
+  if (!crypt_prov_valid(hProv)) {
+    token_set_last_error(0x80090001u); return 0;  // NTE_BAD_UID
+  }
   if (!buf && len > 0) { token_set_last_error(87); return 0; }
   trt_csprng_fill(buf, len);
   return 1;
@@ -2252,7 +2423,7 @@ int TRT_GUEST_ABI trt_RegSetValueA(u64 hkey, const char* subkey, u32 type,
   const u64 hk = (u64)(uintptr_t)key;
   static const u16 k_default[] = {'(', 'D', 'e', 'f', 'a', 'u', 'l', 't', ')', 0};
   int out_rc = REG_SUCCESS;
-  if ((type == TRT_REG_SZ || type == TRT_REG_EXPAND_SZ) && data && cbData > 0 &&
+  if ((type == TRT_REG_SZ || type == TRT_REG_EXPAND_SZ || type == 7u) && data && cbData > 0 &&
       cbData <= 1024) {
     u16 wbuf[1024];
     for (u32 i = 0; i < cbData; ++i) wbuf[i] = (u16)(u8)data[i];
@@ -2287,13 +2458,90 @@ int TRT_GUEST_ABI trt_RegCreateKeyTransactedA(
                                      ext);
 }
 
+namespace {
+const struct { u32 type; const char* name; } k_crypt_providers[2] = {
+    {1, "Microsoft Enhanced Cryptographic Provider v1.0"},
+    {24, "Microsoft Enhanced RSA and AES Cryptographic Provider"},
+};
+int crypt_enum_providers(u32 index, u32* reserved, u32 flags, u32* prov_type,
+                         void* prov_name, u32* prov_name_len, bool ansi) {
+  if (reserved || flags || !prov_type || !prov_name_len) {
+    token_set_last_error(87); return 0;
+  }
+  if (index >= 2) { token_set_last_error(259); return 0; }  // ERROR_NO_MORE_ITEMS
+  const char* name = k_crypt_providers[index].name;
+  const u32 chars = (u32)strlen(name) + 1;
+  const u32 need = ansi ? chars : chars * 2;
+  *prov_type = k_crypt_providers[index].type;
+  if (!prov_name) { *prov_name_len = need; return 1; }
+  if (*prov_name_len < need) {
+    *prov_name_len = need;
+    token_set_last_error(234);  // ERROR_MORE_DATA
+    return 0;
+  }
+  if (ansi) {
+    memcpy(prov_name, name, chars);
+  } else {
+    for (u32 i = 0; i < chars; ++i) ((u16*)prov_name)[i] = (u16)(u8)name[i];
+  }
+  *prov_name_len = need;
+  return 1;
+}
+}  // namespace
 int TRT_GUEST_ABI trt_CryptEnumProvidersW(u32 index, u32* reserved, u32 flags,
                                           u32* prov_type, u16* prov_name,
                                           u32* prov_name_len) {
-  (void)index; (void)reserved; (void)flags; (void)prov_type;
-  (void)prov_name; (void)prov_name_len;
-  trt_core_log("advapi32: CryptEnumProvidersW -> FALSE (no providers)");
-  return 0;
+  return crypt_enum_providers(index, reserved, flags, prov_type, prov_name,
+                              prov_name_len, false);
+}
+int TRT_GUEST_ABI trt_CryptEnumProvidersA(u32 index, u32* reserved, u32 flags,
+                                          u32* prov_type, char* prov_name,
+                                          u32* prov_name_len) {
+  return crypt_enum_providers(index, reserved, flags, prov_type, prov_name,
+                              prov_name_len, true);
+}
+int TRT_GUEST_ABI trt_CryptEnumProviderTypesW(u32 index, u32* reserved,
+                                              u32 flags, u32* prov_type,
+                                              u16* type_name,
+                                              u32* type_name_len) {
+  // Same two types, by their type names.
+  if (reserved || flags || !prov_type || !type_name_len) {
+    token_set_last_error(87); return 0;
+  }
+  static const char* k_names[2] = {"RSA Full (Signature and Key Exchange)",
+                                   "RSA Full and AES"};
+  if (index >= 2) { token_set_last_error(259); return 0; }
+  const u32 chars = (u32)strlen(k_names[index]) + 1;
+  *prov_type = k_crypt_providers[index].type;
+  if (!type_name) { *type_name_len = chars * 2; return 1; }
+  if (*type_name_len < chars * 2) {
+    *type_name_len = chars * 2;
+    token_set_last_error(234);
+    return 0;
+  }
+  for (u32 i = 0; i < chars; ++i) type_name[i] = (u16)(u8)k_names[index][i];
+  *type_name_len = chars * 2;
+  return 1;
+}
+int TRT_GUEST_ABI trt_CryptEnumProviderTypesA(u32 index, u32* reserved,
+                                              u32 flags, u32* prov_type,
+                                              char* type_name,
+                                              u32* type_name_len) {
+  u16 wide[64] = {};
+  u32 wide_len = type_name ? *type_name_len * 2 : 0;
+  if (wide_len > sizeof(wide)) wide_len = sizeof(wide);
+  u32 need = 0;
+  if (!trt_CryptEnumProviderTypesW(index, reserved, flags, prov_type,
+                                   type_name ? wide : nullptr,
+                                   type_name ? &wide_len : &need)) {
+    if (type_name_len) *type_name_len = (type_name ? wide_len : need) / 2;
+    return 0;
+  }
+  if (!type_name) { *type_name_len = need / 2; return 1; }
+  const u32 chars = wide_len / 2;
+  for (u32 i = 0; i < chars; ++i) type_name[i] = (char)wide[i];
+  *type_name_len = chars;
+  return 1;
 }
 
 int TRT_GUEST_ABI trt_CryptExportKey(u64 hKey, u64 hExpKey, u32 blob_type,
@@ -2301,19 +2549,89 @@ int TRT_GUEST_ABI trt_CryptExportKey(u64 hKey, u64 hExpKey, u32 blob_type,
   (void)hKey; (void)hExpKey; (void)blob_type; (void)flags; (void)data;
   (void)data_len;
   trt_core_log("advapi32: CryptExportKey -> FALSE (no crypto keys)");
+  token_set_last_error(0x8009000Du);  // NTE_NO_KEY
   return 0;
 }
 
 int TRT_GUEST_ABI trt_CryptGetProvParam(u64 hProv, u32 param, u8* data,
                                         u32* data_len, u32 flags) {
-  (void)hProv; (void)param; (void)data; (void)data_len; (void)flags;
-  trt_core_log("advapi32: CryptGetProvParam -> FALSE (no provider params)");
-  return 0;
+  int idx = -1;
+  if (!crypt_prov_valid((void*)(uintptr_t)hProv, &idx) || !data_len) {
+    token_set_last_error(0x80090001u); return 0;  // NTE_BAD_UID
+  }
+  u32 type = 1;
+  {
+    std::lock_guard<std::mutex> guard(g_crypt_prov_mu);
+    type = g_crypt_provs[idx].type;
+  }
+  // PP_ENUMALGS (1) / PP_ENUMALGS_EX (22): walk the hash algorithms this
+  // provider actually serves. flags CRYPT_FIRST (1) restarts the walk.
+  if (param == 1 || param == 22) {
+    static thread_local u32 enum_pos = 0;
+    static const struct { u32 alg; u32 bits; const char* name; } k_algs[3] = {
+        {0x8003u, 128, "MD5"}, {0x8004u, 160, "SHA1"}, {0x800Cu, 256, "SHA256"}};
+    if (flags & 1u) enum_pos = 0;
+    if (enum_pos >= 3) { token_set_last_error(259); return 0; }
+    const auto& a = k_algs[enum_pos];
+    // PROV_ENUMALGS: ALG_ID, bitlen, name_len, name[20]; _EX adds defaults.
+    const u32 need = param == 1 ? 32u : 88u;
+    if (!data) { *data_len = need; return 1; }
+    if (*data_len < need) {
+      *data_len = need; token_set_last_error(234); return 0;
+    }
+    memset(data, 0, need);
+    const u32 nlen = (u32)strlen(a.name) + 1;
+    memcpy(data, &a.alg, 4);
+    if (param == 1) {
+      memcpy(data + 4, &a.bits, 4);
+      memcpy(data + 8, &nlen, 4);
+      memcpy(data + 12, a.name, nlen);
+    } else {  // PROV_ENUMALGS_EX (88 bytes)
+      memcpy(data + 4, &a.bits, 4);   // dwDefaultLen
+      memcpy(data + 8, &a.bits, 4);   // dwMinLen
+      memcpy(data + 12, &a.bits, 4);  // dwMaxLen
+      memcpy(data + 20, &nlen, 4);    // dwNameLen (dwProtocols=0 at +16)
+      memcpy(data + 24, a.name, nlen);
+      memcpy(data + 44, &nlen, 4);    // dwLongNameLen
+      memcpy(data + 48, a.name, nlen);
+    }
+    *data_len = need;
+    ++enum_pos;
+    return 1;
+  }
+  const char* name = type == 24 ? k_crypt_providers[1].name
+                                : k_crypt_providers[0].name;
+  u32 dword_val = 0;
+  const u8* src = nullptr;
+  u32 need = 0;
+  switch (param) {
+    case 2:  // PP_NAME (ANSI even from the W-less API)
+      src = (const u8*)name; need = (u32)strlen(name) + 1; break;
+    case 3:  // PP_IMPTYPE: CRYPT_IMPL_SOFTWARE
+      dword_val = 1; src = (const u8*)&dword_val; need = 4; break;
+    case 5:  // PP_VERSION: 2.0
+      dword_val = 0x00020000u; src = (const u8*)&dword_val; need = 4; break;
+    case 6:  // PP_CONTAINER: ephemeral context, empty name
+      src = (const u8*)""; need = 1; break;
+    case 17:  // PP_PROVTYPE
+      dword_val = type; src = (const u8*)&dword_val; need = 4; break;
+    default:
+      token_set_last_error(87); return 0;
+  }
+  if (!data) { *data_len = need; return 1; }
+  if (*data_len < need) {
+    *data_len = need; token_set_last_error(234); return 0;
+  }
+  memcpy(data, src, need);
+  *data_len = need;
+  return 1;
 }
 
 int TRT_GUEST_ABI trt_CryptGetUserKey(u64 hProv, u32 key_spec, u64* user_key) {
   (void)hProv; (void)key_spec; (void)user_key;
+  if (user_key) *user_key = 0;
   trt_core_log("advapi32: CryptGetUserKey -> FALSE (no user keys)");
+  token_set_last_error(0x8009000Du);  // NTE_NO_KEY
   return 0;
 }
 
@@ -2321,6 +2639,7 @@ int TRT_GUEST_ABI trt_CryptSetHashParam(u64 hHash, u32 param, const u8* data,
                                         u32 flags) {
   (void)hHash; (void)param; (void)data; (void)flags;
   trt_core_log("advapi32: CryptSetHashParam -> FALSE (hash params unsupported)");
+  token_set_last_error(87);
   return 0;
 }
 
@@ -2330,6 +2649,7 @@ int TRT_GUEST_ABI trt_CryptSignHashW(u64 hHash, u32 key_spec,
   (void)hHash; (void)key_spec; (void)description; (void)flags;
   (void)signature; (void)sig_len;
   trt_core_log("advapi32: CryptSignHashW -> FALSE (no signing keys)");
+  token_set_last_error(0x8009000Du);  // NTE_NO_KEY
   return 0;
 }
 
@@ -2341,7 +2661,24 @@ int TRT_GUEST_ABI trt_CryptSignHashW(u64 hHash, u32 key_spec,
 struct event_source_rec {
   u32 magic;
   char source[128];
+  u32 read_cursor;  // next record number for sequential ReadEventLog
 };
+// R14: ReportEvent also lands in a bounded in-memory ring so the read side
+// (OpenEventLog/GetNumberOfEventLogRecords/ReadEventLog) reports the same
+// local log the file append writes -- not a fake empty service log.
+struct event_ring_rec {
+  u32 number;
+  u32 time_generated;
+  u16 type;
+  u16 category;
+  u32 event_id;
+  char source[128];
+  char message[768];
+};
+event_ring_rec g_event_ring[128];
+u32 g_event_ring_count = 0;   // valid entries (<=128)
+u32 g_event_next_number = 1;  // record numbers start at 1
+std::mutex g_event_mu;
 static void* event_source_new(const char* source) {
   event_source_rec* r = (event_source_rec*)calloc(1, sizeof(event_source_rec));
   if (!r) return nullptr;
@@ -2352,7 +2689,22 @@ static void* event_source_new(const char* source) {
 static int event_report(void* handle, u16 type, u16 category, u32 event_id,
                         const char* message) {
   event_source_rec* r = (event_source_rec*)handle;
-  if (!r || r->magic != 0x45564E54u) return 0;
+  if (!r || r->magic != 0x45564E54u) {
+    token_set_last_error(6);  // ERROR_INVALID_HANDLE
+    return 0;
+  }
+  {
+    std::lock_guard<std::mutex> guard(g_event_mu);
+    event_ring_rec& rec = g_event_ring[(g_event_next_number - 1) % 128];
+    rec.number = g_event_next_number++;
+    rec.time_generated = (u32)time(nullptr);
+    rec.type = type;
+    rec.category = category;
+    rec.event_id = event_id;
+    snprintf(rec.source, sizeof(rec.source), "%s", r->source);
+    snprintf(rec.message, sizeof(rec.message), "%s", message ? message : "");
+    if (g_event_ring_count < 128) ++g_event_ring_count;
+  }
   char line[1024];
   snprintf(line, sizeof(line), "eventlog: %s type=%u category=%u id=%u %s",
            r->source, type, category, event_id, message ? message : "");
@@ -2371,23 +2723,202 @@ static int event_report(void* handle, u16 type, u16 category, u32 event_id,
 
 void* TRT_GUEST_ABI trt_RegisterEventSourceW(const u16* server,
                                              const u16* source) {
-  if (server && server[0]) return nullptr;  // no remote event log
-  char utf8[128] = "Application";
-  if (source) trt_utf16_to_utf8(source, utf8, sizeof(utf8));
+  if (server && server[0]) {  // no remote event log
+    token_set_last_error(53);  // ERROR_BAD_NETPATH
+    return nullptr;
+  }
+  if (!source || !source[0]) { token_set_last_error(87); return nullptr; }
+  char utf8[128] = {};
+  trt_utf16_to_utf8(source, utf8, sizeof(utf8));
   return event_source_new(utf8);
 }
 
 void* TRT_GUEST_ABI trt_RegisterEventSourceA(const char* server,
                                              const char* source) {
-  if (server && server[0]) return nullptr;
+  if (server && server[0]) { token_set_last_error(53); return nullptr; }
+  if (!source || !source[0]) { token_set_last_error(87); return nullptr; }
   return event_source_new(source);
 }
 
 int TRT_GUEST_ABI trt_DeregisterEventSource(void* hEventLog) {
   event_source_rec* r = (event_source_rec*)hEventLog;
-  if (!r || r->magic != 0x45564E54u) return 0;
+  if (!r || r->magic != 0x45564E54u) {
+    token_set_last_error(6);  // ERROR_INVALID_HANDLE
+    return 0;
+  }
   free(r);
   return 1;
+}
+
+// Read side over the same local ring. OpenEventLog's source name selects
+// the log label; records are the ones ReportEvent stored this process.
+void* TRT_GUEST_ABI trt_OpenEventLogW(const u16* server, const u16* source) {
+  if (server && server[0]) { token_set_last_error(53); return nullptr; }
+  char utf8[128] = "Application";
+  if (source && source[0]) trt_utf16_to_utf8(source, utf8, sizeof(utf8));
+  return event_source_new(utf8);
+}
+void* TRT_GUEST_ABI trt_OpenEventLogA(const char* server, const char* source) {
+  if (server && server[0]) { token_set_last_error(53); return nullptr; }
+  return event_source_new(source && source[0] ? source : "Application");
+}
+int TRT_GUEST_ABI trt_CloseEventLog(void* hEventLog) {
+  return trt_DeregisterEventSource(hEventLog);
+}
+int TRT_GUEST_ABI trt_GetNumberOfEventLogRecords(void* hEventLog, u32* count) {
+  event_source_rec* r = (event_source_rec*)hEventLog;
+  if (!r || r->magic != 0x45564E54u || !count) {
+    token_set_last_error(r && count ? 6 : 87);
+    return 0;
+  }
+  std::lock_guard<std::mutex> guard(g_event_mu);
+  *count = g_event_ring_count;
+  return 1;
+}
+int TRT_GUEST_ABI trt_GetOldestEventLogRecord(void* hEventLog, u32* oldest) {
+  event_source_rec* r = (event_source_rec*)hEventLog;
+  if (!r || r->magic != 0x45564E54u || !oldest) {
+    token_set_last_error(r && oldest ? 6 : 87);
+    return 0;
+  }
+  std::lock_guard<std::mutex> guard(g_event_mu);
+  if (!g_event_ring_count) { token_set_last_error(38); return 0; }  // EOF
+  *oldest = g_event_next_number - g_event_ring_count;
+  return 1;
+}
+int TRT_GUEST_ABI trt_ClearEventLogW(void* hEventLog, const u16* backup) {
+  event_source_rec* r = (event_source_rec*)hEventLog;
+  if (!r || r->magic != 0x45564E54u) { token_set_last_error(6); return 0; }
+  if (backup && backup[0]) {  // no .evt backup format here; named, not faked
+    trt_core_log("advapi32: ClearEventLog with backup -> ERROR_NOT_SUPPORTED");
+    token_set_last_error(50);
+    return 0;
+  }
+  std::lock_guard<std::mutex> guard(g_event_mu);
+  g_event_ring_count = 0;
+  return 1;
+}
+int TRT_GUEST_ABI trt_ClearEventLogA(void* hEventLog, const char* backup) {
+  event_source_rec* r = (event_source_rec*)hEventLog;
+  if (!r || r->magic != 0x45564E54u) { token_set_last_error(6); return 0; }
+  if (backup && backup[0]) { token_set_last_error(50); return 0; }
+  std::lock_guard<std::mutex> guard(g_event_mu);
+  g_event_ring_count = 0;
+  return 1;
+}
+int TRT_GUEST_ABI trt_BackupEventLogW(void* hEventLog, const u16* backup) {
+  (void)backup;
+  event_source_rec* r = (event_source_rec*)hEventLog;
+  if (!r || r->magic != 0x45564E54u) { token_set_last_error(6); return 0; }
+  trt_core_log("advapi32: BackupEventLog -> ERROR_NOT_SUPPORTED (no .evt format)");
+  token_set_last_error(50);
+  return 0;
+}
+int TRT_GUEST_ABI trt_BackupEventLogA(void* hEventLog, const char* backup) {
+  (void)backup;
+  event_source_rec* r = (event_source_rec*)hEventLog;
+  if (!r || r->magic != 0x45564E54u) { token_set_last_error(6); return 0; }
+  token_set_last_error(50);
+  return 0;
+}
+int TRT_GUEST_ABI trt_NotifyChangeEventLog(void* hEventLog, void* hevent) {
+  (void)hevent;
+  event_source_rec* r = (event_source_rec*)hEventLog;
+  if (!r || r->magic != 0x45564E54u) { token_set_last_error(6); return 0; }
+  trt_core_log("advapi32: NotifyChangeEventLog -> ERROR_NOT_SUPPORTED");
+  token_set_last_error(50);
+  return 0;
+}
+namespace {
+// EVENTLOGRECORD (56-byte header) + source name + computer name + user SID
+// + one message string, DWORD-padded, trailing Length. A variant writes
+// ANSI strings, W writes UTF-16, matching the real record layout.
+int read_event_log(void* hEventLog, u32 flags, u32 record_offset, void* buf,
+                   u32 buf_size, u32* bytes_read, u32* min_bytes, bool ansi) {
+  event_source_rec* r = (event_source_rec*)hEventLog;
+  if (!r || r->magic != 0x45564E54u || !bytes_read || !min_bytes) {
+    token_set_last_error(r && bytes_read && min_bytes ? 6 : 87);
+    return 0;
+  }
+  *bytes_read = 0;
+  *min_bytes = 0;
+  const bool forwards = (flags & 0x0008u) != 0;   // EVENTLOG_FORWARDS_READ
+  const bool backwards = (flags & 0x0004u) != 0;  // EVENTLOG_BACKWARDS_READ
+  const bool seek = (flags & 0x0002u) != 0;       // EVENTLOG_SEEK_READ
+  if (forwards == backwards) { token_set_last_error(87); return 0; }
+  std::lock_guard<std::mutex> guard(g_event_mu);
+  if (!g_event_ring_count) { token_set_last_error(38); return 0; }  // EOF
+  const u32 oldest = g_event_next_number - g_event_ring_count;
+  const u32 newest = g_event_next_number - 1;
+  u32 want = 0;
+  if (seek) {
+    want = record_offset;
+  } else if (r->read_cursor >= oldest && r->read_cursor <= newest) {
+    want = r->read_cursor;
+  } else {
+    want = forwards ? oldest : newest;
+  }
+  if (want < oldest || want > newest) {
+    token_set_last_error(38);  // ERROR_HANDLE_EOF
+    return 0;
+  }
+  const event_ring_rec& rec = g_event_ring[(want - 1) % 128];
+  const u32 width = ansi ? 1u : 2u;
+  const u32 src_bytes = ((u32)strlen(rec.source) + 1) * width;
+  const u32 comp_bytes = 5 * width;  // "XBOX"
+  const u32 sid_bytes = sizeof(k_sid_bytes);
+  const u32 msg_bytes = ((u32)strlen(rec.message) + 1) * width;
+  u32 total = 56 + src_bytes + comp_bytes + sid_bytes + msg_bytes + width + 4;
+  total = (total + 3u) & ~3u;
+  *min_bytes = total;
+  if (!buf || buf_size < total) {
+    token_set_last_error(122);  // ERROR_INSUFFICIENT_BUFFER
+    return 0;
+  }
+  u8* out = (u8*)buf;
+  memset(out, 0, total);
+  auto put32 = [&](u32 off, u32 v) { memcpy(out + off, &v, 4); };
+  auto put16 = [&](u32 off, u16 v) { memcpy(out + off, &v, 2); };
+  put32(0, total);                 // Length
+  put32(8, rec.number);            // RecordNumber
+  put32(12, rec.time_generated);   // TimeGenerated
+  put32(16, rec.time_generated);   // TimeWritten
+  put32(20, rec.event_id);         // EventID
+  put16(24, rec.type);             // EventType
+  put16(26, 1);                    // NumStrings
+  put16(28, rec.category);         // EventCategory
+  const u32 sid_off = 56 + src_bytes + comp_bytes;
+  const u32 str_off = sid_off + sid_bytes;
+  put32(36, str_off);              // StringOffset
+  put32(40, sid_bytes);            // UserSidLength
+  put32(44, sid_off);              // UserSidOffset
+  put32(48, 0);                    // DataLength
+  put32(52, str_off + msg_bytes + width);  // DataOffset
+  auto put_str = [&](u32 off, const char* s) {
+    if (ansi) memcpy(out + off, s, strlen(s) + 1);
+    else for (u32 i = 0; s[i]; ++i) ((u16*)(out + off))[i] = (u16)(u8)s[i];
+  };
+  put_str(56, rec.source);
+  put_str(56 + src_bytes, "XBOX");
+  memcpy(out + sid_off, k_sid_bytes, sid_bytes);
+  put_str(str_off, rec.message);
+  put32(total - 4, total);  // trailing Length
+  *bytes_read = total;
+  r->read_cursor = forwards ? want + 1 : (want > oldest ? want - 1 : 0);
+  return 1;
+}
+}  // namespace
+int TRT_GUEST_ABI trt_ReadEventLogW(void* hEventLog, u32 flags,
+                                    u32 record_offset, void* buf, u32 buf_size,
+                                    u32* bytes_read, u32* min_bytes) {
+  return read_event_log(hEventLog, flags, record_offset, buf, buf_size,
+                        bytes_read, min_bytes, false);
+}
+int TRT_GUEST_ABI trt_ReadEventLogA(void* hEventLog, u32 flags,
+                                    u32 record_offset, void* buf, u32 buf_size,
+                                    u32* bytes_read, u32* min_bytes) {
+  return read_event_log(hEventLog, flags, record_offset, buf, buf_size,
+                        bytes_read, min_bytes, true);
 }
 
 int TRT_GUEST_ABI trt_ReportEventW(void* hEventLog, u16 type, u16 category,
@@ -2751,27 +3282,156 @@ int TRT_GUEST_ABI trt_CopySid(u32 dest_len, void* dest, const void* src) {
   return 1;
 }
 
-int TRT_GUEST_ABI trt_LookupAccountSidW(const u16* sys, const void* sid,
-                                        u16* name, u32* cch_name,
-                                        u16* domain, u32* cch_domain,
-                                        u32* use) {
-  (void)sys; (void)sid;
-  static const u16 k_user[] = {'P','l','a','y','e','r',0};
-  static const u16 k_dom[] = {'X','B','O','X',0};
-  const u32 nu = 6, nd = 4;
+namespace {
+// R14: one identity everywhere -- GetUserName/GetUserNameEx report
+// "tiramisu", the token user SID is S-1-5-88-1-1001, and account lookup
+// maps exactly that SID (plus the well-known SIDs the token carries) and
+// nothing else. Previously LookupAccountSidW returned Player/XBOX for ANY
+// SID bytes, including SYSTEM and garbage.
+struct account_entry {
+  const u8* sid;
+  u32 sid_len;
+  const char* name;
+  const char* domain;
+  u32 use;  // SID_NAME_USE
+};
+constexpr u8 k_sid_system[] = {1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0};
+constexpr u8 k_sid_local_service[] = {1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0};
+constexpr u8 k_sid_network_service[] = {1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0};
+constexpr u8 k_sid_admins[] = {1, 2, 0, 0, 0, 0, 0, 5,
+                                32, 0, 0, 0, 32, 2, 0, 0};  // S-1-5-32-544
+const account_entry k_accounts[] = {
+    {k_sid_bytes, sizeof(k_sid_bytes), "tiramisu", "XBOX", 1},       // User
+    {k_sid_primary_group, sizeof(k_sid_primary_group), "None", "XBOX", 2},
+    {k_sid_everyone, sizeof(k_sid_everyone), "Everyone", "", 5},
+    {k_sid_authenticated, sizeof(k_sid_authenticated),
+     "Authenticated Users", "NT AUTHORITY", 5},
+    {k_sid_interactive, sizeof(k_sid_interactive), "INTERACTIVE",
+     "NT AUTHORITY", 5},
+    {k_sid_system, sizeof(k_sid_system), "SYSTEM", "NT AUTHORITY", 5},
+    {k_sid_local_service, sizeof(k_sid_local_service), "LOCAL SERVICE",
+     "NT AUTHORITY", 5},
+    {k_sid_network_service, sizeof(k_sid_network_service), "NETWORK SERVICE",
+     "NT AUTHORITY", 5},
+    {k_sid_users, sizeof(k_sid_users), "Users", "BUILTIN", 4},       // Alias
+    {k_sid_admins, sizeof(k_sid_admins), "Administrators", "BUILTIN", 4},
+};
+bool account_name_ieq(const char* a, const char* b) {
+  while (*a && *b) {
+    char ca = *a, cb = *b;
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+    ++a; ++b;
+  }
+  return *a == *b;
+}
+int lookup_account_sid(const void* sid, void* name, u32* cch_name,
+                       void* domain, u32* cch_domain, u32* use, bool ansi) {
   if (!cch_name || !cch_domain) { token_set_last_error(87); return 0; }
+  const u8* s = (const u8*)sid;
+  if (!s || s[0] != 1 || s[1] == 0 || s[1] > 15) {
+    token_set_last_error(1337);  // ERROR_INVALID_SID
+    return 0;
+  }
+  const u32 len = sid_byte_len(s);
+  const account_entry* hit = nullptr;
+  for (const auto& e : k_accounts) {
+    if (e.sid_len == len && memcmp(e.sid, s, len) == 0) { hit = &e; break; }
+  }
+  if (!hit) { token_set_last_error(1332); return 0; }  // ERROR_NONE_MAPPED
+  const u32 nu = (u32)strlen(hit->name), nd = (u32)strlen(hit->domain);
   if (!name || !domain || *cch_name <= nu || *cch_domain <= nd) {
     *cch_name = nu + 1;
     *cch_domain = nd + 1;
     token_set_last_error(122);  // ERROR_INSUFFICIENT_BUFFER
     return 0;
   }
-  memcpy(name, k_user, sizeof(k_user));
-  memcpy(domain, k_dom, sizeof(k_dom));
+  if (ansi) {
+    memcpy(name, hit->name, nu + 1);
+    memcpy(domain, hit->domain, nd + 1);
+  } else {
+    for (u32 i = 0; i <= nu; ++i) ((u16*)name)[i] = (u16)(u8)hit->name[i];
+    for (u32 i = 0; i <= nd; ++i) ((u16*)domain)[i] = (u16)(u8)hit->domain[i];
+  }
   *cch_name = nu;
   *cch_domain = nd;
-  if (use) *use = 1;  // SidTypeUser
+  if (use) *use = hit->use;
   return 1;
+}
+int lookup_account_name(const char* account, void* sid, u32* cb_sid,
+                        void* domain, u32* cch_domain, u32* use, bool ansi) {
+  if (!account || !account[0] || !cb_sid || !cch_domain) {
+    token_set_last_error(87); return 0;
+  }
+  // Accept "name" or "DOMAIN\name"; the domain, when given, must match.
+  const char* slash = strrchr(account, '\\');
+  const char* name = slash ? slash + 1 : account;
+  char dom[64] = {};
+  if (slash) {
+    const size_t dl = (size_t)(slash - account);
+    if (dl >= sizeof(dom)) { token_set_last_error(1332); return 0; }
+    memcpy(dom, account, dl);
+  }
+  const account_entry* hit = nullptr;
+  for (const auto& e : k_accounts) {
+    if (!account_name_ieq(e.name, name)) continue;
+    if (slash && !account_name_ieq(e.domain, dom)) continue;
+    hit = &e;
+    break;
+  }
+  if (!hit) { token_set_last_error(1332); return 0; }  // ERROR_NONE_MAPPED
+  const u32 nd = (u32)strlen(hit->domain);
+  if (!sid || !domain || *cb_sid < hit->sid_len || *cch_domain <= nd) {
+    *cb_sid = hit->sid_len;
+    *cch_domain = nd + 1;
+    token_set_last_error(122);  // ERROR_INSUFFICIENT_BUFFER
+    return 0;
+  }
+  memcpy(sid, hit->sid, hit->sid_len);
+  if (ansi) {
+    memcpy(domain, hit->domain, nd + 1);
+  } else {
+    for (u32 i = 0; i <= nd; ++i) ((u16*)domain)[i] = (u16)(u8)hit->domain[i];
+  }
+  *cb_sid = hit->sid_len;
+  *cch_domain = nd;
+  if (use) *use = hit->use;
+  return 1;
+}
+}  // namespace
+
+int TRT_GUEST_ABI trt_LookupAccountSidW(const u16* sys, const void* sid,
+                                        u16* name, u32* cch_name,
+                                        u16* domain, u32* cch_domain,
+                                        u32* use) {
+  if (sys && sys[0]) {  // no remote account database
+    token_set_last_error(53);  // ERROR_BAD_NETPATH
+    return 0;
+  }
+  return lookup_account_sid(sid, name, cch_name, domain, cch_domain, use, false);
+}
+int TRT_GUEST_ABI trt_LookupAccountSidA(const char* sys, const void* sid,
+                                        char* name, u32* cch_name,
+                                        char* domain, u32* cch_domain,
+                                        u32* use) {
+  if (sys && sys[0]) { token_set_last_error(53); return 0; }
+  return lookup_account_sid(sid, name, cch_name, domain, cch_domain, use, true);
+}
+int TRT_GUEST_ABI trt_LookupAccountNameW(const u16* sys, const u16* account,
+                                         void* sid, u32* cb_sid, u16* domain,
+                                         u32* cch_domain, u32* use) {
+  if (sys && sys[0]) { token_set_last_error(53); return 0; }
+  char abuf[256] = {};
+  if (account) trt_utf16_to_utf8(account, abuf, sizeof(abuf));
+  return lookup_account_name(account ? abuf : nullptr, sid, cb_sid, domain,
+                             cch_domain, use, false);
+}
+int TRT_GUEST_ABI trt_LookupAccountNameA(const char* sys, const char* account,
+                                         void* sid, u32* cb_sid, char* domain,
+                                         u32* cch_domain, u32* use) {
+  if (sys && sys[0]) { token_set_last_error(53); return 0; }
+  return lookup_account_name(account, sid, cb_sid, domain, cch_domain, use, true);
 }
 
 u32 TRT_GUEST_ABI trt_GetNamedSecurityInfoW(
@@ -4459,9 +5119,32 @@ int TRT_GUEST_ABI trt_RegCopyTreeA(u64 hkey_src, const char* subkey,
 int TRT_GUEST_ABI trt_RegNotifyChangeKeyValue(u64 hkey, int watch_subtree,
                                               u32 notify_filter, void* hevent,
                                               int async) {
-  (void)watch_subtree; (void)notify_filter;
-  if (!key_for_handle(hkey)) return REG_ERROR_INVALID_HANDLE;
+  load_hive();
+  reg_key* key = key_for_handle(hkey);
+  if (!key) return REG_ERROR_INVALID_HANDLE;
   if (async && !hevent) return 87;  // ERROR_INVALID_PARAMETER
+  if (!notify_filter || (notify_filter & ~0xFu)) return 87;
+  int slot = -1;
+  {
+    std::lock_guard<std::mutex> guard(g_reg_watch_mu);
+    for (int i = 0; i < 32; ++i) {
+      if (!g_reg_watches[i].used) { slot = i; break; }
+    }
+    if (slot < 0) return REG_ERROR_NOT_ENOUGH_MEMORY;
+    reg_watch& w = g_reg_watches[slot];
+    w.used = true;
+    w.key = key;
+    w.subtree = watch_subtree != 0;
+    w.filter = notify_filter;
+    w.event = async ? hevent : nullptr;
+    w.fired.store(false);
+  }
+  if (async) return REG_SUCCESS;  // event signals on first matching change
+  // Synchronous form blocks until the change, as on Windows. Poll the
+  // one-shot flag; the mutating thread sets it via reg_notify_change.
+  while (!g_reg_watches[slot].fired.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
   return REG_SUCCESS;
 }
 
@@ -4832,7 +5515,12 @@ int TRT_GUEST_ABI trt_CryptDuplicateHash(void* hHash, u32* reserved, u32 flags,
 
 int TRT_GUEST_ABI trt_CryptContextAddRef(void* hProv, u32* reserved, u32 flags) {
   if (reserved || flags) { token_set_last_error(87); return 0; }
-  if (!hProv) { token_set_last_error(6); return 0; }
+  int idx = -1;
+  if (!crypt_prov_valid(hProv, &idx)) {
+    token_set_last_error(0x80090001u); return 0;  // NTE_BAD_UID
+  }
+  std::lock_guard<std::mutex> guard(g_crypt_prov_mu);
+  ++g_crypt_provs[idx].refs;
   return 1;
 }
 
@@ -5018,6 +5706,10 @@ int trt_bridge_register_registry(void) {
       {"CryptImportKey", (void*)&trt_CryptImportKey},
       {"CryptEncrypt", (void*)&trt_CryptEncrypt},
       {"CryptEnumProvidersW", (void*)&trt_CryptEnumProvidersW},
+      {"CryptEnumProvidersA", (void*)&trt_CryptEnumProvidersA},
+      {"CryptEnumProviderTypesW", (void*)&trt_CryptEnumProviderTypesW},
+      {"CryptEnumProviderTypesA", (void*)&trt_CryptEnumProviderTypesA},
+      {"CryptSignHashA", (void*)&trt_CryptSignHashW},
       {"CryptExportKey", (void*)&trt_CryptExportKey},
       {"CryptGetProvParam", (void*)&trt_CryptGetProvParam},
       {"CryptGetUserKey", (void*)&trt_CryptGetUserKey},
@@ -5066,6 +5758,21 @@ int trt_bridge_register_registry(void) {
       {"ImpersonateLoggedOnUser", (void*)&trt_ImpersonateLoggedOnUser},
       {"RevertToSelf", (void*)&trt_RevertToSelf},
       {"LookupAccountSidW", (void*)&trt_LookupAccountSidW},
+      {"LookupAccountSidA", (void*)&trt_LookupAccountSidA},
+      {"LookupAccountNameW", (void*)&trt_LookupAccountNameW},
+      {"LookupAccountNameA", (void*)&trt_LookupAccountNameA},
+      {"OpenEventLogW", (void*)&trt_OpenEventLogW},
+      {"OpenEventLogA", (void*)&trt_OpenEventLogA},
+      {"CloseEventLog", (void*)&trt_CloseEventLog},
+      {"ReadEventLogW", (void*)&trt_ReadEventLogW},
+      {"ReadEventLogA", (void*)&trt_ReadEventLogA},
+      {"GetNumberOfEventLogRecords", (void*)&trt_GetNumberOfEventLogRecords},
+      {"GetOldestEventLogRecord", (void*)&trt_GetOldestEventLogRecord},
+      {"ClearEventLogW", (void*)&trt_ClearEventLogW},
+      {"ClearEventLogA", (void*)&trt_ClearEventLogA},
+      {"BackupEventLogW", (void*)&trt_BackupEventLogW},
+      {"BackupEventLogA", (void*)&trt_BackupEventLogA},
+      {"NotifyChangeEventLog", (void*)&trt_NotifyChangeEventLog},
       {"CopySid", (void*)&trt_CopySid},
       {"GetNamedSecurityInfoW", (void*)&trt_GetNamedSecurityInfoW},
       {"SetNamedSecurityInfoW", (void*)&trt_SetNamedSecurityInfoW},

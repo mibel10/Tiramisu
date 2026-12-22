@@ -33,6 +33,7 @@ TRT_GUEST_ABI int trt_RegOpenKeyTransactedW(u64 hkey, const u16* subkey, u32 opt
                                             u32 sam, void** out, void* tx, void* ext);
 int trt_bridge_register_kernel32(void);
 int trt_bridge_register_user32(void);
+int trt_bridge_register_sys_extras(void);
 TRT_GUEST_ABI void* trt_RegisterEventSourceA(const char* server,
                                              const char* source);
 TRT_GUEST_ABI int trt_ReportEventA(void* log, u16 type, u16 category,
@@ -710,10 +711,12 @@ int main(int argc, char** argv) {
       CHECK(fn_QMVA((u64)(uintptr_t)hdst, va, 1, mbufA, &mszA) == 0 && va[0].type == 4 && va[0].len == 4,
             "RegQueryMultipleValuesA returns DWORD value");
 
-      // RegNotifyChangeKeyValue + Reflection
-      CHECK(fn_Notify((u64)(uintptr_t)hdst, 1, 0xF, nullptr, 0) == 0 &&
-            fn_Notify((u64)(uintptr_t)hdst, 1, 0xF, nullptr, 1) == 87,
-            "RegNotifyChangeKeyValue validates async event");
+      // RegNotifyChangeKeyValue + Reflection (sync form blocks until a
+      // change now -- proven in the R14 block; here: validation only)
+      CHECK(fn_Notify((u64)(uintptr_t)hdst, 1, 0, nullptr, 1) == 87 &&
+            fn_Notify((u64)(uintptr_t)hdst, 1, 0xF, nullptr, 1) == 87 &&
+            fn_Notify(0xdead, 1, 0xF, nullptr, 1) == 6,
+            "RegNotifyChangeKeyValue validates filter/async event/handle");
       int refl_dis = 0;
       CHECK(fn_DisRef((u64)(uintptr_t)hdst) == 0 && fn_EnRef((u64)(uintptr_t)hdst) == 0 &&
             fn_QRef((u64)(uintptr_t)hdst, &refl_dis) == 0 && refl_dis == 1,
@@ -1064,6 +1067,252 @@ int main(int argc, char** argv) {
           "CheckTokenMembership agrees with TokenGroups");
     CHECK(trt_GetTokenInformation(tok, 999, gbuf, sizeof(gbuf), &ggot) == 0,
           "unknown token class still fails named");
+  }
+
+
+  // ---- R14_ADVAPI_MARKER advapi32 depth ----
+  {
+    trt_bridge_register_sys_extras();
+    auto resolve = [](const char* dll, const char* sym) -> void* {
+      return trt_resolve_module(nullptr, dll, sym, 0);
+    };
+    // Registry types: MULTI_SZ A<->W, EXPAND_SZ RegGetValue expansion
+    void* hk = nullptr;
+    CHECK(trt_RegCreateKeyExA(0x80000001ull, "Software\\R14Advapi", 0, nullptr,
+                              0, 0, nullptr, &hk, nullptr) == 0 && hk,
+          "R14 create key");
+    const u64 hku = (u64)(uintptr_t)hk;
+    const char multi_a[] = "one\0two\0\0";
+    CHECK(trt_RegSetValueExA(hku, "Multi", 0, 7, (const u8*)multi_a,
+                             sizeof(multi_a)) == 0,
+          "R14 RegSetValueExA MULTI_SZ");
+    char mbuf[32] = {}; u32 mcb = sizeof(mbuf), mty = 0;
+    CHECK(trt_RegQueryValueExA(hku, "Multi", nullptr, &mty, (u8*)mbuf, &mcb) == 0 &&
+              mty == 7 && mcb == sizeof(multi_a) &&
+              memcmp(mbuf, multi_a, sizeof(multi_a)) == 0,
+          "R14 RegQueryValueExA MULTI_SZ ANSI roundtrip (no UTF-16 leak)");
+    typedef int (TRT_GUEST_ABI* pfn_QExW)(u64, const u16*, u32*, u32*, u8*, u32*);
+    auto fn_QExW = (pfn_QExW)resolve("advapi32.dll", "RegQueryValueExW");
+    static const u16 w_multi[] = {'M','u','l','t','i',0};
+    u16 mw[16] = {}; u32 mwcb = sizeof(mw);
+    CHECK(fn_QExW && fn_QExW(hku, w_multi, nullptr, &mty, (u8*)mw, &mwcb) == 0 &&
+              mw[0] == 'o' && mw[4] == 't' && mw[7] == 0 && mw[8] == 0,
+          "R14 MULTI_SZ stored UTF-16 for W readers");
+    const char expand_a[] = "%SystemRoot%\\r14";
+    CHECK(trt_RegSetValueExA(hku, "Exp", 0, 2, (const u8*)expand_a,
+                             sizeof(expand_a)) == 0,
+          "R14 RegSetValueExA EXPAND_SZ");
+    typedef int (TRT_GUEST_ABI* pfn_GetValA)(u64, const char*, const char*, u32,
+                                             u32*, u8*, u32*);
+    auto fn_GetValA = (pfn_GetValA)resolve("advapi32.dll", "RegGetValueA");
+    char ebuf[128] = {}; u32 ecb = sizeof(ebuf), ety = 0;
+    CHECK(fn_GetValA &&
+              fn_GetValA(hku, nullptr, "Exp", 0x4 /*RRF_RT_REG_EXPAND_SZ*/,
+                         &ety, (u8*)ebuf, &ecb) == 0 &&
+              ety == 1 && strcmp(ebuf, "C:\\Windows\\r14") == 0,
+          "R14 RegGetValue expands %SystemRoot% and reports REG_SZ");
+    memset(ebuf, 0, sizeof(ebuf)); ecb = sizeof(ebuf);
+    CHECK(fn_GetValA &&
+              fn_GetValA(hku, nullptr, "Exp",
+                         0x4 | 0x10000000u /*RRF_NOEXPAND*/, &ety,
+                         (u8*)ebuf, &ecb) == 0 &&
+              ety == 2 && strcmp(ebuf, expand_a) == 0,
+          "R14 RegGetValue RRF_NOEXPAND returns raw EXPAND_SZ");
+    // Enum required-size reporting
+    typedef int (TRT_GUEST_ABI* pfn_EnumValA)(u64, u32, char*, u32*, u32*,
+                                              u32*, u8*, u32*);
+    auto fn_EnumValA = (pfn_EnumValA)resolve("advapi32.dll", "RegEnumValueA");
+    char tiny[2] = {}; u32 tiny_chars = sizeof(tiny);
+    CHECK(fn_EnumValA &&
+              fn_EnumValA(hku, 0, tiny, &tiny_chars, nullptr, nullptr, nullptr,
+                          nullptr) == 234 &&
+              tiny_chars > sizeof(tiny),
+          "R14 RegEnumValueA MORE_DATA reports required name size");
+    // Notify: async event signals on matching mutation, one-shot
+    typedef void* (TRT_GUEST_ABI* pfn_CreateEventW)(void*, int, int, const u16*);
+    typedef int (TRT_GUEST_ABI* pfn_Wait)(void*, u32);
+    typedef int (TRT_GUEST_ABI* pfn_Notify)(u64, int, u32, void*, int);
+    auto fn_CreateEvent = (pfn_CreateEventW)resolve("kernel32.dll", "CreateEventW");
+    auto fn_Wait = (pfn_Wait)resolve("kernel32.dll", "WaitForSingleObject");
+    auto fn_Notify = (pfn_Notify)resolve("advapi32.dll", "RegNotifyChangeKeyValue");
+    void* ev = fn_CreateEvent ? fn_CreateEvent(nullptr, 1, 0, nullptr) : nullptr;
+    CHECK(ev && fn_Wait && fn_Notify, "R14 notify fixtures resolve");
+    if (ev && fn_Wait && fn_Notify) {
+      CHECK(fn_Notify(hku, 0, 4, ev, 1) == 0 &&
+                fn_Wait(ev, 0) == 258 /*WAIT_TIMEOUT: not yet*/,
+            "R14 RegNotify async armed, not signalled");
+      u32 dwv = 7;
+      trt_RegSetValueExA(hku, "Ping", 0, 4, (const u8*)&dwv, 4);
+      CHECK(fn_Wait(ev, 1000) == 0, "R14 RegNotify signals on value set");
+    }
+    // Identity: LookupAccountSid/Name + GetUserNameEx consistency
+    typedef int (TRT_GUEST_ABI* pfn_LookSidA)(const char*, const void*, char*,
+                                              u32*, char*, u32*, u32*);
+    typedef int (TRT_GUEST_ABI* pfn_LookNameA)(const char*, const char*, void*,
+                                               u32*, char*, u32*, u32*);
+    auto fn_LookSidA = (pfn_LookSidA)resolve("advapi32.dll", "LookupAccountSidA");
+    auto fn_LookNameA = (pfn_LookNameA)resolve("advapi32.dll", "LookupAccountNameA");
+    static const u8 sid_player[20] = {1, 3, 0, 0, 0, 0, 0, 5, 88, 0, 0, 0,
+                                      1, 0, 0, 0, 233, 3, 0, 0};
+    static const u8 sid_system[12] = {1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0};
+    static const u8 sid_unknown[12] = {1, 1, 0, 0, 0, 0, 0, 5, 99, 0, 0, 0};
+    char nm[64] = {}, dom[64] = {}; u32 cnm = sizeof(nm), cdom = sizeof(dom), use = 0;
+    CHECK(fn_LookSidA &&
+              fn_LookSidA(nullptr, sid_player, nm, &cnm, dom, &cdom, &use) == 1 &&
+              strcmp(nm, "tiramisu") == 0 && strcmp(dom, "XBOX") == 0 && use == 1,
+          "R14 LookupAccountSidA player SID -> tiramisu/XBOX (token-consistent)");
+    cnm = sizeof(nm); cdom = sizeof(dom);
+    CHECK(fn_LookSidA &&
+              fn_LookSidA(nullptr, sid_system, nm, &cnm, dom, &cdom, &use) == 1 &&
+              strcmp(nm, "SYSTEM") == 0 && use == 5,
+          "R14 LookupAccountSidA SYSTEM is SYSTEM, not the player");
+    cnm = sizeof(nm); cdom = sizeof(dom);
+    CHECK(fn_LookSidA &&
+              fn_LookSidA(nullptr, sid_unknown, nm, &cnm, dom, &cdom, &use) == 0 &&
+              trt_GetLastError() == 1332,
+          "R14 LookupAccountSidA unknown SID -> ERROR_NONE_MAPPED");
+    u8 sid_out[68] = {}; u32 cb_sid = sizeof(sid_out);
+    cdom = sizeof(dom);
+    CHECK(fn_LookNameA &&
+              fn_LookNameA(nullptr, "XBOX\\tiramisu", sid_out, &cb_sid, dom,
+                           &cdom, &use) == 1 &&
+              cb_sid == sizeof(sid_player) &&
+              memcmp(sid_out, sid_player, sizeof(sid_player)) == 0,
+          "R14 LookupAccountNameA XBOX\\tiramisu -> token SID");
+    cb_sid = sizeof(sid_out); cdom = sizeof(dom);
+    CHECK(fn_LookNameA &&
+              fn_LookNameA(nullptr, "Administrator", sid_out, &cb_sid, dom,
+                           &cdom, &use) == 0 &&
+              trt_GetLastError() == 1332,
+          "R14 LookupAccountNameA no fake Administrator account");
+    typedef int (TRT_GUEST_ABI* pfn_UserExA)(int, char*, u32*);
+    auto fn_UserExA = (pfn_UserExA)resolve("secur32.dll", "GetUserNameExA");
+    char ubuf[64] = {}; u32 ulen = sizeof(ubuf);
+    CHECK(fn_UserExA && fn_UserExA(2, ubuf, &ulen) == 1 &&
+              strcmp(ubuf, "XBOX\\tiramisu") == 0,
+          "R14 GetUserNameEx SamCompatible = XBOX\\tiramisu");
+    ulen = sizeof(ubuf);
+    CHECK(fn_UserExA && fn_UserExA(8, ubuf, &ulen) == 0 &&
+              trt_GetLastError() == 1332,
+          "R14 GetUserNameEx UserPrincipal -> NONE_MAPPED (no UPN invented)");
+    // SCM: truthful empty database, never a running service
+    typedef void* (TRT_GUEST_ABI* pfn_OpenSCMA)(const char*, const char*, u32);
+    typedef void* (TRT_GUEST_ABI* pfn_OpenSvcA)(void*, const char*, u32);
+    typedef int (TRT_GUEST_ABI* pfn_EnumSvcA)(void*, u32, u32, void*, u32, u32*,
+                                              u32*, u32*);
+    typedef int (TRT_GUEST_ABI* pfn_CloseSvc)(void*);
+    typedef int (TRT_GUEST_ABI* pfn_QSvcStatus)(void*, void*);
+    auto fn_OpenSCM = (pfn_OpenSCMA)resolve("advapi32.dll", "OpenSCManagerA");
+    auto fn_OpenSvc = (pfn_OpenSvcA)resolve("advapi32.dll", "OpenServiceA");
+    auto fn_EnumSvc = (pfn_EnumSvcA)resolve("advapi32.dll", "EnumServicesStatusA");
+    auto fn_CloseSvc = (pfn_CloseSvc)resolve("advapi32.dll", "CloseServiceHandle");
+    auto fn_QStatus = (pfn_QSvcStatus)resolve("advapi32.dll", "QueryServiceStatus");
+    void* scm = fn_OpenSCM ? fn_OpenSCM(nullptr, nullptr, 0x1 | 0x4) : nullptr;
+    CHECK(scm != nullptr, "R14 OpenSCManager connect/enumerate succeeds");
+    u32 need = 99, returned = 99, resume = 99;
+    CHECK(scm && fn_EnumSvc &&
+              fn_EnumSvc(scm, 0x30, 3, nullptr, 0, &need, &returned, &resume) == 1 &&
+              need == 0 && returned == 0,
+          "R14 EnumServicesStatus truthful empty (0 services)");
+    CHECK(scm && fn_OpenSvc && fn_OpenSvc(scm, "Spooler", 0x4) == nullptr &&
+              trt_GetLastError() == 1060,
+          "R14 OpenService -> ERROR_SERVICE_DOES_NOT_EXIST");
+    u8 status[28] = {};
+    CHECK(fn_QStatus && fn_QStatus((void*)(uintptr_t)0x1234, status) == 0 &&
+              trt_GetLastError() == 6,
+          "R14 QueryServiceStatus bogus handle -> INVALID_HANDLE, no fake running");
+    CHECK(fn_OpenSCM && fn_OpenSCM(nullptr, nullptr, 0x2) == nullptr &&
+              trt_GetLastError() == 5,
+          "R14 OpenSCManager CREATE_SERVICE -> ACCESS_DENIED (non-elevated)");
+    CHECK(scm && fn_CloseSvc && fn_CloseSvc(scm) == 1 &&
+              fn_CloseSvc(scm) == 0 && trt_GetLastError() == 6,
+          "R14 CloseServiceHandle validates (double-close fails)");
+    // LSA: validated handle + real domain info + named remainder
+    typedef int (TRT_GUEST_ABI* pfn_LsaOpen)(void*, void*, u32, void**);
+    typedef int (TRT_GUEST_ABI* pfn_LsaQuery)(void*, u32, void**);
+    typedef int (TRT_GUEST_ABI* pfn_LsaClose)(void*);
+    auto fn_LsaOpen = (pfn_LsaOpen)resolve("advapi32.dll", "LsaOpenPolicy");
+    auto fn_LsaQuery = (pfn_LsaQuery)resolve("advapi32.dll", "LsaQueryInformationPolicy");
+    auto fn_LsaClose = (pfn_LsaClose)resolve("advapi32.dll", "LsaClose");
+    void* lsa = nullptr;
+    CHECK(fn_LsaOpen && fn_LsaOpen(nullptr, nullptr, 0x800, &lsa) == 0 && lsa,
+          "R14 LsaOpenPolicy local handle");
+    void* dominfo = nullptr;
+    CHECK(lsa && fn_LsaQuery && fn_LsaQuery(lsa, 5, &dominfo) == 0 && dominfo,
+          "R14 LsaQueryInformationPolicy account domain");
+    if (dominfo) {
+      const u16* dname = *(const u16* const*)((const u8*)dominfo + 8);
+      const u8* dsid = *(const u8* const*)((const u8*)dominfo + 16);
+      CHECK(dname && dname[0] == 'X' && dname[3] == 'X' && dsid &&
+                dsid[8] == 88 && dsid[12] == 1,
+            "R14 LSA domain = XBOX / S-1-5-88-1 (token-consistent)");
+      free(dominfo);
+    }
+    void* junk = (void*)(uintptr_t)0x1;
+    CHECK(fn_LsaQuery && fn_LsaQuery(lsa, 1, &junk) == (int)0xC0000022 &&
+              junk == nullptr,
+          "R14 LsaQueryInformationPolicy audit class named ACCESS_DENIED");
+    CHECK(lsa && fn_LsaClose && fn_LsaClose(lsa) == 0 &&
+              fn_LsaClose(lsa) == (int)0xC0000008,
+          "R14 LsaClose validates handle");
+    // CryptoAPI legacy provider validation
+    typedef int (TRT_GUEST_ABI* pfn_CryptAcqA)(void**, const char*, const char*,
+                                               u32, u32);
+    typedef int (TRT_GUEST_ABI* pfn_CryptEnumA)(u32, u32*, u32, u32*, char*, u32*);
+    auto fn_CryptAcq = (pfn_CryptAcqA)resolve("advapi32.dll", "CryptAcquireContextA");
+    auto fn_CryptEnum = (pfn_CryptEnumA)resolve("advapi32.dll", "CryptEnumProvidersA");
+    void* prov = nullptr;
+    CHECK(fn_CryptAcq &&
+              fn_CryptAcq(&prov, nullptr, nullptr, 1, 0xF0000000u) == 1 && prov,
+          "R14 CryptAcquireContext VERIFYCONTEXT RSA_FULL");
+    void* prov2 = (void*)(uintptr_t)0x1;
+    CHECK(fn_CryptAcq &&
+              fn_CryptAcq(&prov2, "MyContainer", nullptr, 1, 0) == 0 &&
+              prov2 == nullptr && trt_GetLastError() == 0x80090016u,
+          "R14 CryptAcquireContext named container -> NTE_BAD_KEYSET");
+    CHECK(fn_CryptAcq &&
+              fn_CryptAcq(&prov2, nullptr, nullptr, 99, 0xF0000000u) == 0 &&
+              trt_GetLastError() == 0x80090017u,
+          "R14 CryptAcquireContext unknown prov type -> NTE_PROV_TYPE_NOT_DEF");
+    u32 ptype = 0; char pname[128] = {}; u32 plen = sizeof(pname);
+    CHECK(fn_CryptEnum && fn_CryptEnum(0, nullptr, 0, &ptype, pname, &plen) == 1 &&
+              ptype == 1 && pname[0] == 'M',
+          "R14 CryptEnumProvidersA lists the served provider");
+    plen = sizeof(pname);
+    CHECK(fn_CryptEnum && fn_CryptEnum(9, nullptr, 0, &ptype, pname, &plen) == 0 &&
+              trt_GetLastError() == 259,
+          "R14 CryptEnumProvidersA end -> ERROR_NO_MORE_ITEMS");
+    // Event log read-back over the local ring
+    void* esrc = trt_RegisterEventSourceA(nullptr, "R14Test");
+    const char* msg = "r14 event";
+    CHECK(esrc && trt_ReportEventA(esrc, 4, 0, 4242, nullptr, 1, 0, &msg,
+                                   nullptr) == 1,
+          "R14 ReportEvent local log");
+    typedef void* (TRT_GUEST_ABI* pfn_OpenEvA)(const char*, const char*);
+    typedef int (TRT_GUEST_ABI* pfn_EvCount)(void*, u32*);
+    typedef int (TRT_GUEST_ABI* pfn_ReadEvA)(void*, u32, u32, void*, u32, u32*,
+                                             u32*);
+    auto fn_OpenEv = (pfn_OpenEvA)resolve("advapi32.dll", "OpenEventLogA");
+    auto fn_EvCount = (pfn_EvCount)resolve("advapi32.dll", "GetNumberOfEventLogRecords");
+    auto fn_ReadEv = (pfn_ReadEvA)resolve("advapi32.dll", "ReadEventLogA");
+    void* elog = fn_OpenEv ? fn_OpenEv(nullptr, "Application") : nullptr;
+    u32 evcount = 0;
+    CHECK(elog && fn_EvCount && fn_EvCount(elog, &evcount) == 1 && evcount >= 1,
+          "R14 GetNumberOfEventLogRecords counts reported events");
+    u8 rec[1024] = {}; u32 bread = 0, bmin = 0;
+    const int rd = (elog && fn_ReadEv)
+                       ? fn_ReadEv(elog, 0x1 | 0x8, 0, rec, sizeof(rec), &bread,
+                                   &bmin)
+                       : 0;
+    u32 rec_id = 0;
+    if (rd) memcpy(&rec_id, rec + 20, 4);
+    CHECK(rd == 1 && bread >= 56 && bmin == bread,
+          "R14 ReadEventLogA returns a real EVENTLOGRECORD");
+    if (esrc) trt_DeregisterEventSource(esrc);
+    typedef int (TRT_GUEST_ABI* pfn_CloseEv)(void*);
+    auto fn_CloseEv = (pfn_CloseEv)resolve("advapi32.dll", "CloseEventLog");
+    if (elog && fn_CloseEv) fn_CloseEv(elog);
+    trt_RegCloseKey(hku);
   }
 
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");

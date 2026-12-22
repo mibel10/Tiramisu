@@ -1135,12 +1135,34 @@ int TRT_GUEST_ABI msimg_GradientFill(void* hdc, void* vertex, u32 n_vertex,
 constexpr i32 SEC_E_UNSUPPORTED_ = (i32)0x80090302u;
 constexpr i32 STATUS_ACCESS_DENIED_ = (i32)0xC0000022u;
 
-u8 TRT_GUEST_ABI sec_GetUserNameExW(int, u16* buf, u32* len_io) {
+// R14_ADVAPI_MARKER: one identity -- user "tiramisu" on "XBOX", matching
+// GetUserName, the token SID S-1-5-88-1-1001 and LookupAccountSid. There
+// is no AD/UPN/DNS domain, so those formats fail ERROR_NONE_MAPPED
+// instead of inventing a principal name.
+const char* sec_user_name_for_format(int format) {
+  switch (format) {
+    case 0:  // NameUnknown -> SAM-compatible form
+    case 2:  // NameSamCompatible
+      return "XBOX\\tiramisu";
+    case 3:  // NameDisplay
+      return "tiramisu";
+    default:
+      return nullptr;
+  }
+}
+u8 TRT_GUEST_ABI sec_GetUserNameExW(int format, u16* buf, u32* len_io) {
   if (!len_io) {
     trt_SetLastError(87);
     return 0;
   }
-  const char* name = "tiramisu";
+  const char* name = sec_user_name_for_format(format);
+  if (!name) {
+    *len_io = 0;
+    trt_core_log("secur32: GetUserNameEx format -> ERROR_NONE_MAPPED "
+                 "(no AD/UPN/DNS domain)");
+    trt_SetLastError(1332);  // ERROR_NONE_MAPPED
+    return 0;
+  }
   const u32 chars_no_null = (u32)strlen(name);
   const u32 need = chars_no_null + 1u;
   if (!buf || *len_io < need) {
@@ -1154,12 +1176,17 @@ u8 TRT_GUEST_ABI sec_GetUserNameExW(int, u16* buf, u32* len_io) {
   return 1;
 }
 
-u8 TRT_GUEST_ABI sec_GetUserNameExA(int, char* buf, u32* len_io) {
+u8 TRT_GUEST_ABI sec_GetUserNameExA(int format, char* buf, u32* len_io) {
   if (!len_io) {
     trt_SetLastError(87);
     return 0;
   }
-  const char* name = "tiramisu";
+  const char* name = sec_user_name_for_format(format);
+  if (!name) {
+    *len_io = 0;
+    trt_SetLastError(1332);  // ERROR_NONE_MAPPED
+    return 0;
+  }
   const u32 chars_no_null = (u32)strlen(name);
   const u32 need = chars_no_null + 1u;
   if (!buf || *len_io < need) {
@@ -1764,32 +1791,276 @@ i32 TRT_GUEST_ABI norm_IsNormalizedString(i32 norm_form, const u16* src,
 // ---- 19. sechost.dll — SCM / ETW / SID / LSA forwarding --------------------
 
 std::atomic<u64> g_se_etw_cookie{0x53450001ULL};
-std::atomic<bool> g_sc_logged{false};
 
-void* TRT_GUEST_ABI sc_OpenAccessDenied() {
-  if (!g_sc_logged.exchange(true, std::memory_order_relaxed)) {
-    trt_core_log("[sechost] OpenSCManager/Service -> NULL (ERROR_ACCESS_DENIED)");
+// R14: Dev Mode has no services and this process is not elevated, but the
+// SCM database itself can be opened truthfully: enumeration returns zero
+// services, OpenService reports ERROR_SERVICE_DOES_NOT_EXIST, and every
+// operation that would need a service (or admin rights) fails with its
+// real code. Nothing is ever reported running.
+struct scm_slot { bool used = false; u32 access = 0; };
+scm_slot g_scm_slots[32];
+std::mutex g_scm_mu;
+bool scm_valid(void* h, int* idx_out = nullptr) {
+  const uintptr_t v = (uintptr_t)h;
+  if (v < 0x53430001ULL || v > 0x53430020ULL) return false;
+  std::lock_guard<std::mutex> guard(g_scm_mu);
+  const int idx = (int)(v - 0x53430001ULL);
+  if (!g_scm_slots[idx].used) return false;
+  if (idx_out) *idx_out = idx;
+  return true;
+}
+bool sc_ieq(const char* a, const char* b) {
+  while (*a && *b) {
+    char ca = *a, cb = *b;
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+    ++a; ++b;
   }
+  return *a == *b;
+}
+void* sc_open_manager(const char* machine, const char* database, u32 access) {
+  if (machine && machine[0]) {  // no remote SCM
+    trt_SetLastError(1722u);  // RPC_S_SERVER_UNAVAILABLE
+    return nullptr;
+  }
+  if (database && database[0] && !sc_ieq(database, "ServicesActive") &&
+      !sc_ieq(database, "ServicesFailed")) {
+    trt_SetLastError(123u);  // ERROR_INVALID_NAME
+    return nullptr;
+  }
+  // SC_MANAGER_CONNECT|ENUMERATE_SERVICE|QUERY_LOCK_STATUS are granted to
+  // a standard user; CREATE_SERVICE|LOCK|MODIFY_BOOT_CONFIG need admin.
+  constexpr u32 kGranted = 0x1u | 0x4u | 0x10u;
+  constexpr u32 kAdmin = 0x2u | 0x8u | 0x20u;
+  if (access != 0x02000000u /*MAXIMUM_ALLOWED*/ && (access & kAdmin)) {
+    trt_core_log("[sechost] OpenSCManager admin access -> ERROR_ACCESS_DENIED "
+                 "(non-elevated, no services in Dev Mode)");
+    trt_SetLastError(5u);
+    return nullptr;
+  }
+  if (access != 0x02000000u && (access & ~(kGranted | kAdmin | 0xF0000u))) {
+    trt_SetLastError(87u);
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> guard(g_scm_mu);
+  for (int i = 0; i < 32; ++i) {
+    if (!g_scm_slots[i].used) {
+      g_scm_slots[i] = {true, kGranted};
+      return (void*)(uintptr_t)(0x53430001ULL + (u64)i);
+    }
+  }
+  trt_SetLastError(8u);
+  return nullptr;
+}
+void* TRT_GUEST_ABI sc_OpenSCManagerW(const u16* machine, const u16* database,
+                                      u32 access) {
+  char m[128] = {}, d[128] = {};
+  auto conv = [](const u16* w, char* out, size_t cap) {
+    size_t i = 0;
+    if (w) for (; w[i] && i + 1 < cap; ++i) out[i] = w[i] < 128 ? (char)w[i] : '?';
+    out[i] = 0;
+  };
+  conv(machine, m, sizeof(m));
+  conv(database, d, sizeof(d));
+  return sc_open_manager(machine ? m : nullptr, database ? d : nullptr, access);
+}
+void* TRT_GUEST_ABI sc_OpenSCManagerA(const char* machine, const char* database,
+                                      u32 access) {
+  return sc_open_manager(machine, database, access);
+}
+void* sc_open_service(void* scm, const char* name, u32 access) {
+  (void)access;
+  if (!scm_valid(scm)) { trt_SetLastError(6u); return nullptr; }
+  if (!name || !name[0]) { trt_SetLastError(87u); return nullptr; }
+  trt_SetLastError(1060u);  // ERROR_SERVICE_DOES_NOT_EXIST (database is empty)
+  return nullptr;
+}
+void* TRT_GUEST_ABI sc_OpenServiceW(void* scm, const u16* name, u32 access) {
+  char n[256] = {};
+  if (name) {
+    size_t i = 0;
+    for (; name[i] && i + 1 < sizeof(n); ++i)
+      n[i] = name[i] < 128 ? (char)name[i] : '?';
+    n[i] = 0;
+  }
+  return sc_open_service(scm, name ? n : nullptr, access);
+}
+void* TRT_GUEST_ABI sc_OpenServiceA(void* scm, const char* name, u32 access) {
+  return sc_open_service(scm, name, access);
+}
+// CreateService: 13 args. Valid SCM + a name still cannot create: the
+// caller is not elevated and there is no service host. Never fake a handle.
+void* TRT_GUEST_ABI sc_CreateService(void* scm, const void* name, const void*,
+                                     u32, u32, u32, u32, const void*,
+                                     const void*, u32*, const void*,
+                                     const void*, const void*) {
+  if (!scm_valid(scm)) { trt_SetLastError(6u); return nullptr; }
+  if (!name) { trt_SetLastError(87u); return nullptr; }
+  trt_core_log("[sechost] CreateService -> ERROR_ACCESS_DENIED "
+               "(non-elevated, no services in Dev Mode)");
   trt_SetLastError(5u);
   return nullptr;
 }
-
-i32 TRT_GUEST_ABI sc_CloseServiceHandle(void*) { return 1; }
-
-i32 TRT_GUEST_ABI sc_FailAccessDenied() {
-  trt_SetLastError(5u);
+i32 TRT_GUEST_ABI sc_CloseServiceHandle(void* h) {
+  int idx = -1;
+  if (!scm_valid(h, &idx)) { trt_SetLastError(6u); return 0; }
+  std::lock_guard<std::mutex> guard(g_scm_mu);
+  g_scm_slots[idx].used = false;
+  return 1;
+}
+// No service handle can exist, so service-handle operations are
+// ERROR_INVALID_HANDLE with outputs zeroed where the API has them.
+i32 TRT_GUEST_ABI sc_ServiceHandleInvalid() {
+  trt_SetLastError(6u);  // ERROR_INVALID_HANDLE
   return 0;
 }
-
-u32 TRT_GUEST_ABI sc_NotifyUnsupported() { return 50u; }
-
-void* TRT_GUEST_ABI sc_RegisterServiceCtrlHandler(const void*, void*) {
-  return (void*)(uintptr_t)0x53430001ULL;
+i32 TRT_GUEST_ABI sc_QueryServiceStatus(void* svc, void* status) {
+  if (status) memset(status, 0, 28);  // sizeof(SERVICE_STATUS)
+  (void)svc;
+  trt_SetLastError(6u);
+  return 0;
 }
-
-// RegisterServiceCtrlHandlerExA/W take a third dwFlags parameter.
+i32 TRT_GUEST_ABI sc_QueryServiceStatusEx(void* svc, u32 info_level, void* buf,
+                                          u32 buf_size, u32* bytes_needed) {
+  (void)svc; (void)info_level; (void)buf_size;
+  if (buf && buf_size) memset(buf, 0, buf_size < 36 ? buf_size : 36);
+  if (bytes_needed) *bytes_needed = 0;
+  trt_SetLastError(6u);
+  return 0;
+}
+i32 TRT_GUEST_ABI sc_ControlService(void* svc, u32 control, void* status) {
+  (void)svc; (void)control;
+  if (status) memset(status, 0, 28);
+  trt_SetLastError(6u);
+  return 0;
+}
+i32 sc_enum_services(void* scm, u32 type, u32 state, void* buf, u32 buf_size,
+                     u32* bytes_needed, u32* returned, u32* resume) {
+  (void)buf; (void)buf_size;
+  if (!scm_valid(scm)) { trt_SetLastError(6u); return 0; }
+  if (!bytes_needed || !returned) { trt_SetLastError(87u); return 0; }
+  // SERVICE_WIN32|DRIVER|FILE_SYSTEM_DRIVER|RECOGNIZER_DRIVER|INTERACTIVE
+  if (!type || (type & ~0x13Fu)) { trt_SetLastError(87u); return 0; }
+  if (state != 1 && state != 2 && state != 3) {  // ACTIVE/INACTIVE/ALL
+    trt_SetLastError(87u);
+    return 0;
+  }
+  *bytes_needed = 0;
+  *returned = 0;  // truthfully empty database
+  if (resume) *resume = 0;
+  return 1;
+}
+i32 TRT_GUEST_ABI sc_EnumServicesStatusW(void* scm, u32 type, u32 state,
+                                         void* buf, u32 buf_size,
+                                         u32* bytes_needed, u32* returned,
+                                         u32* resume) {
+  return sc_enum_services(scm, type, state, buf, buf_size, bytes_needed,
+                          returned, resume);
+}
+i32 TRT_GUEST_ABI sc_EnumServicesStatusA(void* scm, u32 type, u32 state,
+                                         void* buf, u32 buf_size,
+                                         u32* bytes_needed, u32* returned,
+                                         u32* resume) {
+  return sc_enum_services(scm, type, state, buf, buf_size, bytes_needed,
+                          returned, resume);
+}
+i32 TRT_GUEST_ABI sc_EnumServicesStatusExW(void* scm, u32 info_level, u32 type,
+                                           u32 state, void* buf, u32 buf_size,
+                                           u32* bytes_needed, u32* returned,
+                                           u32* resume, const u16* group) {
+  (void)group;
+  if (info_level != 0) { trt_SetLastError(87u); return 0; }  // SC_ENUM_PROCESS_INFO
+  return sc_enum_services(scm, type, state, buf, buf_size, bytes_needed,
+                          returned, resume);
+}
+i32 TRT_GUEST_ABI sc_EnumServicesStatusExA(void* scm, u32 info_level, u32 type,
+                                           u32 state, void* buf, u32 buf_size,
+                                           u32* bytes_needed, u32* returned,
+                                           u32* resume, const char* group) {
+  (void)group;
+  if (info_level != 0) { trt_SetLastError(87u); return 0; }
+  return sc_enum_services(scm, type, state, buf, buf_size, bytes_needed,
+                          returned, resume);
+}
+i32 sc_service_name_lookup(void* scm, const char* name, void* buf, u32* size,
+                           bool ansi) {
+  (void)buf; (void)ansi;
+  if (!scm_valid(scm)) { trt_SetLastError(6u); return 0; }
+  if (!name || !name[0] || !size) { trt_SetLastError(87u); return 0; }
+  *size = 0;
+  trt_SetLastError(1060u);  // ERROR_SERVICE_DOES_NOT_EXIST
+  return 0;
+}
+i32 TRT_GUEST_ABI sc_GetServiceDisplayNameW(void* scm, const u16* name,
+                                            u16* buf, u32* size) {
+  char n[256] = {};
+  if (name) {
+    size_t i = 0;
+    for (; name[i] && i + 1 < sizeof(n); ++i)
+      n[i] = name[i] < 128 ? (char)name[i] : '?';
+    n[i] = 0;
+  }
+  return sc_service_name_lookup(scm, name ? n : nullptr, buf, size, false);
+}
+i32 TRT_GUEST_ABI sc_GetServiceDisplayNameA(void* scm, const char* name,
+                                            char* buf, u32* size) {
+  return sc_service_name_lookup(scm, name, buf, size, true);
+}
+i32 TRT_GUEST_ABI sc_GetServiceKeyNameW(void* scm, const u16* display,
+                                        u16* buf, u32* size) {
+  return sc_GetServiceDisplayNameW(scm, display, buf, size);
+}
+i32 TRT_GUEST_ABI sc_GetServiceKeyNameA(void* scm, const char* display,
+                                        char* buf, u32* size) {
+  return sc_GetServiceDisplayNameA(scm, display, buf, size);
+}
+i32 sc_query_lock_status(void* scm, void* buf, u32 buf_size,
+                         u32* bytes_needed, bool ansi) {
+  if (!scm_valid(scm)) { trt_SetLastError(6u); return 0; }
+  if (!bytes_needed) { trt_SetLastError(87u); return 0; }
+  // QUERY_SERVICE_LOCK_STATUS{A,W}: fIsLocked, lpLockOwner, dwLockDuration.
+  const u32 need = ansi ? 12u : 16u;
+  *bytes_needed = need;
+  if (!buf || buf_size < need) { trt_SetLastError(234u); return 0; }
+  memset(buf, 0, need);  // not locked, no owner, duration 0
+  return 1;
+}
+i32 TRT_GUEST_ABI sc_QueryServiceLockStatusW(void* scm, void* buf, u32 buf_size,
+                                             u32* bytes_needed) {
+  return sc_query_lock_status(scm, buf, buf_size, bytes_needed, false);
+}
+i32 TRT_GUEST_ABI sc_QueryServiceLockStatusA(void* scm, void* buf, u32 buf_size,
+                                             u32* bytes_needed) {
+  return sc_query_lock_status(scm, buf, buf_size, bytes_needed, true);
+}
+void* TRT_GUEST_ABI sc_LockServiceDatabase(void* scm) {
+  if (!scm_valid(scm)) { trt_SetLastError(6u); return nullptr; }
+  trt_SetLastError(5u);  // SC_MANAGER_LOCK was never granted (non-elevated)
+  return nullptr;
+}
+i32 TRT_GUEST_ABI sc_UnlockServiceDatabase(void* lock) {
+  (void)lock;
+  trt_SetLastError(6u);  // no lock handle can exist
+  return 0;
+}
+i32 TRT_GUEST_ABI sc_StartServiceCtrlDispatcher(const void* table) {
+  (void)table;
+  // This process was not started by the SCM (there is none).
+  trt_SetLastError(1063u);  // ERROR_FAILED_SERVICE_CONTROLLER_CONNECT
+  return 0;
+}
+void* TRT_GUEST_ABI sc_RegisterServiceCtrlHandler(const void*, void*) {
+  trt_SetLastError(1063u);
+  return nullptr;
+}
 void* TRT_GUEST_ABI sc_RegisterServiceCtrlHandlerEx(const void*, void*, u32) {
-  return (void*)(uintptr_t)0x53430001ULL;
+  trt_SetLastError(1063u);
+  return nullptr;
+}
+u32 TRT_GUEST_ABI sc_NotifyServiceStatusChange(void* svc, u32 mask, void* buf) {
+  (void)svc; (void)mask; (void)buf;
+  return 6u;  // ERROR_INVALID_HANDLE: no service handle can exist
 }
 
 u32 TRT_GUEST_ABI se_EventRegister(const void*, void*, void*, u64* h) {
@@ -1868,22 +2139,145 @@ i32 TRT_GUEST_ABI se_LookupNoneMapped() {
   trt_SetLastError(1332u /*ERROR_NONE_MAPPED*/);
   return 0;
 }
+// R14: sechost and advapi32 must agree on identity. Forward to the
+// advapi32 implementation (bridge_reg) instead of NONE_MAPPED here while
+// advapi32 answered -- the two tables previously contradicted each other.
+i32 TRT_GUEST_ABI se_LookupAccountSidW(const u16* sys, const void* sid,
+                                       u16* name, u32* cch_name, u16* domain,
+                                       u32* cch_domain, u32* use) {
+  typedef i32 (TRT_GUEST_ABI* pfn)(const u16*, const void*, u16*, u32*, u16*,
+                                   u32*, u32*);
+  if (auto fn = (pfn)trt_resolve_module(nullptr, "advapi32.dll",
+                                        "LookupAccountSidW", 0))
+    return fn(sys, sid, name, cch_name, domain, cch_domain, use);
+  return se_LookupNoneMapped();
+}
+i32 TRT_GUEST_ABI se_LookupAccountSidA(const char* sys, const void* sid,
+                                       char* name, u32* cch_name, char* domain,
+                                       u32* cch_domain, u32* use) {
+  typedef i32 (TRT_GUEST_ABI* pfn)(const char*, const void*, char*, u32*,
+                                   char*, u32*, u32*);
+  if (auto fn = (pfn)trt_resolve_module(nullptr, "advapi32.dll",
+                                        "LookupAccountSidA", 0))
+    return fn(sys, sid, name, cch_name, domain, cch_domain, use);
+  return se_LookupNoneMapped();
+}
+i32 TRT_GUEST_ABI se_LookupAccountNameW(const u16* sys, const u16* account,
+                                        void* sid, u32* cb_sid, u16* domain,
+                                        u32* cch_domain, u32* use) {
+  typedef i32 (TRT_GUEST_ABI* pfn)(const u16*, const u16*, void*, u32*, u16*,
+                                   u32*, u32*);
+  if (auto fn = (pfn)trt_resolve_module(nullptr, "advapi32.dll",
+                                        "LookupAccountNameW", 0))
+    return fn(sys, account, sid, cb_sid, domain, cch_domain, use);
+  return se_LookupNoneMapped();
+}
+i32 TRT_GUEST_ABI se_LookupAccountNameA(const char* sys, const char* account,
+                                        void* sid, u32* cb_sid, char* domain,
+                                        u32* cch_domain, u32* use) {
+  typedef i32 (TRT_GUEST_ABI* pfn)(const char*, const char*, void*, u32*,
+                                   char*, u32*, u32*);
+  if (auto fn = (pfn)trt_resolve_module(nullptr, "advapi32.dll",
+                                        "LookupAccountNameA", 0))
+    return fn(sys, account, sid, cb_sid, domain, cch_domain, use);
+  return se_LookupNoneMapped();
+}
 
 i32 TRT_GUEST_ABI se_LsaAccessDenied(void*, void*, void*, u32, void**) {
   return (i32)0xC0000022u;  // STATUS_ACCESS_DENIED
 }
 
-i32 TRT_GUEST_ABI se_LsaOpenPolicy(void*, void*, u32, void** out) {
-  if (out) *out = (void*)(uintptr_t)0x4C530001ULL;
+// R14: LSA policy handle is a real slot; account-domain information is
+// the same XBOX / S-1-5-88-1 identity the token carries. Everything that
+// would need a real LSA database (logon sessions, lookup, audit policy)
+// fails STATUS_ACCESS_DENIED by name -- never a fabricated session/policy.
+struct lsa_slot { bool used = false; u32 access = 0; };
+lsa_slot g_lsa_slots[16];
+std::mutex g_lsa_mu;
+bool lsa_valid(void* h, int* idx_out = nullptr) {
+  const uintptr_t v = (uintptr_t)h;
+  if (v < 0x4C530001ULL || v > 0x4C530010ULL) return false;
+  std::lock_guard<std::mutex> guard(g_lsa_mu);
+  const int idx = (int)(v - 0x4C530001ULL);
+  if (!g_lsa_slots[idx].used) return false;
+  if (idx_out) *idx_out = idx;
+  return true;
+}
+i32 TRT_GUEST_ABI se_LsaOpenPolicy(void* system_name, void* object_attrs,
+                                   u32 access, void** out) {
+  (void)object_attrs;
+  if (!out) return (i32)0xC000000Du;  // STATUS_INVALID_PARAMETER
+  *out = nullptr;
+  if (system_name) {  // LSA_UNICODE_STRING naming a remote system
+    const u16 len = *(const u16*)system_name;
+    if (len) return (i32)0xC0000022u;  // STATUS_ACCESS_DENIED (no remote LSA)
+  }
+  std::lock_guard<std::mutex> guard(g_lsa_mu);
+  for (int i = 0; i < 16; ++i) {
+    if (!g_lsa_slots[i].used) {
+      g_lsa_slots[i] = {true, access};
+      *out = (void*)(uintptr_t)(0x4C530001ULL + (u64)i);
+      return 0;
+    }
+  }
+  return (i32)0xC0000017u;  // STATUS_NO_MEMORY
+}
+i32 TRT_GUEST_ABI se_LsaClose(void* h) {
+  int idx = -1;
+  if (!lsa_valid(h, &idx)) return (i32)0xC0000008u;  // STATUS_INVALID_HANDLE
+  std::lock_guard<std::mutex> guard(g_lsa_mu);
+  g_lsa_slots[idx].used = false;
   return 0;
 }
-
-i32 TRT_GUEST_ABI se_LsaClose(void*) { return 0; }
 i32 TRT_GUEST_ABI se_LsaFreeMemory(void* p) { free(p); return 0; }
-
-i32 TRT_GUEST_ABI se_LsaQueryInfoUnsupported(void*, u32, void** buf) {
+i32 TRT_GUEST_ABI se_LsaQueryInformationPolicy(void* h, u32 info_class,
+                                               void** buf) {
   if (buf) *buf = nullptr;
+  if (!lsa_valid(h)) return (i32)0xC0000008u;  // STATUS_INVALID_HANDLE
+  if (!buf) return (i32)0xC000000Du;
+  // PolicyPrimaryDomainInformation (3) / PolicyAccountDomainInformation (5):
+  // { LSA_UNICODE_STRING DomainName; PSID DomainSid } -- XBOX / S-1-5-88-1,
+  // the domain of the token user SID S-1-5-88-1-1001.
+  if (info_class == 3 || info_class == 5) {
+    static const u8 k_domain_sid[] = {1, 2, 0, 0, 0, 0, 0, 5,
+                                      88, 0, 0, 0, 1, 0, 0, 0};
+    // UNICODE_STRING (16) + PSID (8) + "XBOX" UTF-16 (10) + SID (16)
+    u8* mem = (u8*)calloc(1, 16 + 8 + 16 + sizeof(k_domain_sid));
+    if (!mem) return (i32)0xC0000017u;
+    u16* name = (u16*)(mem + 24);
+    const char* dom = "XBOX";
+    for (int i = 0; dom[i]; ++i) name[i] = (u16)dom[i];
+    const u16 len = 8, maxlen = 10;
+    memcpy(mem, &len, 2);
+    memcpy(mem + 2, &maxlen, 2);
+    memcpy(mem + 8, &name, 8);  // Buffer (x64 layout)
+    u8* sid = mem + 24 + 16;
+    memcpy(sid, k_domain_sid, sizeof(k_domain_sid));
+    memcpy(mem + 16, &sid, 8);  // DomainSid
+    *buf = mem;
+    return 0;
+  }
+  trt_core_log("sechost: LsaQueryInformationPolicy class -> "
+               "STATUS_ACCESS_DENIED (no LSA policy database)");
   return (i32)0xC0000022u;
+}
+i32 TRT_GUEST_ABI se_LsaEnumerateLogonSessions(u32* count, void** luids) {
+  if (count) *count = 0;
+  if (luids) *luids = nullptr;
+  trt_core_log("sechost: LsaEnumerateLogonSessions -> STATUS_ACCESS_DENIED "
+               "(no LSA session database)");
+  return (i32)0xC0000022u;
+}
+i32 TRT_GUEST_ABI se_LsaGetLogonSessionData(void* luid, void** data) {
+  (void)luid;
+  if (data) *data = nullptr;
+  return (i32)0xC0000022u;
+}
+i32 TRT_GUEST_ABI se_LsaSetInformationPolicy(void* h, u32 info_class,
+                                             void* buf) {
+  (void)info_class; (void)buf;
+  if (!lsa_valid(h)) return (i32)0xC0000008u;
+  return (i32)0xC0000022u;  // policy is read-only here; never fake a set
 }
 
 // ---- 20. ncrypt.dll — CNG key storage provider & honest no-key responses ---
@@ -5432,32 +5826,54 @@ int trt_bridge_register_sys_extras(void) {
                       (int)(sizeof(k_normaliz) / sizeof(k_normaliz[0])));
 
   static const trt_named_fn k_sechost[] = {
-      {"OpenSCManagerW", (void*)&sc_OpenAccessDenied},
-      {"OpenSCManagerA", (void*)&sc_OpenAccessDenied},
-      {"OpenServiceW", (void*)&sc_OpenAccessDenied},
-      {"OpenServiceA", (void*)&sc_OpenAccessDenied},
-      {"CreateServiceW", (void*)&sc_OpenAccessDenied},
-      {"CreateServiceA", (void*)&sc_OpenAccessDenied},
+      {"OpenSCManagerW", (void*)&sc_OpenSCManagerW},
+      {"OpenSCManagerA", (void*)&sc_OpenSCManagerA},
+      {"OpenServiceW", (void*)&sc_OpenServiceW},
+      {"OpenServiceA", (void*)&sc_OpenServiceA},
+      {"CreateServiceW", (void*)&sc_CreateService},
+      {"CreateServiceA", (void*)&sc_CreateService},
       {"CloseServiceHandle", (void*)&sc_CloseServiceHandle},
-      {"DeleteService", (void*)&sc_FailAccessDenied},
-      {"StartServiceW", (void*)&sc_FailAccessDenied},
-      {"StartServiceA", (void*)&sc_FailAccessDenied},
-      {"ControlService", (void*)&sc_FailAccessDenied},
-      {"QueryServiceStatus", (void*)&sc_FailAccessDenied},
-      {"QueryServiceStatusEx", (void*)&sc_FailAccessDenied},
-      {"QueryServiceConfigW", (void*)&sc_FailAccessDenied},
-      {"QueryServiceConfigA", (void*)&sc_FailAccessDenied},
-      {"EnumServicesStatusExW", (void*)&sc_FailAccessDenied},
-      {"EnumServicesStatusExA", (void*)&sc_FailAccessDenied},
-      {"StartServiceCtrlDispatcherW", (void*)&sc_FailAccessDenied},
-      {"StartServiceCtrlDispatcherA", (void*)&sc_FailAccessDenied},
-      {"SetServiceStatus", (void*)&sc_FailAccessDenied},
+      {"DeleteService", (void*)&sc_ServiceHandleInvalid},
+      {"StartServiceW", (void*)&sc_ServiceHandleInvalid},
+      {"StartServiceA", (void*)&sc_ServiceHandleInvalid},
+      {"ControlService", (void*)&sc_ControlService},
+      {"ControlServiceExW", (void*)&sc_ServiceHandleInvalid},
+      {"ControlServiceExA", (void*)&sc_ServiceHandleInvalid},
+      {"QueryServiceStatus", (void*)&sc_QueryServiceStatus},
+      {"QueryServiceStatusEx", (void*)&sc_QueryServiceStatusEx},
+      {"QueryServiceConfigW", (void*)&sc_ServiceHandleInvalid},
+      {"QueryServiceConfigA", (void*)&sc_ServiceHandleInvalid},
+      {"QueryServiceConfig2W", (void*)&sc_ServiceHandleInvalid},
+      {"QueryServiceConfig2A", (void*)&sc_ServiceHandleInvalid},
+      {"ChangeServiceConfigW", (void*)&sc_ServiceHandleInvalid},
+      {"ChangeServiceConfigA", (void*)&sc_ServiceHandleInvalid},
+      {"ChangeServiceConfig2W", (void*)&sc_ServiceHandleInvalid},
+      {"ChangeServiceConfig2A", (void*)&sc_ServiceHandleInvalid},
+      {"EnumServicesStatusW", (void*)&sc_EnumServicesStatusW},
+      {"EnumServicesStatusA", (void*)&sc_EnumServicesStatusA},
+      {"EnumServicesStatusExW", (void*)&sc_EnumServicesStatusExW},
+      {"EnumServicesStatusExA", (void*)&sc_EnumServicesStatusExA},
+      {"EnumDependentServicesW", (void*)&sc_ServiceHandleInvalid},
+      {"EnumDependentServicesA", (void*)&sc_ServiceHandleInvalid},
+      {"GetServiceDisplayNameW", (void*)&sc_GetServiceDisplayNameW},
+      {"GetServiceDisplayNameA", (void*)&sc_GetServiceDisplayNameA},
+      {"GetServiceKeyNameW", (void*)&sc_GetServiceKeyNameW},
+      {"GetServiceKeyNameA", (void*)&sc_GetServiceKeyNameA},
+      {"QueryServiceLockStatusW", (void*)&sc_QueryServiceLockStatusW},
+      {"QueryServiceLockStatusA", (void*)&sc_QueryServiceLockStatusA},
+      {"LockServiceDatabase", (void*)&sc_LockServiceDatabase},
+      {"UnlockServiceDatabase", (void*)&sc_UnlockServiceDatabase},
+      {"QueryServiceObjectSecurity", (void*)&sc_ServiceHandleInvalid},
+      {"SetServiceObjectSecurity", (void*)&sc_ServiceHandleInvalid},
+      {"StartServiceCtrlDispatcherW", (void*)&sc_StartServiceCtrlDispatcher},
+      {"StartServiceCtrlDispatcherA", (void*)&sc_StartServiceCtrlDispatcher},
+      {"SetServiceStatus", (void*)&sc_ServiceHandleInvalid},
       {"RegisterServiceCtrlHandlerW", (void*)&sc_RegisterServiceCtrlHandler},
       {"RegisterServiceCtrlHandlerA", (void*)&sc_RegisterServiceCtrlHandler},
       {"RegisterServiceCtrlHandlerExW", (void*)&sc_RegisterServiceCtrlHandlerEx},
       {"RegisterServiceCtrlHandlerExA", (void*)&sc_RegisterServiceCtrlHandlerEx},
-      {"NotifyServiceStatusChangeW", (void*)&sc_NotifyUnsupported},
-      {"NotifyServiceStatusChangeA", (void*)&sc_NotifyUnsupported},
+      {"NotifyServiceStatusChangeW", (void*)&sc_NotifyServiceStatusChange},
+      {"NotifyServiceStatusChangeA", (void*)&sc_NotifyServiceStatusChange},
       {"EventRegister", (void*)&se_EventRegister},
       {"EventUnregister", (void*)&se_EventReturnZero},
       {"EventWrite", (void*)&se_EventReturnZero},
@@ -5470,16 +5886,19 @@ int trt_bridge_register_sys_extras(void) {
       {"ConvertSidToStringSidW", (void*)&se_ConvertSidToStringSidW},
       {"ConvertStringSidToSidW", (void*)&se_ConvertStringSidToSidW},
       {"ConvertStringSidToSidA", (void*)&se_ConvertStringSidToSidA},
-      {"LookupAccountNameW", (void*)&se_LookupNoneMapped},
-      {"LookupAccountNameA", (void*)&se_LookupNoneMapped},
-      {"LookupAccountSidW", (void*)&se_LookupNoneMapped},
-      {"LookupAccountSidA", (void*)&se_LookupNoneMapped},
+      {"LookupAccountNameW", (void*)&se_LookupAccountNameW},
+      {"LookupAccountNameA", (void*)&se_LookupAccountNameA},
+      {"LookupAccountSidW", (void*)&se_LookupAccountSidW},
+      {"LookupAccountSidA", (void*)&se_LookupAccountSidA},
       {"LookupPrivilegeValueW", (void*)&se_LookupNoneMapped},
       {"LookupPrivilegeValueA", (void*)&se_LookupNoneMapped},
       {"LsaOpenPolicy", (void*)&se_LsaOpenPolicy},
       {"LsaClose", (void*)&se_LsaClose},
       {"LsaFreeMemory", (void*)&se_LsaFreeMemory},
-      {"LsaQueryInformationPolicy", (void*)&se_LsaQueryInfoUnsupported},
+      {"LsaQueryInformationPolicy", (void*)&se_LsaQueryInformationPolicy},
+      {"LsaSetInformationPolicy", (void*)&se_LsaSetInformationPolicy},
+      {"LsaEnumerateLogonSessions", (void*)&se_LsaEnumerateLogonSessions},
+      {"LsaGetLogonSessionData", (void*)&se_LsaGetLogonSessionData},
       {"LsaLookupNames2", (void*)&se_LsaAccessDenied},
       {"LsaLookupSids", (void*)&se_LsaAccessDenied},
       {"LsaLookupSids2", (void*)&se_LsaAccessDenied},
@@ -5493,36 +5912,73 @@ int trt_bridge_register_sys_extras(void) {
   // the names do not collide with bridge_reg's advapi32 table, and
   // trt_module_register merges into the existing BUILTIN module.
   static const trt_named_fn k_advapi32_services[] = {
-      {"OpenSCManagerW", (void*)&sc_OpenAccessDenied},
-      {"OpenSCManagerA", (void*)&sc_OpenAccessDenied},
-      {"OpenServiceW", (void*)&sc_OpenAccessDenied},
-      {"OpenServiceA", (void*)&sc_OpenAccessDenied},
-      {"CreateServiceW", (void*)&sc_OpenAccessDenied},
-      {"CreateServiceA", (void*)&sc_OpenAccessDenied},
+      {"OpenSCManagerW", (void*)&sc_OpenSCManagerW},
+      {"OpenSCManagerA", (void*)&sc_OpenSCManagerA},
+      {"OpenServiceW", (void*)&sc_OpenServiceW},
+      {"OpenServiceA", (void*)&sc_OpenServiceA},
+      {"CreateServiceW", (void*)&sc_CreateService},
+      {"CreateServiceA", (void*)&sc_CreateService},
       {"CloseServiceHandle", (void*)&sc_CloseServiceHandle},
-      {"DeleteService", (void*)&sc_FailAccessDenied},
-      {"StartServiceW", (void*)&sc_FailAccessDenied},
-      {"StartServiceA", (void*)&sc_FailAccessDenied},
-      {"ControlService", (void*)&sc_FailAccessDenied},
-      {"QueryServiceStatus", (void*)&sc_FailAccessDenied},
-      {"QueryServiceStatusEx", (void*)&sc_FailAccessDenied},
-      {"QueryServiceConfigW", (void*)&sc_FailAccessDenied},
-      {"QueryServiceConfigA", (void*)&sc_FailAccessDenied},
-      {"EnumServicesStatusExW", (void*)&sc_FailAccessDenied},
-      {"EnumServicesStatusExA", (void*)&sc_FailAccessDenied},
-      {"StartServiceCtrlDispatcherW", (void*)&sc_FailAccessDenied},
-      {"StartServiceCtrlDispatcherA", (void*)&sc_FailAccessDenied},
-      {"SetServiceStatus", (void*)&sc_FailAccessDenied},
+      {"DeleteService", (void*)&sc_ServiceHandleInvalid},
+      {"StartServiceW", (void*)&sc_ServiceHandleInvalid},
+      {"StartServiceA", (void*)&sc_ServiceHandleInvalid},
+      {"ControlService", (void*)&sc_ControlService},
+      {"ControlServiceExW", (void*)&sc_ServiceHandleInvalid},
+      {"ControlServiceExA", (void*)&sc_ServiceHandleInvalid},
+      {"QueryServiceStatus", (void*)&sc_QueryServiceStatus},
+      {"QueryServiceStatusEx", (void*)&sc_QueryServiceStatusEx},
+      {"QueryServiceConfigW", (void*)&sc_ServiceHandleInvalid},
+      {"QueryServiceConfigA", (void*)&sc_ServiceHandleInvalid},
+      {"QueryServiceConfig2W", (void*)&sc_ServiceHandleInvalid},
+      {"QueryServiceConfig2A", (void*)&sc_ServiceHandleInvalid},
+      {"ChangeServiceConfigW", (void*)&sc_ServiceHandleInvalid},
+      {"ChangeServiceConfigA", (void*)&sc_ServiceHandleInvalid},
+      {"ChangeServiceConfig2W", (void*)&sc_ServiceHandleInvalid},
+      {"ChangeServiceConfig2A", (void*)&sc_ServiceHandleInvalid},
+      {"EnumServicesStatusW", (void*)&sc_EnumServicesStatusW},
+      {"EnumServicesStatusA", (void*)&sc_EnumServicesStatusA},
+      {"EnumServicesStatusExW", (void*)&sc_EnumServicesStatusExW},
+      {"EnumServicesStatusExA", (void*)&sc_EnumServicesStatusExA},
+      {"EnumDependentServicesW", (void*)&sc_ServiceHandleInvalid},
+      {"EnumDependentServicesA", (void*)&sc_ServiceHandleInvalid},
+      {"GetServiceDisplayNameW", (void*)&sc_GetServiceDisplayNameW},
+      {"GetServiceDisplayNameA", (void*)&sc_GetServiceDisplayNameA},
+      {"GetServiceKeyNameW", (void*)&sc_GetServiceKeyNameW},
+      {"GetServiceKeyNameA", (void*)&sc_GetServiceKeyNameA},
+      {"QueryServiceLockStatusW", (void*)&sc_QueryServiceLockStatusW},
+      {"QueryServiceLockStatusA", (void*)&sc_QueryServiceLockStatusA},
+      {"LockServiceDatabase", (void*)&sc_LockServiceDatabase},
+      {"UnlockServiceDatabase", (void*)&sc_UnlockServiceDatabase},
+      {"QueryServiceObjectSecurity", (void*)&sc_ServiceHandleInvalid},
+      {"SetServiceObjectSecurity", (void*)&sc_ServiceHandleInvalid},
+      {"StartServiceCtrlDispatcherW", (void*)&sc_StartServiceCtrlDispatcher},
+      {"StartServiceCtrlDispatcherA", (void*)&sc_StartServiceCtrlDispatcher},
+      {"SetServiceStatus", (void*)&sc_ServiceHandleInvalid},
       {"RegisterServiceCtrlHandlerW", (void*)&sc_RegisterServiceCtrlHandler},
       {"RegisterServiceCtrlHandlerA", (void*)&sc_RegisterServiceCtrlHandler},
       {"RegisterServiceCtrlHandlerExW", (void*)&sc_RegisterServiceCtrlHandlerEx},
       {"RegisterServiceCtrlHandlerExA", (void*)&sc_RegisterServiceCtrlHandlerEx},
-      {"NotifyServiceStatusChangeW", (void*)&sc_NotifyUnsupported},
-      {"NotifyServiceStatusChangeA", (void*)&sc_NotifyUnsupported},
+      {"NotifyServiceStatusChangeW", (void*)&sc_NotifyServiceStatusChange},
+      {"NotifyServiceStatusChangeA", (void*)&sc_NotifyServiceStatusChange},
   };
   trt_module_register("advapi32.dll", TRT_ROUTE_BUILTIN, k_advapi32_services,
                       (int)(sizeof(k_advapi32_services) /
                             sizeof(k_advapi32_services[0])));
+  static const trt_named_fn k_advapi32_lsa[] = {
+      {"LsaOpenPolicy", (void*)&se_LsaOpenPolicy},
+      {"LsaClose", (void*)&se_LsaClose},
+      {"LsaFreeMemory", (void*)&se_LsaFreeMemory},
+      {"LsaQueryInformationPolicy", (void*)&se_LsaQueryInformationPolicy},
+      {"LsaSetInformationPolicy", (void*)&se_LsaSetInformationPolicy},
+      {"LsaEnumerateLogonSessions", (void*)&se_LsaEnumerateLogonSessions},
+      {"LsaGetLogonSessionData", (void*)&se_LsaGetLogonSessionData},
+      {"LsaLookupNames2", (void*)&se_LsaAccessDenied},
+      {"LsaLookupSids", (void*)&se_LsaAccessDenied},
+      {"LsaLookupSids2", (void*)&se_LsaAccessDenied},
+  };
+  trt_module_register("advapi32.dll", TRT_ROUTE_BUILTIN, k_advapi32_lsa,
+                      (int)(sizeof(k_advapi32_lsa) /
+                            sizeof(k_advapi32_lsa[0])));
 
   static const trt_named_fn k_ncrypt[] = {
       {"NCryptOpenStorageProvider", (void*)&nc_OpenStorageProvider},
