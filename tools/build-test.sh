@@ -1755,3 +1755,11 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_msxml.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_msxml"
 "$out/test_msxml"
+# --- 69. urlmon R7 slice 1: URLDownloadToFile/CacheFile, blocking stream,
+#         IBindStatusCallback progress, file:// VFS, FindMimeFromData,
+#         CoInternet* utilities, security/zone managers. Loopback mock
+#         server only; https must fail honestly, never downgrade. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_urlmon.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_urlmon"
+"$out/test_urlmon"

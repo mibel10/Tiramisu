@@ -3915,11 +3915,6 @@ void TRT_STDCALL sysx_AtlThunk_InitData(void* /*thunk*/, void* /*proc*/, u64 /*c
 void* TRT_STDCALL sysx_AtlThunk_DataToCode(void* /*thunk*/) { return nullptr; }
 void TRT_STDCALL sysx_AtlThunk_FreeData(void* /*thunk*/) {}
 
-// ---- urlmon.dll (VacuumTube) ----
-i32 TRT_STDCALL sysx_CoInternetCreateSecurityManager(void* /*sp*/, void** out, u32 /*res*/) {
-  if (out) *out = nullptr;
-  return (i32)0x80004001u;  // E_NOTIMPL
-}
 
 // ---- sfc.dll (UploadedGame) ----
 int TRT_STDCALL sysx_SRSetRestorePointW(const void* /*spec*/, void* status) {
@@ -5139,11 +5134,6 @@ int trt_bridge_register_sys_extras(void) {
   };
   trt_module_register("atlthunk.dll", TRT_ROUTE_BUILTIN, k_atlthunk,
                       (int)(sizeof(k_atlthunk) / sizeof(k_atlthunk[0])));
-  static const trt_named_fn k_urlmon[] = {
-      {"CoInternetCreateSecurityManager", (void*)&sysx_CoInternetCreateSecurityManager},
-  };
-  trt_module_register("urlmon.dll", TRT_ROUTE_BUILTIN, k_urlmon,
-                      (int)(sizeof(k_urlmon) / sizeof(k_urlmon[0])));
   static const trt_named_fn k_sfc[] = {
       {"SRSetRestorePointW", (void*)&sysx_SRSetRestorePointW},
       {"SRSetRestorePointA", (void*)&sysx_SRSetRestorePointA},

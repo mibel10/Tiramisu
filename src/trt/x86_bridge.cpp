@@ -3952,6 +3952,27 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     ARGENTRY("msxml", "DllCanUnloadNow", 0)
     ARGENTRY("msxml", "DllRegisterServer", 0)
     ARGENTRY("msxml", "DllUnregisterServer", 0)
+    // urlmon R7 slice 1 (bridge_urlmon): stdcall pops. Hand entries until
+    // the next gen_abi regen picks up the urlmon Wine spec (SPEC_FOR_MODULE
+    // now maps it); the hand table wins where both exist.
+    ARGENTRY("urlmon", "URLDownloadToFileA", 5)
+    ARGENTRY("urlmon", "URLDownloadToFileW", 5)
+    ARGENTRY("urlmon", "URLDownloadToCacheFileA", 6)
+    ARGENTRY("urlmon", "URLDownloadToCacheFileW", 6)
+    ARGENTRY("urlmon", "URLOpenBlockingStreamA", 5)
+    ARGENTRY("urlmon", "URLOpenBlockingStreamW", 5)
+    ARGENTRY("urlmon", "URLOpenStreamA", 5)
+    ARGENTRY("urlmon", "URLOpenStreamW", 5)
+    ARGENTRY("urlmon", "FindMimeFromData", 8)
+    ARGENTRY("urlmon", "CoInternetGetSession", 3)
+    ARGENTRY("urlmon", "CoInternetCreateSecurityManager", 3)
+    ARGENTRY("urlmon", "CoInternetCreateZoneManager", 3)
+    ARGENTRY("urlmon", "CoInternetParseUrl", 6)
+    ARGENTRY("urlmon", "CoInternetCombineUrl", 6)
+    ARGENTRY("urlmon", "CoInternetCompareUrl", 3)
+    ARGENTRY("urlmon", "CoInternetQueryInfo", 7)
+    ARGENTRY("urlmon", "IsValidURL", 3)
+    ARGENTRY("urlmon", "ObtainUserAgentString", 3)
 
     if (symbol && symbol[0] == '?') {
         int mn = 0;
