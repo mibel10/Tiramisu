@@ -21,6 +21,8 @@
 
 #include <algorithm>
 #include <mutex>
+#include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -49,6 +51,8 @@ constexpr u32 TRT_GDI_OBJ_PALETTE = 6;
 // CreateFontIndirectW) and made GetObjectW report a size nobody allocated.
 constexpr u32 LF_BYTES = 92;
 
+struct rg_rect { i32 l, t, r, b; };
+
 struct gdi_obj {
   u32 type;
   u32 size;          // payload bytes (0 = stateless, e.g. solid brush color)
@@ -62,15 +66,11 @@ struct gdi_obj {
   u32 dib_colors[256];
   u16 pal_count;
   u32 pal_entries[256];
-  i32 rg_l, rg_t, rg_r, rg_b;  // region bounds (CreateRectRgn)
-  // Shaped regions: kind 0 = rectangle (bounds only), 1 = ellipse inscribed
-  // in the bounds, 2 = polygon (rg_n vertices in rg_pts, rg_mode is the
-  // ALTERNATE/WINDING fill mode). Bounds alone used to answer PtInRegion /
-  // FillRgn for ellipses and polygons, which is a different shape.
-  i32 rg_kind;
-  i32 rg_mode;
-  i32 rg_n;
-  i32 rg_pts[256];  // up to 128 polygon vertices
+  i32 rg_l, rg_t, rg_r, rg_b;  // region bounds cache (all zero when empty)
+  // Exact rectilinear region: normalized non-overlapping rect bands
+  // (rg_rects, defined with the region algebra below). Heap-owned; freed by
+  // DeleteObject / obj_alloc reuse.
+  std::vector<rg_rect>* rg_set;
   i32 pen_width;    // CreatePen/ExtCreatePen width (0 = cosmetic 1px)
   u32 pen_style;
   bool used;
@@ -97,6 +97,8 @@ gdi_obj* obj_by_handle(u32 h) {
 int obj_alloc(u32 type) {
   for (int i = 0; i < GDI_MAX_OBJECTS; ++i) {
     if (!g_objs[i].used) {
+      delete g_objs[i].rg_set;
+      free(g_objs[i].bm_bits);
       memset(&g_objs[i], 0, sizeof(g_objs[i]));
       g_objs[i].used = true;
       g_objs[i].type = type;
@@ -106,79 +108,291 @@ int obj_alloc(u32 type) {
   return -1;
 }
 
-// ---- shaped regions -------------------------------------------------------
-// Point membership for the region shapes this bridge can represent exactly.
-// Complex boolean results (union/xor of disjoint shapes) are NOT faked with
-// bounding boxes in CombineRgn; they fail named there instead.
+// ---- regions: exact rectilinear algebra ----------------------------------
+// A region is a normalized set of non-overlapping rectangles (scanline
+// bands: sorted by top then left, adjacent bands with identical span sets
+// merged into taller rects). Rectilinear shapes are exact. Curved and
+// polygon shapes are scanline-rasterized once at creation with pixel-centre
+// sampling, so every later operation -- CombineRgn in all five modes,
+// EqualRgn, GetRegionData/ExtCreateRegion, clip selection, FillRgn -- is
+// exact boolean algebra on that pixel set. The old one-shape model answered
+// CombineRgn OR with a bounding box, partial DIFF with the unchanged source
+// and XOR/complex results with ERROR; none of that survives here.
+using rg_rects = std::vector<rg_rect>;
+constexpr size_t RG_MAX_RECTS = 65536;
+// Scanline rasterization budget for curved/polygon creation (pixels). A
+// shape whose bounding box exceeds it fails by name instead of allocating
+// an unbounded band list.
+constexpr i64 RG_MAX_AREA = (i64)1 << 26;
+
+bool rg_area_ok(i32 l, i32 t, i32 r, i32 b) {
+  const i64 w = (i64)r - (i64)l, h = (i64)b - (i64)t;
+  return w > 0 && h > 0 && w <= RG_MAX_AREA && h <= RG_MAX_AREA &&
+         w * h <= RG_MAX_AREA;
+}
+
+// Merge x-intervals (sorted by left) into disjoint spans.
+std::vector<std::pair<i32, i32>> rg_merge_spans(
+    std::vector<std::pair<i32, i32>> spans) {
+  std::sort(spans.begin(), spans.end());
+  std::vector<std::pair<i32, i32>> out;
+  for (const auto& s : spans) {
+    if (s.second <= s.first) continue;
+    if (!out.empty() && s.first <= out.back().second) {
+      if (s.second > out.back().second) out.back().second = s.second;
+    } else {
+      out.push_back(s);
+    }
+  }
+  return out;
+}
+
+// Boolean combine of two merged span sets. mode: 1 AND, 2 OR, 3 XOR, 4 DIFF.
+std::vector<std::pair<i32, i32>> rg_combine_spans(
+    const std::vector<std::pair<i32, i32>>& a,
+    const std::vector<std::pair<i32, i32>>& b, int mode) {
+  if (mode == 2) {  // OR
+    std::vector<std::pair<i32, i32>> all = a;
+    all.insert(all.end(), b.begin(), b.end());
+    return rg_merge_spans(std::move(all));
+  }
+  std::vector<std::pair<i32, i32>> out;
+  size_t i = 0, j = 0;
+  // Sweep elementary segments between consecutive critical x coordinates.
+  std::vector<i32> xs;
+  xs.reserve((a.size() + b.size()) * 2);
+  for (const auto& s : a) { xs.push_back(s.first); xs.push_back(s.second); }
+  for (const auto& s : b) { xs.push_back(s.first); xs.push_back(s.second); }
+  std::sort(xs.begin(), xs.end());
+  xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+  for (size_t k = 0; k + 1 < xs.size(); ++k) {
+    const i32 x0 = xs[k], x1 = xs[k + 1];
+    while (i < a.size() && a[i].second <= x0) ++i;
+    while (j < b.size() && b[j].second <= x0) ++j;
+    const bool in_a = i < a.size() && a[i].first <= x0 && x0 < a[i].second;
+    const bool in_b = j < b.size() && b[j].first <= x0 && x0 < b[j].second;
+    const bool keep = mode == 1 ? (in_a && in_b)
+                      : mode == 3 ? (in_a != in_b)
+                                  : (in_a && !in_b);  // DIFF
+    if (!keep) continue;
+    if (!out.empty() && out.back().second == x0)
+      out.back().second = x1;
+    else
+      out.push_back(std::make_pair(x0, x1));
+  }
+  return out;
+}
+
+// Spans of `rects` covering the horizontal band [y0, y1).
+std::vector<std::pair<i32, i32>> rg_band_spans(const rg_rects& rects, i32 y0,
+                                               i32 y1) {
+  std::vector<std::pair<i32, i32>> spans;
+  for (const rg_rect& r : rects)
+    if (r.t <= y0 && r.b >= y1 && r.r > r.l)
+      spans.push_back(std::make_pair(r.l, r.r));
+  return rg_merge_spans(std::move(spans));
+}
+
+// Emit one band of spans, merging into the previous band's rects when the
+// span set is identical and the bands are contiguous.
+void rg_emit_band(rg_rects* out, i32 y0, i32 y1,
+                  const std::vector<std::pair<i32, i32>>& spans,
+                  std::vector<std::pair<i32, i32>>* prev_spans, i32* prev_b) {
+  if (spans.empty()) {
+    prev_spans->clear();
+    *prev_b = y1;
+    return;
+  }
+  if (*prev_b == y0 && *prev_spans == spans &&
+      out->size() >= spans.size()) {
+    bool merged = true;
+    for (size_t k = 0; k < spans.size(); ++k) {
+      rg_rect& r = (*out)[out->size() - spans.size() + k];
+      if (r.l != spans[k].first || r.r != spans[k].second || r.b != y0)
+        merged = false;
+    }
+    if (merged) {
+      for (size_t k = 0; k < spans.size(); ++k)
+        (*out)[out->size() - spans.size() + k].b = y1;
+      *prev_b = y1;
+      return;
+    }
+  }
+  for (const auto& s : spans) out->push_back(rg_rect{s.first, y0, s.second, y1});
+  *prev_spans = spans;
+  *prev_b = y1;
+}
+
+// Normalize an arbitrary rect list into band form.
+rg_rects rg_normalize(rg_rects in) {
+  rg_rects rects;
+  std::vector<i32> ys;
+  for (const rg_rect& r : in) {
+    if (r.r <= r.l || r.b <= r.t) continue;
+    rects.push_back(r);
+    ys.push_back(r.t);
+    ys.push_back(r.b);
+  }
+  if (rects.empty()) return rg_rects();
+  std::sort(ys.begin(), ys.end());
+  ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+  rg_rects out;
+  std::vector<std::pair<i32, i32>> prev;
+  i32 prev_b = ys[0];
+  for (size_t k = 0; k + 1 < ys.size(); ++k)
+    rg_emit_band(&out, ys[k], ys[k + 1], rg_band_spans(rects, ys[k], ys[k + 1]),
+                 &prev, &prev_b);
+  return out;
+}
+
+// Exact boolean combine (mode 1..4) of two normalized regions.
+rg_rects rg_combine(const rg_rects& a, const rg_rects& b, int mode) {
+  std::vector<i32> ys;
+  ys.reserve((a.size() + b.size()) * 2);
+  for (const rg_rect& r : a) { ys.push_back(r.t); ys.push_back(r.b); }
+  for (const rg_rect& r : b) { ys.push_back(r.t); ys.push_back(r.b); }
+  if (ys.empty()) return rg_rects();
+  std::sort(ys.begin(), ys.end());
+  ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+  rg_rects out;
+  std::vector<std::pair<i32, i32>> prev;
+  i32 prev_b = ys[0];
+  for (size_t k = 0; k + 1 < ys.size(); ++k) {
+    auto spans = rg_combine_spans(rg_band_spans(a, ys[k], ys[k + 1]),
+                                  rg_band_spans(b, ys[k], ys[k + 1]), mode);
+    rg_emit_band(&out, ys[k], ys[k + 1], spans, &prev, &prev_b);
+    if (out.size() > RG_MAX_RECTS) break;  // caller rejects by name
+  }
+  return out;
+}
+
+int rg_type_of(const rg_rects& v) {
+  return v.empty() ? 1 : v.size() == 1 ? 2 : 3;  // NULL/SIMPLE/COMPLEX
+}
+
+const rg_rects& rg_get(const gdi_obj* o) {
+  static const rg_rects k_empty;
+  return (o && o->rg_set) ? *o->rg_set : k_empty;
+}
+
+// Store a normalized rect set into a region object and refresh its cached
+// bounds (rg_l..rg_b; all zero when empty, matching GetRgnBox on NULLREGION).
+void rg_store(gdi_obj* o, rg_rects v) {
+  if (!o->rg_set) o->rg_set = new rg_rects();
+  *o->rg_set = std::move(v);
+  o->rg_l = o->rg_t = o->rg_r = o->rg_b = 0;
+  bool first = true;
+  for (const rg_rect& r : *o->rg_set) {
+    if (first) {
+      o->rg_l = r.l; o->rg_t = r.t; o->rg_r = r.r; o->rg_b = r.b;
+      first = false;
+    } else {
+      if (r.l < o->rg_l) o->rg_l = r.l;
+      if (r.t < o->rg_t) o->rg_t = r.t;
+      if (r.r > o->rg_r) o->rg_r = r.r;
+      if (r.b > o->rg_b) o->rg_b = r.b;
+    }
+  }
+}
+
 bool rg_contains(const gdi_obj* o, i32 x, i32 y) {
-  if (!o || o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return false;
-  if (x < o->rg_l || x >= o->rg_r || y < o->rg_t || y >= o->rg_b)
-    return false;
-  if (o->rg_kind == 1) {  // ellipse inscribed in the bounds
-    const double cx = ((double)o->rg_l + (double)o->rg_r) / 2.0;
-    const double cy = ((double)o->rg_t + (double)o->rg_b) / 2.0;
-    const double rx = ((double)o->rg_r - (double)o->rg_l) / 2.0;
-    const double ry = ((double)o->rg_b - (double)o->rg_t) / 2.0;
-    const double dx = ((double)x + 0.5 - cx) / rx;
-    const double dy = ((double)y + 0.5 - cy) / ry;
-    return dx * dx + dy * dy <= 1.0;
+  for (const rg_rect& r : rg_get(o)) {
+    if (y < r.t) break;  // bands are sorted by top
+    if (y < r.b && x >= r.l && x < r.r) return true;
   }
-  if (o->rg_kind == 2 && o->rg_n >= 3) {  // polygon, even-odd or winding
+  return false;
+}
+
+// Scanline-rasterize a pixel-centre predicate over [l,r) x [t,b).
+// Caller checked rg_area_ok. Rows with identical span sets merge into bands.
+template <typename Pred>
+rg_rects rg_from_predicate(i32 l, i32 t, i32 r, i32 b, Pred pred) {
+  rg_rects out;
+  std::vector<std::pair<i32, i32>> prev;
+  i32 prev_b = t;
+  std::vector<std::pair<i32, i32>> spans;
+  for (i32 y = t; y < b; ++y) {
+    spans.clear();
+    i32 x = l;
+    while (x < r) {
+      if (!pred(x, y)) { ++x; continue; }
+      const i32 run_l = x;
+      while (x < r && pred(x, y)) ++x;
+      spans.push_back(std::make_pair(run_l, x));
+    }
+    rg_emit_band(&out, y, y + 1, spans, &prev, &prev_b);
+    if (out.size() > RG_MAX_RECTS) break;
+  }
+  return out;
+}
+
+// Scanline-rasterize one or more polygons under ALTERNATE (1) / WINDING (2)
+// fill rules, pixel-centre sampling. `polys` holds (points, count) pairs of
+// interleaved x,y. Returns false when the bounding box exceeds the area
+// budget (caller fails by name).
+bool rg_from_polygons(const std::vector<std::pair<const i32*, int>>& polys,
+                      int mode, rg_rects* out) {
+  out->clear();
+  i32 l = 0, t = 0, r = 0, b = 0;
+  bool any = false;
+  for (const auto& poly : polys) {
+    for (int i = 0; i < poly.second; ++i) {
+      const i32 x = poly.first[i * 2], y = poly.first[i * 2 + 1];
+      if (!any) { l = r = x; t = b = y; any = true; }
+      if (x < l) l = x;
+      if (x > r) r = x;
+      if (y < t) t = y;
+      if (y > b) b = y;
+    }
+  }
+  if (!any) return true;  // empty region
+  // Pixel centres can only be covered inside [l, r) x [t, b) widened by the
+  // centre offset: a vertex at x=r covers centres up to r-0.5, i.e. pixel
+  // r-1; a vertex at x=l covers pixel l when l is integral. The scan box
+  // [l, r] x [t, b] (inclusive-exclusive r+1) is a safe superset and the
+  // crossing math decides membership exactly.
+  if (!rg_area_ok(l, t, r + 1, b + 1)) return false;
+  struct crossing { double x; int delta; };
+  std::vector<crossing> crossings;
+  std::vector<std::pair<i32, i32>> prev;
+  i32 prev_b = t;
+  for (i32 y = t; y <= b; ++y) {
+    const double yc = (double)y + 0.5;
+    crossings.clear();
+    for (const auto& poly : polys) {
+      const i32* pts = poly.first;
+      const int n = poly.second;
+      for (int i = 0, j = n - 1; i < n; j = i++) {
+        const double x1 = pts[j * 2], y1 = pts[j * 2 + 1];
+        const double x2 = pts[i * 2], y2 = pts[i * 2 + 1];
+        if (y1 == y2) continue;
+        if (!((y1 <= yc && yc < y2) || (y2 <= yc && yc < y1))) continue;
+        const double xint = x1 + (yc - y1) * (x2 - x1) / (y2 - y1);
+        // Upward edge (toward smaller y) contributes +1 to the winding
+        // number of intervals to its right, downward -1.
+        crossings.push_back(crossing{xint, y2 < y1 ? 1 : -1});
+      }
+    }
+    std::sort(crossings.begin(), crossings.end(),
+              [](const crossing& a, const crossing& c) { return a.x < c.x; });
+    std::vector<std::pair<i32, i32>> spans;
     int winding = 0;
-    bool inside = false;
-    for (i32 i = 0, j = o->rg_n - 1; i < o->rg_n; j = i++) {
-      const i32 xi = o->rg_pts[i * 2], yi = o->rg_pts[i * 2 + 1];
-      const i32 xj = o->rg_pts[j * 2], yj = o->rg_pts[j * 2 + 1];
-      if ((yi > y) != (yj > y)) {
-        const double xint = (double)xi +
-            (double)(y - yi) * (double)(xj - xi) / (double)(yj - yi);
-        if ((double)x < xint) inside = !inside;
-      }
-      if (yj <= y) {
-        if (yi > y && (double)(xi - xj) * (y - yj) -
-                           (double)(x - xj) * (yi - yj) > 0)
-          ++winding;
-      } else if (yi <= y && (double)(xi - xj) * (y - yj) -
-                                (double)(x - xj) * (yi - yj) < 0) {
-        --winding;
-      }
+    bool parity = false;
+    for (size_t k = 0; k + 1 < crossings.size(); ++k) {
+      winding += crossings[k].delta;
+      parity = !parity;
+      const bool inside = mode == 2 ? winding != 0 : parity;
+      if (!inside) continue;
+      // Pixel centres in [xa, xb): x in [ceil(xa-0.5), ceil(xb-0.5)).
+      const i32 xl = (i32)ceil(crossings[k].x - 0.5);
+      const i32 xr = (i32)ceil(crossings[k + 1].x - 0.5);
+      if (xr > xl) spans.push_back(std::make_pair(xl, xr));
     }
-    return o->rg_mode == 2 ? winding != 0 : inside;  // WINDING / ALTERNATE
+    rg_emit_band(out, y, y + 1, rg_merge_spans(std::move(spans)), &prev,
+                 &prev_b);
+    if (out->size() > RG_MAX_RECTS) return false;
   }
-  return true;  // rectangle: bounds test above is the whole shape
-}
-
-void rg_set_rect(gdi_obj* o, i32 l, i32 t, i32 r, i32 b) {
-  o->rg_l = l; o->rg_t = t; o->rg_r = r; o->rg_b = b;
-  o->rg_kind = 0; o->rg_n = 0; o->rg_mode = 1;
-}
-
-// Flattened outline points for clip/fill of a shaped region.
-void rg_outline(const gdi_obj* o, std::vector<i32>* xy) {
-  xy->clear();
-  if (o->rg_kind == 2 && o->rg_n >= 3) {
-    for (i32 i = 0; i < o->rg_n; ++i) {
-      xy->push_back(o->rg_pts[i * 2]);
-      xy->push_back(o->rg_pts[i * 2 + 1]);
-    }
-    return;
-  }
-  if (o->rg_kind == 1) {
-    const double cx = ((double)o->rg_l + (double)o->rg_r) / 2.0;
-    const double cy = ((double)o->rg_t + (double)o->rg_b) / 2.0;
-    const double rx = ((double)o->rg_r - (double)o->rg_l) / 2.0;
-    const double ry = ((double)o->rg_b - (double)o->rg_t) / 2.0;
-    const int steps = 72;
-    for (int i = 0; i < steps; ++i) {
-      const double a = 6.283185307179586 * (double)i / (double)steps;
-      xy->push_back((i32)(cx + rx * cos(a)));
-      xy->push_back((i32)(cy + ry * sin(a)));
-    }
-    return;
-  }
-  const i32 rect[8] = {o->rg_l, o->rg_t, o->rg_r, o->rg_t,
-                       o->rg_r, o->rg_b, o->rg_l, o->rg_b};
-  xy->assign(rect, rect + 8);
+  return true;
 }
 
 // ---- per-DC selection ----------------------------------------------------
@@ -449,13 +663,1105 @@ void path_record_round_rect(path_rec* p, i32 l, i32 t, i32 r, i32 b, i32 ew,
   corner(clx, cty, kPi, kPi * 1.5f, false);    // top-left
   path_close(p);
 }
+// ---- metafiles: real WMF/EMF recording + playback -------------------------
+// The old bridge named-failed every metafile entry point ("no metafile
+// recording on console"). Metafiles are pure record streams, so they are
+// fully implementable offline: a metafile DC records the drawing/state
+// calls made on it into standard WMF (16-bit) or EMF records, Close*
+// returns a handle to the byte stream, and Play* replays the records
+// through the same GDI entry points a guest would call, so pixels land on
+// the target DC's raster. Records outside the implemented set are skipped
+// only where Windows semantics allow (comments, palette realization on an
+// RGB surface); anything else is counted, logged by type, and makes the
+// playback return FALSE instead of claiming a complete picture.
+struct mf_obj {
+  bool used = false;
+  bool enh = false;
+  std::vector<u8> bytes;
+  std::string desc;
+  i32 bounds[4] = {0, 0, 0, 0};  // EMF rclBounds / WMF placeable bbox
+  bool has_bounds = false;
+  i32 frame[4] = {0, 0, 0, 0};   // EMF rclFrame (0.01 mm)
+  bool has_frame = false;
+};
+constexpr int MF_MAX_OBJS = 64;
+constexpr u32 MF_HANDLE_TAG = 0x674D0000u;  // 'gM'
+mf_obj g_mf_objs[MF_MAX_OBJS];
+std::mutex g_mf_mu;
+
+mf_obj* mf_by_handle(void* h) {
+  const u32 v = (u32)(uintptr_t)h;
+  if ((v & 0xFFFF0000u) != MF_HANDLE_TAG) return nullptr;
+  const u32 idx = v & 0xFFFFu;
+  if (idx == 0 || idx > MF_MAX_OBJS) return nullptr;
+  std::lock_guard<std::mutex> lk(g_mf_mu);
+  mf_obj* o = &g_mf_objs[idx - 1];
+  return o->used ? o : nullptr;
+}
+
+void* mf_store(std::vector<u8> bytes, bool enh, const std::string& desc,
+               const i32* bounds, const i32* frame) {
+  std::lock_guard<std::mutex> lk(g_mf_mu);
+  for (int i = 0; i < MF_MAX_OBJS; ++i) {
+    if (g_mf_objs[i].used) continue;
+    mf_obj& o = g_mf_objs[i];
+    o = mf_obj();
+    o.used = true;
+    o.enh = enh;
+    o.bytes = std::move(bytes);
+    o.desc = desc;
+    if (bounds) {
+      memcpy(o.bounds, bounds, sizeof(o.bounds));
+      o.has_bounds = true;
+    }
+    if (frame) {
+      memcpy(o.frame, frame, sizeof(o.frame));
+      o.has_frame = true;
+    }
+    return (void*)(uintptr_t)(MF_HANDLE_TAG | (u32)(i + 1));
+  }
+  log_line("gdi32: metafile table full -> NULL");
+  return nullptr;
+}
+
+// Little-endian field readers (records are unaligned byte streams).
+u16 mf_rd16(const u8* p) { return (u16)(p[0] | (p[1] << 8)); }
+i16 mf_rdi16(const u8* p) { return (i16)mf_rd16(p); }
+u32 mf_rd32(const u8* p) {
+  return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+i32 mf_rdi32(const u8* p) { return (i32)mf_rd32(p); }
+
+struct mf_buf {
+  std::vector<u8> b;
+  void u16v(u32 v) { b.push_back((u8)v); b.push_back((u8)(v >> 8)); }
+  void i16v(i32 v) { u16v((u32)(u16)v); }
+  void u32v(u32 v) {
+    b.push_back((u8)v); b.push_back((u8)(v >> 8));
+    b.push_back((u8)(v >> 16)); b.push_back((u8)(v >> 24));
+  }
+  void i32v(i32 v) { u32v((u32)v); }
+  void f32v(float f) { u32 v; memcpy(&v, &f, 4); u32v(v); }
+  void bytes(const void* p, size_t n) {
+    const u8* q = (const u8*)p;
+    b.insert(b.end(), q, q + n);
+  }
+  void pad4() { while (b.size() & 3) b.push_back(0); }
+  void rect(const i32 r[4]) { for (int i = 0; i < 4; ++i) i32v(r[i]); }
+};
+
+// Validate a WMF byte stream (optional placeable header). On success
+// reports record count, largest record (words) and object-table size.
+bool mf_validate_wmf(const std::vector<u8>& b, int* n_records,
+                     int* max_record_words, int* n_objects,
+                     i32* placeable_bbox) {
+  size_t off = 0;
+  if (placeable_bbox) placeable_bbox[0] = placeable_bbox[2] = 0;
+  if (b.size() >= 22 && mf_rd32(b.data()) == 0x9AC6CDD7u) {
+    if (placeable_bbox) {
+      placeable_bbox[0] = mf_rdi16(b.data() + 6);
+      placeable_bbox[1] = mf_rdi16(b.data() + 8);
+      placeable_bbox[2] = mf_rdi16(b.data() + 10);
+      placeable_bbox[3] = mf_rdi16(b.data() + 12);
+    }
+    off = 22;
+  }
+  if (b.size() < off + 18) return false;
+  const u8* h = b.data() + off;
+  const u16 type = mf_rd16(h);
+  const u16 hdr_words = mf_rd16(h + 2);
+  if (type != 1 && type != 2) return false;  // memory / disk metafile
+  if (hdr_words < 9 || b.size() < off + (size_t)hdr_words * 2) return false;
+  if (n_objects) *n_objects = mf_rd16(h + 10);
+  size_t pos = off + (size_t)hdr_words * 2;
+  int records = 0, max_words = 0;
+  bool saw_eof = false;
+  while (pos + 6 <= b.size()) {
+    const u32 words = mf_rd32(b.data() + pos);
+    const u16 fn = mf_rd16(b.data() + pos + 4);
+    if (words < 3 || pos + (size_t)words * 2 > b.size()) return false;
+    if ((int)words > max_words) max_words = (int)words;
+    ++records;
+    pos += (size_t)words * 2;
+    if (fn == 0) { saw_eof = true; break; }  // META_EOF
+  }
+  if (!saw_eof) return false;
+  if (n_records) *n_records = records;
+  if (max_record_words) *max_record_words = max_words;
+  return true;
+}
+
+// Validate an EMF byte stream: ENHMETAHEADER signature, record walk to EOF.
+bool mf_validate_emf(const std::vector<u8>& b, int* n_records,
+                     int* n_handles, i32* bounds, i32* frame) {
+  if (b.size() < 88) return false;
+  const u8* h = b.data();
+  if (mf_rd32(h) != 1) return false;                 // EMR_HEADER
+  const u32 hdr_size = mf_rd32(h + 4);
+  if (hdr_size < 88 || hdr_size > b.size()) return false;
+  if (mf_rd32(h + 40) != 0x464D4520u) return false;  // " EMF" signature
+  if (bounds) for (int i = 0; i < 4; ++i) bounds[i] = mf_rdi32(h + 8 + i * 4);
+  if (frame) for (int i = 0; i < 4; ++i) frame[i] = mf_rdi32(h + 24 + i * 4);
+  if (n_handles) *n_handles = (int)mf_rd32(h + 52);
+  size_t pos = 0;
+  int records = 0;
+  bool saw_eof = false;
+  while (pos + 8 <= b.size()) {
+    const u32 type = mf_rd32(b.data() + pos);
+    const u32 size = mf_rd32(b.data() + pos + 4);
+    if (size < 8 || (size & 3) || pos + size > b.size()) return false;
+    ++records;
+    pos += size;
+    if (type == 14) { saw_eof = true; break; }  // EMR_EOF
+  }
+  if (!saw_eof) return false;
+  if (n_records) *n_records = records;
+  return true;
+}
+
+// One in-progress recording, bound to its metafile DC.
+struct mf_rec_state {
+  void* hdc = nullptr;
+  bool enh = false;
+  std::vector<u8> recs;      // records after the header (header built at close)
+  int n_records = 0;
+  int max_record_words = 0;  // WMF header field
+  int next_obj = 0;          // next fresh object-table index
+  std::vector<int> free_obj; // freed indices, reused lowest-first
+  std::vector<std::pair<void*, int>> obj_index;  // guest handle -> table index
+  bool incomplete = false;   // something could not be recorded faithfully
+  std::vector<u16> filename_w;  // guest path to write at close (empty = memory)
+  std::vector<u16> desc_w;      // EMF description (app\0title\0, wide)
+  i32 bounds[4] = {0, 0, 0, 0};
+  bool has_bounds = false;
+  i32 frame[4] = {0, 0, 0, 0};
+  bool has_frame = false;
+};
+constexpr int MF_MAX_RECS = 16;
+mf_rec_state* g_mf_recs[MF_MAX_RECS];
+std::mutex g_mf_rec_mu;
+
+mf_rec_state* mf_rec_find(void* hdc) {
+  if (!hdc) return nullptr;
+  std::lock_guard<std::mutex> lk(g_mf_rec_mu);
+  for (int i = 0; i < MF_MAX_RECS; ++i)
+    if (g_mf_recs[i] && g_mf_recs[i]->hdc == hdc) return g_mf_recs[i];
+  return nullptr;
+}
+bool mf_recording(void* hdc) { return mf_rec_find(hdc) != nullptr; }
+
+void mf_bounds_add(mf_rec_state* st, i32 l, i32 t, i32 r, i32 b) {
+  if (!st->has_bounds) {
+    st->bounds[0] = l; st->bounds[1] = t; st->bounds[2] = r; st->bounds[3] = b;
+    st->has_bounds = true;
+    return;
+  }
+  if (l < st->bounds[0]) st->bounds[0] = l;
+  if (t < st->bounds[1]) st->bounds[1] = t;
+  if (r > st->bounds[2]) st->bounds[2] = r;
+  if (b > st->bounds[3]) st->bounds[3] = b;
+}
+
+void mf_mark_incomplete(mf_rec_state* st, const char* what) {
+  if (!st->incomplete) {
+    char line[192];
+    snprintf(line, sizeof(line),
+             "gdi32: metafile recording incomplete: %s (named; the closed "
+             "metafile will not contain it)",
+             what);
+    log_line(line);
+  }
+  st->incomplete = true;
+}
+
+// Append one EMF record (type + payload, padded to 4 bytes).
+void mf_emf_rec(mf_rec_state* st, u32 type, const mf_buf& payload) {
+  mf_buf rec;
+  rec.u32v(type);
+  rec.u32v(0);  // size, patched below
+  rec.bytes(payload.b.data(), payload.b.size());
+  rec.pad4();
+  const u32 size = (u32)rec.b.size();
+  memcpy(rec.b.data() + 4, &size, 4);
+  st->recs.insert(st->recs.end(), rec.b.begin(), rec.b.end());
+  ++st->n_records;
+}
+// Append one WMF record (size in words + function + params).
+void mf_wmf_rec(mf_rec_state* st, u16 fn, const mf_buf& params) {
+  mf_buf rec;
+  rec.u32v(0);  // size in words, patched below
+  rec.u16v(fn);
+  rec.bytes(params.b.data(), params.b.size());
+  if (rec.b.size() & 1) rec.b.push_back(0);
+  const u32 words = (u32)(rec.b.size() / 2);
+  memcpy(rec.b.data(), &words, 4);
+  if ((int)words > st->max_record_words) st->max_record_words = (int)words;
+  st->recs.insert(st->recs.end(), rec.b.begin(), rec.b.end());
+  ++st->n_records;
+}
+
+bool mf_fits_i16(i32 v) { return v >= -32768 && v <= 32767; }
+
+// Stock-object ordinal for our stock handles, or -1 when not stock.
+int mf_stock_ordinal(void* hobj) {
+  const u32 h = (u32)(uintptr_t)hobj;
+  if (h == 0x80000005u) return 5;   // NULL_BRUSH
+  if (h == 0x80000006u) return 6;   // WHITE_PEN
+  if (h == 0x80000008u) return 8;   // NULL_PEN
+  if (h >= 0x80000010u && h <= 0x80000023u) return (int)(h - 0x80000010u);
+  return -1;
+}
+
+int mf_alloc_obj_index(mf_rec_state* st) {
+  if (!st->free_obj.empty()) {
+    std::sort(st->free_obj.begin(), st->free_obj.end());
+    const int idx = st->free_obj[0];
+    st->free_obj.erase(st->free_obj.begin());
+    return idx;
+  }
+  return st->next_obj++;
+}
+
+// Emit the CREATE* record describing a guest pen/brush/font and return its
+// object-table index (cached per guest handle). -1 when the object cannot
+// be represented in a metafile (bitmap/palette/region handled elsewhere).
+int mf_describe_object(mf_rec_state* st, void* hobj) {
+  for (const auto& e : st->obj_index)
+    if (e.first == hobj) return e.second;
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hobj);
+  if (!o) return -1;
+  const int idx = mf_alloc_obj_index(st);
+  mf_buf p;
+  if (o->type == TRT_GDI_OBJ_PEN) {
+    if (st->enh) {
+      p.u32v((u32)idx);                 // ihPen
+      p.u32v(o->pen_style & 0xFFu);     // LOGPEN style
+      p.i32v(o->pen_width); p.i32v(0);  // width point
+      p.u32v(o->color);
+      mf_emf_rec(st, 38, p);            // EMR_CREATEPEN
+    } else {
+      p.u16v(o->pen_style & 0xFFu);
+      p.i16v(o->pen_width); p.i16v(0);
+      p.u32v(o->color);
+      mf_wmf_rec(st, 0x02FA, p);        // META_CREATEPENINDIRECT
+    }
+  } else if (o->type == TRT_GDI_OBJ_BRUSH) {
+    const bool hatch = o->size == 1;    // CreateHatchBrush marker
+    if (st->enh) {
+      p.u32v((u32)idx);                 // ihBrush
+      p.u32v(hatch ? 2u : 0u);          // BS_HATCHED / BS_SOLID
+      p.u32v(o->color);
+      p.u32v(hatch ? o->data[0] : 0u);
+      mf_emf_rec(st, 39, p);            // EMR_CREATEBRUSHINDIRECT
+    } else {
+      p.u16v(hatch ? 2u : 0u);
+      p.u32v(o->color);
+      p.u16v(hatch ? o->data[0] : 0u);
+      mf_wmf_rec(st, 0x02FC, p);        // META_CREATEBRUSHINDIRECT
+    }
+  } else if (o->type == TRT_GDI_OBJ_FONT) {
+    if (st->enh) {
+      p.u32v((u32)idx);                 // ihFont
+      p.bytes(o->data, LF_BYTES);       // LOGFONTW
+      mf_emf_rec(st, 82, p);            // EMR_EXTCREATEFONTINDIRECTW
+    } else {
+      // LOGFONT16: 5 x i16, 8 x u8, face name 32 bytes.
+      const i32* lf = (const i32*)o->data;
+      for (int i = 0; i < 5; ++i) p.i16v(lf[i]);
+      p.bytes(o->data + 20, 8);
+      char face[32] = {};
+      const u16* wide = (const u16*)(o->data + 28);
+      for (int i = 0; i < 31 && wide[i]; ++i)
+        face[i] = wide[i] < 128 ? (char)wide[i] : '?';
+      p.bytes(face, 32);
+      mf_wmf_rec(st, 0x02FB, p);        // META_CREATEFONTINDIRECT
+    }
+  } else {
+    st->free_obj.push_back(idx);
+    return -1;
+  }
+  st->obj_index.push_back(std::make_pair(hobj, idx));
+  return idx;
+}
+
+// RGNDATA bytes (header + rects) for EMF region records.
+mf_buf mf_rgndata(const rg_rects& rects) {
+  mf_buf p;
+  i32 l = 0, t = 0, r = 0, b = 0;
+  bool first = true;
+  for (const rg_rect& q : rects) {
+    if (first) { l = q.l; t = q.t; r = q.r; b = q.b; first = false; }
+    if (q.l < l) l = q.l;
+    if (q.t < t) t = q.t;
+    if (q.r > r) r = q.r;
+    if (q.b > b) b = q.b;
+  }
+  p.u32v(32);                            // dwSize
+  p.u32v(1);                             // RDH_RECTANGLES
+  p.u32v((u32)rects.size());             // nCount
+  p.u32v((u32)rects.size() * 16u);       // nRgnSize
+  p.i32v(l); p.i32v(t); p.i32v(r); p.i32v(b);
+  for (const rg_rect& q : rects) {
+    p.i32v(q.l); p.i32v(q.t); p.i32v(q.r); p.i32v(q.b);
+  }
+  return p;
+}
+
+// WMF CREATEREGION object record for a rect set; returns table index.
+// Region object: nextInChain, ObjectType=6, ObjectCount, RegionSize,
+// ScanCount, maxScan, bounding rect, then scans {count, top, bottom,
+// x-pairs...} where count is the number of x coordinates in the scan.
+int mf_wmf_region_object(mf_rec_state* st, const rg_rects& rects) {
+  for (const rg_rect& q : rects) {
+    if (!mf_fits_i16(q.l) || !mf_fits_i16(q.t) || !mf_fits_i16(q.r) ||
+        !mf_fits_i16(q.b)) {
+      mf_mark_incomplete(st, "region coordinates exceed WMF 16-bit range");
+      return -1;
+    }
+  }
+  // Group rects into scans by (top, bottom).
+  struct scan { i32 t, b; std::vector<std::pair<i32, i32>> spans; };
+  std::vector<scan> scans;
+  i32 bl = 0, bt = 0, br = 0, bb = 0;
+  bool first = true;
+  int max_scan = 0;
+  for (const rg_rect& q : rects) {
+    if (first) { bl = q.l; bt = q.t; br = q.r; bb = q.b; first = false; }
+    if (q.l < bl) bl = q.l;
+    if (q.t < bt) bt = q.t;
+    if (q.r > br) br = q.r;
+    if (q.b > bb) bb = q.b;
+    if (scans.empty() || scans.back().t != q.t || scans.back().b != q.b)
+      scans.push_back(scan{q.t, q.b, {}});
+    scans.back().spans.push_back(std::make_pair(q.l, q.r));
+    const int pts = (int)scans.back().spans.size() * 2;
+    if (pts > max_scan) max_scan = pts;
+  }
+  mf_buf p;
+  p.u16v(0);                             // nextInChain (ignored)
+  p.u16v(6);                             // ObjectType = region
+  p.u32v(0);                             // ObjectCount (ignored)
+  mf_buf body;
+  body.i16v((i32)scans.size());          // ScanCount (RegionSize patched in)
+  body.i16v(max_scan);
+  body.i16v(bl); body.i16v(bt); body.i16v(br); body.i16v(bb);
+  for (const scan& sc : scans) {
+    body.u16v((u32)sc.spans.size() * 2); // x-coordinate count
+    body.i16v(sc.t);
+    body.i16v(sc.b);
+    for (const auto& s : sc.spans) { body.i16v(s.first); body.i16v(s.second); }
+  }
+  p.i16v((i32)(2 + body.b.size()));      // RegionSize
+  p.bytes(body.b.data(), body.b.size());
+  const int idx = mf_alloc_obj_index(st);
+  mf_wmf_rec(st, 0x06FF, p);             // META_CREATEREGION
+  return idx;
+}
+
+
+// ---- recording hooks (called by the drawing/state entry points) ----------
+// Every hook is a no-op unless the DC is a metafile DC. Hooks run after the
+// call's own validation, with the call's logical coordinates.
+
+bool mf_rec_select(void* hdc, void* hobj) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return true;
+  const int stock = mf_stock_ordinal(hobj);
+  mf_buf p;
+  if (stock >= 0) {
+    if (st->enh) {
+      p.u32v(0x80000000u | (u32)stock);
+      mf_emf_rec(st, 37, p);             // EMR_SELECTOBJECT (stock)
+    } else {
+      p.u16v(0x8000u | (u32)stock);
+      mf_wmf_rec(st, 0x012D, p);         // META_SELECTOBJECT (stock)
+    }
+    return true;
+  }
+  const int idx = mf_describe_object(st, hobj);
+  if (idx < 0) {
+    mf_mark_incomplete(st, "selected object type not representable in a "
+                           "metafile (bitmap/palette)");
+    return false;
+  }
+  if (st->enh) {
+    p.u32v((u32)idx);
+    mf_emf_rec(st, 37, p);
+  } else {
+    p.u16v((u32)idx);
+    mf_wmf_rec(st, 0x012D, p);
+  }
+  return true;
+}
+
+void mf_rec_delete_object(void* hobj) {
+  std::lock_guard<std::mutex> lk(g_mf_rec_mu);
+  for (int i = 0; i < MF_MAX_RECS; ++i) {
+    mf_rec_state* st = g_mf_recs[i];
+    if (!st) continue;
+    for (size_t k = 0; k < st->obj_index.size(); ++k) {
+      if (st->obj_index[k].first != hobj) continue;
+      const int idx = st->obj_index[k].second;
+      st->obj_index.erase(st->obj_index.begin() + (long)k);
+      mf_buf p;
+      if (st->enh) {
+        p.u32v((u32)idx);
+        mf_emf_rec(st, 40, p);           // EMR_DELETEOBJECT
+      } else {
+        p.u16v((u32)idx);
+        mf_wmf_rec(st, 0x01F0, p);       // META_DELETEOBJECT
+      }
+      st->free_obj.push_back(idx);
+      break;
+    }
+  }
+}
+
+// kind: 0 rectangle, 1 ellipse, 2 roundrect (a=w, b=h),
+//       3 arc, 4 pie, 5 chord (a..d = start/end points)
+void mf_rec_shape(void* hdc, int kind, i32 l, i32 t, i32 r, i32 b, i32 a,
+                  i32 bb, i32 c, i32 d) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_bounds_add(st, l, t, r, b);
+  mf_buf p;
+  if (st->enh) {
+    const i32 bounds[4] = {l, t, r - 1, b - 1};  // EMF bounds are inclusive
+    p.rect(bounds);
+    u32 type = 43;                                // EMR_RECTANGLE
+    if (kind == 1) type = 42;                     // EMR_ELLIPSE
+    if (kind == 2) { type = 44; p.i32v(a); p.i32v(bb); }  // ROUNDRECT + corner
+    if (kind >= 3) {
+      type = kind == 3 ? 45 : kind == 4 ? 47 : 46;  // ARC/PIE/CHORD
+      p.i32v(a); p.i32v(bb); p.i32v(c); p.i32v(d);
+    }
+    mf_emf_rec(st, type, p);
+    return;
+  }
+  if (!mf_fits_i16(l) || !mf_fits_i16(t) || !mf_fits_i16(r) ||
+      !mf_fits_i16(b) || !mf_fits_i16(a) || !mf_fits_i16(bb) ||
+      !mf_fits_i16(c) || !mf_fits_i16(d)) {
+    mf_mark_incomplete(st, "shape coordinates exceed WMF 16-bit range");
+    return;
+  }
+  if (kind == 0) {
+    p.i16v(b); p.i16v(r); p.i16v(t); p.i16v(l);
+    mf_wmf_rec(st, 0x041B, p);           // META_RECTANGLE
+  } else if (kind == 1) {
+    p.i16v(b); p.i16v(r); p.i16v(t); p.i16v(l);
+    mf_wmf_rec(st, 0x0418, p);           // META_ELLIPSE
+  } else if (kind == 2) {
+    p.i16v(bb); p.i16v(a); p.i16v(b); p.i16v(r); p.i16v(t); p.i16v(l);
+    mf_wmf_rec(st, 0x061C, p);           // META_ROUNDRECT
+  } else {
+    p.i16v(d); p.i16v(c); p.i16v(bb); p.i16v(a);
+    p.i16v(b); p.i16v(r); p.i16v(t); p.i16v(l);
+    mf_wmf_rec(st, kind == 3 ? 0x0817 : kind == 4 ? 0x081A : 0x0830, p);
+  }
+}
+
+void mf_rec_move_line(void* hdc, bool move, i32 x, i32 y) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_bounds_add(st, x, y, x + 1, y + 1);
+  mf_buf p;
+  if (st->enh) {
+    p.i32v(x); p.i32v(y);
+    mf_emf_rec(st, move ? 27 : 54, p);   // EMR_MOVETOEX / EMR_LINETO
+    return;
+  }
+  if (!mf_fits_i16(x) || !mf_fits_i16(y)) {
+    mf_mark_incomplete(st, "line coordinates exceed WMF 16-bit range");
+    return;
+  }
+  p.i16v(y); p.i16v(x);
+  mf_wmf_rec(st, move ? 0x0214 : 0x0213, p);
+}
+
+// kind: 0 polygon, 1 polyline, 2 polybezier, 3 polylineto, 4 polybezierto
+void mf_rec_poly(void* hdc, const i32* pts, int n, int kind) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st || !pts || n <= 0) return;
+  i32 l = pts[0], t = pts[1], r = pts[0], b = pts[1];
+  for (int i = 0; i < n; ++i) {
+    if (pts[i * 2] < l) l = pts[i * 2];
+    if (pts[i * 2] > r) r = pts[i * 2];
+    if (pts[i * 2 + 1] < t) t = pts[i * 2 + 1];
+    if (pts[i * 2 + 1] > b) b = pts[i * 2 + 1];
+  }
+  mf_bounds_add(st, l, t, r + 1, b + 1);
+  mf_buf p;
+  if (st->enh) {
+    const i32 bounds[4] = {l, t, r, b};
+    p.rect(bounds);
+    p.u32v((u32)n);
+    for (int i = 0; i < n; ++i) { p.i32v(pts[i * 2]); p.i32v(pts[i * 2 + 1]); }
+    static const u32 k_types[5] = {3, 4, 2, 6, 5};
+    mf_emf_rec(st, k_types[kind], p);
+    return;
+  }
+  if (n > 32767 || !mf_fits_i16(l) || !mf_fits_i16(t) || !mf_fits_i16(r) ||
+      !mf_fits_i16(b)) {
+    mf_mark_incomplete(st, "polygon exceeds WMF 16-bit range");
+    return;
+  }
+  if (kind == 2 || kind == 4) {
+    mf_mark_incomplete(st, "bezier has no WMF record");
+    return;
+  }
+  if (kind == 3) {  // PolylineTo records as LineTo segments in WMF
+    for (int i = 0; i < n; ++i) {
+      mf_buf lp;
+      lp.i16v(pts[i * 2 + 1]); lp.i16v(pts[i * 2]);
+      mf_wmf_rec(st, 0x0213, lp);        // META_LINETO
+    }
+    return;
+  }
+  p.u16v((u32)n);
+  for (int i = 0; i < n; ++i) { p.i16v(pts[i * 2]); p.i16v(pts[i * 2 + 1]); }
+  mf_wmf_rec(st, kind == 0 ? 0x0324 : 0x0325, p);
+}
+
+void mf_rec_text(void* hdc, i32 x, i32 y, const u16* s, int n, u32 options,
+                 const i32* rect, const i32* dx) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st || !s || n < 0) return;
+  mf_bounds_add(st, x, y, x + n * 8, y + 16);
+  mf_buf p;
+  if (st->enh) {
+    const i32 bounds[4] = {x, y, x + n * 8, y + 16};
+    p.rect(bounds);
+    p.u32v(1);                           // iGraphicsMode = GM_COMPATIBLE
+    p.f32v(1.0f); p.f32v(1.0f);          // exScale / eyScale
+    const u32 text_off = 8 + 16 + 12;    // EMRTEXT offset in record
+    const u32 str_off = text_off + 40;
+    p.i32v(x); p.i32v(y);                // ptlReference
+    p.u32v((u32)n);                      // nChars
+    p.u32v(str_off);                     // offString
+    p.u32v(options);                     // fOptions
+    if (rect) p.rect(rect);
+    else { const i32 z[4] = {0, 0, 0, 0}; p.rect(z); }
+    const u32 dx_off = dx ? str_off + ((u32)n * 2 + 3) / 4 * 4 : 0;
+    p.u32v(dx_off);                      // offDx
+    p.bytes(s, (size_t)n * 2);
+    p.pad4();
+    if (dx) for (int i = 0; i < n; ++i) p.i32v(dx[i]);
+    mf_emf_rec(st, 84, p);               // EMR_EXTTEXTOUTW
+    return;
+  }
+  if (!mf_fits_i16(x) || !mf_fits_i16(y) || n > 32767) {
+    mf_mark_incomplete(st, "text exceeds WMF 16-bit range");
+    return;
+  }
+  bool lossy = false;
+  p.i16v(y); p.i16v(x);
+  p.i16v(n);
+  p.u16v(options & 0xFFFFu);
+  if (options & 0x0006u) {               // ETO_OPAQUE | ETO_CLIPPED: rect
+    if (rect) for (int i = 0; i < 4; ++i) p.i16v(rect[i]);
+    else for (int i = 0; i < 4; ++i) p.i16v(0);
+  }
+  for (int i = 0; i < n; ++i) {
+    if (s[i] > 255) lossy = true;
+    p.b.push_back(s[i] < 256 ? (u8)s[i] : (u8)'?');
+  }
+  if (n & 1) p.b.push_back(0);
+  if (dx) for (int i = 0; i < n; ++i) p.i16v(dx[i]);
+  mf_wmf_rec(st, 0x0A32, p);             // META_EXTTEXTOUT
+  if (lossy)
+    mf_mark_incomplete(st, "wide text narrowed to WMF ANSI with '?' "
+                           "substitutions");
+}
+
+// Scalar DC state. kind selects the record; v = value / colour / level,
+// (x, y) for origin/extent/offset records.
+void mf_rec_state_op(void* hdc, int kind, i32 v, i32 x, i32 y) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_buf p;
+  if (st->enh) {
+    switch (kind) {
+      case 0: p.u32v((u32)v); mf_emf_rec(st, 25, p); return;  // SETBKCOLOR
+      case 1: p.u32v((u32)v); mf_emf_rec(st, 24, p); return;  // SETTEXTCOLOR
+      case 2: p.u32v((u32)v); mf_emf_rec(st, 18, p); return;  // SETBKMODE
+      case 3: p.u32v((u32)v); mf_emf_rec(st, 22, p); return;  // SETTEXTALIGN
+      case 4: p.u32v((u32)v); mf_emf_rec(st, 19, p); return;  // SETPOLYFILLMODE
+      case 5: p.u32v((u32)v); mf_emf_rec(st, 20, p); return;  // SETROP2
+      case 6: p.u32v((u32)v); mf_emf_rec(st, 17, p); return;  // SETMAPMODE
+      case 7: mf_emf_rec(st, 33, p); return;                   // SAVEDC
+      case 8: p.i32v(v); mf_emf_rec(st, 34, p); return;        // RESTOREDC
+      case 9: p.i32v(x); p.i32v(y); mf_emf_rec(st, 12, p); return;  // SETWINDOWORGEX
+      case 10: p.i32v(x); p.i32v(y); mf_emf_rec(st, 9, p); return;  // SETWINDOWEXTEX
+      case 11: p.i32v(x); p.i32v(y); mf_emf_rec(st, 11, p); return; // SETVIEWPORTORGEX
+      case 12: p.i32v(x); p.i32v(y); mf_emf_rec(st, 10, p); return; // SETVIEWPORTEXTEX
+      case 13: p.u32v((u32)v); mf_emf_rec(st, 21, p); return;  // SETSTRETCHBLTMODE
+      default: return;
+    }
+  }
+  auto w16 = [&](u16 fn) { p.i16v(v); mf_wmf_rec(st, fn, p); };
+  auto wcolor = [&](u16 fn) { p.u32v((u32)v); mf_wmf_rec(st, fn, p); };
+  auto wpoint = [&](u16 fn) {
+    if (!mf_fits_i16(x) || !mf_fits_i16(y)) {
+      mf_mark_incomplete(st, "origin/extent exceeds WMF 16-bit range");
+      return;
+    }
+    p.i16v(y); p.i16v(x); mf_wmf_rec(st, fn, p);
+  };
+  switch (kind) {
+    case 0: wcolor(0x0201); return;      // META_SETBKCOLOR
+    case 1: wcolor(0x0209); return;      // META_SETTEXTCOLOR
+    case 2: w16(0x0102); return;         // META_SETBKMODE
+    case 3: w16(0x012E); return;         // META_SETTEXTALIGN
+    case 4: w16(0x0106); return;         // META_SETPOLYFILLMODE
+    case 5: w16(0x0104); return;         // META_SETROP2
+    case 6: w16(0x0103); return;         // META_SETMAPMODE
+    case 7: mf_wmf_rec(st, 0x001E, p); return;  // META_SAVEDC
+    case 8: w16(0x0127); return;         // META_RESTOREDC
+    case 9: wpoint(0x020B); return;      // META_SETWINDOWORG
+    case 10: wpoint(0x020C); return;     // META_SETWINDOWEXT
+    case 11: wpoint(0x020D); return;     // META_SETVIEWPORTORG
+    case 12: wpoint(0x020E); return;     // META_SETVIEWPORTEXT
+    case 13: w16(0x0107); return;        // META_SETSTRETCHBLTMODE
+    default: return;
+  }
+}
+
+void mf_rec_clip_rect(void* hdc, bool intersect, i32 l, i32 t, i32 r, i32 b) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_buf p;
+  if (st->enh) {
+    const i32 rect[4] = {l, t, r, b};
+    p.rect(rect);
+    mf_emf_rec(st, intersect ? 30 : 29, p);
+    return;
+  }
+  if (!mf_fits_i16(l) || !mf_fits_i16(t) || !mf_fits_i16(r) ||
+      !mf_fits_i16(b)) {
+    mf_mark_incomplete(st, "clip rect exceeds WMF 16-bit range");
+    return;
+  }
+  p.i16v(b); p.i16v(r); p.i16v(t); p.i16v(l);
+  mf_wmf_rec(st, intersect ? 0x0416 : 0x0415, p);
+}
+
+// Clip selection by region rect set (nullptr = NULL region, mode RGN_*).
+void mf_rec_clip(void* hdc, const rg_rects* rects, int mode) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_buf p;
+  if (st->enh) {
+    if (!rects) {
+      p.u32v(0);                         // cbRgnData
+      p.u32v(5);                         // RGN_COPY
+    } else {
+      mf_buf data = mf_rgndata(*rects);
+      p.u32v((u32)data.b.size());
+      p.u32v((u32)mode);
+      p.bytes(data.b.data(), data.b.size());
+    }
+    mf_emf_rec(st, 75, p);               // EMR_EXTSELECTCLIPRGN
+    return;
+  }
+  if (mode != 5) {
+    mf_mark_incomplete(st, "ExtSelectClipRgn combine mode has no WMF record");
+    return;
+  }
+  if (!rects) {
+    // NULL region: select an empty region object then delete it is wrong
+    // (that empties the clip); WMF has no clear-clip record, so record a
+    // full-surface region instead.
+    rg_rects full{rg_rect{-32768, -32768, 32767, 32767}};
+    const int idx = mf_wmf_region_object(st, full);
+    if (idx < 0) return;
+    p.u16v((u32)idx);
+    mf_wmf_rec(st, 0x012C, p);           // META_SELECTCLIPREGION
+    mf_buf d; d.u16v((u32)idx);
+    mf_wmf_rec(st, 0x01F0, d);
+    st->free_obj.push_back(idx);
+    return;
+  }
+  const int idx = mf_wmf_region_object(st, *rects);
+  if (idx < 0) return;
+  p.u16v((u32)idx);
+  mf_wmf_rec(st, 0x012C, p);             // META_SELECTCLIPREGION
+  mf_buf d; d.u16v((u32)idx);
+  mf_wmf_rec(st, 0x01F0, d);             // META_DELETEOBJECT
+  st->free_obj.push_back(idx);
+}
+
+void mf_rec_offset_clip(void* hdc, i32 x, i32 y) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_buf p;
+  if (st->enh) {
+    p.i32v(x); p.i32v(y);
+    mf_emf_rec(st, 26, p);               // EMR_OFFSETCLIPRGN
+    return;
+  }
+  if (!mf_fits_i16(x) || !mf_fits_i16(y)) {
+    mf_mark_incomplete(st, "clip offset exceeds WMF 16-bit range");
+    return;
+  }
+  p.i16v(y); p.i16v(x);
+  mf_wmf_rec(st, 0x0220, p);             // META_OFFSETCLIPRGN
+}
+
+// kind: 0 FillRgn, 1 FrameRgn (w/h), 2 PaintRgn
+void mf_rec_fill_rgn(void* hdc, const rg_rects& rects, void* hbr, i32 w,
+                     i32 h, int kind) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  i32 l = 0, t = 0, r = 0, b = 0;
+  bool first = true;
+  for (const rg_rect& q : rects) {
+    if (first) { l = q.l; t = q.t; r = q.r; b = q.b; first = false; }
+    if (q.l < l) l = q.l;
+    if (q.t < t) t = q.t;
+    if (q.r > r) r = q.r;
+    if (q.b > b) b = q.b;
+  }
+  mf_bounds_add(st, l, t, r, b);
+  mf_buf p;
+  if (st->enh) {
+    const i32 bounds[4] = {l, t, r, b};
+    p.rect(bounds);
+    mf_buf data = mf_rgndata(rects);
+    p.u32v((u32)data.b.size());          // cbRgnData
+    if (kind != 2) {
+      const int stock = mf_stock_ordinal(hbr);
+      const int idx = stock >= 0 ? -1 : mf_describe_object(st, hbr);
+      if (stock < 0 && idx < 0) {
+        mf_mark_incomplete(st, "FillRgn brush not representable");
+        return;
+      }
+      p.u32v(stock >= 0 ? (0x80000000u | (u32)stock) : (u32)idx);
+    }
+    if (kind == 1) { p.i32v(w); p.i32v(h); }  // szlStroke
+    p.bytes(data.b.data(), data.b.size());
+    mf_emf_rec(st, kind == 0 ? 71 : kind == 1 ? 72 : 74, p);
+    return;
+  }
+  const int ridx = mf_wmf_region_object(st, rects);
+  if (ridx < 0) return;
+  int bidx = -1;
+  if (kind != 2) {
+    const int stock = mf_stock_ordinal(hbr);
+    bidx = stock >= 0 ? (0x8000 | stock) : mf_describe_object(st, hbr);
+    if (bidx < 0) {
+      mf_mark_incomplete(st, "FillRgn brush not representable");
+      mf_buf d; d.u16v((u32)ridx);
+      mf_wmf_rec(st, 0x01F0, d);
+      st->free_obj.push_back(ridx);
+      return;
+    }
+  }
+  if (kind == 0) {
+    p.u16v((u32)bidx); p.u16v((u32)ridx);
+    mf_wmf_rec(st, 0x0228, p);           // META_FILLREGION
+  } else if (kind == 1) {
+    p.i16v(h); p.i16v(w); p.u16v((u32)bidx); p.u16v((u32)ridx);
+    mf_wmf_rec(st, 0x0429, p);           // META_FRAMEREGION
+  } else {
+    p.u16v((u32)ridx);
+    mf_wmf_rec(st, 0x012B, p);           // META_PAINTREGION
+  }
+  mf_buf d; d.u16v((u32)ridx);
+  mf_wmf_rec(st, 0x01F0, d);
+  st->free_obj.push_back(ridx);
+}
+
+void mf_rec_invert_rgn(void* hdc, const rg_rects& rects) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_buf p;
+  if (st->enh) {
+    i32 l = 0, t = 0, r = 0, b = 0;
+    bool first = true;
+    for (const rg_rect& q : rects) {
+      if (first) { l = q.l; t = q.t; r = q.r; b = q.b; first = false; }
+      if (q.l < l) l = q.l;
+      if (q.t < t) t = q.t;
+      if (q.r > r) r = q.r;
+      if (q.b > b) b = q.b;
+    }
+    const i32 bounds[4] = {l, t, r, b};
+    p.rect(bounds);
+    mf_buf data = mf_rgndata(rects);
+    p.u32v((u32)data.b.size());
+    p.bytes(data.b.data(), data.b.size());
+    mf_emf_rec(st, 73, p);               // EMR_INVERTRGN
+    return;
+  }
+  const int ridx = mf_wmf_region_object(st, rects);
+  if (ridx < 0) return;
+  p.u16v((u32)ridx);
+  mf_wmf_rec(st, 0x012A, p);             // META_INVERTREGION
+  mf_buf d; d.u16v((u32)ridx);
+  mf_wmf_rec(st, 0x01F0, d);
+  st->free_obj.push_back(ridx);
+}
+
+void mf_rec_patblt(void* hdc, i32 x, i32 y, i32 w, i32 h, u32 rop) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_bounds_add(st, x, y, x + w, y + h);
+  mf_buf p;
+  if (st->enh) {
+    const i32 bounds[4] = {x, y, x + w - 1, y + h - 1};
+    p.rect(bounds);
+    p.i32v(x); p.i32v(y); p.i32v(w); p.i32v(h);
+    p.u32v(rop);
+    p.i32v(0); p.i32v(0);                // xSrc / ySrc
+    for (int i = 0; i < 6; ++i) p.f32v(i == 0 || i == 3 ? 1.0f : 0.0f);
+    p.u32v(0x00FFFFFFu);                 // crBkColorSrc
+    p.u32v(0);                           // iUsageSrc
+    p.u32v(0); p.u32v(0); p.u32v(0); p.u32v(0);  // no source DIB
+    mf_emf_rec(st, 76, p);               // EMR_BITBLT (pattern only)
+    return;
+  }
+  if (!mf_fits_i16(x) || !mf_fits_i16(y) || !mf_fits_i16(w) ||
+      !mf_fits_i16(h)) {
+    mf_mark_incomplete(st, "PatBlt exceeds WMF 16-bit range");
+    return;
+  }
+  p.u32v(rop);
+  p.i16v(h); p.i16v(w); p.i16v(y); p.i16v(x);
+  mf_wmf_rec(st, 0x061D, p);             // META_PATBLT
+}
+
+void mf_rec_set_pixel(void* hdc, i32 x, i32 y, u32 color) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_bounds_add(st, x, y, x + 1, y + 1);
+  mf_buf p;
+  if (st->enh) {
+    p.i32v(x); p.i32v(y); p.u32v(color);
+    mf_emf_rec(st, 15, p);               // EMR_SETPIXELV
+    return;
+  }
+  if (!mf_fits_i16(x) || !mf_fits_i16(y)) {
+    mf_mark_incomplete(st, "SetPixel exceeds WMF 16-bit range");
+    return;
+  }
+  p.u32v(color); p.i16v(y); p.i16v(x);
+  mf_wmf_rec(st, 0x041F, p);             // META_SETPIXEL
+}
+
+void mf_rec_flood(void* hdc, i32 x, i32 y, u32 color, int mode, bool ext) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  mf_buf p;
+  if (st->enh) {
+    p.i32v(x); p.i32v(y); p.u32v(color); p.u32v((u32)mode);
+    mf_emf_rec(st, 53, p);               // EMR_EXTFLOODFILL
+    return;
+  }
+  if (!mf_fits_i16(x) || !mf_fits_i16(y)) {
+    mf_mark_incomplete(st, "flood fill exceeds WMF 16-bit range");
+    return;
+  }
+  if (ext) {
+    p.u16v((u32)mode); p.u32v(color); p.i16v(y); p.i16v(x);
+    mf_wmf_rec(st, 0x0548, p);           // META_EXTFLOODFILL
+  } else {
+    p.u32v(color); p.i16v(y); p.i16v(x);
+    mf_wmf_rec(st, 0x0419, p);           // META_FLOODFILL
+  }
+}
+
+// World transform (EMF only; WMF has no such record).
+void mf_rec_world_xform(void* hdc, const float* xf, u32 modify_mode,
+                        bool modify) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st || !xf) return;
+  if (!st->enh) {
+    mf_mark_incomplete(st, "world transform has no WMF record");
+    return;
+  }
+  mf_buf p;
+  for (int i = 0; i < 6; ++i) p.f32v(xf[i]);
+  if (modify) {
+    p.u32v(modify_mode);
+    mf_emf_rec(st, 36, p);               // EMR_MODIFYWORLDTRANSFORM
+  } else {
+    mf_emf_rec(st, 35, p);               // EMR_SETWORLDTRANSFORM
+  }
+}
+
+void mf_rec_incomplete(void* hdc, const char* what) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (st) mf_mark_incomplete(st, what);
+}
+
+// Path bracket records (EMF 59-68). kind: 0 begin, 1 end, 2 closefigure,
+// 3 fillpath, 4 strokepath, 5 strokeandfill, 6 abort, 7 flatten,
+// 8 selectclippath (mode = RGN_*).
+void mf_rec_path(void* hdc, int kind, int mode) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  if (!st->enh) {
+    mf_mark_incomplete(st, "path bracket has no WMF record");
+    return;
+  }
+  static const u32 k_types[9] = {59, 60, 61, 62, 64, 63, 68, 65, 67};
+  mf_buf p;
+  if (kind == 8) p.u32v((u32)mode);
+  mf_emf_rec(st, k_types[kind], p);
+}
+
+// DIB blit recording: the BMI + bits are copied into the record, so
+// playback replays the same pixels. Sizes derive from the BMI header.
+bool mf_dib_sizes(const void* bmi, u32* bmi_bytes, u32* bits_bytes) {
+  if (!bmi) return false;
+  const u8* b = (const u8*)bmi;
+  const u32 hdr = mf_rd32(b);
+  if (hdr < 16 || hdr > 4096) return false;
+  const i32 w = mf_rdi32(b + 4);
+  i32 h = mf_rdi32(b + 8);
+  const u16 bpp = mf_rd16(b + 14);
+  const u32 compression = hdr >= 20 ? mf_rd32(b + 16) : 0;
+  u32 colors = 0;
+  if (bpp <= 8) {
+    colors = hdr >= 36 ? mf_rd32(b + 32) : 0;
+    if (!colors) colors = 1u << bpp;
+  }
+  if (compression == 3) colors = 3;  // BI_BITFIELDS masks
+  *bmi_bytes = hdr + colors * 4;
+  if (h < 0) h = -h;
+  u32 img = hdr >= 24 ? mf_rd32(b + 20) : 0;
+  if (!img) {
+    if (w <= 0 || h <= 0 || bpp == 0) return false;
+    const u32 stride = ((u32)w * bpp + 31) / 32 * 4;
+    img = stride * (u32)h;
+  }
+  if (img > (64u << 20)) return false;
+  *bits_bytes = img;
+  return true;
+}
+
+void mf_rec_stretchdibits(void* hdc, i32 dx, i32 dy, i32 dw, i32 dh, i32 sx,
+                          i32 sy, i32 sw, i32 sh, const void* bits,
+                          const void* bmi, u32 usage, u32 rop) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  u32 bmi_bytes = 0, bits_bytes = 0;
+  if (!bits || !mf_dib_sizes(bmi, &bmi_bytes, &bits_bytes)) {
+    mf_mark_incomplete(st, "StretchDIBits DIB size not derivable");
+    return;
+  }
+  mf_bounds_add(st, dx, dy, dx + dw, dy + dh);
+  mf_buf p;
+  if (st->enh) {
+    const i32 bounds[4] = {dx, dy, dx + dw - 1, dy + dh - 1};
+    p.rect(bounds);
+    p.i32v(dx); p.i32v(dy); p.i32v(sx); p.i32v(sy); p.i32v(sw); p.i32v(sh);
+    const u32 off_bmi = 80;  // record header+bounds+coords+fields
+    p.u32v(off_bmi); p.u32v(bmi_bytes);
+    p.u32v(off_bmi + bmi_bytes); p.u32v(bits_bytes);
+    p.u32v(usage); p.u32v(rop); p.i32v(dw); p.i32v(dh);
+    p.bytes(bmi, bmi_bytes);
+    p.bytes(bits, bits_bytes);
+    mf_emf_rec(st, 81, p);               // EMR_STRETCHDIBITS
+    return;
+  }
+  if (!mf_fits_i16(dx) || !mf_fits_i16(dy) || !mf_fits_i16(dw) ||
+      !mf_fits_i16(dh) || !mf_fits_i16(sx) || !mf_fits_i16(sy) ||
+      !mf_fits_i16(sw) || !mf_fits_i16(sh)) {
+    mf_mark_incomplete(st, "StretchDIBits exceeds WMF 16-bit range");
+    return;
+  }
+  p.u32v(rop);
+  p.u16v(usage);
+  p.i16v(sh); p.i16v(sw); p.i16v(sy); p.i16v(sx);
+  p.i16v(dh); p.i16v(dw); p.i16v(dy); p.i16v(dx);
+  p.bytes(bmi, bmi_bytes);
+  p.bytes(bits, bits_bytes);
+  mf_wmf_rec(st, 0x0F43, p);             // META_STRETCHDIB
+}
+
+void mf_rec_setdibits(void* hdc, i32 dx, i32 dy, u32 w, u32 h, i32 sx,
+                      i32 sy, u32 start_scan, u32 scans, const void* bits,
+                      const void* bmi, u32 usage) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st) return;
+  if (!st->enh) {
+    mf_mark_incomplete(st, "SetDIBitsToDevice WMF record not written");
+    return;
+  }
+  u32 bmi_bytes = 0, bits_bytes = 0;
+  if (!bits || !mf_dib_sizes(bmi, &bmi_bytes, &bits_bytes)) {
+    mf_mark_incomplete(st, "SetDIBitsToDevice DIB size not derivable");
+    return;
+  }
+  mf_bounds_add(st, dx, dy, dx + (i32)w, dy + (i32)h);
+  mf_buf p;
+  const i32 bounds[4] = {dx, dy, dx + (i32)w - 1, dy + (i32)h - 1};
+  p.rect(bounds);
+  p.i32v(dx); p.i32v(dy); p.i32v(sx); p.i32v(sy);
+  p.i32v((i32)w); p.i32v((i32)h);
+  const u32 off_bmi = 76;  // record header+bounds+coords+fields
+  p.u32v(off_bmi); p.u32v(bmi_bytes);
+  p.u32v(off_bmi + bmi_bytes); p.u32v(bits_bytes);
+  p.u32v(usage); p.u32v(start_scan); p.u32v(scans);
+  p.bytes(bmi, bmi_bytes);
+  p.bytes(bits, bits_bytes);
+  mf_emf_rec(st, 80, p);                 // EMR_SETDIBITSTODEVICE
+}
+
+// A recording DC that is released without Close* loses its recording;
+// say so instead of leaking state keyed on a reusable handle value.
+void mf_rec_discard(void* hdc) {
+  mf_rec_state* st = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mf_rec_mu);
+    for (int i = 0; i < MF_MAX_RECS; ++i) {
+      if (g_mf_recs[i] && g_mf_recs[i]->hdc == hdc) {
+        st = g_mf_recs[i];
+        g_mf_recs[i] = nullptr;
+        break;
+      }
+    }
+  }
+  if (st) {
+    log_line("gdi32: metafile DC released without CloseMetaFile; "
+             "recording discarded");
+    delete st;
+  }
+}
+
+void mf_rec_polydraw(void* hdc, const i32* pts, const u8* types, int n) {
+  mf_rec_state* st = mf_rec_find(hdc);
+  if (!st || !pts || !types || n <= 0) return;
+  for (int i = 0; i < n; ++i)
+    mf_bounds_add(st, pts[i * 2], pts[i * 2 + 1], pts[i * 2] + 1,
+                  pts[i * 2 + 1] + 1);
+  if (!st->enh) {
+    mf_mark_incomplete(st, "PolyDraw has no WMF record");
+    return;
+  }
+  mf_buf p;
+  const i32 bounds[4] = {st->bounds[0], st->bounds[1], st->bounds[2] - 1,
+                         st->bounds[3] - 1};
+  p.rect(bounds);
+  p.u32v((u32)n);
+  for (int i = 0; i < n; ++i) { p.i32v(pts[i * 2]); p.i32v(pts[i * 2 + 1]); }
+  p.bytes(types, (size_t)n);
+  p.pad4();
+  mf_emf_rec(st, 56, p);                 // EMR_POLYDRAW
+}
+
 } // namespace
 
 extern "C" {
+int TRT_GUEST_ABI trt_SelectClipRgn(void* hdc, void* hrgn);
+int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write,
+                             char* out, size_t out_cap);
 
 // Called from the DC release path (bridge_user32.cpp) so a released DC drops
 // its selection, saved states and raster surface instead of leaking them.
 void trt_gdi_forget_dc(void* hdc) {
+  mf_rec_discard(hdc);
   {
     std::lock_guard<std::mutex> lk(g_sel_mu);
     dc_sel_forget(hdc);
@@ -657,14 +1963,16 @@ void* TRT_GUEST_ABI trt_ExtCreatePen(u32 iPenStyle, u32 cWidth,
 void* TRT_GUEST_ABI trt_CreateRectRgn(i32 a, i32 b, i32 c, i32 d) {
   const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
   if (slot < 0) return nullptr;
-  g_objs[slot].rg_l = a;
-  g_objs[slot].rg_t = b;
-  g_objs[slot].rg_r = c;
-  g_objs[slot].rg_b = d;
+  rg_rects v;
+  if (c > a && d > b) v.push_back(rg_rect{a, b, c, d});
+  rg_store(&g_objs[slot], std::move(v));
   return make_handle(slot);
 }
 void* TRT_GUEST_ABI trt_CreateRectRgnIndirect(const void* lprect) {
-  if (!lprect) return trt_CreateRectRgn(0, 0, 0, 0);
+  if (!lprect) {
+    log_line("gdi32: CreateRectRgnIndirect(NULL) -> NULL");
+    return nullptr;
+  }
   const i32* r = (const i32*)lprect;
   return trt_CreateRectRgn(r[0], r[1], r[2], r[3]);
 }
@@ -673,44 +1981,48 @@ void* TRT_GUEST_ABI trt_CreatePolygonRgn(const void* pptl, int cPoint, int iMode
     log_line("gdi32: CreatePolygonRgn -> NULL (bad points or fill mode)");
     return nullptr;
   }
-  if (cPoint > 128) {
-    char line[128];
+  rg_rects v;
+  if (!rg_from_polygons({{(const i32*)pptl, cPoint}}, iMode, &v)) {
+    char line[144];
     snprintf(line, sizeof(line),
-             "gdi32: CreatePolygonRgn(%d points) -> NULL (region model "
-             "holds 128 vertices)", cPoint);
+             "gdi32: CreatePolygonRgn(%d points) -> NULL (bounding box "
+             "exceeds scanline budget)",
+             cPoint);
     log_line(line);
     return nullptr;
   }
-  const i32* pts = (const i32*)pptl;
   const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
   if (slot < 0) return nullptr;
-  gdi_obj* o = &g_objs[slot];
-  i32 l = pts[0], r = pts[0], t = pts[1], b = pts[1];
-  for (int i = 0; i < cPoint; ++i) {
-    o->rg_pts[i * 2] = pts[i * 2];
-    o->rg_pts[i * 2 + 1] = pts[i * 2 + 1];
-    if (pts[i * 2] < l) l = pts[i * 2];
-    if (pts[i * 2] > r) r = pts[i * 2];
-    if (pts[i * 2 + 1] < t) t = pts[i * 2 + 1];
-    if (pts[i * 2 + 1] > b) b = pts[i * 2 + 1];
-  }
-  o->rg_l = l; o->rg_t = t; o->rg_r = r; o->rg_b = b;
-  o->rg_kind = 2;
-  o->rg_mode = iMode;
-  o->rg_n = cPoint;
+  rg_store(&g_objs[slot], std::move(v));
   return make_handle(slot);
 }
 void* TRT_GUEST_ABI trt_CreateEllipticRgn(int x1, int y1, int x2, int y2) {
+  if (x2 < x1) { const int tmp = x1; x1 = x2; x2 = tmp; }
+  if (y2 < y1) { const int tmp = y1; y1 = y2; y2 = tmp; }
+  rg_rects v;
+  if (x2 > x1 && y2 > y1) {
+    if (!rg_area_ok(x1, y1, x2, y2)) {
+      log_line("gdi32: CreateEllipticRgn -> NULL (bounding box exceeds "
+               "scanline budget)");
+      return nullptr;
+    }
+    const double cx = ((double)x1 + (double)x2) / 2.0;
+    const double cy = ((double)y1 + (double)y2) / 2.0;
+    const double rx = ((double)x2 - (double)x1) / 2.0;
+    const double ry = ((double)y2 - (double)y1) / 2.0;
+    v = rg_from_predicate(x1, y1, x2, y2, [&](i32 x, i32 y) {
+      const double dx = ((double)x + 0.5 - cx) / rx;
+      const double dy = ((double)y + 0.5 - cy) / ry;
+      return dx * dx + dy * dy <= 1.0;
+    });
+    if (v.size() > RG_MAX_RECTS) {
+      log_line("gdi32: CreateEllipticRgn -> NULL (band list exceeds cap)");
+      return nullptr;
+    }
+  }
   const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
   if (slot < 0) return nullptr;
-  gdi_obj* o = &g_objs[slot];
-  o->rg_l = x1 < x2 ? x1 : x2;
-  o->rg_r = x1 < x2 ? x2 : x1;
-  o->rg_t = y1 < y2 ? y1 : y2;
-  o->rg_b = y1 < y2 ? y2 : y1;
-  o->rg_kind = 1;
-  o->rg_mode = 1;
-  o->rg_n = 0;
+  rg_store(&g_objs[slot], std::move(v));
   return make_handle(slot);
 }
 void* TRT_GUEST_ABI trt_CreateEllipticRgnIndirect(const void* lprect) {
@@ -725,51 +2037,27 @@ int TRT_GUEST_ABI trt_CombineRgn(void* hrgnDst, void* hrgnSrc1, void* hrgnSrc2, 
   gdi_obj* dst = obj_by_handle((u32)(uintptr_t)hrgnDst);
   gdi_obj* s1 = obj_by_handle((u32)(uintptr_t)hrgnSrc1);
   gdi_obj* s2 = obj_by_handle((u32)(uintptr_t)hrgnSrc2);
-  if (!dst || dst->type != TRT_GDI_OBJ_REGION || !s1 || s1->type != TRT_GDI_OBJ_REGION) {
-    log_line("gdi32: CombineRgn(bad handle) -> ERROR");
+  if (!dst || dst->type != TRT_GDI_OBJ_REGION || !s1 ||
+      s1->type != TRT_GDI_OBJ_REGION || iMode < 1 || iMode > 5 ||
+      (iMode != 5 && (!s2 || s2->type != TRT_GDI_OBJ_REGION))) {
+    log_line("gdi32: CombineRgn(bad handle or mode) -> ERROR");
     return 0;
   }
-  if (iMode == 5) { // RGN_COPY
-    dst->rg_l = s1->rg_l; dst->rg_t = s1->rg_t;
-    dst->rg_r = s1->rg_r; dst->rg_b = s1->rg_b;
-    dst->rg_kind = s1->rg_kind; dst->rg_mode = s1->rg_mode;
-    dst->rg_n = s1->rg_n;
-    memcpy(dst->rg_pts, s1->rg_pts, sizeof(dst->rg_pts));
-  } else if (iMode == 3 || s1->rg_kind != 0 ||
-             (s2 && s2->rg_kind != 0)) {
-    // The region model holds one shape; a complex boolean result cannot
-    // be represented, and a bounding box would claim pixels the result
-    // does not contain. ERROR is the honest answer.
+  // Compute into a temporary first: dst may alias either source.
+  rg_rects result = iMode == 5 ? rg_get(s1)
+                               : rg_combine(rg_get(s1), rg_get(s2), iMode);
+  if (result.size() > RG_MAX_RECTS) {
     char line[144];
     snprintf(line, sizeof(line),
-             "gdi32: CombineRgn(mode %d) -> ERROR (complex region result "
-             "not representable)", iMode);
+             "gdi32: CombineRgn(mode %d) -> ERROR (result exceeds %zu-rect "
+             "cap, destination unchanged)",
+             iMode, RG_MAX_RECTS);
     log_line(line);
     return 0;
-  } else if (iMode == 1) { // RGN_AND
-    if (!s2 || s2->type != TRT_GDI_OBJ_REGION) return 0;
-    dst->rg_l = (s1->rg_l > s2->rg_l) ? s1->rg_l : s2->rg_l;
-    dst->rg_t = (s1->rg_t > s2->rg_t) ? s1->rg_t : s2->rg_t;
-    dst->rg_r = (s1->rg_r < s2->rg_r) ? s1->rg_r : s2->rg_r;
-    dst->rg_b = (s1->rg_b < s2->rg_b) ? s1->rg_b : s2->rg_b;
-  } else if (iMode == 2) { // RGN_OR
-    if (!s2 || s2->type != TRT_GDI_OBJ_REGION) return 0;
-    dst->rg_l = (s1->rg_l < s2->rg_l) ? s1->rg_l : s2->rg_l;
-    dst->rg_t = (s1->rg_t < s2->rg_t) ? s1->rg_t : s2->rg_t;
-    dst->rg_r = (s1->rg_r > s2->rg_r) ? s1->rg_r : s2->rg_r;
-    dst->rg_b = (s1->rg_b > s2->rg_b) ? s1->rg_b : s2->rg_b;
-  } else if (iMode == 4) { // RGN_DIFF (s1 - s2)
-    if (!s2 || s2->type != TRT_GDI_OBJ_REGION) return 0;
-    if (s2->rg_l <= s1->rg_l && s2->rg_t <= s1->rg_t &&
-        s2->rg_r >= s1->rg_r && s2->rg_b >= s1->rg_b) {
-      dst->rg_l = dst->rg_t = dst->rg_r = dst->rg_b = 0;
-    } else {
-      dst->rg_l = s1->rg_l; dst->rg_t = s1->rg_t;
-      dst->rg_r = s1->rg_r; dst->rg_b = s1->rg_b;
-    }
   }
-  if (dst->rg_r <= dst->rg_l || dst->rg_b <= dst->rg_t) return 1; // NULLREGION
-  return dst->rg_kind == 0 ? 2 : 3;  // SIMPLEREGION / COMPLEXREGION
+  const int type = rg_type_of(result);
+  rg_store(dst, std::move(result));
+  return type;
 }
 int TRT_GUEST_ABI trt_OffsetRgn(void* hrgn, int x, int y) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
@@ -777,14 +2065,21 @@ int TRT_GUEST_ABI trt_OffsetRgn(void* hrgn, int x, int y) {
     log_line("gdi32: OffsetRgn(bad handle) -> ERROR");
     return 0;
   }
-  o->rg_l += x; o->rg_r += x;
-  o->rg_t += y; o->rg_b += y;
-  for (i32 i = 0; i < o->rg_n; ++i) {
-    o->rg_pts[i * 2] += x;
-    o->rg_pts[i * 2 + 1] += y;
+  rg_rects v = rg_get(o);
+  for (rg_rect& r : v) {
+    const i64 l = (i64)r.l + x, t = (i64)r.t + y;
+    const i64 rr = (i64)r.r + x, b = (i64)r.b + y;
+    if (l < -2147483647LL - 1 || rr > 2147483647LL || t < -2147483647LL - 1 ||
+        b > 2147483647LL) {
+      log_line("gdi32: OffsetRgn -> ERROR (offset overflows region "
+               "coordinates, region unchanged)");
+      return 0;
+    }
+    r.l = (i32)l; r.t = (i32)t; r.r = (i32)rr; r.b = (i32)b;
   }
-  if (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return 1;  // NULLREGION
-  return o->rg_kind == 0 ? 2 : 3;  // SIMPLE / COMPLEX
+  const int type = rg_type_of(v);
+  rg_store(o, std::move(v));
+  return type;
 }
 int TRT_GUEST_ABI trt_PtInRegion(void* hrgn, int x, int y) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
@@ -801,27 +2096,12 @@ int TRT_GUEST_ABI trt_RectInRegion(void* hrgn, const void* lprect) {
     log_line("gdi32: RectInRegion(bad handle) -> 0");
     return 0;
   }
-  if (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return 0;
   const i32* r = (const i32*)lprect;
-  i32 rl = r[0], rt = r[1], rr = r[2], rb = r[3];
-  if (rr <= rl || rb <= rt) return 0;
-  i32 il = (rl > o->rg_l) ? rl : o->rg_l;
-  i32 it = (rt > o->rg_t) ? rt : o->rg_t;
-  i32 ir = (rr < o->rg_r) ? rr : o->rg_r;
-  i32 ib = (rb < o->rg_b) ? rb : o->rg_b;
-  if (ir <= il || ib <= it) return 0;
-  if (o->rg_kind == 0) return 1;
-  // Shaped region: the rect must share a pixel with the shape, not just
-  // with its bounding box (an ellipse corner rect shares none). Sample
-  // the overlap border/centre, then scan it when it is small enough.
-  const i32 probes[5][2] = {{il, it}, {ir - 1, it}, {il, ib - 1},
-                            {ir - 1, ib - 1}, {(il + ir) / 2, (it + ib) / 2}};
-  for (auto& p : probes)
-    if (rg_contains(o, p[0], p[1])) return 1;
-  if ((i64)(ir - il) * (i64)(ib - it) > 262144) return 1;  // large: bounds hit
-  for (i32 y = it; y < ib; ++y)
-    for (i32 x = il; x < ir; ++x)
-      if (rg_contains(o, x, y)) return 1;
+  if (r[2] <= r[0] || r[3] <= r[1]) return 0;
+  for (const rg_rect& q : rg_get(o)) {
+    if (q.t >= r[3]) break;
+    if (q.l < r[2] && r[0] < q.r && q.t < r[3] && r[1] < q.b) return 1;
+  }
   return 0;
 }
 int TRT_GUEST_ABI trt_GetRgnBox(void* hrgn, void* lprc) {
@@ -834,8 +2114,7 @@ int TRT_GUEST_ABI trt_GetRgnBox(void* hrgn, void* lprc) {
     i32* r = (i32*)lprc;
     r[0] = o->rg_l; r[1] = o->rg_t; r[2] = o->rg_r; r[3] = o->rg_b;
   }
-  if (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return 1;  // NULLREGION
-  return o->rg_kind == 0 ? 2 : 3;  // SIMPLEREGION / COMPLEXREGION
+  return rg_type_of(rg_get(o));
 }
 
 void* TRT_GUEST_ABI trt_GetStockObject(i32 obj) {
@@ -926,6 +2205,10 @@ void* TRT_GUEST_ABI trt_CreateDCA(const char* pszDriver, const char* pszDevice,
   return trt_user32_dc_alloc();
 }
 int TRT_GUEST_ABI trt_DeleteDC(void* hdc) {
+  if (mf_recording(hdc)) {
+    log_line("gdi32: DeleteDC(metafile DC) -> FALSE (CloseMetaFile first)");
+    return 0;
+  }
   trt_gdi_forget_dc(hdc);
   return trt_user32_dc_release(hdc);
 }
@@ -1003,10 +2286,12 @@ int TRT_GUEST_ABI trt_SaveDC(void* hdc) {
   char line[96];
   snprintf(line, sizeof(line), "gdi32: SaveDC -> level %d", level);
   log_line(line);
+  mf_rec_state_op(hdc, 7, level, 0, 0);
   return level;
 }
 
 int TRT_GUEST_ABI trt_RestoreDC(void* hdc, int nSavedDC) {
+  mf_rec_state_op(hdc, 8, nSavedDC, 0, 0);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: RestoreDC -> FALSE (not a user32 DC)");
     return 0;
@@ -1174,6 +2459,7 @@ int TRT_GUEST_ABI trt_SetDIBitsToDevice(void* hdc, int xDest, int yDest, u32 w,
                                         u32 h, int xSrc, int ySrc, u32 StartScan,
                                         u32 cLines, const void* lpvBits,
                                         const void* lpbmi, u32 ColorUse) {
+  mf_rec_setdibits(hdc, xDest, yDest, w, h, xSrc, ySrc, StartScan, cLines, lpvBits, lpbmi, ColorUse);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: SetDIBitsToDevice -> 0 (not a user32 DC)");
     return 0;
@@ -1199,6 +2485,7 @@ int TRT_GUEST_ABI trt_StretchDIBits(void* hdc, int xDest, int yDest,
                                     int ySrc, int SrcWidth, int SrcHeight,
                                     const void* lpBits, const void* lpbmi,
                                     u32 iUsage, u32 rop) {
+  mf_rec_stretchdibits(hdc, xDest, yDest, DestWidth, DestHeight, xSrc, ySrc, SrcWidth, SrcHeight, lpBits, lpbmi, iUsage, rop);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: StretchDIBits -> 0 (not a user32 DC)");
     return 0;
@@ -1245,6 +2532,7 @@ static bool dc_pen_is_null(void* hdc) {
 
 int TRT_GUEST_ABI trt_BitBlt(void* hdc, int x, int y, int cx, int cy,
                              void* hdcSrc, int x1, int y1, u32 rop) {
+  mf_rec_incomplete(hdc, "BitBlt from a source DC");
   if (!trt_user32_dc_is_valid(hdc) || !trt_user32_dc_is_valid(hdcSrc)) {
     log_line("gdi32: BitBlt -> FALSE (destination or source is not a DC)");
     return 0;
@@ -1267,6 +2555,7 @@ int TRT_GUEST_ABI trt_BitBlt(void* hdc, int x, int y, int cx, int cy,
 int TRT_GUEST_ABI trt_StretchBlt(void* hdcDest, int xDest, int yDest, int wDest,
                                  int hDest, void* hdcSrc, int xSrc, int ySrc,
                                  int wSrc, int hSrc, u32 rop) {
+  mf_rec_incomplete(hdcDest, "StretchBlt from a source DC");
   if (!trt_user32_dc_is_valid(hdcDest) || !trt_user32_dc_is_valid(hdcSrc)) {
     log_line("gdi32: StretchBlt -> FALSE (destination or source is not a DC)");
     return 0;
@@ -1303,6 +2592,7 @@ stretch_mode_rec g_stretch[GDI_MAX_STRETCH_DCS];
 std::mutex g_stretch_mu;
 
 int TRT_GUEST_ABI trt_SetStretchBltMode(void* hdc, i32 mode) {
+  mf_rec_state_op(hdc, 13, mode, 0, 0);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: SetStretchBltMode -> 0 (not a user32 DC)");
     return 0;
@@ -1349,6 +2639,7 @@ i32 TRT_GUEST_ABI trt_GetStretchBltMode(void* hdc) {
 }
 
 int TRT_GUEST_ABI trt_PatBlt(void* hdc, int x, int y, int w, int h, u32 rop) {
+  mf_rec_patblt(hdc, x, y, w, h, rop);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: PatBlt -> FALSE (not a user32 DC)");
     return 0;
@@ -1392,6 +2683,7 @@ u32 TRT_GUEST_ABI trt_GetPixel(void* hdc, int x, int y) {
   return c;
 }
 u32 TRT_GUEST_ABI trt_SetPixel(void* hdc, int x, int y, u32 color) {
+  mf_rec_set_pixel(hdc, x, y, color);
   if (!trt_raster::set_pixel(hdc, x, y, color)) {
     char line[112];
     snprintf(line, sizeof(line),
@@ -1456,6 +2748,15 @@ void* TRT_GUEST_ABI trt_SelectObject(void* hdc, void* hobj) {
       }
     }
   }
+  if (type == TRT_GDI_OBJ_REGION) {
+    // SelectObject(region) is SelectClipRgn(RGN_COPY); the return is
+    // the region type as a handle value, not a previous object.
+    return (void*)(uintptr_t)(u32)trt_SelectClipRgn(hdc, hobj);
+  }
+  if (type == TRT_GDI_OBJ_BITMAP && mf_recording(hdc)) {
+    log_line("gdi32: SelectObject(bitmap) into metafile DC -> NULL");
+    return nullptr;
+  }
   void* prev = nullptr;
   {
     std::lock_guard<std::mutex> lk(g_sel_mu);
@@ -1472,12 +2773,14 @@ void* TRT_GUEST_ABI trt_SelectObject(void* hdc, void* hobj) {
   // Release g_sel_mu before updating user32's DC record so g_sel_mu -> g_dc_mu
   // never nests (breaks deadlock inversion with trt_user32_dc_release).
   trt_user32_dc_set_selected(hdc, hobj);
+  mf_rec_select(hdc, hobj);
   return prev;
 }
 
 int TRT_GUEST_ABI trt_DeleteObject(void* hobj) {
   const u32 h = (u32)(uintptr_t)hobj;
   if ((h & 0xFFFF0000u) == 0x80000000u) return 1;  // stock objects
+  mf_rec_delete_object(hobj);
   gdi_obj* o = obj_by_handle(h);
   if (!o) {
     char line[128];
@@ -1490,6 +2793,8 @@ int TRT_GUEST_ABI trt_DeleteObject(void* hobj) {
     free(o->bm_bits);
     o->bm_bits = nullptr;
   }
+  delete o->rg_set;
+  o->rg_set = nullptr;
   o->used = false;
   char line[96];
   snprintf(line, sizeof(line), "gdi32: DeleteObject h=0x%x -> TRUE (freed)", h);
@@ -1686,6 +2991,7 @@ int trt_gdi_draw_text(void* hdc, const u16* text, int count, void* rect,
 
 
 int TRT_GUEST_ABI trt_SetBkMode(void* hdc, i32 mode) {
+  if (mode == 1 || mode == 2) mf_rec_state_op(hdc, 2, mode, 0, 0);
   trt_dc_text_state st;
   if (!dc_text_state(hdc, &st)) return 0;
   if (mode != 1 && mode != 2) {
@@ -1708,6 +3014,7 @@ int TRT_GUEST_ABI trt_GetBkMode(void* hdc) {
 }
 
 u32 TRT_GUEST_ABI trt_SetTextColor(void* hdc, u32 color) {
+  mf_rec_state_op(hdc, 1, (i32)color, 0, 0);
   trt_dc_text_state st;
   if (!dc_text_state(hdc, &st)) return (u32)-1;  // CLR_INVALID
   const u32 prev = st.text_color;
@@ -1721,6 +3028,7 @@ u32 TRT_GUEST_ABI trt_SetTextColor(void* hdc, u32 color) {
 }
 
 u32 TRT_GUEST_ABI trt_SetBkColor(void* hdc, u32 color) {
+  mf_rec_state_op(hdc, 0, (i32)color, 0, 0);
   trt_dc_text_state st;
   if (!dc_text_state(hdc, &st)) return (u32)-1;  // CLR_INVALID
   const u32 prev = st.bk_color;
@@ -1738,6 +3046,7 @@ u32 TRT_GUEST_ABI trt_SetBkColor(void* hdc, u32 color) {
 constexpr u32 GDI_TA_VALID = 0x000001FFu;
 
 u32 TRT_GUEST_ABI trt_SetTextAlign(void* hdc, u32 flags) {
+  mf_rec_state_op(hdc, 3, (i32)flags, 0, 0);
   trt_dc_text_state st;
   if (!dc_text_state(hdc, &st)) return (u32)-1;  // GDI_ERROR
   if (flags & ~GDI_TA_VALID) {
@@ -2144,9 +3453,16 @@ int TRT_GUEST_ABI trt_TranslateCharsetInfo(void* lpSrc, void* lpCs,
 // outside the clip really is discarded.
 int TRT_GUEST_ABI trt_IntersectClipRect(void* hdc, i32 l, i32 t, i32 r,
                                         i32 b) {
+  mf_rec_clip_rect(hdc, true, l, t, r, b);
   if (!trt_user32_dc_is_valid(hdc)) return 0;  // ERROR
   bool empty = (r <= l || b <= t);
-  if (!empty) trt_raster::intersect_clip(hdc, l, t, r, b, &empty);
+  if (empty) {
+    // Intersecting with an empty rect empties the clip; the old code
+    // returned NULLREGION while leaving the clip untouched.
+    trt_raster::clip_rect_op(hdc, l, t, l, t, trt_raster::clip_op::intersect);
+  } else {
+    trt_raster::intersect_clip(hdc, l, t, r, b, &empty);
+  }
   char line[128];
   snprintf(line, sizeof(line),
            "gdi32: IntersectClipRect (%d,%d)-(%d,%d) -> %s", l, t, r, b,
@@ -2158,6 +3474,7 @@ int TRT_GUEST_ABI trt_IntersectClipRect(void* hdc, i32 l, i32 t, i32 r,
 }
 
 int TRT_GUEST_ABI trt_ExcludeClipRect(void* hdc, i32 l, i32 t, i32 r, i32 b) {
+  mf_rec_clip_rect(hdc, false, l, t, r, b);
   if (!trt_user32_dc_is_valid(hdc)) return 0;  // ERROR
   // Real exclusion: the excluded rectangle becomes a hole in the
   // per-pixel clip mask; painting there is discarded.
@@ -2187,6 +3504,7 @@ int TRT_GUEST_ABI trt_UpdateColors(void* hdc) {
 // ANSI strings widen 1:1 to UTF-16 code units (CP1252 range) and share the W
 // path, so both surfaces paint identical pixels.
 static int textout_w(void* hdc, int x, int y, const u16* lpString, int c) {
+  if (lpString && c > 0) mf_rec_text(hdc, x, y, lpString, c, 0, nullptr, nullptr);
   if (!trt_user32_dc_is_valid(hdc) || !lpString) {
     log_line("gdi32: TextOutW -> FALSE (not a user32 DC, or NULL string)");
     return 0;
@@ -2239,6 +3557,7 @@ int TRT_GUEST_ABI trt_TextOutA(void* hdc, int x, int y, const char* lpString, in
 int TRT_GUEST_ABI trt_ExtTextOutW(void* hdc, int x, int y, u32 options,
                                   const void* lprect, const u16* lpString,
                                   u32 c, const int* lpDx) {
+  if (lpString) mf_rec_text(hdc, x, y, lpString, (int)c, options, (const i32*)lprect, lpDx);
   if (!trt_user32_dc_is_valid(hdc) || !lpString) {
     log_line("gdi32: ExtTextOutW -> FALSE (not a user32 DC, or NULL string)");
     return 0;
@@ -2358,89 +3677,93 @@ int TRT_GUEST_ABI trt_SelectClipRgn(void* hdc, void* hrgn) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;  // ERROR
   if (!hrgn) {  // NULL region = select the whole surface
     const i32 w = trt_raster::width(hdc), h = trt_raster::height(hdc);
-    trt_raster::set_clip(hdc, 0, 0, w, h, false);
+    trt_raster::set_clip(hdc, 0, 0, w > 0 ? w : 1920, h > 0 ? h : 1080,
+                         false);
     trt_raster::clear_mask(hdc);  // ...and drop any SelectClipPath mask
-    return 2;
+    mf_rec_clip(hdc, nullptr, 5);
+    return 2;  // SIMPLEREGION
   }
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) {
     log_line("gdi32: SelectClipRgn(bad region handle) -> ERROR");
     return 0;
   }
-  trt_raster::set_clip(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b);
-  char line[128];
-  if (o->rg_kind != 0) {
-    // Shaped region: the clip is the shape mask, not its bounding box.
-    std::vector<i32> xy;
-    rg_outline(o, &xy);
-    int count = (int)(xy.size() / 2);
-    if (count >= 3 &&
-        trt_raster::clip_path(hdc, xy.data(), &count, 1, o->rg_mode, false)) {
-      snprintf(line, sizeof(line),
-               "gdi32: SelectClipRgn shaped (%d,%d)-(%d,%d)", o->rg_l,
-               o->rg_t, o->rg_r, o->rg_b);
-      log_line(line);
-      return 3;  // COMPLEXREGION
-    }
+  const rg_rects& rects = rg_get(o);
+  std::vector<trt_raster::clip_rect> cr;
+  cr.reserve(rects.size());
+  for (const rg_rect& r : rects) cr.push_back({r.l, r.t, r.r, r.b});
+  const int type = trt_raster::clip_rects_op(
+      hdc, cr.data(), (int)cr.size(), trt_raster::clip_op::replace);
+  if (type < 0) {
+    log_line("gdi32: SelectClipRgn -> ERROR (no raster surface)");
+    return 0;
   }
-  trt_raster::clear_mask(hdc);  // a region replaces any SelectClipPath mask
-  snprintf(line, sizeof(line), "gdi32: SelectClipRgn (%d,%d)-(%d,%d)", o->rg_l,
-           o->rg_t, o->rg_r, o->rg_b);
+  mf_rec_clip(hdc, &rects, 5);
+  char line[128];
+  snprintf(line, sizeof(line),
+           "gdi32: SelectClipRgn (%d,%d)-(%d,%d) %zu rect(s) -> %d", o->rg_l,
+           o->rg_t, o->rg_r, o->rg_b, rects.size(), type);
   log_line(line);
-  return 2;
+  return type;
 }
 int TRT_GUEST_ABI trt_GetClipRgn(void* hdc, void* hrgn) {
   auto* obj = obj_by_handle((u32)(uintptr_t)hrgn);
-  if (!trt_user32_dc_is_valid(hdc) || !obj || obj->type != TRT_GDI_OBJ_REGION) return -1;
-  trt_raster::clip_state state;
-  if (!trt_raster::clip_snapshot(hdc,&state)) return 0;
-  if (state.has_mask && trt_raster::clip_region_type(hdc)==3) return -1;
-  if (!state.explicit_clip && !state.has_mask) return 0;
-  rg_set_rect(obj, state.l, state.t, state.r, state.b);
+  if (!trt_user32_dc_is_valid(hdc) || !obj || obj->type != TRT_GDI_OBJ_REGION)
+    return -1;
+  std::vector<trt_raster::clip_rect> cr;
+  bool explicit_clip = false;
+  if (!trt_raster::clip_rects(hdc, &cr, &explicit_clip)) return 0;
+  if (!explicit_clip) return 0;  // no clipping region selected
+  rg_rects v;
+  v.reserve(cr.size());
+  for (const auto& r : cr) v.push_back(rg_rect{r.l, r.t, r.r, r.b});
+  rg_store(obj, rg_normalize(std::move(v)));
   return 1;
 }
 int TRT_GUEST_ABI trt_ExtSelectClipRgn(void* hdc, void* hrgn, int mode) {
-  // RGN_AND=1 RGN_OR=2 RGN_XOR=3 RGN_DIFF=4 RGN_COPY=5. All modes are
-  // real boolean ops on the per-pixel clip mask now (region objects are
-  // still rectangle-bounded; see CreatePolygonRgn/CreateEllipticRgn).
+  // RGN_AND=1 RGN_OR=2 RGN_XOR=3 RGN_DIFF=4 RGN_COPY=5: exact boolean ops
+  // of the region's rect set against the per-pixel clip mask.
   if (!trt_user32_dc_is_valid(hdc)) return 0;  // ERROR
-  if (mode < 1 || mode > 5) return 0;
-  i32 l = 0, t = 0, r = 0, b = 0;
-  if (hrgn) {
-    gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
-    if (!o || o->type != TRT_GDI_OBJ_REGION) {
-      log_line("gdi32: ExtSelectClipRgn(bad region handle) -> ERROR");
+  if (mode < 1 || mode > 5) {
+    log_line("gdi32: ExtSelectClipRgn(bad mode) -> ERROR");
+    return 0;
+  }
+  if (!hrgn) {
+    if (mode != 5) {  // NULL region requires RGN_COPY
+      log_line("gdi32: ExtSelectClipRgn(NULL, non-COPY) -> ERROR");
       return 0;
     }
-    l = o->rg_l; t = o->rg_t; r = o->rg_r; b = o->rg_b;
-  } else if (mode != 5) {
-    // NULL region with a combine mode: Win32 requires RGN_COPY.
-    log_line("gdi32: ExtSelectClipRgn(NULL, non-COPY) -> ERROR");
-    return 0;
-  } else {
     return trt_SelectClipRgn(hdc, nullptr);
   }
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) {
+    log_line("gdi32: ExtSelectClipRgn(bad region handle) -> ERROR");
+    return 0;
+  }
+  const rg_rects& rects = rg_get(o);
+  std::vector<trt_raster::clip_rect> cr;
+  cr.reserve(rects.size());
+  for (const rg_rect& r : rects) cr.push_back({r.l, r.t, r.r, r.b});
   using trt_raster::clip_op;
   const clip_op op = mode == 1 ? clip_op::intersect
                      : mode == 2 ? clip_op::union_
                      : mode == 3 ? clip_op::xor_
                      : mode == 4 ? clip_op::diff
                                  : clip_op::replace;
-  const int type = trt_raster::clip_rect_op(hdc, l, t, r, b, op);
+  const int type =
+      trt_raster::clip_rects_op(hdc, cr.data(), (int)cr.size(), op);
+  if (type < 0) return 0;
+  mf_rec_clip(hdc, &rects, mode);
   char line[128];
   snprintf(line, sizeof(line), "gdi32: ExtSelectClipRgn mode=%d -> %d", mode,
            type);
   log_line(line);
-  return type < 0 ? 0 : type;
+  return type;
 }
 int TRT_GUEST_ABI trt_GetClipBox(void* hdc, void* lprect) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;  // ERROR
   i32 l = 0, t = 0, r = 1920, b = 1080;
-  if (!trt_raster::clip_box(hdc, &l, &t, &r, &b)) {
-    const i32 w = trt_raster::width(hdc), h = trt_raster::height(hdc);
-    (void)w;
-    (void)h;
-  }
+  trt_raster::clip_box(hdc, &l, &t, &r, &b);
   if (lprect) {
     i32* rc = (i32*)lprect;
     rc[0] = l; rc[1] = t; rc[2] = r; rc[3] = b;
@@ -2450,6 +3773,7 @@ int TRT_GUEST_ABI trt_GetClipBox(void* hdc, void* lprect) {
   return type > 0 ? type : 2;
 }
 int TRT_GUEST_ABI trt_SetMapMode(void* hdc, int iMode) {
+  if (iMode >= 1 && iMode <= 8) mf_rec_state_op(hdc, 6, iMode, 0, 0);
   if (!trt_user32_dc_is_valid(hdc) || iMode < 1 || iMode > 8) return 0;
   std::lock_guard<std::mutex> lk(g_sel_mu);
   dc_selection* s = dc_sel(hdc, true);
@@ -2487,6 +3811,7 @@ static void dc_translate(void* hdc, int* x, int* y) {
 }
 
 int TRT_GUEST_ABI trt_SetViewportOrgEx(void* hdc, int x, int y, void* lppt) {
+  mf_rec_state_op(hdc, 11, 0, x, y);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: SetViewportOrgEx -> FALSE (not a user32 DC)");
     return 0;
@@ -2504,6 +3829,7 @@ int TRT_GUEST_ABI trt_SetViewportOrgEx(void* hdc, int x, int y, void* lppt) {
   return 1;
 }
 int TRT_GUEST_ABI trt_SetWindowOrgEx(void* hdc, int x, int y, void* lppt) {
+  mf_rec_state_op(hdc, 9, 0, x, y);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   std::lock_guard<std::mutex> lk(g_sel_mu);
   dc_selection* s = dc_sel(hdc, true);
@@ -2569,6 +3895,7 @@ u32 TRT_GUEST_ABI trt_GetTextColor(void* hdc) {
   return st.text_color;
 }
 int TRT_GUEST_ABI trt_SetROP2(void* hdc, int mode) {
+  if (mode >= 1 && mode <= 16) mf_rec_state_op(hdc, 5, mode, 0, 0);
   if (!trt_user32_dc_is_valid(hdc) || mode < 1 || mode > 16) return 0;
   std::lock_guard<std::mutex> lk(g_sel_mu);
   dc_selection* s = dc_sel(hdc, true);
@@ -2665,6 +3992,7 @@ int TRT_GUEST_ABI trt_GetWindowExtEx(void* hdc, void* lpsz) {
   return 1;
 }
 int TRT_GUEST_ABI trt_SetViewportExtEx(void* hdc, int x, int y, void* lpsz) {
+  mf_rec_state_op(hdc, 12, 0, x, y);
   if (!trt_user32_dc_is_valid(hdc) || x == 0 || y == 0) return 0;
   std::lock_guard<std::mutex> lk(g_sel_mu);
   dc_selection* s = dc_sel(hdc, true);
@@ -2680,6 +4008,7 @@ int TRT_GUEST_ABI trt_SetViewportExtEx(void* hdc, int x, int y, void* lpsz) {
   return 1;
 }
 int TRT_GUEST_ABI trt_SetWindowExtEx(void* hdc, int x, int y, void* lpsz) {
+  mf_rec_state_op(hdc, 10, 0, x, y);
   if (!trt_user32_dc_is_valid(hdc) || x == 0 || y == 0) return 0;
   std::lock_guard<std::mutex> lk(g_sel_mu);
   dc_selection* s = dc_sel(hdc, true);
@@ -2773,13 +4102,16 @@ int TRT_GUEST_ABI trt_RectVisible(void* hdc, const void* lprect) {
 int TRT_GUEST_ABI trt_SetRectRgn(void* hrgn, int l, int t, int r, int b) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
-  rg_set_rect(o, l, t, r, b);
+  rg_rects v;
+  if (r > l && b > t) v.push_back(rg_rect{l, t, r, b});
+  rg_store(o, std::move(v));
   return 1;
 }
 u32 TRT_GUEST_ABI trt_GetObjectType(void* h) {
   const u32 v = (u32)(uintptr_t)h;
   if (!v) return 0;
   if (trt_user32_dc_is_valid(h)) return 3;  // OBJ_DC
+  if (mf_obj* mo = mf_by_handle(h)) return mo->enh ? 13 : 9;  // OBJ_ENHMETAFILE/OBJ_METAFILE
   // Stock objects (GetStockObject handle encoding).
   if ((v >= 0x80000010u && v <= 0x80000014u) || v == 0x80000005u ||
       v == 0x80000022u)
@@ -2842,21 +4174,7 @@ void* TRT_GUEST_ABI trt_CreateDIBitmap(void* hdc, const void* pbmih, u32 init,
   }
   return hbm;
 }
-void* TRT_GUEST_ABI trt_CopyMetaFileA(void* hmf, const char* filename) {
-  (void)filename;
-  // No metafile objects exist in this bridge (no CreateMetaFile), so any
-  // handle a guest presents is not one of ours: NULL is the real answer
-  // for an invalid HMETAFILE, named in the log.
-  char line[128];
-  snprintf(line, sizeof(line),
-           "gdi32: CopyMetaFileA(hmf=%p) -> NULL (no metafile objects)", hmf);
-  log_line(line);
-  return nullptr;
-}
-void* TRT_GUEST_ABI trt_CopyMetaFileW(void* hmf, const u16* filename) {
-  (void)filename;
-  return trt_CopyMetaFileA(hmf, nullptr);
-}
+// CopyMetaFileA/W are implemented with the metafile API below.
 int TRT_GUEST_ABI trt_Escape(void* hdc, int code, int cb_in, const void* in,
                              int cb_out, void* out) {
   (void)cb_in; (void)in; (void)cb_out; (void)out;
@@ -2980,6 +4298,7 @@ static bool path_has_close(const path_rec* p) {
 
 // ---- BeginPath: record geometry instead of painting it --------------------
 int TRT_GUEST_ABI trt_BeginPath(void* hdc) {
+  mf_rec_path(hdc, 0, 0);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: BeginPath -> 0 (not a user32 DC)");
     return 0;
@@ -2996,6 +4315,7 @@ int TRT_GUEST_ABI trt_BeginPath(void* hdc) {
 }
 
 int TRT_GUEST_ABI trt_EndPath(void* hdc) {
+  mf_rec_path(hdc, 1, 0);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   path_rec* p = path_find(hdc, false);
   if (!p || !p->open) {
@@ -3020,6 +4340,7 @@ int TRT_GUEST_ABI trt_EndPath(void* hdc) {
 }
 
 int TRT_GUEST_ABI trt_AbortPath(void* hdc) {
+  mf_rec_path(hdc, 6, 0);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   path_rec* p = path_find(hdc, false);
   if (p) {
@@ -3032,6 +4353,7 @@ int TRT_GUEST_ABI trt_AbortPath(void* hdc) {
 }
 
 int TRT_GUEST_ABI trt_CloseFigure(void* hdc) {
+  mf_rec_path(hdc, 2, 0);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   path_rec* p = path_find(hdc, false);
   if (!p || !p->open || p->v.empty()) {
@@ -3073,6 +4395,7 @@ int TRT_GUEST_ABI trt_GetPath(void* hdc, void* ppt, void* ptypes, int n) {
 }
 
 int TRT_GUEST_ABI trt_FlattenPath(void* hdc) {
+  mf_rec_path(hdc, 7, 0);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   path_rec* p = path_find(hdc, false);
   if (!p || !p->closed) {
@@ -3091,6 +4414,7 @@ int TRT_GUEST_ABI trt_WidenPath(void* hdc) {
 }
 
 int TRT_GUEST_ABI trt_StrokePath(void* hdc) {
+  mf_rec_path(hdc, 4, 0);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   path_rec* p = path_find(hdc, false);
   if (!p || !p->closed) {
@@ -3108,6 +4432,7 @@ int TRT_GUEST_ABI trt_StrokePath(void* hdc) {
 }
 
 int TRT_GUEST_ABI trt_FillPath(void* hdc) {
+  mf_rec_path(hdc, 3, 0);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   path_rec* p = path_find(hdc, false);
   if (!p || !p->closed) {
@@ -3125,6 +4450,7 @@ int TRT_GUEST_ABI trt_FillPath(void* hdc) {
 }
 
 int TRT_GUEST_ABI trt_StrokeAndFillPath(void* hdc) {
+  mf_rec_path(hdc, 5, 0);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   // GDI strokes first, then fills inside the stroke so the fill never covers
   // the outline.
@@ -3132,38 +4458,57 @@ int TRT_GUEST_ABI trt_StrokeAndFillPath(void* hdc) {
   return trt_FillPath(hdc);
 }
 
-// SelectClipPath: RGN_AND (1) intersects, RGN_COPY (5) replaces. OR/XOR/DIFF
-// would need region algebra on a per-pixel mask; they are named, not guessed.
+// SelectClipPath: every RGN_* mode is a real boolean op of the path's exact
+// scanline region against the clip mask (the old code named OR/XOR/DIFF).
 int TRT_GUEST_ABI trt_SelectClipPath(void* hdc, int mode) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;
+  if (mode < 1 || mode > 5) {
+    char line[112];
+    snprintf(line, sizeof(line),
+             "gdi32: SelectClipPath mode=%d -> 0 (bad RGN mode)", mode);
+    log_line(line);
+    return 0;
+  }
   path_rec* p = path_find(hdc, false);
   if (!p || !p->closed) {
     log_line("gdi32: SelectClipPath -> 0 (no path selected into the DC)");
-    return 0;
-  }
-  const int kAnd = 1, kCopy = 5;
-  if (mode != kAnd && mode != kCopy) {
-    char line[144];
-    snprintf(line, sizeof(line),
-             "gdi32: SelectClipPath mode=%d -> 0 (only RGN_AND/RGN_COPY "
-             "implemented on the raster clip)",
-             mode);
-    log_line(line);
     return 0;
   }
   std::vector<i32> xy;
   std::vector<int> counts;
   path_collect(p, hdc, xy, counts);
   if (counts.empty()) return 0;
-  if (!trt_raster::clip_path(hdc, xy.data(), counts.data(), (int)counts.size(),
-                             p->fill_mode, mode == kAnd)) {
+  std::vector<std::pair<const i32*, int>> polys;
+  size_t off = 0;
+  for (int c : counts) {
+    if (c >= 3) polys.push_back(std::make_pair(xy.data() + off * 2, c));
+    off += (size_t)c;
+  }
+  rg_rects rects;
+  if (!rg_from_polygons(polys, p->fill_mode, &rects)) {
+    log_line("gdi32: SelectClipPath -> 0 (path bounds exceed scanline "
+             "budget)");
+    return 0;
+  }
+  std::vector<trt_raster::clip_rect> cr;
+  cr.reserve(rects.size());
+  for (const rg_rect& r : rects) cr.push_back({r.l, r.t, r.r, r.b});
+  using trt_raster::clip_op;
+  const clip_op op = mode == 1 ? clip_op::intersect
+                     : mode == 2 ? clip_op::union_
+                     : mode == 3 ? clip_op::xor_
+                     : mode == 4 ? clip_op::diff
+                                 : clip_op::replace;
+  if (trt_raster::clip_rects_op(hdc, cr.data(), (int)cr.size(), op) < 0) {
     log_line("gdi32: SelectClipPath -> 0 (raster surface rejected the mask)");
     return 0;
   }
+  mf_rec_clip(hdc, &rects, mode);
   return 1;
 }
 
 int TRT_GUEST_ABI trt_SetPolyFillMode(void* hdc, int mode) {
+  if (mode == 1 || mode == 2) mf_rec_state_op(hdc, 4, mode, 0, 0);
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   path_rec* p = path_find(hdc, true);
   if (!p) return 0;
@@ -3178,8 +4523,9 @@ int TRT_GUEST_ABI trt_GetPolyFillMode(void* hdc) {
   return p ? p->fill_mode : 1;
 }
 
-// PathToRegion answers with the path's bounding box: a real but coarse region,
-// named here so a caller that relies on the exact outline is visible.
+// PathToRegion: the exact scanline region of every subpath under the DC's
+// polygon fill mode (the old code answered multi-subpath paths with their
+// bounding box).
 int TRT_GUEST_ABI trt_PathToRegion(void* hdc) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   path_rec* p = path_find(hdc, false);
@@ -3191,28 +4537,27 @@ int TRT_GUEST_ABI trt_PathToRegion(void* hdc) {
   std::vector<int> counts;
   path_collect(p, hdc, xy, counts);
   if (xy.empty()) return 0;
-  i32 l = xy[0], t = xy[1], r = xy[0], b = xy[1];
-  for (size_t i = 0; i + 1 < xy.size(); i += 2) {
-    if (xy[i] < l) l = xy[i];
-    if (xy[i] > r) r = xy[i];
-    if (xy[i + 1] < t) t = xy[i + 1];
-    if (xy[i + 1] > b) b = xy[i + 1];
+  std::vector<std::pair<const i32*, int>> polys;
+  size_t off = 0;
+  for (int c : counts) {
+    if (c >= 3) polys.push_back(std::make_pair(xy.data() + off * 2, c));
+    off += (size_t)c;
   }
-  if (counts.size() == 1 && counts[0] >= 3 && counts[0] <= 128) {
-    void* hrgn = trt_CreatePolygonRgn(xy.data(), counts[0], p->fill_mode);
-    if (hrgn) return (int)(intptr_t)hrgn;
+  rg_rects rects;
+  if (!rg_from_polygons(polys, p->fill_mode, &rects)) {
+    log_line("gdi32: PathToRegion -> NULL (path bounds exceed scanline "
+             "budget)");
+    return 0;
   }
-  char line[160];
-  snprintf(line, sizeof(line),
-           "gdi32: PathToRegion -> bounding box (%d,%d)-(%d,%d) (multi-"
-           "subpath or >128 vertices: complex region not representable)",
-           l, t, r, b);
-  log_line(line);
-  return (int)(intptr_t)trt_CreateRectRgn(l, t, r + 1, b + 1);
+  const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
+  if (slot < 0) return 0;
+  rg_store(&g_objs[slot], std::move(rects));
+  return (int)(intptr_t)make_handle(slot);
 }
 
 // PolylineTo continues the current position inside an open path.
 int TRT_GUEST_ABI trt_PolylineTo(void* hdc, const void* apt, int cpt) {
+  if (apt && cpt >= 1) mf_rec_poly(hdc, (const i32*)apt, cpt, 3);
   if (!trt_user32_dc_is_valid(hdc) || !apt || cpt < 1) {
     log_line("gdi32: PolylineTo -> FALSE (bad DC, NULL points or <1 point)");
     return 0;
@@ -3247,6 +4592,7 @@ static void path_add_bezier(path_rec* p, const i32* pt, int segs) {
 }
 
 int TRT_GUEST_ABI trt_PolyBezier(void* hdc, const void* apt, u32 cpt) {
+  if (apt && cpt >= 4) mf_rec_poly(hdc, (const i32*)apt, (int)cpt, 2);
   if (!trt_user32_dc_is_valid(hdc) || !apt || cpt < 4 || (cpt - 1) % 3 != 0) {
     log_line("gdi32: PolyBezier -> FALSE (needs 1 + 3n points)");
     return 0;
@@ -3290,6 +4636,7 @@ int TRT_GUEST_ABI trt_PolyBezier(void* hdc, const void* apt, u32 cpt) {
 }
 
 int TRT_GUEST_ABI trt_PolyBezierTo(void* hdc, const void* apt, u32 cpt) {
+  if (apt && cpt >= 3) mf_rec_poly(hdc, (const i32*)apt, (int)cpt, 4);
   if (!trt_user32_dc_is_valid(hdc) || !apt || cpt < 3 || cpt % 3 != 0) {
     log_line("gdi32: PolyBezierTo -> FALSE (needs 3n points)");
     return 0;
@@ -3304,6 +4651,7 @@ int TRT_GUEST_ABI trt_PolyBezierTo(void* hdc, const void* apt, u32 cpt) {
 }
 
 int TRT_GUEST_ABI trt_MoveToEx(void* hdc, int x, int y, void* lppt) {
+  mf_rec_move_line(hdc, true, x, y);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: MoveToEx -> FALSE (not a user32 DC)");
     return 0;
@@ -3323,6 +4671,7 @@ int TRT_GUEST_ABI trt_MoveToEx(void* hdc, int x, int y, void* lppt) {
   return 1;
 }
 int TRT_GUEST_ABI trt_LineTo(void* hdc, int x, int y) {
+  mf_rec_move_line(hdc, false, x, y);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: LineTo -> FALSE (not a user32 DC)");
     return 0;
@@ -3349,6 +4698,7 @@ int TRT_GUEST_ABI trt_LineTo(void* hdc, int x, int y) {
   return 1;
 }
 int TRT_GUEST_ABI trt_Rectangle(void* hdc, int l, int t, int r, int b) {
+  mf_rec_shape(hdc, 0, l, t, r, b, 0, 0, 0, 0);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: Rectangle -> FALSE (not a user32 DC)");
     return 0;
@@ -3364,6 +4714,7 @@ int TRT_GUEST_ABI trt_Rectangle(void* hdc, int l, int t, int r, int b) {
   return 1;
 }
 int TRT_GUEST_ABI trt_Ellipse(void* hdc, int l, int t, int r, int b) {
+  mf_rec_shape(hdc, 1, l, t, r, b, 0, 0, 0, 0);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: Ellipse -> FALSE (not a user32 DC)");
     return 0;
@@ -3384,6 +4735,7 @@ int TRT_GUEST_ABI trt_Ellipse(void* hdc, int l, int t, int r, int b) {
   return 1;
 }
 int TRT_GUEST_ABI trt_Polygon(void* hdc, const void* apt, int cpt) {
+  if (apt && cpt >= 2) mf_rec_poly(hdc, (const i32*)apt, cpt, 0);
   if (!trt_user32_dc_is_valid(hdc) || !apt || cpt < 2) {
     log_line("gdi32: Polygon -> FALSE (bad DC, NULL points or <2 points)");
     return 0;
@@ -3409,6 +4761,7 @@ int TRT_GUEST_ABI trt_Polygon(void* hdc, const void* apt, int cpt) {
   return 1;
 }
 int TRT_GUEST_ABI trt_Polyline(void* hdc, const void* apt, int cpt) {
+  if (apt && cpt >= 2) mf_rec_poly(hdc, (const i32*)apt, cpt, 1);
   if (!trt_user32_dc_is_valid(hdc) || !apt || cpt < 2) {
     log_line("gdi32: Polyline -> FALSE (bad DC, NULL points or <2 points)");
     return 0;
@@ -3439,6 +4792,7 @@ static inline u32 dc_argb(u32 colorref) {
 
 int TRT_GUEST_ABI trt_RoundRect(void* hdc, int l, int t, int r, int b, int w,
                                 int h) {
+  mf_rec_shape(hdc, 2, l, t, r, b, w, h, 0, 0);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: RoundRect -> FALSE (not a user32 DC)");
     return 0;
@@ -3468,6 +4822,7 @@ int TRT_GUEST_ABI trt_RoundRect(void* hdc, int l, int t, int r, int b, int w,
 // 0 = Arc (outline), 1 = Pie (filled wedge), 2 = Chord (filled segment).
 static int arc_common(void* hdc, int l, int t, int r, int b, int sx, int sy,
                       int ex, int ey, int mode) {
+  mf_rec_shape(hdc, 3 + mode, l, t, r, b, sx, sy, ex, ey);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: Arc/Pie/Chord -> FALSE (not a user32 DC)");
     return 0;
@@ -3612,6 +4967,7 @@ int TRT_GUEST_ABI trt_PlgBlt(void* hdc, const void* lpPoint, void* hdcSrc,
 
 int TRT_GUEST_ABI trt_ExtFloodFill(void* hdc, int x, int y, u32 color,
                                    u32 type) {
+  mf_rec_flood(hdc, x, y, color, (int)type, true);
   if (!trt_user32_dc_is_valid(hdc)) {
     log_line("gdi32: ExtFloodFill -> FALSE (not a user32 DC)");
     return 0;
@@ -3719,6 +5075,7 @@ int TRT_GUEST_ABI trt_ArcTo(void* hdc, int l, int t, int r, int b, int sx,
 
 int TRT_GUEST_ABI trt_PolyDraw(void* hdc, const void* apt, const u8* abTypes,
                                int cpt) {
+  if (apt && abTypes && cpt > 0) mf_rec_polydraw(hdc, (const i32*)apt, abTypes, cpt);
   if (!trt_user32_dc_is_valid(hdc) || !apt || !abTypes || cpt < 1) {
     log_line("gdi32: PolyDraw -> FALSE (bad DC, NULL points/types or <1)");
     return 0;
@@ -3961,7 +5318,7 @@ int TRT_GUEST_ABI trt_PolyTextOutA(void* hdc, const void* ppt, int n) {
 // colour management. These used to be absent (load-time import failure)
 // or, for CreateDC(WINSPOOL), fake-succeed into the display raster. Now
 // they resolve and fail by name, so a guest takes its documented
-// no-printer / no-metafile / no-profile path.
+// no-printer / no-profile path (metafiles are implemented above).
 namespace {
 int gdi_named_fail(const char* fn, const char* what, int rc) {
   char line[192];
@@ -3976,116 +5333,1954 @@ int gdi_named_fail(const char* fn, const char* what, int rc) {
 #define GDI_NAMED_ZERO(fn, what) return gdi_named_fail(fn, what, 0)
 #define GDI_NAMED_SP(fn, what) return gdi_named_fail(fn, what, -1)
 
+// ---- metafile playback ----------------------------------------------------
+// Records replay through the same GDI entry points a guest calls, under a
+// SaveDC/RestoreDC bracket so the target DC's selection, text state, clip
+// and viewport survive playback. Coordinates pass through the record
+// stream's window/viewport mapping and world transform first.
+static int TRT_GUEST_ABI trt_FillRgn(void* hdc, void* hrgn, void* hbr);
+static int TRT_GUEST_ABI trt_FrameRgn(void* hdc, void* hrgn, void* hbr, int w, int h);
+static int TRT_GUEST_ABI trt_PaintRgn(void* hdc, void* hrgn);
+static int TRT_GUEST_ABI trt_InvertRgn(void* hdc, void* hrgn);
+static int TRT_GUEST_ABI trt_OffsetClipRgn(void* hdc, int x, int y);
+static int TRT_GUEST_ABI trt_SetTextCharacterExtra(void* hdc, int extra);
+void* TRT_GUEST_ABI trt_CreatePalette(const void* logpal);
+void* TRT_GUEST_ABI trt_SelectPalette(void* hdc, void* hpal, int force_bkgnd);
+u32 TRT_GUEST_ABI trt_RealizePalette(void* hdc);
+u32 TRT_GUEST_ABI trt_SetPaletteEntries(void* hpal, u32 start, u32 count,
+                                        const void* entries);
+
+struct mf_play {
+  void* hdc = nullptr;
+  bool enh = false;
+  bool guest_table = false;  // Play*MetaFileRecord: table owned by caller
+  std::vector<void*> table;
+  std::vector<void*> created;  // objects to delete at end (not guest_table)
+  void* sel[9] = {};           // current selection by OBJ_* type
+  int played = 0, skipped = 0, failed = 0;
+  int log_budget = 8;
+  // Window/viewport mapping + world transform.
+  double win_org_x = 0, win_org_y = 0, win_ext_x = 1, win_ext_y = 1;
+  double vp_org_x = 0, vp_org_y = 0, vp_ext_x = 1, vp_ext_y = 1;
+  float wx[6] = {1, 0, 0, 1, 0, 0};
+  int map_mode = 1;
+  i32 cur_x = 0, cur_y = 0;
+  bool path_open = false;
+  int saved_level = 0;
+};
+
+void mf_play_log(mf_play* pl, const char* what, u32 type) {
+  if (pl->log_budget <= 0) return;
+  --pl->log_budget;
+  char line[176];
+  snprintf(line, sizeof(line), "gdi32: %s metafile record type %u (0x%x) %s",
+           pl->enh ? "EMF" : "WMF", type, type, what);
+  log_line(line);
+}
+
+double mf_scale_x(const mf_play* pl) {
+  return pl->win_ext_x != 0 ? pl->vp_ext_x / pl->win_ext_x : 1.0;
+}
+double mf_scale_y(const mf_play* pl) {
+  return pl->win_ext_y != 0 ? pl->vp_ext_y / pl->win_ext_y : 1.0;
+}
+
+void mf_xform_pt(const mf_play* pl, double x, double y, i32* ox, i32* oy) {
+  const double x1 = x * pl->wx[0] + y * pl->wx[2] + pl->wx[4];
+  const double y1 = x * pl->wx[1] + y * pl->wx[3] + pl->wx[5];
+  double dx, dy;
+  if (pl->map_mode >= 2 && pl->map_mode <= 6) {
+    // Fixed-unit modes (96 dpi reference): y grows upward in logical units.
+    static const double k_unit[7] = {0, 0, 96.0 / 254.0, 96.0 / 2540.0,
+                                     0.96, 0.096, 96.0 / 1440.0};
+    const double u = k_unit[pl->map_mode];
+    dx = pl->vp_org_x + (x1 - pl->win_org_x) * u;
+    dy = pl->vp_org_y - (y1 - pl->win_org_y) * u;
+  } else {
+    dx = pl->vp_org_x + (x1 - pl->win_org_x) * mf_scale_x(pl);
+    dy = pl->vp_org_y + (y1 - pl->win_org_y) * mf_scale_y(pl);
+  }
+  *ox = (i32)lround(dx);
+  *oy = (i32)lround(dy);
+}
+
+// Transform a logical rect [l,r) x [t,b) to device, normalizing flips.
+void mf_xform_rect(const mf_play* pl, i32 l, i32 t, i32 r, i32 b, i32 out[4]) {
+  i32 x0, y0, x1, y1;
+  mf_xform_pt(pl, l, t, &x0, &y0);
+  mf_xform_pt(pl, r, b, &x1, &y1);
+  out[0] = x0 < x1 ? x0 : x1;
+  out[1] = y0 < y1 ? y0 : y1;
+  out[2] = x0 < x1 ? x1 : x0;
+  out[3] = y0 < y1 ? y1 : y0;
+}
+
+static std::vector<i32> mf_xform_pts(const mf_play* pl, const i32* pts, int n) {
+  std::vector<i32> out((size_t)n * 2);
+  for (int i = 0; i < n; ++i)
+    mf_xform_pt(pl, pts[i * 2], pts[i * 2 + 1], &out[i * 2], &out[i * 2 + 1]);
+  return out;
+}
+
+void* mf_table_get(mf_play* pl, int idx) {
+  if (idx < 0 || idx >= (int)pl->table.size()) return nullptr;
+  return pl->table[(size_t)idx];
+}
+
+void mf_table_store(mf_play* pl, int idx, void* handle) {
+  if (idx < 0 || idx > 65536) return;
+  if (idx >= (int)pl->table.size()) pl->table.resize((size_t)idx + 1, nullptr);
+  void* old = pl->table[(size_t)idx];
+  if (old && old != handle && !pl->guest_table) {
+    // Replacing a live table object: deselect first if needed, then delete.
+    for (int i = 0; i < 9; ++i)
+      if (pl->sel[i] == old) pl->sel[i] = nullptr;
+    trt_DeleteObject(old);
+  }
+  pl->table[(size_t)idx] = handle;
+  if (handle && !pl->guest_table) pl->created.push_back(handle);
+}
+
+int mf_table_free_slot(mf_play* pl) {
+  for (size_t i = 0; i < pl->table.size(); ++i)
+    if (!pl->table[i]) return (int)i;
+  pl->table.push_back(nullptr);
+  return (int)pl->table.size() - 1;
+}
+
+void mf_table_delete(mf_play* pl, int idx) {
+  void* h = mf_table_get(pl, idx);
+  if (!h) return;
+  pl->table[(size_t)idx] = nullptr;
+  if (pl->guest_table) return;  // caller's table: caller deletes
+  for (int i = 0; i < 9; ++i) {
+    if (pl->sel[i] == h) {
+      // Never leave a deleted object selected into the target DC.
+      void* stock = i == 1   ? trt_GetStockObject(7)    // BLACK_PEN
+                    : i == 2 ? trt_GetStockObject(0)    // WHITE_BRUSH
+                    : i == 6 ? trt_GetStockObject(13)   // SYSTEM_FONT
+                             : nullptr;
+      if (stock) trt_SelectObject(pl->hdc, stock);
+      pl->sel[i] = stock;
+    }
+  }
+  trt_DeleteObject(h);
+}
+
+// Select a table/stock object into the target DC (region = clip region).
+bool mf_play_select(mf_play* pl, void* handle) {
+  if (!handle) return false;
+  const u32 type = trt_GetObjectType(handle);
+  if (type == 8) return trt_SelectClipRgn(pl->hdc, handle) != 0;
+  if (type == 5) {  // palette
+    pl->sel[5] = handle;
+    return trt_SelectPalette(pl->hdc, handle, 0) != nullptr;
+  }
+  if (!trt_SelectObject(pl->hdc, handle)) return false;
+  if (type < 9) pl->sel[type] = handle;
+  return true;
+}
+
+// Resolve an EMF ihObject / WMF index (stock flags included) to a handle.
+void* mf_resolve_index(mf_play* pl, u32 ih) {
+  if (pl->enh && (ih & 0x80000000u)) return trt_GetStockObject((i32)(ih & 0x7FFFFFFFu));
+  if (!pl->enh && (ih & 0x8000u)) return trt_GetStockObject((i32)(ih & 0x7FFFu));
+  return mf_table_get(pl, (int)ih);
+}
+
+// Temporary region object from logical rects, transformed to device units.
+// Caller deletes with trt_DeleteObject.
+void* mf_temp_region(mf_play* pl, const rg_rects& logical) {
+  rg_rects dev;
+  for (const rg_rect& q : logical) {
+    i32 r[4];
+    mf_xform_rect(pl, q.l, q.t, q.r, q.b, r);
+    if (r[2] > r[0] && r[3] > r[1]) dev.push_back(rg_rect{r[0], r[1], r[2], r[3]});
+  }
+  const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
+  if (slot < 0) return nullptr;
+  rg_store(&g_objs[slot], rg_normalize(std::move(dev)));
+  return make_handle(slot);
+}
+
+// Parse RGNDATA (header + rects) at p with cb bytes into logical rects.
+bool mf_parse_rgndata(const u8* p, u32 cb, rg_rects* out) {
+  out->clear();
+  if (cb == 0) return true;
+  if (cb < 32) return false;
+  const u32 hdr = mf_rd32(p);
+  const u32 count = mf_rd32(p + 8);
+  if (hdr < 32 || (u64)cb < (u64)hdr + (u64)count * 16u || count > RG_MAX_RECTS)
+    return false;
+  for (u32 i = 0; i < count; ++i) {
+    const u8* rc = p + hdr + i * 16;
+    const rg_rect q{mf_rdi32(rc), mf_rdi32(rc + 4), mf_rdi32(rc + 8),
+                    mf_rdi32(rc + 12)};
+    if (q.r > q.l && q.b > q.t) out->push_back(q);
+  }
+  return true;
+}
+
+void mf_play_begin(mf_play* pl, void* hdc, bool enh) {
+  pl->hdc = hdc;
+  pl->enh = enh;
+  i32 w = trt_raster::width(hdc), h = trt_raster::height(hdc);
+  if (w <= 0) w = 1920;
+  if (h <= 0) h = 1080;
+  pl->win_ext_x = pl->vp_ext_x = w;
+  pl->win_ext_y = pl->vp_ext_y = h;
+  pl->saved_level = trt_SaveDC(hdc);
+}
+
+int mf_play_end(mf_play* pl) {
+  if (pl->saved_level > 0) trt_RestoreDC(pl->hdc, pl->saved_level);
+  if (!pl->guest_table) {
+    for (void* h : pl->created) trt_DeleteObject(h);
+  }
+  pl->created.clear();
+  if (pl->failed > 0 || pl->skipped > 0) {
+    char line[176];
+    snprintf(line, sizeof(line),
+             "gdi32: %s playback played=%d skipped=%d failed=%d -> %s",
+             pl->enh ? "EMF" : "WMF", pl->played, pl->skipped, pl->failed,
+             pl->failed > 0 ? "FALSE (incomplete picture)" : "TRUE");
+    log_line(line);
+  }
+  return pl->failed > 0 ? 0 : 1;
+}
+
+// RESTOREDC record: level -1 is relative; a positive level counts saves
+// inside the metafile, offset by the playback bracket's own SaveDC.
+bool mf_play_restore(mf_play* pl, i32 level) {
+  if (level < 0) return trt_RestoreDC(pl->hdc, -1) != 0;
+  return trt_RestoreDC(pl->hdc, level + pl->saved_level - 1) != 0;
+}
+
+
+// Replay one EMF record. Returns false only for a structurally invalid
+// record (playback aborts); unsupported records count as failed/skipped.
+bool mf_play_emf_record(mf_play* pl, const u8* rec, u32 size) {
+  const u32 type = mf_rd32(rec);
+  const u8* p = rec + 8;
+  const u32 n = size - 8;
+  auto need = [&](u32 bytes) { return n >= bytes; };
+  auto fail = [&]() {
+    ++pl->failed;
+    mf_play_log(pl, "unsupported -> skipped, picture incomplete", type);
+    return true;
+  };
+  auto skip_ok = [&](const char* why) {
+    ++pl->skipped;
+    mf_play_log(pl, why, type);
+    return true;
+  };
+  i32 r[4];
+  switch (type) {
+    case 1:  // EMR_HEADER
+    case 14: // EMR_EOF
+      ++pl->played;
+      return true;
+    case 70: {  // EMR_GDICOMMENT
+      if (need(8) && mf_rd32(p + 4) == 0x2B464D45u)  // "EMF+"
+        return fail();
+      return skip_ok("comment ignored (Windows semantics)");
+    }
+    case 2: case 3: case 4: case 5: case 6:    // POLYBEZIER/POLYGON/POLYLINE/TO
+    case 85: case 86: case 87: case 88: case 89: {  // 16-bit forms
+      if (!need(20)) return false;
+      const u32 count = mf_rd32(p + 16);
+      const bool is16 = type >= 85;
+      if (count > (1u << 20) || !need(20 + count * (is16 ? 4 : 8)))
+        return false;
+      std::vector<i32> pts((size_t)count * 2);
+      for (u32 i = 0; i < count; ++i) {
+        if (is16) {
+          pts[i * 2] = mf_rdi16(p + 20 + i * 4);
+          pts[i * 2 + 1] = mf_rdi16(p + 22 + i * 4);
+        } else {
+          pts[i * 2] = mf_rdi32(p + 20 + i * 8);
+          pts[i * 2 + 1] = mf_rdi32(p + 24 + i * 8);
+        }
+      }
+      const int kind = type == 2 || type == 85 ? 0   // bezier
+                       : type == 3 || type == 86 ? 1 // polygon
+                       : type == 4 || type == 87 ? 2 // polyline
+                       : type == 5 || type == 88 ? 3 // bezierto
+                                                 : 4;  // polylineto
+      bool ok = false;
+      if (kind == 1 || kind == 2) {
+        auto dev = mf_xform_pts(pl, pts.data(), (int)count);
+        ok = kind == 1 ? trt_Polygon(pl->hdc, dev.data(), (int)count)
+                       : trt_Polyline(pl->hdc, dev.data(), (int)count);
+      } else if (kind == 0) {
+        auto dev = mf_xform_pts(pl, pts.data(), (int)count);
+        ok = trt_PolyBezier(pl->hdc, dev.data(), count);
+        if (count) { pl->cur_x = pts[(count - 1) * 2]; pl->cur_y = pts[(count - 1) * 2 + 1]; }
+      } else {
+        // TO forms continue from the current position.
+        std::vector<i32> all;
+        all.push_back(pl->cur_x); all.push_back(pl->cur_y);
+        all.insert(all.end(), pts.begin(), pts.end());
+        auto dev = mf_xform_pts(pl, all.data(), (int)count + 1);
+        if (kind == 4) {
+          i32 mx, my;
+          mf_xform_pt(pl, pl->cur_x, pl->cur_y, &mx, &my);
+          trt_MoveToEx(pl->hdc, mx, my, nullptr);
+          ok = trt_PolylineTo(pl->hdc, dev.data() + 2, (int)count);
+        } else {
+          ok = trt_PolyBezier(pl->hdc, dev.data(), count + 1);
+        }
+        if (count) { pl->cur_x = pts[(count - 1) * 2]; pl->cur_y = pts[(count - 1) * 2 + 1]; }
+      }
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 7: case 8: case 90: case 91: {  // POLYPOLYLINE/POLYPOLYGON (+16)
+      if (!need(24)) return false;
+      const u32 npoly = mf_rd32(p + 16);
+      const u32 total = mf_rd32(p + 20);
+      const bool is16 = type >= 90;
+      if (npoly > 65536 || total > (1u << 20) ||
+          !need(24 + npoly * 4 + total * (is16 ? 4 : 8)))
+        return false;
+      const u8* counts = p + 24;
+      const u8* points = counts + npoly * 4;
+      u32 off = 0;
+      bool ok = true;
+      for (u32 i = 0; i < npoly; ++i) {
+        const u32 c = mf_rd32(counts + i * 4);
+        if (off + c > total) return false;
+        std::vector<i32> pts((size_t)c * 2);
+        for (u32 k = 0; k < c; ++k) {
+          if (is16) {
+            pts[k * 2] = mf_rdi16(points + (off + k) * 4);
+            pts[k * 2 + 1] = mf_rdi16(points + (off + k) * 4 + 2);
+          } else {
+            pts[k * 2] = mf_rdi32(points + (off + k) * 8);
+            pts[k * 2 + 1] = mf_rdi32(points + (off + k) * 8 + 4);
+          }
+        }
+        auto dev = mf_xform_pts(pl, pts.data(), (int)c);
+        const bool polygon = type == 8 || type == 91;
+        if (c >= 2 &&
+            !(polygon ? trt_Polygon(pl->hdc, dev.data(), (int)c)
+                      : trt_Polyline(pl->hdc, dev.data(), (int)c)))
+          ok = false;
+        off += c;
+      }
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 56: case 92: {  // EMR_POLYDRAW / 16
+      if (!need(20)) return false;
+      const u32 count = mf_rd32(p + 16);
+      const bool is16 = type == 92;
+      if (count > (1u << 20) || !need(20 + count * (is16 ? 4 : 8) + count))
+        return false;
+      std::vector<i32> pts((size_t)count * 2);
+      for (u32 i = 0; i < count; ++i) {
+        if (is16) {
+          pts[i * 2] = mf_rdi16(p + 20 + i * 4);
+          pts[i * 2 + 1] = mf_rdi16(p + 22 + i * 4);
+        } else {
+          pts[i * 2] = mf_rdi32(p + 20 + i * 8);
+          pts[i * 2 + 1] = mf_rdi32(p + 24 + i * 8);
+        }
+      }
+      auto dev = mf_xform_pts(pl, pts.data(), (int)count);
+      const u8* types = p + 20 + count * (is16 ? 4 : 8);
+      if (trt_PolyDraw(pl->hdc, dev.data(), types, (int)count)) ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 9: case 10: case 11: case 12: {  // window/viewport ext/org
+      if (!need(8)) return false;
+      const i32 x = mf_rdi32(p), y = mf_rdi32(p + 4);
+      if (type == 9) { pl->win_ext_x = x; pl->win_ext_y = y; }
+      if (type == 10) { pl->vp_ext_x = x; pl->vp_ext_y = y; }
+      if (type == 11) { pl->vp_org_x = x; pl->vp_org_y = y; }
+      if (type == 12) { pl->win_org_x = x; pl->win_org_y = y; }
+      ++pl->played;
+      return true;
+    }
+    case 31: case 32: {  // SCALE*EXTEX
+      if (!need(16)) return false;
+      const i32 xn = mf_rdi32(p), xd = mf_rdi32(p + 4);
+      const i32 yn = mf_rdi32(p + 8), yd = mf_rdi32(p + 12);
+      if (!xd || !yd) return fail();
+      if (type == 31) {
+        pl->vp_ext_x *= (double)xn / xd;
+        pl->vp_ext_y *= (double)yn / yd;
+      } else {
+        pl->win_ext_x *= (double)xn / xd;
+        pl->win_ext_y *= (double)yn / yd;
+      }
+      ++pl->played;
+      return true;
+    }
+    case 13:  // SETBRUSHORGEX: hatch alignment only; our hatch is solid
+    case 16:  // SETMAPPERFLAGS
+    case 23:  // SETCOLORADJUSTMENT
+    case 58:  // SETMITERLIMIT
+      return skip_ok("ignored (no effect on this raster)");
+    case 15: {  // SETPIXELV
+      if (!need(12)) return false;
+      i32 x, y;
+      mf_xform_pt(pl, mf_rdi32(p), mf_rdi32(p + 4), &x, &y);
+      trt_SetPixel(pl->hdc, x, y, mf_rd32(p + 8));
+      ++pl->played;
+      return true;
+    }
+    case 17: if (need(4)) { pl->map_mode = mf_rdi32(p); ++pl->played; return true; } return false;
+    case 18: if (need(4)) { trt_SetBkMode(pl->hdc, mf_rdi32(p)); ++pl->played; return true; } return false;
+    case 19: if (need(4)) { trt_SetPolyFillMode(pl->hdc, mf_rdi32(p)); ++pl->played; return true; } return false;
+    case 20: if (need(4)) { trt_SetROP2(pl->hdc, mf_rdi32(p)); ++pl->played; return true; } return false;
+    case 21: if (need(4)) { trt_SetStretchBltMode(pl->hdc, mf_rdi32(p)); ++pl->played; return true; } return false;
+    case 22: if (need(4)) { trt_SetTextAlign(pl->hdc, mf_rd32(p)); ++pl->played; return true; } return false;
+    case 24: if (need(4)) { trt_SetTextColor(pl->hdc, mf_rd32(p)); ++pl->played; return true; } return false;
+    case 25: if (need(4)) { trt_SetBkColor(pl->hdc, mf_rd32(p)); ++pl->played; return true; } return false;
+    case 26: {  // OFFSETCLIPRGN
+      if (!need(8)) return false;
+      const i32 dx = (i32)lround(mf_rdi32(p) * mf_scale_x(pl));
+      const i32 dy = (i32)lround(mf_rdi32(p + 4) * mf_scale_y(pl));
+      if (trt_OffsetClipRgn(pl->hdc, dx, dy)) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 27: case 54: {  // MOVETOEX / LINETO
+      if (!need(8)) return false;
+      const i32 lx = mf_rdi32(p), ly = mf_rdi32(p + 4);
+      i32 x, y;
+      mf_xform_pt(pl, lx, ly, &x, &y);
+      const bool ok = type == 27 ? trt_MoveToEx(pl->hdc, x, y, nullptr)
+                                 : trt_LineTo(pl->hdc, x, y);
+      pl->cur_x = lx; pl->cur_y = ly;
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 28:  // SETMETARGN
+      return skip_ok("meta region is the current clip on this raster");
+    case 29: case 30: {  // EXCLUDE/INTERSECTCLIPRECT
+      if (!need(16)) return false;
+      mf_xform_rect(pl, mf_rdi32(p), mf_rdi32(p + 4), mf_rdi32(p + 8),
+                    mf_rdi32(p + 12), r);
+      const int t = type == 30
+                        ? trt_IntersectClipRect(pl->hdc, r[0], r[1], r[2], r[3])
+                        : trt_ExcludeClipRect(pl->hdc, r[0], r[1], r[2], r[3]);
+      if (t) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 33: trt_SaveDC(pl->hdc); ++pl->played; return true;
+    case 34:
+      if (!need(4)) return false;
+      if (mf_play_restore(pl, mf_rdi32(p))) ++pl->played; else ++pl->failed;
+      return true;
+    case 35: case 36: {  // SET/MODIFYWORLDTRANSFORM
+      if (!need(24)) return false;
+      float xf[6];
+      for (int i = 0; i < 6; ++i) {
+        const u32 v = mf_rd32(p + i * 4);
+        memcpy(&xf[i], &v, 4);
+      }
+      if (type == 35) {
+        memcpy(pl->wx, xf, sizeof(xf));
+      } else {
+        if (!need(28)) return false;
+        const u32 mode = mf_rd32(p + 24);
+        if (mode == 1) {  // MWT_IDENTITY
+          float id[6] = {1, 0, 0, 1, 0, 0};
+          memcpy(pl->wx, id, sizeof(id));
+        } else if (mode == 2 || mode == 3) {  // LEFT/RIGHTMULTIPLY
+          float a[6], b[6], o[6];
+          memcpy(a, mode == 2 ? xf : pl->wx, sizeof(a));
+          memcpy(b, mode == 2 ? pl->wx : xf, sizeof(b));
+          o[0] = a[0] * b[0] + a[1] * b[2];
+          o[1] = a[0] * b[1] + a[1] * b[3];
+          o[2] = a[2] * b[0] + a[3] * b[2];
+          o[3] = a[2] * b[1] + a[3] * b[3];
+          o[4] = a[4] * b[0] + a[5] * b[2] + b[4];
+          o[5] = a[4] * b[1] + a[5] * b[3] + b[5];
+          memcpy(pl->wx, o, sizeof(o));
+        } else return fail();
+      }
+      ++pl->played;
+      return true;
+    }
+    case 37: {  // SELECTOBJECT
+      if (!need(4)) return false;
+      void* h = mf_resolve_index(pl, mf_rd32(p));
+      if (h && mf_play_select(pl, h)) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 38: {  // CREATEPEN
+      if (!need(20)) return false;
+      const u32 ih = mf_rd32(p);
+      const u32 style = mf_rd32(p + 4);
+      i32 width = mf_rdi32(p + 8);
+      width = (i32)lround(width * fabs(mf_scale_x(pl)));
+      void* h = trt_CreatePen((int)(style & 0xFFu), width, mf_rd32(p + 16));
+      mf_table_store(pl, (int)ih, h);
+      if (h) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 95: {  // EXTCREATEPEN
+      if (!need(24)) return false;
+      const u32 ih = mf_rd32(p);
+      const u8* lp = p + 20;  // LOGPENEX
+      const u32 style = mf_rd32(lp);
+      i32 width = (i32)mf_rd32(lp + 4);
+      const u32 brush_style = mf_rd32(lp + 8);
+      width = (i32)lround(width * fabs(mf_scale_x(pl)));
+      void* h = trt_CreatePen((int)(style & 0xFFu), width, mf_rd32(lp + 12));
+      mf_table_store(pl, (int)ih, h);
+      if (h && brush_style == 0) ++pl->played;  // BS_SOLID
+      else { ++pl->failed; mf_play_log(pl, "non-solid extended pen approximated", type); }
+      return true;
+    }
+    case 39: {  // CREATEBRUSHINDIRECT
+      if (!need(16)) return false;
+      const u32 ih = mf_rd32(p);
+      const u32 style = mf_rd32(p + 4);
+      void* h = nullptr;
+      if (style == 0) h = trt_CreateSolidBrush(mf_rd32(p + 8));
+      else if (style == 1) h = trt_GetStockObject(5);  // BS_NULL
+      else if (style == 2) h = trt_CreateHatchBrush((int)mf_rd32(p + 12), mf_rd32(p + 8));
+      mf_table_store(pl, (int)ih, h);
+      if (h) ++pl->played;
+      else { ++pl->failed; mf_play_log(pl, "pattern brush not modeled", type); }
+      return true;
+    }
+    case 82: {  // EXTCREATEFONTINDIRECTW
+      if (!need(4 + LF_BYTES)) return false;
+      void* h = trt_CreateFontIndirectW(p + 4);
+      mf_table_store(pl, (int)mf_rd32(p), h);
+      if (h) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 40: {  // DELETEOBJECT
+      if (!need(4)) return false;
+      const u32 ih = mf_rd32(p);
+      if (!(ih & 0x80000000u)) mf_table_delete(pl, (int)ih);
+      ++pl->played;
+      return true;
+    }
+    case 41: {  // ANGLEARC
+      if (!need(24)) return false;
+      i32 x, y;
+      mf_xform_pt(pl, mf_rdi32(p), mf_rdi32(p + 4), &x, &y);
+      const u32 radius = (u32)lround(mf_rd32(p + 8) * fabs(mf_scale_x(pl)));
+      float start, sweep;
+      u32 v = mf_rd32(p + 12); memcpy(&start, &v, 4);
+      v = mf_rd32(p + 16); memcpy(&sweep, &v, 4);
+      if (trt_AngleArc(pl->hdc, x, y, radius, start, sweep)) ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 42: case 43: case 44: {  // ELLIPSE/RECTANGLE/ROUNDRECT
+      if (!need(16)) return false;
+      mf_xform_rect(pl, mf_rdi32(p), mf_rdi32(p + 4), mf_rdi32(p + 8) + 1,
+                    mf_rdi32(p + 12) + 1, r);
+      bool ok;
+      if (type == 42) ok = trt_Ellipse(pl->hdc, r[0], r[1], r[2], r[3]);
+      else if (type == 43) ok = trt_Rectangle(pl->hdc, r[0], r[1], r[2], r[3]);
+      else {
+        if (!need(24)) return false;
+        const i32 w = (i32)lround(mf_rdi32(p + 16) * fabs(mf_scale_x(pl)));
+        const i32 h = (i32)lround(mf_rdi32(p + 20) * fabs(mf_scale_y(pl)));
+        ok = trt_RoundRect(pl->hdc, r[0], r[1], r[2], r[3], w, h);
+      }
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 45: case 46: case 47: case 55: {  // ARC/CHORD/PIE/ARCTO
+      if (!need(32)) return false;
+      mf_xform_rect(pl, mf_rdi32(p), mf_rdi32(p + 4), mf_rdi32(p + 8) + 1,
+                    mf_rdi32(p + 12) + 1, r);
+      i32 sx, sy, ex, ey;
+      mf_xform_pt(pl, mf_rdi32(p + 16), mf_rdi32(p + 20), &sx, &sy);
+      mf_xform_pt(pl, mf_rdi32(p + 24), mf_rdi32(p + 28), &ex, &ey);
+      bool ok;
+      if (type == 45) ok = trt_Arc(pl->hdc, r[0], r[1], r[2], r[3], sx, sy, ex, ey);
+      else if (type == 46) ok = trt_Chord(pl->hdc, r[0], r[1], r[2], r[3], sx, sy, ex, ey);
+      else if (type == 47) ok = trt_Pie(pl->hdc, r[0], r[1], r[2], r[3], sx, sy, ex, ey);
+      else ok = trt_ArcTo(pl->hdc, r[0], r[1], r[2], r[3], sx, sy, ex, ey);
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 48: {  // SELECTPALETTE
+      if (!need(4)) return false;
+      void* h = mf_resolve_index(pl, mf_rd32(p));
+      if (h && mf_play_select(pl, h)) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 49: {  // CREATEPALETTE
+      if (!need(8)) return false;
+      const u32 ih = mf_rd32(p);
+      void* h = trt_CreatePalette(p + 4);  // LOGPALETTE follows ihPal
+      mf_table_store(pl, (int)ih, h);
+      if (h) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 50: {  // SETPALETTEENTRIES
+      if (!need(12)) return false;
+      void* h = mf_resolve_index(pl, mf_rd32(p));
+      const u32 start = mf_rd32(p + 4), count = mf_rd32(p + 8);
+      if (!h || !need(12 + count * 4)) return fail();
+      trt_SetPaletteEntries(h, start, count, p + 12);
+      ++pl->played;
+      return true;
+    }
+    case 51:  // RESIZEPALETTE
+    case 52:  // REALIZEPALETTE
+      if (type == 52) trt_RealizePalette(pl->hdc);
+      return skip_ok("palette realization is identity on an RGB raster");
+    case 53: {  // EXTFLOODFILL
+      if (!need(16)) return false;
+      i32 x, y;
+      mf_xform_pt(pl, mf_rdi32(p), mf_rdi32(p + 4), &x, &y);
+      if (trt_ExtFloodFill(pl->hdc, x, y, mf_rd32(p + 8), mf_rd32(p + 12)))
+        ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 57:  // SETARCDIRECTION
+      if (need(4) && mf_rd32(p) == 2) { ++pl->played; return true; }  // CCW
+      return fail();
+    case 59: pl->path_open = trt_BeginPath(pl->hdc) != 0; ++pl->played; return true;
+    case 60: pl->path_open = false;
+      if (trt_EndPath(pl->hdc)) ++pl->played; else ++pl->failed;
+      return true;
+    case 61: if (trt_CloseFigure(pl->hdc)) ++pl->played; else ++pl->failed; return true;
+    case 62: if (trt_FillPath(pl->hdc)) ++pl->played; else ++pl->failed; return true;
+    case 63: if (trt_StrokeAndFillPath(pl->hdc)) ++pl->played; else ++pl->failed; return true;
+    case 64: if (trt_StrokePath(pl->hdc)) ++pl->played; else ++pl->failed; return true;
+    case 65: if (trt_FlattenPath(pl->hdc)) ++pl->played; else ++pl->failed; return true;
+    case 66: return fail();  // WIDENPATH not implemented in the bridge
+    case 67: {  // SELECTCLIPPATH
+      if (!need(4)) return false;
+      if (trt_SelectClipPath(pl->hdc, mf_rdi32(p))) ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 68: pl->path_open = false; trt_AbortPath(pl->hdc); ++pl->played; return true;
+    case 71: case 72: case 73: case 74: {  // FILL/FRAME/INVERT/PAINTRGN
+      if (!need(20)) return false;
+      const u32 cb = mf_rd32(p + 16);
+      size_t off = 20;
+      void* brush = nullptr;
+      i32 fw = 0, fh = 0;
+      if (type == 71 || type == 72) {
+        if (!need(24)) return false;
+        brush = mf_resolve_index(pl, mf_rd32(p + 20));
+        off = 24;
+        if (type == 72) {
+          if (!need(32)) return false;
+          fw = (i32)lround(mf_rdi32(p + 24) * fabs(mf_scale_x(pl)));
+          fh = (i32)lround(mf_rdi32(p + 28) * fabs(mf_scale_y(pl)));
+          off = 32;
+        }
+      }
+      if (!need((u32)off + cb)) return false;
+      rg_rects logical;
+      if (!mf_parse_rgndata(p + off, cb, &logical)) return false;
+      void* region = mf_temp_region(pl, logical);
+      if (!region) { ++pl->failed; return true; }
+      bool ok;
+      if (type == 71) ok = brush && trt_FillRgn(pl->hdc, region, brush);
+      else if (type == 72) ok = brush && trt_FrameRgn(pl->hdc, region, brush, fw, fh);
+      else if (type == 73) ok = trt_InvertRgn(pl->hdc, region);
+      else ok = trt_PaintRgn(pl->hdc, region);
+      trt_DeleteObject(region);
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 75: {  // EXTSELECTCLIPRGN
+      if (!need(8)) return false;
+      const u32 cb = mf_rd32(p);
+      const i32 mode = mf_rdi32(p + 4);
+      if (cb == 0) {
+        if (trt_SelectClipRgn(pl->hdc, nullptr)) ++pl->played;
+        else ++pl->failed;
+        return true;
+      }
+      if (!need(8 + cb)) return false;
+      rg_rects logical;
+      if (!mf_parse_rgndata(p + 8, cb, &logical)) return false;
+      void* region = mf_temp_region(pl, logical);
+      if (!region) { ++pl->failed; return true; }
+      const int t = trt_ExtSelectClipRgn(pl->hdc, region, mode);
+      trt_DeleteObject(region);
+      if (t) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 76: case 77: {  // BITBLT / STRETCHBLT
+      // bounds, xDest,yDest,cxDest,cyDest, rop, xSrc,ySrc, xform, bk, usage,
+      // offBmi,cbBmi,offBits,cbBits [, cxSrc,cySrc]
+      if (!need(92)) return false;
+      const i32 dx = mf_rdi32(p + 16), dy = mf_rdi32(p + 20);
+      const i32 dw = mf_rdi32(p + 24), dh = mf_rdi32(p + 28);
+      const u32 rop = mf_rd32(p + 32);
+      const i32 sx = mf_rdi32(p + 36), sy = mf_rdi32(p + 40);
+      const u32 usage = mf_rd32(p + 72);
+      const u32 off_bmi = mf_rd32(p + 76), cb_bmi = mf_rd32(p + 80);
+      const u32 off_bits = mf_rd32(p + 84), cb_bits = mf_rd32(p + 88);
+      i32 dev[4];
+      mf_xform_rect(pl, dx, dy, dx + dw, dy + dh, dev);
+      bool ok = false;
+      if (cb_bits == 0) {
+        ok = trt_PatBlt(pl->hdc, dev[0], dev[1], dev[2] - dev[0],
+                        dev[3] - dev[1], rop);
+      } else if (off_bmi + cb_bmi <= size && off_bits + cb_bits <= size) {
+        const i32 sw = type == 77 && need(100) ? mf_rdi32(p + 92) : dw;
+        const i32 sh = type == 77 && need(100) ? mf_rdi32(p + 96) : dh;
+        ok = trt_StretchDIBits(pl->hdc, dev[0], dev[1], dev[2] - dev[0],
+                               dev[3] - dev[1], sx, sy, sw, sh,
+                               rec + off_bits, rec + off_bmi, usage, rop) != 0;
+      }
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 80: case 81: {  // SETDIBITSTODEVICE / STRETCHDIBITS
+      if (!need(64)) return false;
+      const i32 dx = mf_rdi32(p + 16), dy = mf_rdi32(p + 20);
+      const i32 sx = mf_rdi32(p + 24), sy = mf_rdi32(p + 28);
+      const i32 sw = mf_rdi32(p + 32), sh = mf_rdi32(p + 36);
+      const u32 off_bmi = mf_rd32(p + 40), cb_bmi = mf_rd32(p + 44);
+      const u32 off_bits = mf_rd32(p + 48), cb_bits = mf_rd32(p + 52);
+      const u32 usage = mf_rd32(p + 56);
+      if (off_bmi + cb_bmi > size || off_bits + cb_bits > size) return false;
+      i32 dev[4];
+      bool ok;
+      if (type == 80) {
+        const u32 start = mf_rd32(p + 60);
+        const u32 scans = need(68) ? mf_rd32(p + 64) : (u32)sh;
+        mf_xform_rect(pl, dx, dy, dx + sw, dy + sh, dev);
+        ok = trt_SetDIBitsToDevice(pl->hdc, dev[0], dev[1],
+                                   (u32)(dev[2] - dev[0]),
+                                   (u32)(dev[3] - dev[1]), sx, sy, start,
+                                   scans, rec + off_bits, rec + off_bmi,
+                                   usage) != 0;
+      } else {
+        if (!need(76)) return false;
+        const u32 rop = mf_rd32(p + 60);
+        const i32 dw = mf_rdi32(p + 64), dh = mf_rdi32(p + 68);
+        mf_xform_rect(pl, dx, dy, dx + dw, dy + dh, dev);
+        ok = trt_StretchDIBits(pl->hdc, dev[0], dev[1], dev[2] - dev[0],
+                               dev[3] - dev[1], sx, sy, sw, sh,
+                               rec + off_bits, rec + off_bmi, usage, rop) != 0;
+      }
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 83: case 84: {  // EXTTEXTOUTA/W
+      // bounds, graphicsMode, exScale, eyScale, EMRTEXT{ptl,nChars,
+      // offString,fOptions,rcl,offDx}
+      if (!need(28 + 40)) return false;
+      const u8* et = p + 28;
+      const i32 lx = mf_rdi32(et), ly = mf_rdi32(et + 4);
+      const u32 count = mf_rd32(et + 8);
+      const u32 off_str = mf_rd32(et + 12);
+      const u32 options = mf_rd32(et + 16);
+      const u32 off_dx = mf_rd32(et + 36);
+      if (count > 65536 || off_str >= size) return false;
+      if (options & 0x0010u) return fail();  // ETO_GLYPH_INDEX
+      std::vector<u16> wide(count);
+      if (type == 84) {
+        if (off_str + count * 2 > size) return false;
+        memcpy(wide.data(), rec + off_str, count * 2);
+      } else {
+        if (off_str + count > size) return false;
+        for (u32 i = 0; i < count; ++i) wide[i] = rec[off_str + i];
+      }
+      std::vector<i32> dx;
+      const i32* dxp = nullptr;
+      if (off_dx && off_dx + count * 4 <= size) {
+        dx.resize(count);
+        for (u32 i = 0; i < count; ++i)
+          dx[i] = (i32)lround(mf_rdi32(rec + off_dx + i * 4) * mf_scale_x(pl));
+        dxp = dx.data();
+      }
+      i32 x, y;
+      mf_xform_pt(pl, lx, ly, &x, &y);
+      i32 dev_rect[4];
+      const i32* rectp = nullptr;
+      if (options & 0x0006u) {
+        mf_xform_rect(pl, mf_rdi32(et + 20), mf_rdi32(et + 24),
+                      mf_rdi32(et + 28), mf_rdi32(et + 32), dev_rect);
+        rectp = dev_rect;
+      }
+      if (trt_ExtTextOutW(pl->hdc, x, y, options, rectp, wide.data(), count,
+                          dxp))
+        ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 96: case 97: {  // POLYTEXTOUTA/W
+      if (!need(24)) return false;
+      const u32 count = mf_rd32(p + 16);
+      if (count > 4096) return false;
+      bool ok = true;
+      for (u32 i = 0; i < count; ++i) {
+        const u8* et = p + 20 + i * 40;
+        if (!need(20 + (i + 1) * 40)) return false;
+        const i32 lx = mf_rdi32(et), ly = mf_rdi32(et + 4);
+        const u32 nch = mf_rd32(et + 8);
+        const u32 off_str = mf_rd32(et + 12);
+        const u32 options = mf_rd32(et + 16);
+        if (nch > 65536 || off_str >= size) return false;
+        std::vector<u16> wide(nch);
+        if (type == 97) {
+          if (off_str + nch * 2 > size) return false;
+          memcpy(wide.data(), rec + off_str, nch * 2);
+        } else {
+          if (off_str + nch > size) return false;
+          for (u32 k = 0; k < nch; ++k) wide[k] = rec[off_str + k];
+        }
+        i32 x, y;
+        mf_xform_pt(pl, lx, ly, &x, &y);
+        if (!trt_ExtTextOutW(pl->hdc, x, y, options & ~0x0006u, nullptr,
+                             wide.data(), nch, nullptr))
+          ok = false;
+      }
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 93: case 94:  // CREATEMONOBRUSH / CREATEDIBPATTERNBRUSHPT
+      if (need(4)) mf_table_store(pl, (int)mf_rd32(p), nullptr);
+      return fail();
+    case 98:  // SETICMMODE
+      return skip_ok("ICM mode ignored (no colour management on console)");
+    case 115:  // SETLAYOUT
+      if (need(4) && mf_rd32(p) == 0) { ++pl->played; return true; }
+      return fail();
+    case 120:  // SETTEXTJUSTIFICATION
+      if (need(8) && mf_rdi32(p) == 0) { ++pl->played; return true; }
+      return fail();
+    default:
+      return fail();
+  }
+}
+
+
+// Replay one WMF record (params follow the 6-byte record header).
+bool mf_play_wmf_record(mf_play* pl, const u8* rec, u32 words) {
+  const u16 fn = mf_rd16(rec + 4);
+  const u8* p = rec + 6;
+  const u32 n = words * 2 - 6;  // parameter bytes
+  auto need = [&](u32 bytes) { return n >= bytes; };
+  auto fail = [&]() {
+    ++pl->failed;
+    mf_play_log(pl, "unsupported -> skipped, picture incomplete", fn);
+    return true;
+  };
+  auto skip_ok = [&](const char* why) {
+    ++pl->skipped;
+    mf_play_log(pl, why, fn);
+    return true;
+  };
+  i32 r[4];
+  switch (fn) {
+    case 0x0000: ++pl->played; return true;  // META_EOF
+    case 0x001E: trt_SaveDC(pl->hdc); ++pl->played; return true;
+    case 0x0127:
+      if (!need(2)) return false;
+      if (mf_play_restore(pl, mf_rdi16(p))) ++pl->played; else ++pl->failed;
+      return true;
+    case 0x0102: if (need(2)) { trt_SetBkMode(pl->hdc, mf_rdi16(p)); ++pl->played; return true; } return false;
+    case 0x0103: if (need(2)) { pl->map_mode = mf_rdi16(p); ++pl->played; return true; } return false;
+    case 0x0104: if (need(2)) { trt_SetROP2(pl->hdc, mf_rdi16(p)); ++pl->played; return true; } return false;
+    case 0x0105: return skip_ok("META_SETRELABS is undefined and ignored");
+    case 0x0106: if (need(2)) { trt_SetPolyFillMode(pl->hdc, mf_rdi16(p)); ++pl->played; return true; } return false;
+    case 0x0107: if (need(2)) { trt_SetStretchBltMode(pl->hdc, mf_rdi16(p)); ++pl->played; return true; } return false;
+    case 0x0108:
+      if (need(2)) { trt_SetTextCharacterExtra(pl->hdc, mf_rdi16(p)); ++pl->played; return true; }
+      return false;
+    case 0x012E: if (need(2)) { trt_SetTextAlign(pl->hdc, mf_rd16(p)); ++pl->played; return true; } return false;
+    case 0x0201: if (need(4)) { trt_SetBkColor(pl->hdc, mf_rd32(p)); ++pl->played; return true; } return false;
+    case 0x0209: if (need(4)) { trt_SetTextColor(pl->hdc, mf_rd32(p)); ++pl->played; return true; } return false;
+    case 0x020A:  // SETTEXTJUSTIFICATION (extra, break count)
+      if (need(4) && mf_rdi16(p + 2) == 0) { ++pl->played; return true; }
+      return fail();
+    case 0x020B: case 0x020C: case 0x020D: case 0x020E:
+    case 0x020F: case 0x0211: {  // window/viewport org/ext + offsets
+      if (!need(4)) return false;
+      const i32 y = mf_rdi16(p), x = mf_rdi16(p + 2);
+      if (fn == 0x020B) { pl->win_org_x = x; pl->win_org_y = y; }
+      if (fn == 0x020C) { pl->win_ext_x = x; pl->win_ext_y = y; }
+      if (fn == 0x020D) { pl->vp_org_x = x; pl->vp_org_y = y; }
+      if (fn == 0x020E) { pl->vp_ext_x = x; pl->vp_ext_y = y; }
+      if (fn == 0x020F) { pl->win_org_x += x; pl->win_org_y += y; }
+      if (fn == 0x0211) { pl->vp_org_x += x; pl->vp_org_y += y; }
+      ++pl->played;
+      return true;
+    }
+    case 0x0410: case 0x0412: {  // SCALEWINDOW/VIEWPORTEXT
+      if (!need(8)) return false;
+      const i32 yd = mf_rdi16(p), yn = mf_rdi16(p + 2);
+      const i32 xd = mf_rdi16(p + 4), xn = mf_rdi16(p + 6);
+      if (!xd || !yd) return fail();
+      if (fn == 0x0410) {
+        pl->win_ext_x *= (double)xn / xd;
+        pl->win_ext_y *= (double)yn / yd;
+      } else {
+        pl->vp_ext_x *= (double)xn / xd;
+        pl->vp_ext_y *= (double)yn / yd;
+      }
+      ++pl->played;
+      return true;
+    }
+    case 0x0213: case 0x0214: {  // LINETO / MOVETO (y, x)
+      if (!need(4)) return false;
+      const i32 ly = mf_rdi16(p), lx = mf_rdi16(p + 2);
+      i32 x, y;
+      mf_xform_pt(pl, lx, ly, &x, &y);
+      const bool ok = fn == 0x0214 ? trt_MoveToEx(pl->hdc, x, y, nullptr)
+                                   : trt_LineTo(pl->hdc, x, y);
+      pl->cur_x = lx; pl->cur_y = ly;
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0220: {  // OFFSETCLIPRGN (y, x)
+      if (!need(4)) return false;
+      const i32 dy = (i32)lround(mf_rdi16(p) * mf_scale_y(pl));
+      const i32 dx = (i32)lround(mf_rdi16(p + 2) * mf_scale_x(pl));
+      if (trt_OffsetClipRgn(pl->hdc, dx, dy)) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0415: case 0x0416: {  // EXCLUDE/INTERSECTCLIPRECT (b,r,t,l)
+      if (!need(8)) return false;
+      mf_xform_rect(pl, mf_rdi16(p + 6), mf_rdi16(p + 4), mf_rdi16(p + 2),
+                    mf_rdi16(p), r);
+      const int t = fn == 0x0416
+                        ? trt_IntersectClipRect(pl->hdc, r[0], r[1], r[2], r[3])
+                        : trt_ExcludeClipRect(pl->hdc, r[0], r[1], r[2], r[3]);
+      if (t) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0418: case 0x041B: {  // ELLIPSE / RECTANGLE (b,r,t,l)
+      if (!need(8)) return false;
+      mf_xform_rect(pl, mf_rdi16(p + 6), mf_rdi16(p + 4), mf_rdi16(p + 2),
+                    mf_rdi16(p), r);
+      const bool ok = fn == 0x0418
+                          ? trt_Ellipse(pl->hdc, r[0], r[1], r[2], r[3])
+                          : trt_Rectangle(pl->hdc, r[0], r[1], r[2], r[3]);
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x061C: {  // ROUNDRECT (h,w,b,r,t,l)
+      if (!need(12)) return false;
+      mf_xform_rect(pl, mf_rdi16(p + 10), mf_rdi16(p + 8), mf_rdi16(p + 6),
+                    mf_rdi16(p + 4), r);
+      const i32 w = (i32)lround(mf_rdi16(p + 2) * fabs(mf_scale_x(pl)));
+      const i32 h = (i32)lround(mf_rdi16(p) * fabs(mf_scale_y(pl)));
+      if (trt_RoundRect(pl->hdc, r[0], r[1], r[2], r[3], w, h)) ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 0x0817: case 0x081A: case 0x0830: {  // ARC/PIE/CHORD
+      if (!need(16)) return false;
+      mf_xform_rect(pl, mf_rdi16(p + 14), mf_rdi16(p + 12), mf_rdi16(p + 10),
+                    mf_rdi16(p + 8), r);
+      i32 sx, sy, ex, ey;
+      mf_xform_pt(pl, mf_rdi16(p + 6), mf_rdi16(p + 4), &sx, &sy);
+      mf_xform_pt(pl, mf_rdi16(p + 2), mf_rdi16(p), &ex, &ey);
+      bool ok;
+      if (fn == 0x0817) ok = trt_Arc(pl->hdc, r[0], r[1], r[2], r[3], sx, sy, ex, ey);
+      else if (fn == 0x081A) ok = trt_Pie(pl->hdc, r[0], r[1], r[2], r[3], sx, sy, ex, ey);
+      else ok = trt_Chord(pl->hdc, r[0], r[1], r[2], r[3], sx, sy, ex, ey);
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0324: case 0x0325: {  // POLYGON / POLYLINE
+      if (!need(2)) return false;
+      const u32 count = mf_rd16(p);
+      if (!need(2 + count * 4)) return false;
+      std::vector<i32> pts((size_t)count * 2);
+      for (u32 i = 0; i < count; ++i) {
+        pts[i * 2] = mf_rdi16(p + 2 + i * 4);
+        pts[i * 2 + 1] = mf_rdi16(p + 4 + i * 4);
+      }
+      auto dev = mf_xform_pts(pl, pts.data(), (int)count);
+      const bool ok = fn == 0x0324
+                          ? trt_Polygon(pl->hdc, dev.data(), (int)count)
+                          : trt_Polyline(pl->hdc, dev.data(), (int)count);
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0538: {  // POLYPOLYGON
+      if (!need(2)) return false;
+      const u32 npoly = mf_rd16(p);
+      if (!need(2 + npoly * 2)) return false;
+      u32 total = 0;
+      for (u32 i = 0; i < npoly; ++i) total += mf_rd16(p + 2 + i * 2);
+      if (!need(2 + npoly * 2 + total * 4)) return false;
+      const u8* points = p + 2 + npoly * 2;
+      u32 off = 0;
+      bool ok = true;
+      for (u32 i = 0; i < npoly; ++i) {
+        const u32 c = mf_rd16(p + 2 + i * 2);
+        std::vector<i32> pts((size_t)c * 2);
+        for (u32 k = 0; k < c; ++k) {
+          pts[k * 2] = mf_rdi16(points + (off + k) * 4);
+          pts[k * 2 + 1] = mf_rdi16(points + (off + k) * 4 + 2);
+        }
+        auto dev = mf_xform_pts(pl, pts.data(), (int)c);
+        if (c >= 2 && !trt_Polygon(pl->hdc, dev.data(), (int)c)) ok = false;
+        off += c;
+      }
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0521: {  // TEXTOUT: count, string, y, x
+      if (!need(2)) return false;
+      const i32 count = mf_rdi16(p);
+      if (count < 0 || !need(2 + ((u32)count + 1) / 2 * 2 + 4)) return false;
+      const u8* str = p + 2;
+      const u8* yx = str + ((count + 1) / 2) * 2;
+      std::vector<u16> wide((size_t)count);
+      for (i32 i = 0; i < count; ++i) wide[(size_t)i] = str[i];
+      i32 x, y;
+      mf_xform_pt(pl, mf_rdi16(yx + 2), mf_rdi16(yx), &x, &y);
+      if (trt_TextOutW(pl->hdc, x, y, wide.data(), count)) ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 0x0A32: {  // EXTTEXTOUT: y, x, count, options, [rect], string, [dx]
+      if (!need(8)) return false;
+      const i32 ly = mf_rdi16(p), lx = mf_rdi16(p + 2);
+      const i32 count = mf_rdi16(p + 4);
+      const u32 options = mf_rd16(p + 6);
+      if (count < 0 || count > 32767) return false;
+      size_t off = 8;
+      i32 dev_rect[4];
+      const i32* rectp = nullptr;
+      if (options & 0x0006u) {
+        if (!need((u32)off + 8)) return false;
+        mf_xform_rect(pl, mf_rdi16(p + off), mf_rdi16(p + off + 2),
+                      mf_rdi16(p + off + 4), mf_rdi16(p + off + 6), dev_rect);
+        rectp = dev_rect;
+        off += 8;
+      }
+      if (!need((u32)off + (u32)count)) return false;
+      std::vector<u16> wide((size_t)count);
+      for (i32 i = 0; i < count; ++i) wide[(size_t)i] = p[off + i];
+      off += ((size_t)count + 1) / 2 * 2;
+      std::vector<i32> dx;
+      const i32* dxp = nullptr;
+      if (need((u32)off + (u32)count * 2) && off + (size_t)count * 2 <= n) {
+        dx.resize((size_t)count);
+        for (i32 i = 0; i < count; ++i)
+          dx[(size_t)i] =
+              (i32)lround(mf_rdi16(p + off + i * 2) * mf_scale_x(pl));
+        dxp = dx.data();
+      }
+      i32 x, y;
+      mf_xform_pt(pl, lx, ly, &x, &y);
+      if (trt_ExtTextOutW(pl->hdc, x, y, options, rectp, wide.data(),
+                          (u32)count, dxp))
+        ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 0x061D: {  // PATBLT: rop, h, w, y, x
+      if (!need(12)) return false;
+      const u32 rop = mf_rd32(p);
+      mf_xform_rect(pl, mf_rdi16(p + 10), mf_rdi16(p + 8),
+                    mf_rdi16(p + 10) + mf_rdi16(p + 6),
+                    mf_rdi16(p + 8) + mf_rdi16(p + 4), r);
+      if (trt_PatBlt(pl->hdc, r[0], r[1], r[2] - r[0], r[3] - r[1], rop))
+        ++pl->played;
+      else ++pl->failed;
+      return true;
+    }
+    case 0x041F: {  // SETPIXEL: color, y, x
+      if (!need(8)) return false;
+      i32 x, y;
+      mf_xform_pt(pl, mf_rdi16(p + 6), mf_rdi16(p + 4), &x, &y);
+      trt_SetPixel(pl->hdc, x, y, mf_rd32(p));
+      ++pl->played;
+      return true;
+    }
+    case 0x0419: case 0x0548: {  // FLOODFILL / EXTFLOODFILL
+      const bool ext = fn == 0x0548;
+      if (!need(ext ? 10 : 8)) return false;
+      const u32 mode = ext ? mf_rd16(p) : 0;
+      const u32 color = mf_rd32(p + (ext ? 2 : 0));
+      i32 x, y;
+      mf_xform_pt(pl, mf_rdi16(p + (ext ? 8 : 6)), mf_rdi16(p + (ext ? 6 : 4)),
+                  &x, &y);
+      const bool ok = ext ? trt_ExtFloodFill(pl->hdc, x, y, color, mode)
+                          : trt_FloodFill(pl->hdc, x, y, color);
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x012D: case 0x0234: {  // SELECTOBJECT / SELECTPALETTE
+      if (!need(2)) return false;
+      void* h = mf_resolve_index(pl, mf_rd16(p));
+      if (h && mf_play_select(pl, h)) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x01F0:  // DELETEOBJECT
+      if (!need(2)) return false;
+      if (!(mf_rd16(p) & 0x8000u)) mf_table_delete(pl, mf_rd16(p));
+      ++pl->played;
+      return true;
+    case 0x012C: {  // SELECTCLIPREGION
+      if (!need(2)) return false;
+      void* h = mf_table_get(pl, mf_rd16(p));
+      gdi_obj* o = h ? obj_by_handle((u32)(uintptr_t)h) : nullptr;
+      if (!o || o->type != TRT_GDI_OBJ_REGION) { ++pl->failed; return true; }
+      void* region = mf_temp_region(pl, rg_get(o));
+      const int t = region ? trt_SelectClipRgn(pl->hdc, region) : 0;
+      if (region) trt_DeleteObject(region);
+      if (t) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0228: case 0x0429: case 0x012A: case 0x012B: {  // region paint
+      void* brush = nullptr;
+      int ridx = -1;
+      i32 fw = 0, fh = 0;
+      if (fn == 0x0228) {
+        if (!need(4)) return false;
+        brush = mf_resolve_index(pl, mf_rd16(p));
+        ridx = mf_rd16(p + 2);
+      } else if (fn == 0x0429) {
+        if (!need(8)) return false;
+        fh = (i32)lround(mf_rdi16(p) * fabs(mf_scale_y(pl)));
+        fw = (i32)lround(mf_rdi16(p + 2) * fabs(mf_scale_x(pl)));
+        brush = mf_resolve_index(pl, mf_rd16(p + 4));
+        ridx = mf_rd16(p + 6);
+      } else {
+        if (!need(2)) return false;
+        ridx = mf_rd16(p);
+      }
+      void* h = mf_table_get(pl, ridx);
+      gdi_obj* o = h ? obj_by_handle((u32)(uintptr_t)h) : nullptr;
+      if (!o || o->type != TRT_GDI_OBJ_REGION) { ++pl->failed; return true; }
+      void* region = mf_temp_region(pl, rg_get(o));
+      if (!region) { ++pl->failed; return true; }
+      bool ok;
+      if (fn == 0x0228) ok = brush && trt_FillRgn(pl->hdc, region, brush);
+      else if (fn == 0x0429) ok = brush && trt_FrameRgn(pl->hdc, region, brush, fw, fh);
+      else if (fn == 0x012A) ok = trt_InvertRgn(pl->hdc, region);
+      else ok = trt_PaintRgn(pl->hdc, region);
+      trt_DeleteObject(region);
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x02FA: {  // CREATEPENINDIRECT: style, width x/y, color
+      if (!need(10)) return false;
+      i32 width = (i32)lround(mf_rdi16(p + 2) * fabs(mf_scale_x(pl)));
+      void* h = trt_CreatePen(mf_rd16(p) & 0xFF, width, mf_rd32(p + 6));
+      mf_table_store(pl, mf_table_free_slot(pl), h);
+      if (h) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x02FC: {  // CREATEBRUSHINDIRECT: style, color, hatch
+      if (!need(8)) return false;
+      const u16 style = mf_rd16(p);
+      void* h = nullptr;
+      if (style == 0) h = trt_CreateSolidBrush(mf_rd32(p + 2));
+      else if (style == 1) h = trt_GetStockObject(5);
+      else if (style == 2) h = trt_CreateHatchBrush(mf_rd16(p + 6), mf_rd32(p + 2));
+      mf_table_store(pl, mf_table_free_slot(pl), h);
+      if (h) ++pl->played;
+      else { ++pl->failed; mf_play_log(pl, "pattern brush not modeled", fn); }
+      return true;
+    }
+    case 0x02FB: {  // CREATEFONTINDIRECT: LOGFONT16
+      if (!need(50)) return false;
+      u8 logfontw[LF_BYTES] = {};
+      i32* lf = (i32*)logfontw;
+      for (int i = 0; i < 5; ++i) lf[i] = mf_rdi16(p + i * 2);
+      memcpy(logfontw + 20, p + 10, 8);
+      u16* face = (u16*)(logfontw + 28);
+      for (int i = 0; i < 31 && p[18 + i]; ++i) face[i] = p[18 + i];
+      void* h = trt_CreateFontIndirectW(logfontw);
+      mf_table_store(pl, mf_table_free_slot(pl), h);
+      if (h) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x06FF: {  // CREATEREGION
+      // nextInChain, ObjectType=6, ObjectCount, RegionSize, ScanCount,
+      // maxScan, bounds, scans{count, top, bottom, x-pairs}
+      if (!need(22) || mf_rd16(p + 2) != 6) return false;
+      const i32 scan_count = mf_rdi16(p + 10);
+      if (scan_count < 0 || scan_count > 32767) return false;
+      rg_rects logical;
+      size_t off = 22;
+      for (i32 i = 0; i < scan_count; ++i) {
+        if (!need((u32)off + 6)) return false;
+        const u32 count = mf_rd16(p + off);
+        const i32 top = mf_rdi16(p + off + 2);
+        const i32 bottom = mf_rdi16(p + off + 4);
+        if (count % 2 || !need((u32)off + 6 + count * 2)) return false;
+        for (u32 k = 0; k + 1 < count; k += 2) {
+          const i32 l = mf_rdi16(p + off + 6 + k * 2);
+          const i32 rr = mf_rdi16(p + off + 8 + k * 2);
+          if (rr > l && bottom > top)
+            logical.push_back(rg_rect{l, top, rr, bottom});
+        }
+        off += 6 + count * 2;
+      }
+      const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
+      void* h = nullptr;
+      if (slot >= 0) {
+        rg_store(&g_objs[slot], rg_normalize(std::move(logical)));
+        h = make_handle(slot);
+      }
+      mf_table_store(pl, mf_table_free_slot(pl), h);
+      if (h) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x00F7: {  // CREATEPALETTE: LOGPALETTE16
+      if (!need(4)) return false;
+      void* h = trt_CreatePalette(p);
+      mf_table_store(pl, mf_table_free_slot(pl), h);
+      if (h) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0035:  // REALIZEPALETTE
+      trt_RealizePalette(pl->hdc);
+      return skip_ok("palette realization is identity on an RGB raster");
+    case 0x0037: {  // SETPALENTRIES: start, count, entries
+      if (!need(4)) return false;
+      const u32 start = mf_rd16(p), count = mf_rd16(p + 2);
+      if (!need(4 + count * 4)) return false;
+      if (pl->sel[5])
+        trt_SetPaletteEntries(pl->sel[5], start, count, p + 4);
+      ++pl->played;
+      return true;
+    }
+    case 0x0139:  // RESIZEPALETTE
+    case 0x0436:  // ANIMATEPALETTE
+      return skip_ok("palette entries do not affect RGB raster colours");
+    case 0x0231:  // SETMAPPERFLAGS
+      return skip_ok("font mapper flags ignored");
+    case 0x0149:  // SETLAYOUT
+      if (need(2) && mf_rd16(p) == 0) { ++pl->played; return true; }
+      return fail();
+    case 0x0142: case 0x01F9:  // DIBCREATEPATTERNBRUSH / CREATEPATTERNBRUSH
+      mf_table_store(pl, mf_table_free_slot(pl), nullptr);
+      return fail();
+    case 0x0922: case 0x0940: {  // BITBLT / DIBBITBLT
+      // rop, ySrc, xSrc, height, width, yDest, xDest [, DIB]
+      if (!need(16)) return false;
+      const u32 rop = mf_rd32(p);
+      const i32 sy = mf_rdi16(p + 4), sx = mf_rdi16(p + 6);
+      const i32 hh = mf_rdi16(p + 8), ww = mf_rdi16(p + 10);
+      const i32 dy = mf_rdi16(p + 12), dx = mf_rdi16(p + 14);
+      mf_xform_rect(pl, dx, dy, dx + ww, dy + hh, r);
+      bool ok;
+      if (fn == 0x0940 && need(16 + 40)) {
+        const u8* bmi = p + 16;
+        const u32 hdr = mf_rd32(bmi);
+        const u16 bpp = hdr >= 16 ? mf_rd16(bmi + 14) : 0;
+        const u32 colors = bpp <= 8 ? (1u << bpp) : 0;
+        const u8* bits = bmi + hdr + colors * 4;
+        ok = bits < p + n &&
+             trt_StretchDIBits(pl->hdc, r[0], r[1], r[2] - r[0], r[3] - r[1],
+                               sx, sy, ww, hh, bits, bmi, 0, rop) != 0;
+      } else {
+        ok = trt_PatBlt(pl->hdc, r[0], r[1], r[2] - r[0], r[3] - r[1], rop);
+      }
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    case 0x0B41: case 0x0F43: {  // DIBSTRETCHBLT / STRETCHDIB
+      // rop, usage, srcH, srcW, ySrc, xSrc, destH, destW, yDest, xDest, DIB
+      if (!need(22 + 40)) return false;
+      const u32 rop = mf_rd32(p);
+      const u32 usage = mf_rd16(p + 4);
+      const i32 sh = mf_rdi16(p + 6), sw = mf_rdi16(p + 8);
+      const i32 sy = mf_rdi16(p + 10), sx = mf_rdi16(p + 12);
+      const i32 dh = mf_rdi16(p + 14), dw = mf_rdi16(p + 16);
+      const i32 dy = mf_rdi16(p + 18), dx = mf_rdi16(p + 20);
+      const u8* bmi = p + 22;
+      const u32 hdr = mf_rd32(bmi);
+      const u16 bpp = hdr >= 16 ? mf_rd16(bmi + 14) : 0;
+      const u32 colors = bpp <= 8 ? (1u << bpp) : 0;
+      const u8* bits = bmi + hdr + colors * 4;
+      mf_xform_rect(pl, dx, dy, dx + dw, dy + dh, r);
+      const bool ok =
+          bits < p + n &&
+          trt_StretchDIBits(pl->hdc, r[0], r[1], r[2] - r[0], r[3] - r[1], sx,
+                            sy, sw, sh, bits, bmi, usage, rop) != 0;
+      if (ok) ++pl->played; else ++pl->failed;
+      return true;
+    }
+    default:
+      return fail();
+  }
+}
+
+// ---- metafile API ---------------------------------------------------------
+static std::vector<u16> mf_widen(const char* s) {
+  std::vector<u16> out;
+  if (s) while (*s) out.push_back((u16)(u8)*s++);
+  return out;
+}
+static std::vector<u16> mf_wide_copy(const u16* s) {
+  std::vector<u16> out;
+  if (s) while (*s) out.push_back(*s++);
+  return out;
+}
+
+// Resolve a guest path to a host path through the VFS. A plain relative
+// path with no parent references falls back to the host cwd (the same
+// fallback the AVI bridge uses) so memory-metafile round-trips through a
+// file work in the offline harness where no drive is mounted.
+bool mf_host_path(const std::vector<u16>& guest_w, bool for_write,
+                  char* out, size_t cap) {
+  if (guest_w.empty()) return false;
+  std::vector<u16> z = guest_w;
+  z.push_back(0);
+  if (trt_vfs_resolve_utf16_rw(z.data(), for_write ? 1 : 0, out, cap) == 0)
+    return true;
+  std::string narrow;
+  for (u16 c : guest_w) {
+    if (c > 127) return false;
+    narrow.push_back(c == '\\' ? '/' : (char)c);
+  }
+  if (narrow.empty() || narrow[0] == '/' ||
+      narrow.find("..") != std::string::npos ||
+      narrow.find(':') != std::string::npos)
+    return false;
+  snprintf(out, cap, "%s", narrow.c_str());
+  return true;
+}
+
+bool mf_write_file(const std::vector<u16>& guest_w,
+                   const std::vector<u8>& bytes) {
+  char host[1024];
+  if (!mf_host_path(guest_w, true, host, sizeof(host))) return false;
+  FILE* f = fopen(host, "wb");
+  if (!f) return false;
+  const bool ok = bytes.empty() ||
+                  fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+  return fclose(f) == 0 && ok;
+}
+
+bool mf_read_file(const std::vector<u16>& guest_w, std::vector<u8>* out) {
+  char host[1024];
+  if (!mf_host_path(guest_w, false, host, sizeof(host))) return false;
+  FILE* f = fopen(host, "rb");
+  if (!f) return false;
+  out->clear();
+  u8 buf[8192];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+    out->insert(out->end(), buf, buf + n);
+    if (out->size() > (64u << 20)) { fclose(f); return false; }
+  }
+  fclose(f);
+  return !out->empty();
+}
+
+// Build the final byte stream (header + records + EOF) for a recording.
+static std::vector<u8> mf_finalize(mf_rec_state* st) {
+  std::vector<u8> out;
+  if (st->enh) {
+    // ENHMETAHEADER (88 bytes) + description, then records, then EOF.
+    const u32 desc_bytes = (u32)st->desc_w.size() * 2;
+    const u32 hdr_size = 88 + ((desc_bytes + 3) & ~3u);
+    mf_buf h;
+    h.u32v(1);                            // EMR_HEADER
+    h.u32v(hdr_size);
+    i32 bounds[4] = {0, 0, 0, 0};
+    if (st->has_bounds) memcpy(bounds, st->bounds, sizeof(bounds));
+    // rclBounds is inclusive on the right/bottom.
+    h.i32v(bounds[0]); h.i32v(bounds[1]);
+    h.i32v(bounds[2] - 1); h.i32v(bounds[3] - 1);
+    i32 frame[4];
+    if (st->has_frame) {
+      memcpy(frame, st->frame, sizeof(frame));
+    } else {
+      // 0.01 mm at 96 dpi: px * 2540 / 96.
+      frame[0] = bounds[0] * 2540 / 96;
+      frame[1] = bounds[1] * 2540 / 96;
+      frame[2] = bounds[2] * 2540 / 96;
+      frame[3] = bounds[3] * 2540 / 96;
+    }
+    h.rect(frame);
+    h.u32v(0x464D4520u);                  // " EMF"
+    h.u32v(0x00010000u);                  // nVersion
+    const u32 total = hdr_size + (u32)st->recs.size() + 20;
+    h.u32v(total);                        // nBytes
+    h.u32v((u32)st->n_records + 2);       // nRecords (header + EOF)
+    h.u16v((u16)st->next_obj);            // nHandles
+    h.u16v(0);                            // sReserved
+    h.u32v(desc_bytes ? (u32)st->desc_w.size() : 0);  // nDescription
+    h.u32v(desc_bytes ? 88 : 0);          // offDescription
+    h.u32v(0);                            // nPalEntries
+    h.i32v(1920); h.i32v(1080);           // szlDevice
+    h.i32v(508); h.i32v(286);             // szlMillimeters (96 dpi)
+    if (desc_bytes) {
+      h.bytes(st->desc_w.data(), desc_bytes);
+      h.pad4();
+    }
+    out = h.b;
+    out.insert(out.end(), st->recs.begin(), st->recs.end());
+    mf_buf eof;
+    eof.u32v(0); eof.u32v(0); eof.u32v(20);
+    mf_rec_state tmp;
+    tmp.enh = true;
+    mf_emf_rec(&tmp, 14, eof);            // EMR_EOF
+    out.insert(out.end(), tmp.recs.begin(), tmp.recs.end());
+    return out;
+  }
+  // WMF: METAHEADER (18 bytes) + records + META_EOF.
+  mf_buf h;
+  h.u16v(1);                              // mtType = memory metafile
+  h.u16v(9);                              // mtHeaderSize (words)
+  h.u16v(0x0300);                         // mtVersion
+  const u32 total_words = 9 + (u32)(st->recs.size() / 2) + 3;
+  h.u32v(total_words);                    // mtSize (words)
+  h.u16v((u16)st->next_obj);              // mtNoObjects
+  h.u32v((u32)(st->max_record_words > 3 ? st->max_record_words : 3));
+  h.u16v(0);                              // mtNoParameters
+  out = h.b;
+  out.insert(out.end(), st->recs.begin(), st->recs.end());
+  mf_buf eof;
+  mf_rec_state tmp;
+  mf_wmf_rec(&tmp, 0x0000, eof);          // META_EOF
+  out.insert(out.end(), tmp.recs.begin(), tmp.recs.end());
+  return out;
+}
+
+void* mf_create_recording(bool enh, const std::vector<u16>& filename_w,
+                          const i32* frame, const std::vector<u16>& desc_w) {
+  void* hdc = trt_user32_dc_alloc();
+  if (!hdc) return nullptr;
+  mf_rec_state* st = new mf_rec_state();
+  st->hdc = hdc;
+  st->enh = enh;
+  st->filename_w = filename_w;
+  st->desc_w = desc_w;
+  st->next_obj = enh ? 1 : 0;  // EMF handle indices start at 1, WMF at 0
+  if (frame) {
+    memcpy(st->frame, frame, sizeof(st->frame));
+    st->has_frame = true;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_mf_rec_mu);
+    int slot = -1;
+    for (int i = 0; i < MF_MAX_RECS; ++i)
+      if (!g_mf_recs[i]) { slot = i; break; }
+    if (slot < 0) {
+      delete st;
+      trt_user32_dc_release(hdc);
+      log_line("gdi32: metafile recording table full -> NULL");
+      return nullptr;
+    }
+    g_mf_recs[slot] = st;
+  }
+  char line[128];
+  snprintf(line, sizeof(line), "gdi32: %s recording DC %p created",
+           enh ? "CreateEnhMetaFile" : "CreateMetaFile", hdc);
+  log_line(line);
+  return hdc;
+}
+
+void* mf_close_recording(void* hdc, bool enh) {
+  mf_rec_state* st = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mf_rec_mu);
+    for (int i = 0; i < MF_MAX_RECS; ++i) {
+      if (g_mf_recs[i] && g_mf_recs[i]->hdc == hdc) {
+        st = g_mf_recs[i];
+        g_mf_recs[i] = nullptr;
+        break;
+      }
+    }
+  }
+  if (!st || st->enh != enh) {
+    if (st) {  // wrong close flavour: put it back, fail named
+      std::lock_guard<std::mutex> lk(g_mf_rec_mu);
+      for (int i = 0; i < MF_MAX_RECS; ++i)
+        if (!g_mf_recs[i]) { g_mf_recs[i] = st; break; }
+    }
+    char line[128];
+    snprintf(line, sizeof(line), "gdi32: %s(%p) -> NULL (not a %s DC)",
+             enh ? "CloseEnhMetaFile" : "CloseMetaFile", hdc,
+             enh ? "enhanced metafile" : "metafile");
+    log_line(line);
+    return nullptr;
+  }
+  std::vector<u8> bytes = mf_finalize(st);
+  i32 bounds[4] = {0, 0, 0, 0};
+  i32 frame[4] = {0, 0, 0, 0};
+  const bool has_bounds = st->has_bounds;
+  const bool has_frame = st->has_frame;
+  if (has_bounds) memcpy(bounds, st->bounds, sizeof(bounds));
+  if (has_frame) memcpy(frame, st->frame, sizeof(frame));
+  std::string desc;
+  for (u16 c : st->desc_w) desc.push_back(c < 128 ? (char)c : '?');
+  const bool incomplete = st->incomplete;
+  const int n_records = st->n_records;
+  if (!st->filename_w.empty() && !mf_write_file(st->filename_w, bytes)) {
+    log_line("gdi32: CloseMetaFile -> NULL (could not write metafile file)");
+    delete st;
+    trt_gdi_forget_dc(hdc);
+    trt_user32_dc_release(hdc);
+    return nullptr;
+  }
+  delete st;
+  trt_gdi_forget_dc(hdc);
+  trt_user32_dc_release(hdc);
+  void* handle = mf_store(std::move(bytes), enh, desc,
+                          has_bounds ? bounds : nullptr,
+                          has_frame ? frame : nullptr);
+  char line[192];
+  snprintf(line, sizeof(line),
+           "gdi32: %s -> %p (%d records%s)", enh ? "CloseEnhMetaFile" : "CloseMetaFile",
+           handle, n_records,
+           incomplete ? ", INCOMPLETE: some calls were not recordable" : "");
+  log_line(line);
+  return handle;
+}
+
 void* TRT_GUEST_ABI trt_CreateMetaFileA(const char* f) {
-  (void)f; GDI_NAMED_NULL("CreateMetaFileA", "no metafile recording on console");
+  return mf_create_recording(false, mf_widen(f), nullptr, {});
 }
 void* TRT_GUEST_ABI trt_CreateMetaFileW(const u16* f) {
-  (void)f; GDI_NAMED_NULL("CreateMetaFileW", "no metafile recording on console");
+  return mf_create_recording(false, mf_wide_copy(f), nullptr, {});
 }
 void* TRT_GUEST_ABI trt_CloseMetaFile(void* hdc) {
-  (void)hdc; GDI_NAMED_NULL("CloseMetaFile", "no metafile DC exists");
+  return mf_close_recording(hdc, false);
 }
 int TRT_GUEST_ABI trt_DeleteMetaFile(void* hmf) {
-  (void)hmf; GDI_NAMED_ZERO("DeleteMetaFile", "no metafile objects exist");
+  mf_obj* o = mf_by_handle(hmf);
+  if (!o || o->enh) {
+    log_line("gdi32: DeleteMetaFile -> FALSE (not a WMF handle)");
+    return 0;
+  }
+  std::lock_guard<std::mutex> lk(g_mf_mu);
+  *o = mf_obj();
+  return 1;
+}
+static void* mf_get_file(const std::vector<u16>& filename_w, bool enh,
+                         const char* fn) {
+  std::vector<u8> bytes;
+  if (!mf_read_file(filename_w, &bytes)) {
+    char line[144];
+    snprintf(line, sizeof(line), "gdi32: %s -> NULL (file not readable)", fn);
+    log_line(line);
+    return nullptr;
+  }
+  i32 bounds[4] = {0, 0, 0, 0};
+  i32 frame[4] = {0, 0, 0, 0};
+  bool ok;
+  if (enh) {
+    ok = mf_validate_emf(bytes, nullptr, nullptr, bounds, frame);
+    // Header bounds are inclusive; store exclusive for playback scaling.
+    bounds[2] += 1;
+    bounds[3] += 1;
+  } else {
+    ok = mf_validate_wmf(bytes, nullptr, nullptr, nullptr, bounds);
+  }
+  if (!ok) {
+    char line[144];
+    snprintf(line, sizeof(line), "gdi32: %s -> NULL (not a valid %s file)",
+             fn, enh ? "EMF" : "WMF");
+    log_line(line);
+    return nullptr;
+  }
+  return mf_store(std::move(bytes), enh, "", bounds,
+                  enh ? frame : nullptr);
 }
 void* TRT_GUEST_ABI trt_GetMetaFileA(const char* f) {
-  (void)f; GDI_NAMED_NULL("GetMetaFileA", "no metafile playback on console");
+  if (!f) return nullptr;
+  return mf_get_file(mf_widen(f), false, "GetMetaFileA");
 }
 void* TRT_GUEST_ABI trt_GetMetaFileW(const u16* f) {
-  (void)f; GDI_NAMED_NULL("GetMetaFileW", "no metafile playback on console");
+  if (!f) return nullptr;
+  return mf_get_file(mf_wide_copy(f), false, "GetMetaFileW");
 }
 int TRT_GUEST_ABI trt_PlayMetaFile(void* hdc, void* hmf) {
-  (void)hdc; (void)hmf;
-  GDI_NAMED_ZERO("PlayMetaFile", "no metafile playback on console");
+  mf_obj* o = mf_by_handle(hmf);
+  if (!o || o->enh || !trt_user32_dc_is_valid(hdc)) {
+    log_line("gdi32: PlayMetaFile -> FALSE (bad DC or not a WMF handle)");
+    return 0;
+  }
+  const std::vector<u8> bytes = o->bytes;
+  const i32 bbox[4] = {o->bounds[0], o->bounds[1], o->bounds[2], o->bounds[3]};
+  const bool has_bbox = o->has_bounds && bbox[2] > bbox[0] && bbox[3] > bbox[1];
+  mf_play pl;
+  mf_play_begin(&pl, hdc, false);
+  if (has_bbox) {
+    // Placeable WMF: play into its bounding box (twips -> px at 96 dpi).
+    pl.vp_org_x = 0;
+    pl.vp_org_y = 0;
+    pl.vp_ext_x = (bbox[2] - bbox[0]) * 96.0 / 1440.0;
+    pl.vp_ext_y = (bbox[3] - bbox[1]) * 96.0 / 1440.0;
+    pl.win_org_x = bbox[0];
+    pl.win_org_y = bbox[1];
+    pl.win_ext_x = bbox[2] - bbox[0];
+    pl.win_ext_y = bbox[3] - bbox[1];
+  }
+  size_t off = 0;
+  if (bytes.size() >= 22 && mf_rd32(bytes.data()) == 0x9AC6CDD7u) off = 22;
+  if (bytes.size() < off + 18) { mf_play_end(&pl); return 0; }
+  size_t pos = off + (size_t)mf_rd16(bytes.data() + off + 2) * 2;
+  bool valid = true;
+  while (pos + 6 <= bytes.size()) {
+    const u32 words = mf_rd32(bytes.data() + pos);
+    const u16 fn = mf_rd16(bytes.data() + pos + 4);
+    if (words < 3 || pos + (size_t)words * 2 > bytes.size()) {
+      valid = false;
+      break;
+    }
+    if (!mf_play_wmf_record(&pl, bytes.data() + pos, words)) {
+      valid = false;
+      break;
+    }
+    pos += (size_t)words * 2;
+    if (fn == 0) break;
+  }
+  const int rc = mf_play_end(&pl);
+  return valid ? rc : 0;
 }
 int TRT_GUEST_ABI trt_EnumMetaFile(void* hdc, void* hmf, void* fn, void* lp) {
-  (void)hdc; (void)hmf; (void)fn; (void)lp;
-  GDI_NAMED_ZERO("EnumMetaFile", "no metafile objects exist");
+  (void)lp;
+  mf_obj* o = mf_by_handle(hmf);
+  if (!o || o->enh || !trt_user32_dc_is_valid(hdc) || !fn) {
+    log_line("gdi32: EnumMetaFile -> FALSE (bad DC, handle or callback)");
+    return 0;
+  }
+  // The callback takes 5 arguments (hdc, handletable, record, nObj, data);
+  // the host->guest call helper marshals 4, so invoking it would pass a
+  // garbage data pointer. Named failure instead of a corrupt call.
+  log_line("gdi32: EnumMetaFile -> FALSE (5-argument guest callback cannot "
+           "be marshalled by trt_call_guest; use PlayMetaFile)");
+  return 0;
 }
 u32 TRT_GUEST_ABI trt_GetMetaFileBitsEx(void* hmf, u32 n, void* bits) {
-  (void)hmf; (void)n; (void)bits;
-  return (u32)gdi_named_fail("GetMetaFileBitsEx", "no metafile objects exist", 0);
+  mf_obj* o = mf_by_handle(hmf);
+  if (!o || o->enh) {
+    log_line("gdi32: GetMetaFileBitsEx -> 0 (not a WMF handle)");
+    return 0;
+  }
+  const u32 size = (u32)o->bytes.size();
+  if (!bits) return size;
+  if (n < size) return 0;
+  memcpy(bits, o->bytes.data(), size);
+  return size;
 }
 void* TRT_GUEST_ABI trt_SetMetaFileBitsEx(u32 n, const u8* bits) {
-  (void)n; (void)bits;
-  GDI_NAMED_NULL("SetMetaFileBitsEx", "no metafile playback on console");
+  if (!bits || n == 0) return nullptr;
+  std::vector<u8> bytes(bits, bits + n);
+  i32 bbox[4] = {0, 0, 0, 0};
+  if (!mf_validate_wmf(bytes, nullptr, nullptr, nullptr, bbox)) {
+    log_line("gdi32: SetMetaFileBitsEx -> NULL (not a valid WMF stream)");
+    return nullptr;
+  }
+  return mf_store(std::move(bytes), false, "", bbox, nullptr);
 }
 void* TRT_GUEST_ABI trt_CreateEnhMetaFileA(void* hdc, const char* f,
                                            const void* r, const char* d) {
-  (void)hdc; (void)f; (void)r; (void)d;
-  GDI_NAMED_NULL("CreateEnhMetaFileA", "no metafile recording on console");
+  (void)hdc;
+  const i32* frame = (const i32*)r;
+  std::vector<u16> desc;
+  if (d) {
+    // Description is app\0title\0\0.
+    const char* p = d;
+    bool prev_zero = false;
+    while (desc.size() < 1024) {
+      desc.push_back((u16)(u8)*p);
+      if (!*p && prev_zero) break;  // app\0title\0\0
+      prev_zero = !*p;
+      ++p;
+    }
+  }
+  return mf_create_recording(true, mf_widen(f), frame, desc);
 }
 void* TRT_GUEST_ABI trt_CreateEnhMetaFileW(void* hdc, const u16* f,
                                            const void* r, const u16* d) {
-  (void)hdc; (void)f; (void)r; (void)d;
-  GDI_NAMED_NULL("CreateEnhMetaFileW", "no metafile recording on console");
+  (void)hdc;
+  const i32* frame = (const i32*)r;
+  std::vector<u16> desc;
+  if (d) {
+    const u16* p = d;
+    bool prev_zero = false;
+    while (desc.size() < 1024) {
+      desc.push_back(*p);
+      if (!*p && prev_zero) break;  // app\0title\0\0
+      prev_zero = !*p;
+      ++p;
+    }
+  }
+  return mf_create_recording(true, mf_wide_copy(f), frame, desc);
 }
 void* TRT_GUEST_ABI trt_CloseEnhMetaFile(void* hdc) {
-  (void)hdc; GDI_NAMED_NULL("CloseEnhMetaFile", "no metafile DC exists");
+  return mf_close_recording(hdc, true);
 }
 int TRT_GUEST_ABI trt_DeleteEnhMetaFile(void* hemf) {
-  (void)hemf; GDI_NAMED_ZERO("DeleteEnhMetaFile", "no metafile objects exist");
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh) {
+    log_line("gdi32: DeleteEnhMetaFile -> FALSE (not an EMF handle)");
+    return 0;
+  }
+  std::lock_guard<std::mutex> lk(g_mf_mu);
+  *o = mf_obj();
+  return 1;
 }
 void* TRT_GUEST_ABI trt_GetEnhMetaFileA(const char* f) {
-  (void)f; GDI_NAMED_NULL("GetEnhMetaFileA", "no metafile playback on console");
+  if (!f) return nullptr;
+  return mf_get_file(mf_widen(f), true, "GetEnhMetaFileA");
 }
 void* TRT_GUEST_ABI trt_GetEnhMetaFileW(const u16* f) {
-  (void)f; GDI_NAMED_NULL("GetEnhMetaFileW", "no metafile playback on console");
+  if (!f) return nullptr;
+  return mf_get_file(mf_wide_copy(f), true, "GetEnhMetaFileW");
+}
+static void* mf_copy(void* hmf, const std::vector<u16>& filename_w, bool enh,
+                     const char* fn) {
+  mf_obj* o = mf_by_handle(hmf);
+  if (!o || o->enh != enh) {
+    char line[128];
+    snprintf(line, sizeof(line), "gdi32: %s -> NULL (bad metafile handle)", fn);
+    log_line(line);
+    return nullptr;
+  }
+  std::vector<u8> bytes = o->bytes;
+  const std::string desc = o->desc;
+  i32 bounds[4], frame[4];
+  memcpy(bounds, o->bounds, sizeof(bounds));
+  memcpy(frame, o->frame, sizeof(frame));
+  const bool has_bounds = o->has_bounds, has_frame = o->has_frame;
+  if (!filename_w.empty() && !mf_write_file(filename_w, bytes)) {
+    char line[128];
+    snprintf(line, sizeof(line), "gdi32: %s -> NULL (could not write file)", fn);
+    log_line(line);
+    return nullptr;
+  }
+  return mf_store(std::move(bytes), enh, desc, has_bounds ? bounds : nullptr,
+                  has_frame ? frame : nullptr);
+}
+void* TRT_GUEST_ABI trt_CopyMetaFileA(void* hmf, const char* filename) {
+  return mf_copy(hmf, mf_widen(filename), false, "CopyMetaFileA");
+}
+void* TRT_GUEST_ABI trt_CopyMetaFileW(void* hmf, const u16* filename) {
+  return mf_copy(hmf, mf_wide_copy(filename), false, "CopyMetaFileW");
 }
 void* TRT_GUEST_ABI trt_CopyEnhMetaFileA(void* hemf, const char* f) {
-  (void)hemf; (void)f;
-  GDI_NAMED_NULL("CopyEnhMetaFileA", "no metafile objects exist");
+  return mf_copy(hemf, mf_widen(f), true, "CopyEnhMetaFileA");
 }
 void* TRT_GUEST_ABI trt_CopyEnhMetaFileW(void* hemf, const u16* f) {
-  (void)hemf; (void)f;
-  GDI_NAMED_NULL("CopyEnhMetaFileW", "no metafile objects exist");
+  return mf_copy(hemf, mf_wide_copy(f), true, "CopyEnhMetaFileW");
 }
 int TRT_GUEST_ABI trt_PlayEnhMetaFile(void* hdc, void* hemf, const void* r) {
-  (void)hdc; (void)hemf; (void)r;
-  GDI_NAMED_ZERO("PlayEnhMetaFile", "no metafile playback on console");
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh || !trt_user32_dc_is_valid(hdc) || !r) {
+    log_line("gdi32: PlayEnhMetaFile -> FALSE (bad DC, handle or rect)");
+    return 0;
+  }
+  const std::vector<u8> bytes = o->bytes;
+  const i32* rect = (const i32*)r;
+  i32 bounds[4] = {0, 0, 0, 0};
+  mf_validate_emf(bytes, nullptr, nullptr, bounds, nullptr);
+  bounds[2] += 1;  // inclusive -> exclusive
+  bounds[3] += 1;
+  mf_play pl;
+  mf_play_begin(&pl, hdc, true);
+  if (bounds[2] > bounds[0] && bounds[3] > bounds[1] &&
+      rect[2] > rect[0] && rect[3] > rect[1]) {
+    pl.win_org_x = bounds[0];
+    pl.win_org_y = bounds[1];
+    pl.win_ext_x = bounds[2] - bounds[0];
+    pl.win_ext_y = bounds[3] - bounds[1];
+    pl.vp_org_x = rect[0];
+    pl.vp_org_y = rect[1];
+    pl.vp_ext_x = rect[2] - rect[0];
+    pl.vp_ext_y = rect[3] - rect[1];
+  }
+  size_t pos = 0;
+  bool valid = true;
+  while (pos + 8 <= bytes.size()) {
+    const u32 type = mf_rd32(bytes.data() + pos);
+    const u32 size = mf_rd32(bytes.data() + pos + 4);
+    if (size < 8 || pos + size > bytes.size()) { valid = false; break; }
+    if (!mf_play_emf_record(&pl, bytes.data() + pos, size)) {
+      valid = false;
+      break;
+    }
+    pos += size;
+    if (type == 14) break;  // EMR_EOF
+  }
+  const int rc = mf_play_end(&pl);
+  return valid ? rc : 0;
 }
 int TRT_GUEST_ABI trt_EnumEnhMetaFile(void* hdc, void* hemf, void* fn,
                                       void* lp, const void* r) {
-  (void)hdc; (void)hemf; (void)fn; (void)lp; (void)r;
-  GDI_NAMED_ZERO("EnumEnhMetaFile", "no metafile objects exist");
+  (void)lp; (void)r;
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh || !trt_user32_dc_is_valid(hdc) || !fn) {
+    log_line("gdi32: EnumEnhMetaFile -> FALSE (bad DC, handle or callback)");
+    return 0;
+  }
+  log_line("gdi32: EnumEnhMetaFile -> FALSE (5-argument guest callback "
+           "cannot be marshalled by trt_call_guest; use PlayEnhMetaFile)");
+  return 0;
 }
 u32 TRT_GUEST_ABI trt_GetEnhMetaFileBits(void* hemf, u32 n, u8* bits) {
-  (void)hemf; (void)n; (void)bits;
-  return (u32)gdi_named_fail("GetEnhMetaFileBits", "no metafile objects exist", 0);
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh) {
+    log_line("gdi32: GetEnhMetaFileBits -> 0 (not an EMF handle)");
+    return 0;
+  }
+  const u32 size = (u32)o->bytes.size();
+  if (!bits) return size;
+  if (n < size) return 0;
+  memcpy(bits, o->bytes.data(), size);
+  return size;
 }
 void* TRT_GUEST_ABI trt_SetEnhMetaFileBits(u32 n, const u8* bits) {
-  (void)n; (void)bits;
-  GDI_NAMED_NULL("SetEnhMetaFileBits", "no metafile playback on console");
+  if (!bits || n == 0) return nullptr;
+  std::vector<u8> bytes(bits, bits + n);
+  i32 bounds[4] = {0, 0, 0, 0};
+  i32 frame[4] = {0, 0, 0, 0};
+  if (!mf_validate_emf(bytes, nullptr, nullptr, bounds, frame)) {
+    log_line("gdi32: SetEnhMetaFileBits -> NULL (not a valid EMF stream)");
+    return nullptr;
+  }
+  bounds[2] += 1;
+  bounds[3] += 1;
+  return mf_store(std::move(bytes), true, "", bounds, frame);
 }
 u32 TRT_GUEST_ABI trt_GetEnhMetaFileHeader(void* hemf, u32 n, void* hdr) {
-  (void)hemf; (void)n; (void)hdr;
-  return (u32)gdi_named_fail("GetEnhMetaFileHeader", "no metafile objects exist", 0);
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh || o->bytes.size() < 88) {
+    log_line("gdi32: GetEnhMetaFileHeader -> 0 (not an EMF handle)");
+    return 0;
+  }
+  const u32 hdr_size = mf_rd32(o->bytes.data() + 4);
+  if (!hdr) return hdr_size;
+  if (n < hdr_size) return 0;
+  memcpy(hdr, o->bytes.data(), hdr_size);
+  return hdr_size;
+}
+static u32 mf_get_description(void* hemf, u32 n, void* s, bool wide) {
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh || o->bytes.size() < 88) return 0;
+  const u32 n_desc = mf_rd32(o->bytes.data() + 60);
+  const u32 off_desc = mf_rd32(o->bytes.data() + 64);
+  if (n_desc == 0 || off_desc + n_desc * 2 > o->bytes.size()) return 0;
+  if (!s) return n_desc;
+  if (n < n_desc) return 0;
+  const u16* src = (const u16*)(o->bytes.data() + off_desc);
+  if (wide) {
+    memcpy(s, src, n_desc * 2);
+  } else {
+    char* dst = (char*)s;
+    for (u32 i = 0; i < n_desc; ++i) dst[i] = src[i] < 128 ? (char)src[i] : '?';
+  }
+  return n_desc;
 }
 u32 TRT_GUEST_ABI trt_GetEnhMetaFileDescriptionA(void* hemf, u32 n, char* s) {
-  (void)hemf; (void)n; (void)s;
-  return (u32)gdi_named_fail("GetEnhMetaFileDescriptionA",
-                             "no metafile objects exist", 0);
+  return mf_get_description(hemf, n, s, false);
 }
 u32 TRT_GUEST_ABI trt_GetEnhMetaFileDescriptionW(void* hemf, u32 n, u16* s) {
-  (void)hemf; (void)n; (void)s;
-  return (u32)gdi_named_fail("GetEnhMetaFileDescriptionW",
-                             "no metafile objects exist", 0);
+  return mf_get_description(hemf, n, s, true);
 }
 u32 TRT_GUEST_ABI trt_GetEnhMetaFilePaletteEntries(void* hemf, u32 n, void* e) {
-  (void)hemf; (void)n; (void)e;
-  return (u32)gdi_named_fail("GetEnhMetaFilePaletteEntries",
-                             "no metafile objects exist", 0);
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh) return 0;
+  // Palette entries live in the EOF record of files that have them; our
+  // recorder writes none (RGB surface), so the truthful count is what the
+  // stream actually carries.
+  const std::vector<u8>& b = o->bytes;
+  size_t pos = 0;
+  while (pos + 8 <= b.size()) {
+    const u32 type = mf_rd32(b.data() + pos);
+    const u32 size = mf_rd32(b.data() + pos + 4);
+    if (size < 8 || pos + size > b.size()) break;
+    if (type == 14 && size >= 20) {  // EMR_EOF
+      const u32 n_pal = mf_rd32(b.data() + pos + 8);
+      const u32 off_pal = mf_rd32(b.data() + pos + 12);
+      if (!e) return n_pal;
+      if (n < n_pal || off_pal + n_pal * 4 > size) return 0;
+      memcpy(e, b.data() + pos + off_pal, n_pal * 4);
+      return n_pal;
+    }
+    pos += size;
+  }
+  return 0;
 }
 u32 TRT_GUEST_ABI trt_GetWinMetaFileBits(void* hemf, u32 n, u8* bits, int mode,
                                          void* hdc) {
-  (void)hemf; (void)n; (void)bits; (void)mode; (void)hdc;
-  return (u32)gdi_named_fail("GetWinMetaFileBits", "no metafile objects exist", 0);
+  (void)mode; (void)hdc;
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh) {
+    log_line("gdi32: GetWinMetaFileBits -> 0 (not an EMF handle)");
+    return 0;
+  }
+  // EMF -> WMF conversion is a full record translation; not implemented.
+  // Returning the EMF bytes would be a lie about the format.
+  log_line("gdi32: GetWinMetaFileBits -> 0 (EMF-to-WMF conversion not "
+           "implemented)");
+  (void)n; (void)bits;
+  return 0;
 }
 void* TRT_GUEST_ABI trt_SetWinMetaFileBits(u32 n, const u8* bits, void* hdc,
                                            const void* pict) {
-  (void)n; (void)bits; (void)hdc; (void)pict;
-  GDI_NAMED_NULL("SetWinMetaFileBits", "no metafile playback on console");
+  (void)hdc; (void)pict;
+  if (!bits || n == 0) return nullptr;
+  std::vector<u8> bytes(bits, bits + n);
+  i32 bbox[4] = {0, 0, 0, 0};
+  if (!mf_validate_wmf(bytes, nullptr, nullptr, nullptr, bbox)) {
+    log_line("gdi32: SetWinMetaFileBits -> NULL (not a valid WMF stream)");
+    return nullptr;
+  }
+  // The handle wraps the WMF stream; PlayEnhMetaFile on it fails named
+  // (it is not an EMF), PlayMetaFile plays it. Conversion is not faked.
+  log_line("gdi32: SetWinMetaFileBits -> WMF handle (no EMF conversion; "
+           "play with PlayMetaFile)");
+  return mf_store(std::move(bytes), false, "", bbox, nullptr);
 }
+// Play one record with a caller-owned handle table (Enum* + Play*Record
+// pattern). Created objects are written back into the guest table.
+int TRT_GUEST_ABI trt_PlayMetaFileRecord(void* hdc, void* table, void* record,
+                                         u32 n_handles) {
+  if (!trt_user32_dc_is_valid(hdc) || !table || !record) return 0;
+  const u8* rec = (const u8*)record;
+  const u32 words = mf_rd32(rec);
+  if (words < 3 || words > (1u << 24)) return 0;
+  mf_play pl;
+  pl.guest_table = true;
+  void** guest = (void**)table;
+  for (u32 i = 0; i < n_handles; ++i) pl.table.push_back(guest[i]);
+  mf_play_begin(&pl, hdc, false);
+  const bool valid = mf_play_wmf_record(&pl, rec, words);
+  const int rc = mf_play_end(&pl);
+  for (u32 i = 0; i < n_handles && i < pl.table.size(); ++i)
+    guest[i] = pl.table[i];
+  return valid ? rc : 0;
+}
+int TRT_GUEST_ABI trt_PlayEnhMetaFileRecord(void* hdc, void* table,
+                                            const void* record, u32 n_handles) {
+  if (!trt_user32_dc_is_valid(hdc) || !table || !record) return 0;
+  const u8* rec = (const u8*)record;
+  const u32 size = mf_rd32(rec + 4);
+  if (size < 8 || (size & 3) || size > (64u << 20)) return 0;
+  mf_play pl;
+  pl.guest_table = true;
+  void** guest = (void**)table;
+  for (u32 i = 0; i < n_handles; ++i) pl.table.push_back(guest[i]);
+  mf_play_begin(&pl, hdc, true);
+  const bool valid = mf_play_emf_record(&pl, rec, size);
+  const int rc = mf_play_end(&pl);
+  for (u32 i = 0; i < n_handles && i < pl.table.size(); ++i)
+    guest[i] = pl.table[i];
+  return valid ? rc : 0;
+}
+u32 TRT_GUEST_ABI trt_GetEnhMetaFilePixelFormat(void* hemf, u32 n, void* fmt) {
+  (void)n; (void)fmt;
+  mf_obj* o = mf_by_handle(hemf);
+  if (!o || !o->enh) return 0;
+  log_line("gdi32: GetEnhMetaFilePixelFormat -> 0 (metafile carries no "
+           "pixel format record)");
+  return 0;
+}
+
 int TRT_GUEST_ABI trt_StartDocA(void* hdc, const void* di) {
   (void)hdc; (void)di; GDI_NAMED_SP("StartDocA", "no printer on console");
 }
@@ -4489,6 +7684,7 @@ void* TRT_GUEST_ABI trt_CreateHalftonePalette(void* dc) {
 }
 
 void* TRT_GUEST_ABI trt_SelectPalette(void* hdc, void* hpal, int force_bkgnd) {
+  mf_rec_select(hdc, hpal);
   (void)force_bkgnd;
   if (!trt_user32_dc_is_valid(hdc)) return nullptr;
   const u32 h = (u32)(uintptr_t)hpal;
@@ -4670,6 +7866,7 @@ static int TRT_GUEST_ABI trt_SetGraphicsMode(void* hdc, int mode) {
   return prev;
 }
 static int TRT_GUEST_ABI trt_SetWorldTransform(void* hdc, const float* xf) {
+  mf_rec_world_xform(hdc, xf, 0, false);
   if (!hdc || !xf) return 0;
   std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
   auto& st = g_gdi_xform[(uintptr_t)hdc];
@@ -4690,6 +7887,7 @@ static int TRT_GUEST_ABI trt_GetWorldTransform(void* hdc, float* xf) {
   return 1;
 }
 static int TRT_GUEST_ABI trt_ModifyWorldTransform(void* hdc, const float* xf, u32 mode) {
+  mf_rec_world_xform(hdc, xf, mode, true);
   if (!hdc) return 0;
   std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
   auto& st = g_gdi_xform[(uintptr_t)hdc];
@@ -4857,185 +8055,244 @@ static u32 TRT_GUEST_ABI trt_GetBoundsRect(void* hdc, void* lprc, u32 flags) {
 // ---- Clipping & Regions ----
 static void* TRT_GUEST_ABI trt_CreateRoundRectRgn(int x1, int y1, int x2, int y2,
                                                   int w, int h) {
-  // Flatten the rounded outline into a polygon region (corner ellipses
-  // are w x h, centred on the rectangle corners, as in RoundRect).
   if (x2 < x1) { const int tmp = x1; x1 = x2; x2 = tmp; }
   if (y2 < y1) { const int tmp = y1; y1 = y2; y2 = tmp; }
-  const double rx = (w > 0 ? w : 1) / 2.0, ry = (h > 0 ? h : 1) / 2.0;
-  if (rx * 2 > x2 - x1 || ry * 2 > y2 - y1)
-    return trt_CreateEllipticRgn(x1, y1, x2, y2);
-  i32 pts[64];
-  int n = 0;
-  const double corners[4][3] = {
-      {x2 - rx, y1 + ry, -1.5707963267948966},
-      {x2 - rx, y2 - ry, 0.0},
-      {x1 + rx, y2 - ry, 1.5707963267948966},
-      {x1 + rx, y1 + ry, 3.141592653589793}};
-  for (auto& c : corners) {
-    for (int i = 0; i <= 7 && n < 32; ++i) {
-      const double a = c[2] + 1.5707963267948966 * i / 7.0;
-      pts[n * 2] = (i32)lround(c[0] + rx * cos(a));
-      pts[n * 2 + 1] = (i32)lround(c[1] + ry * sin(a));
-      ++n;
-    }
+  if (x2 <= x1 || y2 <= y1) return trt_CreateRectRgn(0, 0, 0, 0);
+  if (w <= 0 || h <= 0) return trt_CreateRectRgn(x1, y1, x2, y2);
+  if (!rg_area_ok(x1, y1, x2, y2)) {
+    log_line("gdi32: CreateRoundRectRgn -> NULL (bounding box exceeds "
+             "scanline budget)");
+    return nullptr;
   }
-  return trt_CreatePolygonRgn(pts, n, 1);
+  // Corner ellipses are w x h (clamped to the rect, as GDI clamps them),
+  // centred on the inset corners.
+  const double rx = (double)(w < x2 - x1 ? w : x2 - x1) / 2.0;
+  const double ry = (double)(h < y2 - y1 ? h : y2 - y1) / 2.0;
+  rg_rects v = rg_from_predicate(x1, y1, x2, y2, [&](i32 x, i32 y) {
+    const double px = (double)x + 0.5, py = (double)y + 0.5;
+    double ccx = px, ccy = py;
+    if (px < x1 + rx) ccx = x1 + rx;
+    else if (px > x2 - rx) ccx = x2 - rx;
+    if (py < y1 + ry) ccy = y1 + ry;
+    else if (py > y2 - ry) ccy = y2 - ry;
+    if (ccx == px && ccy == py) return true;  // straight-edge interior
+    const double dx = (px - ccx) / rx, dy = (py - ccy) / ry;
+    return dx * dx + dy * dy <= 1.0;
+  });
+  if (v.size() > RG_MAX_RECTS) {
+    log_line("gdi32: CreateRoundRectRgn -> NULL (band list exceeds cap)");
+    return nullptr;
+  }
+  const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
+  if (slot < 0) return nullptr;
+  rg_store(&g_objs[slot], std::move(v));
+  return make_handle(slot);
 }
 static void* TRT_GUEST_ABI trt_CreatePolyPolygonRgn(const void* pptl, const int* pc,
                                                     int cPoly, int iMode) {
-  if (!pptl || !pc || cPoly <= 0) {
-    log_line("gdi32: CreatePolyPolygonRgn -> NULL (bad points)");
+  if (!pptl || !pc || cPoly <= 0 || (iMode != 1 && iMode != 2)) {
+    log_line("gdi32: CreatePolyPolygonRgn -> NULL (bad points or fill mode)");
     return nullptr;
   }
-  if (cPoly == 1) return trt_CreatePolygonRgn(pptl, pc[0], iMode);
-  // Multiple disjoint polygons cannot be one shaped region in this model;
-  // the bounding box below is named in the log, never silent.
-  log_line("gdi32: CreatePolyPolygonRgn(multi) -> bounding-box region "
-           "(complex region not representable)");
+  std::vector<std::pair<const i32*, int>> polys;
   const i32* pts = (const i32*)pptl;
-  int total = 0;
+  i64 total = 0;
   for (int i = 0; i < cPoly; ++i) {
-    if (pc[i] > 0) total += pc[i];
+    if (pc[i] < 0 || total + pc[i] > (i64)1 << 24) {
+      log_line("gdi32: CreatePolyPolygonRgn -> NULL (bad polygon counts)");
+      return nullptr;
+    }
+    if (pc[i] >= 3) polys.push_back(std::make_pair(pts + total * 2, pc[i]));
+    total += pc[i];
   }
-  if (total <= 0) return trt_CreateRectRgn(0, 0, 0, 0);
-  i32 min_x = pts[0], max_x = pts[0], min_y = pts[1], max_y = pts[1];
-  for (int i = 1; i < total; ++i) {
-    i32 x = pts[i * 2], y = pts[i * 2 + 1];
-    if (x < min_x) min_x = x;
-    if (x > max_x) max_x = x;
-    if (y < min_y) min_y = y;
-    if (y > max_y) max_y = y;
+  rg_rects v;
+  if (!rg_from_polygons(polys, iMode, &v)) {
+    log_line("gdi32: CreatePolyPolygonRgn -> NULL (bounding box exceeds "
+             "scanline budget)");
+    return nullptr;
   }
-  return trt_CreateRectRgn(min_x, min_y, max_x, max_y);
+  const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
+  if (slot < 0) return nullptr;
+  rg_store(&g_objs[slot], std::move(v));
+  return make_handle(slot);
 }
 static int TRT_GUEST_ABI trt_EqualRgn(void* hrgn1, void* hrgn2) {
   gdi_obj* o1 = obj_by_handle((u32)(uintptr_t)hrgn1);
   gdi_obj* o2 = obj_by_handle((u32)(uintptr_t)hrgn2);
-  if (!o1 || o1->type != TRT_GDI_OBJ_REGION || !o2 || o2->type != TRT_GDI_OBJ_REGION) return 0;
-  bool e1 = (o1->rg_r <= o1->rg_l || o1->rg_b <= o1->rg_t);
-  bool e2 = (o2->rg_r <= o2->rg_l || o2->rg_b <= o2->rg_t);
-  if (e1 && e2) return 1;
-  if (e1 != e2) return 0;
-  if (o1->rg_kind != o2->rg_kind || o1->rg_n != o2->rg_n) return 0;
-  for (i32 i = 0; i < o1->rg_n * 2; ++i)
-    if (o1->rg_pts[i] != o2->rg_pts[i]) return 0;
-  return (o1->rg_l == o2->rg_l && o1->rg_t == o2->rg_t &&
-          o1->rg_r == o2->rg_r && o1->rg_b == o2->rg_b) ? 1 : 0;
+  if (!o1 || o1->type != TRT_GDI_OBJ_REGION || !o2 ||
+      o2->type != TRT_GDI_OBJ_REGION)
+    return 0;
+  const rg_rects& a = rg_get(o1);
+  const rg_rects& b = rg_get(o2);
+  if (a.size() != b.size()) return 0;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (a[i].l != b[i].l || a[i].t != b[i].t || a[i].r != b[i].r ||
+        a[i].b != b[i].b)
+      return 0;
+  return 1;
 }
 static int TRT_GUEST_ABI trt_OffsetClipRgn(void* hdc, int x, int y) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;  // ERROR
-  i32 l = 0, t = 0, r = 0, b = 0;
-  if (!trt_raster::clip_box(hdc, &l, &t, &r, &b)) return 1;  // NULLREGION
-  trt_raster::set_clip(hdc, l + x, t + y, r + x, b + y);
-  return (r <= l || b <= t) ? 1 : 2;
+  const int type = trt_raster::clip_offset(hdc, x, y);
+  if (type < 0) return 0;
+  mf_rec_offset_clip(hdc, x, y);
+  return type;
 }
 static u32 TRT_GUEST_ABI trt_GetRegionData(void* hrgn, u32 nCount, void* lpRgnData) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
-  bool empty = (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t);
-  u32 nRects = empty ? 0u : 1u;
-  u32 needed = 32u + nRects * 16u;
+  const rg_rects& rects = rg_get(o);
+  const u32 nRects = (u32)rects.size();
+  const u32 needed = 32u + nRects * 16u;
   if (!lpRgnData) return needed;
   if (nCount < needed) return 0;
   u8* p = (u8*)lpRgnData;
   memset(p, 0, needed);
-  *(u32*)(p + 0) = 32u;          // dwSize = sizeof(RGNDATAHEADER)
-  *(u32*)(p + 4) = 1u;           // iType = RDH_RECTANGLES
-  *(u32*)(p + 8) = nRects;       // nCount
-  *(u32*)(p + 12) = nRects * 16u;// nRgnSize
-  if (!empty) {
-    *(i32*)(p + 16) = o->rg_l;
-    *(i32*)(p + 20) = o->rg_t;
-    *(i32*)(p + 24) = o->rg_r;
-    *(i32*)(p + 28) = o->rg_b;
-    *(i32*)(p + 32) = o->rg_l;
-    *(i32*)(p + 36) = o->rg_t;
-    *(i32*)(p + 40) = o->rg_r;
-    *(i32*)(p + 44) = o->rg_b;
+  *(u32*)(p + 0) = 32u;           // dwSize = sizeof(RGNDATAHEADER)
+  *(u32*)(p + 4) = 1u;            // iType = RDH_RECTANGLES
+  *(u32*)(p + 8) = nRects;        // nCount
+  *(u32*)(p + 12) = nRects * 16u; // nRgnSize
+  *(i32*)(p + 16) = o->rg_l;      // rcBound
+  *(i32*)(p + 20) = o->rg_t;
+  *(i32*)(p + 24) = o->rg_r;
+  *(i32*)(p + 28) = o->rg_b;
+  for (u32 i = 0; i < nRects; ++i) {
+    i32* rc = (i32*)(p + 32 + i * 16);
+    rc[0] = rects[i].l; rc[1] = rects[i].t;
+    rc[2] = rects[i].r; rc[3] = rects[i].b;
   }
   return needed;
 }
 static void* TRT_GUEST_ABI trt_ExtCreateRegion(const float* lpx, u32 nCount, const void* lpData) {
   if (!lpData || nCount < 32u) return nullptr;
   const u8* p = (const u8*)lpData;
-  u32 hdr_sz = *(const u32*)(p + 0);
-  u32 rcnt = *(const u32*)(p + 8);
-  if (hdr_sz < 32u || nCount < hdr_sz + rcnt * 16u) return nullptr;
-  if (rcnt == 0) return trt_CreateRectRgn(0, 0, 0, 0);
-  const i32* rects = (const i32*)(p + hdr_sz);
-  i32 l = rects[0], t = rects[1], r = rects[2], b = rects[3];
-  for (u32 i = 1; i < rcnt; ++i) {
-    const i32* rc = rects + i * 4;
-    if (rc[0] < l) l = rc[0];
-    if (rc[1] < t) t = rc[1];
-    if (rc[2] > r) r = rc[2];
-    if (rc[3] > b) b = rc[3];
+  const u32 hdr_sz = *(const u32*)(p + 0);
+  const u32 i_type = *(const u32*)(p + 4);
+  const u32 rcnt = *(const u32*)(p + 8);
+  if (hdr_sz < 32u || i_type != 1u /*RDH_RECTANGLES*/ ||
+      rcnt > RG_MAX_RECTS || (u64)nCount < (u64)hdr_sz + (u64)rcnt * 16u) {
+    log_line("gdi32: ExtCreateRegion -> NULL (bad RGNDATA header/count)");
+    return nullptr;
   }
-  if (lpx) {
-    auto tx = [&](i32 x, i32 y) -> i32 { return (i32)lroundf(x * lpx[0] + y * lpx[2] + lpx[4]); };
-    auto ty = [&](i32 x, i32 y) -> i32 { return (i32)lroundf(x * lpx[1] + y * lpx[3] + lpx[5]); };
-    i32 xs[4] = {tx(l, t), tx(r, t), tx(l, b), tx(r, b)};
-    i32 ys[4] = {ty(l, t), ty(r, t), ty(l, b), ty(r, b)};
-    l = r = xs[0]; t = b = ys[0];
-    for (int i = 1; i < 4; ++i) {
-      if (xs[i] < l) l = xs[i];
-      if (xs[i] > r) r = xs[i];
-      if (ys[i] < t) t = ys[i];
-      if (ys[i] > b) b = ys[i];
+  const i32* rects = (const i32*)(p + hdr_sz);
+  rg_rects v;
+  if (!lpx) {
+    for (u32 i = 0; i < rcnt; ++i) {
+      const i32* rc = rects + i * 4;
+      if (rc[2] > rc[0] && rc[3] > rc[1])
+        v.push_back(rg_rect{rc[0], rc[1], rc[2], rc[3]});
+    }
+    v = rg_normalize(std::move(v));
+  } else {
+    for (int i = 0; i < 6; ++i) {
+      if (!(lpx[i] == lpx[i]) || lpx[i] > 1e9f || lpx[i] < -1e9f) {
+        log_line("gdi32: ExtCreateRegion -> NULL (non-finite XFORM)");
+        return nullptr;
+      }
+    }
+    // Transform each rect's corners into a polygon and union the exact
+    // scanline sets (a rotated rect is not its bounding box).
+    std::vector<i32> storage;
+    std::vector<std::pair<const i32*, int>> polys;
+    storage.reserve((size_t)rcnt * 8);
+    for (u32 i = 0; i < rcnt; ++i) {
+      const i32* rc = rects + i * 4;
+      if (rc[2] <= rc[0] || rc[3] <= rc[1]) continue;
+      const i32 corners[4][2] = {{rc[0], rc[1]}, {rc[2], rc[1]},
+                                 {rc[2], rc[3]}, {rc[0], rc[3]}};
+      for (auto& c : corners) {
+        storage.push_back((i32)lroundf(c[0] * lpx[0] + c[1] * lpx[2] + lpx[4]));
+        storage.push_back((i32)lroundf(c[0] * lpx[1] + c[1] * lpx[3] + lpx[5]));
+      }
+    }
+    for (size_t off = 0; off + 8 <= storage.size(); off += 8)
+      polys.push_back(std::make_pair(storage.data() + off, 4));
+    // Union semantics across rects regardless of overlap: WINDING with
+    // consistently-oriented quads gives union for same-sign determinants;
+    // a mirrored transform flips every quad together, still consistent.
+    if (!rg_from_polygons(polys, 2, &v)) {
+      log_line("gdi32: ExtCreateRegion -> NULL (transformed bounds exceed "
+               "scanline budget)");
+      return nullptr;
     }
   }
-  return trt_CreateRectRgn(l, t, r, b);
+  if (v.size() > RG_MAX_RECTS) {
+    log_line("gdi32: ExtCreateRegion -> NULL (band list exceeds cap)");
+    return nullptr;
+  }
+  const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
+  if (slot < 0) return nullptr;
+  rg_store(&g_objs[slot], std::move(v));
+  return make_handle(slot);
 }
 static int TRT_GUEST_ABI trt_GetRandomRgn(void* hdc, void* hrgn, int iNum) {
   if (!trt_user32_dc_is_valid(hdc)) return -1;
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return -1;
   if (iNum == 1) return trt_GetClipRgn(hdc, hrgn);  // CLIPRGN
-  if (iNum == 4) {  // SYSRGN
-    o->rg_l = 0;
-    o->rg_t = 0;
-    o->rg_r = trt_raster::width(hdc);
-    o->rg_b = trt_raster::height(hdc);
-    if (o->rg_r <= 0) o->rg_r = 1920;
-    if (o->rg_b <= 0) o->rg_b = 1080;
+  if (iNum == 4) {  // SYSRGN: the visible region of the DC surface
+    i32 w = trt_raster::width(hdc), h = trt_raster::height(hdc);
+    if (w <= 0) w = 1920;
+    if (h <= 0) h = 1080;
+    rg_store(o, rg_rects{rg_rect{0, 0, w, h}});
     return 1;
   }
+  char line[112];
+  snprintf(line, sizeof(line),
+           "gdi32: GetRandomRgn(iNum=%d) -> 0 (only CLIPRGN/SYSRGN modeled)",
+           iNum);
+  log_line(line);
   return 0;
+}
+// A brush handle FillRgn/FrameRgn can paint with: stock (incl. NULL_BRUSH,
+// which paints nothing) or a created brush object. Anything else is FALSE,
+// never a fallback colour.
+static bool rg_brush_ok(void* hbr, bool* is_null) {
+  const u32 h = (u32)(uintptr_t)hbr;
+  *is_null = h == 0x80000005u;  // NULL_BRUSH
+  if ((h & 0xFFFF0000u) == 0x80000000u) return true;
+  gdi_obj* o = obj_by_handle(h);
+  return o && o->type == TRT_GDI_OBJ_BRUSH;
 }
 static int TRT_GUEST_ABI trt_FillRgn(void* hdc, void* hrgn, void* hbr) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
-  if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
-    const u32 color = trt_gdi_brush_color(hbr);
-    if (o->rg_kind == 1) {
-      trt_raster::ellipse(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, color, 1,
-                          true);
-    } else if (o->rg_kind == 2 && o->rg_n >= 3) {
-      trt_raster::polygon(hdc, o->rg_pts, o->rg_n, color, 1, true);
-    } else {
-      trt_raster::fill(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, color);
-    }
+  bool is_null = false;
+  if (!rg_brush_ok(hbr, &is_null)) {
+    log_line("gdi32: FillRgn -> FALSE (bad brush handle)");
+    return 0;
   }
+  mf_rec_fill_rgn(hdc, rg_get(o), hbr, 0, 0, 0);
+  if (is_null) return 1;
+  const u32 color = trt_gdi_brush_color(hbr);
+  for (const rg_rect& r : rg_get(o))
+    trt_raster::fill(hdc, r.l, r.t, r.r, r.b, color);
   return 1;
 }
 static int TRT_GUEST_ABI trt_FrameRgn(void* hdc, void* hrgn, void* hbr, int w, int h) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
-  if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
-    int pw = w > h ? w : h;
-    if (pw < 1) pw = 1;
-    const u32 color = trt_gdi_brush_color(hbr);
-    if (o->rg_kind == 1) {
-      trt_raster::ellipse(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, color, pw,
-                          false);
-    } else if (o->rg_kind == 2 && o->rg_n >= 3) {
-      trt_raster::polygon(hdc, o->rg_pts, o->rg_n, color, pw, false);
-    } else {
-      trt_raster::frame(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, color, pw);
-    }
+  bool is_null = false;
+  if (!rg_brush_ok(hbr, &is_null) || w <= 0 || h <= 0) {
+    log_line("gdi32: FrameRgn -> FALSE (bad brush or frame size)");
+    return 0;
   }
+  mf_rec_fill_rgn(hdc, rg_get(o), hbr, w, h, 1);
+  if (is_null) return 1;
+  // Frame = region minus its (w,h)-inset. The inset unions the per-rect
+  // shrinks, which is exact for a single rect and the documented
+  // rectilinear model for complex regions.
+  rg_rects inset;
+  for (const rg_rect& r : rg_get(o)) {
+    const rg_rect s{r.l + w, r.t + h, r.r - w, r.b - h};
+    if (s.r > s.l && s.b > s.t) inset.push_back(s);
+  }
+  rg_rects frame = rg_combine(rg_get(o), rg_normalize(std::move(inset)), 4);
+  const u32 color = trt_gdi_brush_color(hbr);
+  for (const rg_rect& r : frame)
+    trt_raster::fill(hdc, r.l, r.t, r.r, r.b, color);
   return 1;
 }
 static int TRT_GUEST_ABI trt_PaintRgn(void* hdc, void* hrgn) {
@@ -5046,29 +8303,25 @@ static int TRT_GUEST_ABI trt_PaintRgn(void* hdc, void* hrgn) {
     dc_selection* s = dc_sel(hdc, false);
     hbr = s ? s->brush : (void*)(uintptr_t)STOCK_BRUSH_WHITE;
   }
-  return trt_FillRgn(hdc, hrgn, hbr);
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
+  if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
+  bool is_null = false;
+  if (!rg_brush_ok(hbr, &is_null)) return 0;
+  mf_rec_fill_rgn(hdc, rg_get(o), hbr, 0, 0, 2);
+  if (is_null) return 1;
+  const u32 color = trt_gdi_brush_color(hbr);
+  for (const rg_rect& r : rg_get(o))
+    trt_raster::fill(hdc, r.l, r.t, r.r, r.b, color);
+  return 1;
 }
 static int TRT_GUEST_ABI trt_InvertRgn(void* hdc, void* hrgn) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
-  if (o->rg_r > o->rg_l && o->rg_b > o->rg_t && o->rg_kind == 0) {
-    trt_raster::blit(hdc, o->rg_l, o->rg_t, o->rg_r - o->rg_l, o->rg_b - o->rg_t,
-                     hdc, o->rg_l, o->rg_t, 0x00550009u /* DSTINVERT */, 0);
-  } else if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
-    // Shaped: invert only the pixels the shape actually contains.
-    if ((i64)(o->rg_r - o->rg_l) * (i64)(o->rg_b - o->rg_t) > 4194304) {
-      log_line("gdi32: InvertRgn -> FALSE (shaped region too large)");
-      return 0;
-    }
-    for (i32 y = o->rg_t; y < o->rg_b; ++y)
-      for (i32 x = o->rg_l; x < o->rg_r; ++x) {
-        if (!rg_contains(o, x, y)) continue;
-        bool ok = false;
-        const u32 c = trt_raster::get_pixel(hdc, x, y, &ok);
-        if (ok) trt_raster::set_pixel(hdc, x, y, (~c) & 0x00FFFFFFu);
-      }
-  }
+  mf_rec_invert_rgn(hdc, rg_get(o));
+  for (const rg_rect& r : rg_get(o))
+    trt_raster::blit(hdc, r.l, r.t, r.r - r.l, r.b - r.t, hdc, r.l, r.t,
+                     0x00550009u /* DSTINVERT */, 0);
   return 1;
 }
 
@@ -5700,6 +8953,9 @@ int trt_bridge_register_gdi(void) {
       {"GetMetaFileA", (void*)&trt_GetMetaFileA},
       {"GetMetaFileW", (void*)&trt_GetMetaFileW},
       {"PlayMetaFile", (void*)&trt_PlayMetaFile},
+      {"PlayMetaFileRecord", (void*)&trt_PlayMetaFileRecord},
+      {"PlayEnhMetaFileRecord", (void*)&trt_PlayEnhMetaFileRecord},
+      {"GetEnhMetaFilePixelFormat", (void*)&trt_GetEnhMetaFilePixelFormat},
       {"EnumMetaFile", (void*)&trt_EnumMetaFile},
       {"GetMetaFileBitsEx", (void*)&trt_GetMetaFileBitsEx},
       {"SetMetaFileBitsEx", (void*)&trt_SetMetaFileBitsEx},

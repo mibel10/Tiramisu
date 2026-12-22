@@ -86,6 +86,20 @@ struct clip_state {
 bool clip_snapshot(void* hdc, clip_state* out);
 bool clip_restore(void* hdc, const clip_state& st);
 
+// Multi-rectangle clip operations (region algebra): the boolean op applies
+// to the union of `rects` instead of one rectangle. Same return contract
+// as clip_rect_op (-1 no surface, else 1/2/3 region type).
+struct clip_rect { i32 l, t, r, b; };
+int clip_rects_op(void* hdc, const clip_rect* rects, int n_rects, clip_op op);
+// OffsetClipRgn: shift the whole clip (bounds + mask) by (dx, dy).
+// Returns -1 when the DC has no surface, else the region type 1/2/3.
+int clip_offset(void* hdc, i32 dx, i32 dy);
+// Exact rectangle decomposition of the current clip (GetClipRgn): merged
+// scanline bands of visible pixels. Returns false when the DC has no
+// surface; *explicit_clip reports whether a clip was ever selected (a
+// fresh DC has none, which GetClipRgn answers with 0).
+bool clip_rects(void* hdc, std::vector<clip_rect>* out, bool* explicit_clip);
+
 // Primitives (all clipped to the DC clip rectangle).
 void fill(void* hdc, i32 l, i32 t, i32 r, i32 b, u32 colorref);
 bool focus_frame(void* hdc, i32 l, i32 t, i32 r, i32 b);

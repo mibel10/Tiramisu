@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace trt_raster {
@@ -397,7 +398,8 @@ bool exclude_clip(void* hdc, i32 l, i32 t, i32 r, i32 b2) {
 namespace {
 // Caller holds g_mu. Materialize current visibility, apply the boolean
 // rect operation, then store bounds + (only when needed) mask.
-int clip_rect_op_locked(surface& s, i32 l, i32 t, i32 r, i32 b, clip_op op) {
+int clip_rect_op_locked(surface& s, i32 l, i32 t, i32 r, i32 b, clip_op op,
+                        const u8* in_grid = nullptr) {
   const size_t n_px = (size_t)s.w * (size_t)s.h;
   std::vector<u8> m(n_px, 0);
   i32 bl = s.w, bt = s.h, br = 0, bb = 0;
@@ -407,7 +409,8 @@ int clip_rect_op_locked(surface& s, i32 l, i32 t, i32 r, i32 b, clip_op op) {
       const size_t idx = (size_t)y * (size_t)s.w + (size_t)x;
       const bool cur = x >= s.clip_l && x < s.clip_r && y >= s.clip_t &&
                        y < s.clip_b && (!s.mask || s.mask[idx]);
-      const bool in = x >= l && x < r && y >= t && y < b;
+      const bool in = in_grid ? in_grid[idx] != 0
+                              : (x >= l && x < r && y >= t && y < b);
       bool v = false;
       switch (op) {
         case clip_op::replace: v = in; break;
@@ -550,6 +553,130 @@ bool clip_restore(void* hdc, const clip_state& st) {
     memcpy(s->mask, st.mask.data(), st.mask.size());
   }
   return true;
+}
+
+
+int clip_rects_op(void* hdc, const clip_rect* rects, int n_rects, clip_op op) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  surface* s = ensure_locked(hdc, 0, 0, nullptr);
+  if (!s) return -1;
+  // Materialize the operand as a per-pixel grid (rects clamped to the
+  // surface), then run the same boolean combine as the single-rect path.
+  std::vector<u8> in_grid((size_t)s->w * (size_t)s->h, 0);
+  for (int i = 0; i < n_rects; ++i) {
+    i32 l = rects[i].l < 0 ? 0 : rects[i].l;
+    i32 t = rects[i].t < 0 ? 0 : rects[i].t;
+    i32 r = rects[i].r > s->w ? s->w : rects[i].r;
+    i32 b = rects[i].b > s->h ? s->h : rects[i].b;
+    for (i32 y = t; y < b; ++y)
+      for (i32 x = l; x < r; ++x)
+        in_grid[(size_t)y * (size_t)s->w + (size_t)x] = 1;
+  }
+  return clip_rect_op_locked(*s, 0, 0, 0, 0, op, in_grid.data());
+}
+
+int clip_offset(void* hdc, i32 dx, i32 dy) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  surface* s = ensure_locked(hdc, 0, 0, nullptr);
+  if (!s) return -1;
+  s->explicit_clip = true;
+  if (!s->mask) {
+    // A rectangular clip stays rectangular under translation, even when
+    // part of it moves off the surface.
+    s->clip_l += dx; s->clip_r += dx;
+    s->clip_t += dy; s->clip_b += dy;
+    return (s->clip_r <= s->clip_l || s->clip_b <= s->clip_t) ? 1 : 2;
+  }
+  const size_t n_px = (size_t)s->w * (size_t)s->h;
+  std::vector<u8> m(n_px, 0);
+  i32 bl = s->w, bt = s->h, br = 0, bb = 0;
+  size_t visible = 0;
+  for (i32 y = 0; y < s->h; ++y) {
+    for (i32 x = 0; x < s->w; ++x) {
+      const bool cur = x >= s->clip_l && x < s->clip_r && y >= s->clip_t &&
+                       y < s->clip_b &&
+                       s->mask[(size_t)y * (size_t)s->w + (size_t)x];
+      if (!cur) continue;
+      const i32 nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= s->w || ny >= s->h) continue;
+      m[(size_t)ny * (size_t)s->w + (size_t)nx] = 1;
+      ++visible;
+      if (nx < bl) bl = nx;
+      if (ny < bt) bt = ny;
+      if (nx + 1 > br) br = nx + 1;
+      if (ny + 1 > bb) bb = ny + 1;
+    }
+  }
+  free(s->mask);
+  s->mask = nullptr;
+  if (visible == 0) {
+    s->clip_l = s->clip_r = 0;
+    s->clip_t = s->clip_b = 0;
+    return 1;  // NULLREGION
+  }
+  s->clip_l = bl; s->clip_t = bt; s->clip_r = br; s->clip_b = bb;
+  if (visible == (size_t)(br - bl) * (size_t)(bb - bt)) return 2;
+  s->mask = (u8*)malloc(n_px);
+  if (!s->mask) return 3;
+  memcpy(s->mask, m.data(), n_px);
+  return 3;  // COMPLEXREGION
+}
+
+bool clip_rects(void* hdc, std::vector<clip_rect>* out, bool* explicit_clip) {
+  if (!out) return false;
+  out->clear();
+  std::lock_guard<std::mutex> lk(g_mu);
+  for (int i = 0; i < kMaxSurfaces; ++i) {
+    if (!g_surfaces[i].used || g_surfaces[i].hdc != hdc) continue;
+    const surface& s = g_surfaces[i];
+    if (explicit_clip) *explicit_clip = s.explicit_clip;
+    const i32 l = s.clip_l < 0 ? 0 : s.clip_l;
+    const i32 t = s.clip_t < 0 ? 0 : s.clip_t;
+    const i32 r = s.clip_r > s.w ? s.w : s.clip_r;
+    const i32 b = s.clip_b > s.h ? s.h : s.clip_b;
+    if (r <= l || b <= t) return true;  // empty clip: zero rects
+    if (!s.mask) {
+      out->push_back(clip_rect{l, t, r, b});
+      return true;
+    }
+    // Scanline bands: runs of visible pixels per row, merged vertically
+    // while the run set is identical to the previous row's.
+    std::vector<size_t> active;  // indices into *out open from the last row
+    for (i32 y = t; y < b; ++y) {
+      std::vector<std::pair<i32, i32>> runs;
+      i32 x = l;
+      while (x < r) {
+        if (!s.mask[(size_t)y * (size_t)s.w + (size_t)x]) { ++x; continue; }
+        const i32 run_l = x;
+        while (x < r && s.mask[(size_t)y * (size_t)s.w + (size_t)x]) ++x;
+        runs.push_back(std::make_pair(run_l, x));
+      }
+      std::vector<size_t> next_active;
+      size_t ai = 0;
+      for (const auto& run : runs) {
+        size_t found = (size_t)-1;
+        for (size_t k = ai; k < active.size(); ++k) {
+          const clip_rect& a = (*out)[active[k]];
+          if (a.l == run.first && a.r == run.second && a.b == y) {
+            found = k;
+            break;
+          }
+          if (a.l > run.first) break;
+        }
+        if (found != (size_t)-1) {
+          (*out)[active[found]].b = y + 1;
+          next_active.push_back(active[found]);
+          ai = found + 1;
+        } else {
+          out->push_back(clip_rect{run.first, y, run.second, y + 1});
+          next_active.push_back(out->size() - 1);
+        }
+      }
+      active.swap(next_active);
+    }
+    return true;
+  }
+  return false;
 }
 
 
