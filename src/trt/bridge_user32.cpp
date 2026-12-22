@@ -152,6 +152,8 @@ extern "C" int trt_comctl_is_control_class(const u16* cls)
 extern "C" i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd, u32 msg,
                                                       u64 wp, i64 lp)
     __attribute__((weak));
+extern "C" i64 TRT_STDCALL trt_DefWindowProcW(void* hwnd, u32 msg, u64 wp,
+                                              i64 lp);
 
 i64 dispatch(u64 hwnd, u32 msg, u64 wp, i64 lp) {
   i64 proc = 0;
@@ -172,7 +174,9 @@ i64 dispatch(u64 hwnd, u32 msg, u64 wp, i64 lp) {
   if (proc) {
     return (i64)trt_call_guest((void*)(uintptr_t)proc, hwnd, msg, wp, (u64)lp);
   }
-  return 0;  // DefWindowProcW behavior for record windows
+  // Builtin-class windows (Edit/ComboBox/Static/...) have no guest
+  // proc: default processing owns their text record.
+  return trt_DefWindowProcW((void*)(uintptr_t)hwnd, msg, wp, lp);
 }
 
 } // namespace
@@ -182,6 +186,8 @@ extern "C" {
 // Forward declarations: defined later in this file but used by the
 // creation path (H7: trt_GetDC) and TranslateMessage (H1).
 void* TRT_STDCALL trt_GetDC(void* hwnd);
+i64 TRT_STDCALL trt_SetWindowTextW(void* hwnd, const u16* text);
+int TRT_STDCALL trt_GetWindowTextW(u64 hwnd, u16* text, int cap);
 int TRT_STDCALL trt_GetKeyboardState(u8* state);
 u32 trt_vk_to_char_ex(u32 vk, const u8* ks);
 
@@ -262,14 +268,15 @@ static bool is_builtin_class(const u16* cls) {
       "button", "combobox", "combolbox", "ddemlevent", "edit", "listbox",
       "mdiclient", "message", "scrollbar", "static", "#32768", "#32769",
       "#32770", "#32771", "#32772",
-      // comctl32 slice 4a+4b state classes (bridge_comctl.cpp).
-      // ComboBoxEx/ReBar/IPAddress/Pager/NativeFont deliberately absent:
-      // CreateWindow for them fails 1407 until backed.
+      // comctl32 slice 4a+4b+remainder state classes (bridge_comctl.cpp).
+      // Pager/NativeFont deliberately absent: CreateWindow for them
+      // fails 1407 until backed.
       "msctls_progress32", "msctls_trackbar32", "msctls_updown32",
       "msctls_statusbar32", "systabcontrol32", "sysheader32",
       "tooltips_class32", "syslink", "toolbarwindow32",
       "sysdatetimepick32", "sysmonthcal32", "msctls_hotkey32",
-      "syslistview32", "systreeview32"};
+      "syslistview32", "systreeview32", "comboboxex32", "rebarwindow32",
+      "sysipaddress32"};
   for (const char* b : kBuiltin)
     if (strcmp(name, b) == 0) return true;
   return false;
@@ -610,7 +617,18 @@ int TRT_STDCALL trt_UpdateWindow(void* hwnd) {
 }
 
 i64 TRT_STDCALL trt_DefWindowProcW(void* hwnd, u32 msg, u64 wp, i64 lp) {
-  (void)hwnd; (void)wp; (void)lp;
+  // Window text lives in the title record: builtin classes (Edit,
+  // ComboBox, Static, ...) and guest procs forwarding here get the
+  // real WM_SETTEXT/WM_GETTEXT behaviour instead of dropping it.
+  if (msg == 0x000Cu)  // WM_SETTEXT
+    return trt_SetWindowTextW(hwnd, (const u16*)(uintptr_t)lp);
+  if (msg == 0x000Du)  // WM_GETTEXT
+    return trt_GetWindowTextW((u64)(uintptr_t)hwnd, (u16*)(uintptr_t)lp,
+                              (int)wp);
+  if (msg == 0x000Eu) {  // WM_GETTEXTLENGTH
+    u16 title[64] = {};
+    return trt_GetWindowTextW((u64)(uintptr_t)hwnd, title, 64);
+  }
   return (msg == 0x0010u /*WM_CLOSE*/ || msg == 0x0081u /*WM_NCCREATE*/) ? 1 : 0;
 }
 
