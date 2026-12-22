@@ -166,6 +166,7 @@ SPEC_FOR_MODULE = {
     "vulkan-1": "vulkan-1",
     "wer": "wer",
     "winhttp": "winhttp",
+    "urlmon": "urlmon",
     "wininet": "wininet",
     "winmm": "winmm",
     # The spec and the gap baseline both squash the extension away, so the key

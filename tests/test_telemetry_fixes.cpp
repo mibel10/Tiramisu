@@ -13043,7 +13043,12 @@ static void test_queued35_patterns() {
     auto sfc = resolve_fn<void*>("sfc.dll", "SRSetRestorePointW");
     void* out = (void*)0x1;
     check(atl && atl() == nullptr, "atlthunk AtlThunk_AllocateData returns NULL (honest fallback)");
-    check(url && url(nullptr, &out, 0) == (i32)0x80004001u && out == nullptr, "urlmon CoInternetCreateSecurityManager E_NOTIMPL");
+    check(url && url(nullptr, &out, 0) == 0 && out != nullptr,
+          "urlmon CoInternetCreateSecurityManager real object (R7)");
+    if (out && out != (void*)0x1) {
+      void** vtbl = *(void***)out;
+      ((u32(TRT_GUEST_ABI*)(void*))vtbl[2])(out);  // Release
+    }
     out = (void*)0x1;
     check(wusb && wusb(nullptr, &out) == 0 && out == nullptr, "winusb WinUsb_Initialize honest FALSE");
     check(evtc && evtc(nullptr) == 1 && wic && sfc, "wevtapi/windowscodecs/sfc exports resolve");

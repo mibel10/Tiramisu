@@ -61,6 +61,7 @@
 #include "bridge_actctx.h"
 #include "bridge_version.h"
 #include "bridge_imm32.h"
+#include "bridge_urlmon.h"
 #include "bridge_wininet.h"
 #include "bridge_winhttp.h"
 #include "bridge_iphlpapi.h"
@@ -2253,6 +2254,7 @@ int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_pro
   trt_bridge_register_imm32();
   trt_bridge_register_wininet();
   trt_bridge_register_winhttp();
+  trt_bridge_register_urlmon();
   trt_bridge_register_iphlpapi();
   trt_bridge_register_crypt32();
   trt_bridge_register_prng();

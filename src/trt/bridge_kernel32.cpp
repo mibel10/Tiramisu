@@ -82,6 +82,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_dstorage.h"
 #include "bridge_eos.h"
 #include "bridge_oodle.h"
+#include "bridge_urlmon.h"
 #include "bridge_wininet.h"
 #include "bridge_psapi.h"
 #include "bridge_iphlpapi.h"
@@ -2228,6 +2229,7 @@ void trt_bridge_boot(const trt_backend* be) {
   // console presence (wininet/psapi/iphlpapi/imm32/crypt32/dbghelp/dbgcore)
   trt_bridge_register_wininet();
   trt_bridge_register_winhttp();
+  trt_bridge_register_urlmon();
   trt_bridge_register_psapi();
   trt_bridge_register_iphlpapi();
   trt_bridge_register_imm32();
