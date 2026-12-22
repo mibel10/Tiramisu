@@ -1,11 +1,11 @@
 // tiramisu/src/trt/bridge_comctl.h
 // COMCTL32 for the guest (bridge_comctl.cpp).
 //
-// The common-controls acceptance surface. On the console there are no
-// common controls to draw, but a game's InitCommonControls(Ex) at boot is
-// an ACCEPTANCE call, not a rendering call: it must return success so the
-// game continues, and the requested class flags are logged (they tell us
-// which controls the game would use — roadmap for any real surface).
+// Common controls: state-only window classes (progress/trackbar/updown/
+// status/tab/header/tooltip/link/toolbar/datetime/monthcal/hotkey) with
+// real message state and no rendering, plus real SetWindowSubclass chain
+// dispatch. InitCommonControlsEx returns TRUE only for ICC bits backed
+// by those classes; listview/treeview/etc return FALSE (slice 4b).
 //
 // OrTMM imports COMCTL32 BY ORDINAL: #380 = InitCommonControlsEx on x64.
 // The bridge registers the same function under the "#380" ordinal name so
