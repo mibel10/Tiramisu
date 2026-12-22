@@ -819,6 +819,54 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         return (uint32_t)reinterpret_cast<fn_type>(fn)(v, args[2], args[3],
                                                        out);
     }
+    // R13 oleaut32 Var<X>From{R8,Date} (double, out*) and
+    // VarBstrFrom{R8,Date} (double, lcid, flags, out*): same xmm0
+    // problem as VarBstrFromDate above, for the whole family.
+    if (mod_eq(module, "oleaut32") && symbol &&
+        strncmp(symbol, "Var", 3) == 0) {
+        const char* from = strstr(symbol, "From");
+        const bool dbl_src = from && (!strcmp(from + 4, "R8") ||
+                                      !strcmp(from + 4, "Date"));
+        const bool flt_src = from && !strcmp(from + 4, "R4");
+        const bool bstr_dst = strncmp(symbol, "VarBstrFrom", 11) == 0;
+        if (dbl_src && nargs >= (bstr_dst ? 5 : 3)) {
+            double v;
+            const uint32_t words[2] = {args[0], args[1]};
+            memcpy(&v, words, sizeof(v));
+            if (bstr_dst) {
+                void** out = (args[4] && ctx->mem.base)
+                                 ? reinterpret_cast<void**>(ctx->mem.base + args[4])
+                                 : nullptr;
+                using fn_type = int (TRT_BRIDGE_ABI *)(double, uint32_t,
+                                                       uint32_t, void**);
+                return (uint32_t)reinterpret_cast<fn_type>(fn)(v, args[2],
+                                                               args[3], out);
+            }
+            void* out = (args[2] && ctx->mem.base)
+                            ? reinterpret_cast<void*>(ctx->mem.base + args[2])
+                            : nullptr;
+            using fn_type = int (TRT_BRIDGE_ABI *)(double, void*);
+            return (uint32_t)reinterpret_cast<fn_type>(fn)(v, out);
+        }
+        if (flt_src && nargs >= (bstr_dst ? 4 : 2)) {
+            float v;
+            memcpy(&v, &args[0], sizeof(v));
+            if (bstr_dst) {
+                void** out = (args[3] && ctx->mem.base)
+                                 ? reinterpret_cast<void**>(ctx->mem.base + args[3])
+                                 : nullptr;
+                using fn_type = int (TRT_BRIDGE_ABI *)(float, uint32_t,
+                                                       uint32_t, void**);
+                return (uint32_t)reinterpret_cast<fn_type>(fn)(v, args[1],
+                                                               args[2], out);
+            }
+            void* out = (args[1] && ctx->mem.base)
+                            ? reinterpret_cast<void*>(ctx->mem.base + args[1])
+                            : nullptr;
+            using fn_type = int (TRT_BRIDGE_ABI *)(float, void*);
+            return (uint32_t)reinterpret_cast<fn_type>(fn)(v, out);
+        }
+    }
     if (mod_eq(module, "oleaut32") &&
         (sym_eq(symbol, "VariantTimeToSystemTime") ||
          sym_eq(symbol, "#185")) &&
@@ -1246,6 +1294,19 @@ static unsigned lookup_wide_mask(const char* module, const char* symbol) {
         (sym_eq(symbol, "VarBstrFromDate") || sym_eq(symbol, "#114") ||
          sym_eq(symbol, "VariantTimeToSystemTime") || sym_eq(symbol, "#185")))
         return 0x1;
+    // R13 oleaut32 Var<X>From<Y>: a 64-bit source value is two guest
+    // slots that rejoin into parameter 0.
+    if (mod_eq(module, "oleaut32") && symbol &&
+        strncmp(symbol, "Var", 3) == 0) {
+        const char* from = strstr(symbol, "From");
+        if (from) {
+            const char* src = from + 4;
+            if (!strcmp(src, "R8") || !strcmp(src, "Date") ||
+                !strcmp(src, "Cy") || !strcmp(src, "I8") ||
+                !strcmp(src, "UI8"))
+                return 0x1;
+        }
+    }
     return wide;
 }
 
@@ -3188,6 +3249,101 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"oleaut32","#150",2},{"oleaut32","#200",2},{"oleaut32","#201",2},{"oleaut32","#411",3},
         {"oleaut32","#11",2},{"oleaut32","#27",2},{"oleaut32","#39",1},
         {"oleaut32","#40",2},{"oleaut32","#412",2},
+        // R13 oleaut32 Var arithmetic + Var<X>From<Y> family (slots).
+        {"oleaut32","VarI1FromUI1",2},{"oleaut32","VarI1FromI2",2},{"oleaut32","VarI1FromUI2",2},
+        {"oleaut32","VarI1FromI4",2},{"oleaut32","VarI1FromUI4",2},{"oleaut32","VarI1FromI8",3},
+        {"oleaut32","VarI1FromUI8",3},{"oleaut32","VarI1FromInt",2},{"oleaut32","VarI1FromUint",2},
+        {"oleaut32","VarI1FromR4",2},{"oleaut32","VarI1FromR8",3},{"oleaut32","VarI1FromCy",3},
+        {"oleaut32","VarI1FromDate",3},{"oleaut32","VarI1FromDec",2},{"oleaut32","VarI1FromBool",2},
+        {"oleaut32","VarI1FromStr",4},{"oleaut32","VarUI1FromI1",2},{"oleaut32","VarUI1FromI2",2},
+        {"oleaut32","VarUI1FromUI2",2},{"oleaut32","VarUI1FromI4",2},{"oleaut32","VarUI1FromUI4",2},
+        {"oleaut32","VarUI1FromI8",3},{"oleaut32","VarUI1FromUI8",3},{"oleaut32","VarUI1FromInt",2},
+        {"oleaut32","VarUI1FromUint",2},{"oleaut32","VarUI1FromR4",2},{"oleaut32","VarUI1FromR8",3},
+        {"oleaut32","VarUI1FromCy",3},{"oleaut32","VarUI1FromDate",3},{"oleaut32","VarUI1FromDec",2},
+        {"oleaut32","VarUI1FromBool",2},{"oleaut32","VarUI1FromStr",4},{"oleaut32","VarI2FromI1",2},
+        {"oleaut32","VarI2FromUI1",2},{"oleaut32","VarI2FromUI2",2},{"oleaut32","VarI2FromI4",2},
+        {"oleaut32","VarI2FromUI4",2},{"oleaut32","VarI2FromI8",3},{"oleaut32","VarI2FromUI8",3},
+        {"oleaut32","VarI2FromInt",2},{"oleaut32","VarI2FromUint",2},{"oleaut32","VarI2FromR4",2},
+        {"oleaut32","VarI2FromR8",3},{"oleaut32","VarI2FromCy",3},{"oleaut32","VarI2FromDate",3},
+        {"oleaut32","VarI2FromDec",2},{"oleaut32","VarI2FromBool",2},{"oleaut32","VarI2FromStr",4},
+        {"oleaut32","VarUI2FromI1",2},{"oleaut32","VarUI2FromUI1",2},{"oleaut32","VarUI2FromI2",2},
+        {"oleaut32","VarUI2FromI4",2},{"oleaut32","VarUI2FromUI4",2},{"oleaut32","VarUI2FromI8",3},
+        {"oleaut32","VarUI2FromUI8",3},{"oleaut32","VarUI2FromInt",2},{"oleaut32","VarUI2FromUint",2},
+        {"oleaut32","VarUI2FromR4",2},{"oleaut32","VarUI2FromR8",3},{"oleaut32","VarUI2FromCy",3},
+        {"oleaut32","VarUI2FromDate",3},{"oleaut32","VarUI2FromDec",2},{"oleaut32","VarUI2FromBool",2},
+        {"oleaut32","VarUI2FromStr",4},{"oleaut32","VarI4FromI1",2},{"oleaut32","VarI4FromUI1",2},
+        {"oleaut32","VarI4FromI2",2},{"oleaut32","VarI4FromUI2",2},{"oleaut32","VarI4FromUI4",2},
+        {"oleaut32","VarI4FromI8",3},{"oleaut32","VarI4FromUI8",3},{"oleaut32","VarI4FromInt",2},
+        {"oleaut32","VarI4FromUint",2},{"oleaut32","VarI4FromR4",2},{"oleaut32","VarI4FromR8",3},
+        {"oleaut32","VarI4FromCy",3},{"oleaut32","VarI4FromDate",3},{"oleaut32","VarI4FromDec",2},
+        {"oleaut32","VarI4FromBool",2},{"oleaut32","VarI4FromStr",4},{"oleaut32","VarUI4FromI1",2},
+        {"oleaut32","VarUI4FromUI1",2},{"oleaut32","VarUI4FromI2",2},{"oleaut32","VarUI4FromUI2",2},
+        {"oleaut32","VarUI4FromI4",2},{"oleaut32","VarUI4FromI8",3},{"oleaut32","VarUI4FromUI8",3},
+        {"oleaut32","VarUI4FromInt",2},{"oleaut32","VarUI4FromUint",2},{"oleaut32","VarUI4FromR4",2},
+        {"oleaut32","VarUI4FromR8",3},{"oleaut32","VarUI4FromCy",3},{"oleaut32","VarUI4FromDate",3},
+        {"oleaut32","VarUI4FromDec",2},{"oleaut32","VarUI4FromBool",2},{"oleaut32","VarUI4FromStr",4},
+        {"oleaut32","VarI8FromI1",2},{"oleaut32","VarI8FromUI1",2},{"oleaut32","VarI8FromI2",2},
+        {"oleaut32","VarI8FromUI2",2},{"oleaut32","VarI8FromI4",2},{"oleaut32","VarI8FromUI4",2},
+        {"oleaut32","VarI8FromUI8",3},{"oleaut32","VarI8FromInt",2},{"oleaut32","VarI8FromUint",2},
+        {"oleaut32","VarI8FromR4",2},{"oleaut32","VarI8FromR8",3},{"oleaut32","VarI8FromCy",3},
+        {"oleaut32","VarI8FromDate",3},{"oleaut32","VarI8FromDec",2},{"oleaut32","VarI8FromBool",2},
+        {"oleaut32","VarI8FromStr",4},{"oleaut32","VarUI8FromI1",2},{"oleaut32","VarUI8FromUI1",2},
+        {"oleaut32","VarUI8FromI2",2},{"oleaut32","VarUI8FromUI2",2},{"oleaut32","VarUI8FromI4",2},
+        {"oleaut32","VarUI8FromUI4",2},{"oleaut32","VarUI8FromI8",3},{"oleaut32","VarUI8FromInt",2},
+        {"oleaut32","VarUI8FromUint",2},{"oleaut32","VarUI8FromR4",2},{"oleaut32","VarUI8FromR8",3},
+        {"oleaut32","VarUI8FromCy",3},{"oleaut32","VarUI8FromDate",3},{"oleaut32","VarUI8FromDec",2},
+        {"oleaut32","VarUI8FromBool",2},{"oleaut32","VarUI8FromStr",4},{"oleaut32","VarIntFromI1",2},
+        {"oleaut32","VarIntFromUI1",2},{"oleaut32","VarIntFromI2",2},{"oleaut32","VarIntFromUI2",2},
+        {"oleaut32","VarIntFromI4",2},{"oleaut32","VarIntFromUI4",2},{"oleaut32","VarIntFromI8",3},
+        {"oleaut32","VarIntFromUI8",3},{"oleaut32","VarIntFromUint",2},{"oleaut32","VarIntFromR4",2},
+        {"oleaut32","VarIntFromR8",3},{"oleaut32","VarIntFromCy",3},{"oleaut32","VarIntFromDate",3},
+        {"oleaut32","VarIntFromDec",2},{"oleaut32","VarIntFromBool",2},{"oleaut32","VarIntFromStr",4},
+        {"oleaut32","VarUintFromI1",2},{"oleaut32","VarUintFromUI1",2},{"oleaut32","VarUintFromI2",2},
+        {"oleaut32","VarUintFromUI2",2},{"oleaut32","VarUintFromI4",2},{"oleaut32","VarUintFromUI4",2},
+        {"oleaut32","VarUintFromI8",3},{"oleaut32","VarUintFromUI8",3},{"oleaut32","VarUintFromInt",2},
+        {"oleaut32","VarUintFromR4",2},{"oleaut32","VarUintFromR8",3},{"oleaut32","VarUintFromCy",3},
+        {"oleaut32","VarUintFromDate",3},{"oleaut32","VarUintFromDec",2},{"oleaut32","VarUintFromBool",2},
+        {"oleaut32","VarUintFromStr",4},{"oleaut32","VarR4FromI1",2},{"oleaut32","VarR4FromUI1",2},
+        {"oleaut32","VarR4FromI2",2},{"oleaut32","VarR4FromUI2",2},{"oleaut32","VarR4FromI4",2},
+        {"oleaut32","VarR4FromUI4",2},{"oleaut32","VarR4FromI8",3},{"oleaut32","VarR4FromUI8",3},
+        {"oleaut32","VarR4FromInt",2},{"oleaut32","VarR4FromUint",2},{"oleaut32","VarR4FromR8",3},
+        {"oleaut32","VarR4FromCy",3},{"oleaut32","VarR4FromDate",3},{"oleaut32","VarR4FromDec",2},
+        {"oleaut32","VarR4FromBool",2},{"oleaut32","VarR4FromStr",4},{"oleaut32","VarR8FromI1",2},
+        {"oleaut32","VarR8FromUI1",2},{"oleaut32","VarR8FromI2",2},{"oleaut32","VarR8FromUI2",2},
+        {"oleaut32","VarR8FromI4",2},{"oleaut32","VarR8FromUI4",2},{"oleaut32","VarR8FromI8",3},
+        {"oleaut32","VarR8FromUI8",3},{"oleaut32","VarR8FromInt",2},{"oleaut32","VarR8FromUint",2},
+        {"oleaut32","VarR8FromR4",2},{"oleaut32","VarR8FromCy",3},{"oleaut32","VarR8FromDate",3},
+        {"oleaut32","VarR8FromDec",2},{"oleaut32","VarR8FromBool",2},{"oleaut32","VarR8FromStr",4},
+        {"oleaut32","VarCyFromI1",2},{"oleaut32","VarCyFromUI1",2},{"oleaut32","VarCyFromI2",2},
+        {"oleaut32","VarCyFromUI2",2},{"oleaut32","VarCyFromI4",2},{"oleaut32","VarCyFromUI4",2},
+        {"oleaut32","VarCyFromI8",3},{"oleaut32","VarCyFromUI8",3},{"oleaut32","VarCyFromInt",2},
+        {"oleaut32","VarCyFromUint",2},{"oleaut32","VarCyFromR4",2},{"oleaut32","VarCyFromR8",3},
+        {"oleaut32","VarCyFromDate",3},{"oleaut32","VarCyFromDec",2},{"oleaut32","VarCyFromBool",2},
+        {"oleaut32","VarCyFromStr",4},{"oleaut32","VarDateFromI1",2},{"oleaut32","VarDateFromUI1",2},
+        {"oleaut32","VarDateFromI2",2},{"oleaut32","VarDateFromUI2",2},{"oleaut32","VarDateFromI4",2},
+        {"oleaut32","VarDateFromUI4",2},{"oleaut32","VarDateFromI8",3},{"oleaut32","VarDateFromUI8",3},
+        {"oleaut32","VarDateFromInt",2},{"oleaut32","VarDateFromUint",2},{"oleaut32","VarDateFromR4",2},
+        {"oleaut32","VarDateFromR8",3},{"oleaut32","VarDateFromCy",3},{"oleaut32","VarDateFromDec",2},
+        {"oleaut32","VarDateFromBool",2},{"oleaut32","VarDateFromStr",4},{"oleaut32","VarDecFromI1",2},
+        {"oleaut32","VarDecFromUI1",2},{"oleaut32","VarDecFromI2",2},{"oleaut32","VarDecFromUI2",2},
+        {"oleaut32","VarDecFromI4",2},{"oleaut32","VarDecFromUI4",2},{"oleaut32","VarDecFromI8",3},
+        {"oleaut32","VarDecFromUI8",3},{"oleaut32","VarDecFromInt",2},{"oleaut32","VarDecFromUint",2},
+        {"oleaut32","VarDecFromR4",2},{"oleaut32","VarDecFromR8",3},{"oleaut32","VarDecFromCy",3},
+        {"oleaut32","VarDecFromDate",3},{"oleaut32","VarDecFromBool",2},{"oleaut32","VarDecFromStr",4},
+        {"oleaut32","VarBoolFromI1",2},{"oleaut32","VarBoolFromUI1",2},{"oleaut32","VarBoolFromI2",2},
+        {"oleaut32","VarBoolFromUI2",2},{"oleaut32","VarBoolFromI4",2},{"oleaut32","VarBoolFromUI4",2},
+        {"oleaut32","VarBoolFromI8",3},{"oleaut32","VarBoolFromUI8",3},{"oleaut32","VarBoolFromInt",2},
+        {"oleaut32","VarBoolFromUint",2},{"oleaut32","VarBoolFromR4",2},{"oleaut32","VarBoolFromR8",3},
+        {"oleaut32","VarBoolFromCy",3},{"oleaut32","VarBoolFromDate",3},{"oleaut32","VarBoolFromDec",2},
+        {"oleaut32","VarBoolFromStr",4},{"oleaut32","VarBstrFromI1",4},{"oleaut32","VarBstrFromUI1",4},
+        {"oleaut32","VarBstrFromI2",4},{"oleaut32","VarBstrFromUI2",4},{"oleaut32","VarBstrFromI4",4},
+        {"oleaut32","VarBstrFromUI4",4},{"oleaut32","VarBstrFromI8",5},{"oleaut32","VarBstrFromUI8",5},
+        {"oleaut32","VarBstrFromInt",4},{"oleaut32","VarBstrFromUint",4},{"oleaut32","VarBstrFromR4",4},
+        {"oleaut32","VarBstrFromR8",5},{"oleaut32","VarBstrFromCy",5},{"oleaut32","VarBstrFromDec",4},
+        {"oleaut32","VarBstrFromBool",4},{"oleaut32","VarAnd",3},{"oleaut32","VarOr",3},
+        {"oleaut32","VarXor",3},{"oleaut32","VarEqv",3},{"oleaut32","VarImp",3},
+        {"oleaut32","VarMod",3},{"oleaut32","VarIDiv",3},{"oleaut32","VarPow",3},
+        {"oleaut32","VarInt",2},{"oleaut32","VarFix",2},{"oleaut32","VarRound",3},
         // rpcrt4 (UUID family + RpcStringFree + NdrServerCall)
         {"rpcrt4","UuidCreate",1},{"rpcrt4","UuidCreateSequential",1},
         {"rpcrt4","UuidToStringW",2},{"rpcrt4","UuidToStringA",2},
@@ -8216,6 +8372,20 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (x86_kernel_module(module)) P(sym_eq(symbol, "GetExitCodeProcess") ? 0x2 : 0x0);
     }
     if (const auto* sync = lookup_sync_name_spec(module, symbol)) P(sync->ptr_mask);
+    // R13 oleaut32 Var<X>From<Y> / VarBstrFrom<Y>: the out-pointer is
+    // the last guest slot; a Str/Dec source pointer is slot 0. Without
+    // this the page-mapped heuristic can miss an untouched out buffer
+    // and the bridge writes through a raw guest VA.
+    if (mod_eq(module, "oleaut32") && symbol &&
+        strncmp(symbol, "Var", 3) == 0 && nargs > 0) {
+        const char* from = strstr(symbol, "From");
+        if (from && from != symbol + 3) {
+            uint32_t m = 1u << (nargs - 1);
+            if (!strcmp(from + 4, "Str") || !strcmp(from + 4, "Dec"))
+                m |= 0x1;
+            P(m);
+        }
+    }
     if (mod_eq(module, "kernel32") || mod_eq(module, "kernelbase") ||
         mod_eq(module, "kernel32legacy")) {
         if (sym_eq(symbol, "CreateFileA") || sym_eq(symbol, "CreateFileW")) P(0x9);

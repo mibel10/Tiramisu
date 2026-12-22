@@ -685,7 +685,10 @@ int main() {
     // DestroyData keeps the descriptor, empties the data.
     CHECK(SADestroyData(dst) == kS_OK, "SafeArrayDestroyData ok");
     SAGetUBound(dst, 1, &ub);
-    CHECK(ub == -1, "SafeArrayDestroyData empties");
+    // R13: bounds survive DestroyData (Wine keeps rgsabound so a later
+    // SafeArrayAllocData reallocates the same shape); pvData is nulled.
+    CHECK(ub == 2 && *(void**)((u8*)dst + 16) == nullptr,
+          "SafeArrayDestroyData empties data, keeps bounds");
     CHECK(SADestroy(sa) == kS_OK && SADestroy(copy) == kS_OK &&
               SADestroy(dst) == kS_OK,
           "SafeArrayDestroy trio ok");
