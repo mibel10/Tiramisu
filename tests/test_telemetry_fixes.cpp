@@ -6526,8 +6526,9 @@ static void test_e127_exit_diag_and_mono() {
           "e127log: failed-GPA tail holds misses oldest-first");
     g_capture_logs = nullptr;
 
-    // Ten more misses evict everything older: the ring holds 8.
-    for (int i = 0; i < 10; ++i) {
+    // Forty more misses evict everything older: the ring holds 32
+    // (widened from 8 by the exit-127 instrumentation lane).
+    for (int i = 0; i < 40; ++i) {
       char sym[32];
       snprintf(sym, sizeof(sym), "E127Cap%02d", i);
       proc(reinterpret_cast<void*>(uintptr_t(0x1000)), sym);
@@ -6535,11 +6536,10 @@ static void test_e127_exit_diag_and_mono() {
     memset(tail, 0, sizeof(tail));
     const int n2 = trt_telemetry_failed_gpa_tail(tail, (int)sizeof(tail));
     const std::string tail2(tail);
-    check(n2 == 8 && tail2.find("E127Cap00") == std::string::npos &&
-              tail2.find("E127Cap01") == std::string::npos &&
-              tail2.find("E127Cap02") != std::string::npos &&
-              tail2.find("E127Cap09") != std::string::npos,
-          "e127log: failed-GPA ring keeps the last 8 and evicts older");
+    check(n2 == 32 && tail2.find("E127Cap07") == std::string::npos &&
+              tail2.find("E127Cap08") != std::string::npos &&
+              tail2.find("E127Cap39") != std::string::npos,
+          "e127log: failed-GPA ring keeps the last 32 and evicts older");
 
     // gap_trace_begin_launch must clear stale failed-GPA entries from prior launches.
     gap_trace_begin_launch();
