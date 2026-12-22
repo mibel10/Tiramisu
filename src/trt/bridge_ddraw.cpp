@@ -28,6 +28,12 @@
 // any step cannot run (no host hooks, texture/lock failure) the call
 // returns DDERR_NODIRECTDRAWSUPPORT, nothing is tagged or counted, and
 // a failed Flip does not rotate the chain. Never a fake present.
+// Palette (R16 slice 2): real IDirectDrawPalette (8-bit, 256 entries),
+// surface SetPalette/GetPalette with refcounting, and 8bpp present
+// conversion through the attached palette (the primary's palette wins
+// over a backbuffer's). SetEntries never presents by itself; the new
+// colors appear on the next Flip/Unlock upload, like real hardware
+// scanout of a changed DAC palette but without inventing a frame.
 #include "bridge_ddraw.h"
 #include "bridge_d3d9.h"
 #include "telemetry_present.h"
@@ -67,6 +73,22 @@ constexpr u32 DDSCAPS_COMPLEX_ = 0x00000008;
 constexpr u32 DDSCAPS_FLIP_ = 0x00000010;
 constexpr u32 DDSCAPS_OFFSCREENPLAIN_ = 0x00000040;
 constexpr u32 DDSCAPS_PRIMARYSURFACE_ = 0x00000200;
+constexpr u32 DDSCAPS_PALETTE_ = 0x00000100;
+// DDPCAPS bits (ddraw.h).
+constexpr u32 DDPCAPS_4BIT_ = 0x00000001;
+constexpr u32 DDPCAPS_8BITENTRIES_ = 0x00000002;
+constexpr u32 DDPCAPS_8BIT_ = 0x00000004;
+[[maybe_unused]] constexpr u32 DDPCAPS_INITIALIZE_ = 0x00000008;
+constexpr u32 DDPCAPS_PRIMARYSURFACE_ = 0x00000010;
+[[maybe_unused]] constexpr u32 DDPCAPS_PRIMARYSURFACELEFT_ = 0x00000020;
+constexpr u32 DDPCAPS_ALLOW256_ = 0x00000040;
+[[maybe_unused]] constexpr u32 DDPCAPS_VSYNC_ = 0x00000080;
+constexpr u32 DDPCAPS_1BIT_ = 0x00000100;
+constexpr u32 DDPCAPS_2BIT_ = 0x00000200;
+constexpr u32 DDPCAPS_ALPHA_ = 0x00000400;
+constexpr u32 DDPCAPS_KNOWN_ = 0x000007FF;
+constexpr u32 DDPF_PALETTEINDEXED8_ = 0x00000020;
+constexpr u32 DDPF_RGB_ = 0x00000040;
 [[maybe_unused]] constexpr int DDERR_UNSUPPORTED_ = (int)0x80004025;
 
 // display mode the console host runs (the swapchain size)
@@ -83,7 +105,7 @@ extern "C" {
 struct dd_obj {
   const void** vtbl;
   u32 refcount;
-  u32 kind;  // 1 = DirectDraw, 2 = surface, 3 = clipper
+  u32 kind;  // 1 = DirectDraw, 2 = surface, 3 = clipper, 4 = palette
   // surface state
   u8* pixels;
   u32 w, h, bpp;     // bpp = bytes per pixel (2 or 4)
@@ -99,6 +121,10 @@ struct dd_obj {
   u32 cliplist_size;
   u32 cliplist_changed;
   dd_obj* clipper;    // surface only; retained
+  dd_obj* palette;    // surface only; retained
+  // palette state (kind 4): 256 PALETTEENTRYs, bytes R,G,B,peFlags
+  u32 pal_caps;       // DDPCAPS the palette was created with
+  u8 pal_entries[256 * 4];
 };
 
 // ---- surfaces ----
@@ -155,7 +181,8 @@ static dd_obj* dd_ensure_dd() {
 // object really implements are returned. Anything else (IDirect3D7,
 // GammaControl, Palette, garbage) is E_NOINTERFACE with *ppv=null --
 // handing back the same vtable for a foreign IID made the guest call
-// ddraw functions through foreign slots.
+// ddraw functions through foreign slots. (Palette QI is real since
+// slice 2; GammaControl/IDirect3D7 stay E_NOINTERFACE.)
 int TRT_GUEST_ABI dd_QI(void* self, const void* iid, void** ppv) {
   if (!ppv) return DDERR_INVALIDPARAM_;
   *ppv = nullptr;
@@ -185,6 +212,9 @@ int TRT_GUEST_ABI dd_QI(void* self, const void* iid, void** ppv) {
   } else if (!ok && o->kind == 3) {
     static const u8 k_c[8] = {0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
     ok = guid_eq(iid, 0x6C14DB85, 0xA733, 0x11CE, k_c);  // IDirectDrawClipper
+  } else if (!ok && o->kind == 4) {
+    static const u8 k_p[8] = {0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
+    ok = guid_eq(iid, 0x6C14DB84, 0xA733, 0x11CE, k_p);  // IDirectDrawPalette
   }
   if (!ok) return E_NOINTERFACE_DD;
   o->refcount++;
@@ -202,12 +232,17 @@ u32 TRT_GUEST_ABI dd_Rel(void* self) {
     free(o);
     return 0;
   }
+  if (o->kind == 4) {
+    free(o);
+    return 0;
+  }
   if (o->kind == 2) {
     // The live primary (and the DD singleton) live for the process:
     // refcount 0 keeps the object, AddRef revives it. A replaced
     // primary is no longer g_primary and frees normally below.
     if (o == g_primary) return 0;
     if (o->clipper) dd_Rel(o->clipper);
+    if (o->palette) dd_Rel(o->palette);
     dd_obj* att = o->attached;
     o->attached = nullptr;
     if (att) att->attached_to = nullptr;
@@ -292,6 +327,54 @@ static dd_obj* dd_new_clipper() {
   return c;
 }
 
+// ---- IDirectDrawPalette (7 slots, ddraw.h order: IUnknown 3, GetCaps,
+// GetEntries, Initialize, SetEntries) ----
+// Reserved entries: without DDPCAPS_ALLOW256 real Windows reserves
+// palette entries 0 and 255 (black/white) and, windowed, the first and
+// last 10 for the system palette. The console has no system palette
+// and no GDI sharing the DAC, so guest entries are stored and shown
+// verbatim for all 256 indices either way; GetEntries round-trips
+// exactly what SetEntries/CreatePalette wrote. ALLOW256 is accepted
+// and reported in GetCaps, it just has nothing to unlock here.
+int TRT_GUEST_ABI ddpa_GetCaps(void* self, u32* out) {
+  if (!out) return DDERR_INVALIDPARAM_;
+  *out = ((dd_obj*)self)->pal_caps;
+  return DD_OK_;
+}
+int TRT_GUEST_ABI ddpa_GetEntries(void* self, u32 /*flags*/, u32 base,
+                                  u32 count, void* entries) {
+  dd_obj* o = (dd_obj*)self;
+  if (!entries || base > 256 || count > 256 - base)
+    return DDERR_INVALIDPARAM_;
+  memcpy(entries, o->pal_entries + (size_t)base * 4, (size_t)count * 4);
+  return DD_OK_;
+}
+int TRT_GUEST_ABI ddpa_Initialize(void*, void*, u32, void*) {
+  // CreatePalette already initialized this object (entries + caps);
+  // a second Initialize is named, as on real DirectDraw.
+  return DDERR_ALREADYINITIALIZED_;
+}
+int TRT_GUEST_ABI ddpa_SetEntries(void* self, u32 /*flags*/, u32 start,
+                                  u32 count, const void* entries) {
+  dd_obj* o = (dd_obj*)self;
+  if (!entries || start > 256 || count > 256 - start)
+    return DDERR_INVALIDPARAM_;
+  memcpy(o->pal_entries + (size_t)start * 4, entries, (size_t)count * 4);
+  // No present here: new colors reach the display on the next
+  // Flip/Unlock upload. Presenting from SetEntries would count a
+  // frame the guest never flipped.
+  return DD_OK_;
+}
+static const void* k_palette_vtbl[7] = {
+    (const void*)&dd_QI,            // 0
+    (const void*)&dd_AR,            // 1
+    (const void*)&dd_Rel,           // 2
+    (const void*)&ddpa_GetCaps,     // 3
+    (const void*)&ddpa_GetEntries,  // 4
+    (const void*)&ddpa_Initialize,  // 5
+    (const void*)&ddpa_SetEntries,  // 6
+};
+
 // ---- IDirectDraw7 (27 slots) ----
 int TRT_GUEST_ABI dd_Compact(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dd_CreateClipper(void*, u32, void** out, void*) {
@@ -301,9 +384,29 @@ int TRT_GUEST_ABI dd_CreateClipper(void*, u32, void** out, void*) {
   *out = c;
   return DD_OK_;
 }
-int TRT_GUEST_ABI dd_CreatePalette(void*, u32, void*, void** out, void*) {
-  if (out) *out = nullptr;
-  return E_NOTIMPL_DD;  // palettized modes: visible, rare post-1998
+int TRT_GUEST_ABI dd_CreatePalette(void*, u32 flags, void* entries,
+                                   void** out, void*) {
+  if (!out) return DDERR_INVALIDPARAM_;
+  *out = nullptr;
+  if (flags & ~DDPCAPS_KNOWN_) return DDERR_INVALIDCAPS_;
+  // Only 8-bit palettes are real. 1/2/4-bit (and indexed-entry or
+  // alpha palettes) are named E_NOTIMPL, never silently widened.
+  if (flags & (DDPCAPS_1BIT_ | DDPCAPS_2BIT_ | DDPCAPS_4BIT_ |
+               DDPCAPS_8BITENTRIES_ | DDPCAPS_ALPHA_))
+    return E_NOTIMPL_DD;
+  if (!(flags & DDPCAPS_8BIT_)) return DDERR_INVALIDCAPS_;
+  dd_obj* p = (dd_obj*)calloc(1, sizeof(dd_obj));
+  if (!p) return DDERR_OUTOFMEMORY_;
+  p->vtbl = k_palette_vtbl;
+  p->refcount = 1;
+  p->kind = 4;
+  p->pal_caps = flags;
+  // Entries are copied whenever the guest passes a table (with or
+  // without DDPCAPS_INITIALIZE -- the pointer's presence is the
+  // intent; ignoring it would show black for a correctly-set palette).
+  if (entries) memcpy(p->pal_entries, entries, sizeof(p->pal_entries));
+  *out = p;
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
                                    void*) {
@@ -336,7 +439,9 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
   u32 bpp = 4;  // default XRGB8888 for the primary
   if (flags & 0x00001000u) {  // DDSD_PIXELFORMAT
     const u32* pfd = (const u32*)((const u8*)desc + 72);
-    if (pfd[1] & 0x00000040u) {  // DDPF_RGB
+    if (pfd[1] & DDPF_PALETTEINDEXED8_) {
+      bpp = 1;  // 8bpp palettized (indices, resolved via palette)
+    } else if (pfd[1] & DDPF_RGB_) {
       const u32 bits = pfd[3];
       if (bits == 8) bpp = 1;
       else if (bits == 16 || bits == 24) bpp = 2;
@@ -450,6 +555,10 @@ int TRT_GUEST_ABI dd_GetCaps(void*, void* caps, void*) {
     p[1] = 0x84408440;  // dwCaps: BLT(0x40)|GDI(0x400)|PALETTE(0x8000)|
                         //        COLORKEY(0x400000)|BLTCOLORFILL(0x4000000)|
                         //        CANBLTSYSMEM(0x80000000)
+    // dwPalCaps at +24 (DDCAPS_DX7): 8-bit palettes are real since
+    // slice 2, so PALETTE above is no longer an overclaim.
+    if (size >= 28)
+      p[6] = DDPCAPS_8BIT_ | DDPCAPS_ALLOW256_ | DDPCAPS_PRIMARYSURFACE_;
   }
   return DD_OK_;
 }
@@ -664,7 +773,7 @@ namespace {
 // the fullscreen quad, then present tagged TRT_PRESENT_DDRAW. Returns
 // DD_OK only when upload+draw+present all ran; otherwise a named
 // DDERR_NODIRECTDRAWSUPPORT, no telemetry tag, no counted frame.
-int present_store(dd_obj* src) {
+int present_store(dd_obj* src, dd_obj* pal) {
   static bool s_logged_no_host = false;
   const d3d9_hooks* hk = trt_d3d9_hooks_get();
   if (!src || !src->pixels || !src->w || !src->h || !hk ||
@@ -714,8 +823,17 @@ int present_store(dd_obj* src) {
         const u32 b = (v & 0x1F) * 255u / 31u;
         dst_row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
       }
+    } else if (pal) {
+      // 8bpp palettized: index -> PALETTEENTRY (bytes R,G,B,peFlags).
+      for (u32 x = 0; x < src->w; ++x) {
+        const u8* e = pal->pal_entries + (size_t)srow[x] * 4;
+        dst_row[x] = 0xFF000000u | ((u32)e[0] << 16) | ((u32)e[1] << 8) |
+                     (u32)e[2];
+      }
     } else {
-      for (u32 x = 0; x < src->w; ++x) {  // 8bpp grayscale (slice 2: palette)
+      // 8bpp with no palette attached anywhere: the index itself as
+      // gray (visible, honest -- no invented colors).
+      for (u32 x = 0; x < src->w; ++x) {
         const u32 v = srow[x];
         dst_row[x] = 0xFF000000u | (v << 16) | (v << 8) | v;
       }
@@ -779,8 +897,14 @@ int TRT_GUEST_ABI dds_Flip(void* self, void* override_obj, u32) {
   }
   if (head == g_primary || head->is_primary) {
     // Present the would-be front store first; rotate only on success
-    // so a failed Flip leaves the chain exactly as it was.
-    const int rc = present_store(members[idx]);
+    // so a failed Flip leaves the chain exactly as it was. Palette:
+    // the primary's wins over a backbuffer's (real DirectDraw scans
+    // out through the primary palette); fall back to the presented
+    // surface's own, then the caller's.
+    dd_obj* pal = head->palette ? head->palette
+                  : members[idx]->palette ? members[idx]->palette
+                                          : d->palette;
+    const int rc = present_store(members[idx], pal);
     if (rc != DD_OK_) return rc;
   } else if (count < 2) {
     return DDERR_NOTFLIPPABLE_;
@@ -815,6 +939,7 @@ int TRT_GUEST_ABI dds_GetCaps(void* self, void* caps) {
   p[0] = (d && d->caps) ? d->caps
                         : (d && d->is_primary ? DDSCAPS_PRIMARYSURFACE_
                                               : DDSCAPS_OFFSCREENPLAIN_);
+  if (d && d->palette) p[0] |= DDSCAPS_PALETTE_;
   p[1] = 0;
   return DD_OK_;
 }
@@ -845,22 +970,38 @@ int TRT_GUEST_ABI dds_GetOverlayPosition(void*, i32* x, i32* y) {
   if (y) *y = 0;
   return DDERR_NOOVERLAYDEST_;
 }
-int TRT_GUEST_ABI dds_GetPalette(void*, void** out) {
-  if (out) *out = nullptr;
-  return DDERR_NOPALETTEATTACHED_;  // palette object is slice 2
+int TRT_GUEST_ABI dds_GetPalette(void* self, void** out) {
+  if (!out) return DDERR_INVALIDPARAM_;
+  dd_obj* pal = ((dd_obj*)self)->palette;
+  if (!pal) { *out = nullptr; return DDERR_NOPALETTEATTACHED_; }
+  dd_AR(pal);
+  *out = pal;
+  return DD_OK_;
 }
+namespace {
+// DDPIXELFORMAT for a surface's store format. 8bpp is honestly
+// palettized (DDPF_PALETTEINDEXED8, no RGB masks -- the old code
+// reported 565 masks for it); 16bpp assumed 565 (slice 3: masks).
+void write_pixel_format(u32* pfd, u32 bpp) {
+  pfd[0] = 32;  // dwSize
+  pfd[2] = 0;   // FOURCC
+  pfd[3] = bpp * 8;
+  pfd[7] = 0;
+  if (bpp == 1) {
+    pfd[1] = DDPF_PALETTEINDEXED8_;
+    pfd[4] = pfd[5] = pfd[6] = 0;
+  } else {
+    pfd[1] = DDPF_RGB_;
+    pfd[4] = (bpp == 4) ? 0x00FF0000 : 0xF800;
+    pfd[5] = (bpp == 4) ? 0x0000FF00 : 0x07E0;
+    pfd[6] = (bpp == 4) ? 0x000000FF : 0x001F;
+  }
+}
+}  // namespace
 int TRT_GUEST_ABI dds_GetPixelFormat(void* self, void* out) {
   dd_obj* d = (dd_obj*)self;
   if (!out) return DDERR_INVALIDPARAM_;
-  u32* pfd = (u32*)out;
-  pfd[0] = 32;          // dwSize
-  pfd[1] = 0x00000040;  // DDPF_RGB
-  pfd[2] = 0;           // FOURCC
-  pfd[3] = d ? d->bpp * 8 : 32;
-  pfd[4] = (d && d->bpp == 4) ? 0x00FF0000 : 0xF800;
-  pfd[5] = (d && d->bpp == 4) ? 0x0000FF00 : 0x07E0;
-  pfd[6] = (d && d->bpp == 4) ? 0x000000FF : 0x001F;
-  pfd[7] = 0;
+  write_pixel_format((u32*)out, d ? d->bpp : 4);
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetSurfaceDesc(void* self, void* out) {
@@ -879,15 +1020,7 @@ int TRT_GUEST_ABI dds_GetSurfaceDesc(void* self, void* out) {
     if (d) for (dd_obj* cur = d->attached; cur; cur = cur->attached) ++backs;
     dsc[5] = backs;  // dwBackBufferCount (+20)
     *(u32*)((u8*)out + 104) = d ? d->caps : 0;  // ddsCaps.dwCaps
-    u32* pfd = (u32*)((u8*)out + 72);
-    pfd[0] = 32;
-    pfd[1] = 0x00000040;
-    pfd[2] = 0;
-    pfd[3] = d ? d->bpp * 8 : 32;
-    pfd[4] = (d && d->bpp == 4) ? 0x00FF0000 : 0xF800;
-    pfd[5] = (d && d->bpp == 4) ? 0x0000FF00 : 0x07E0;
-    pfd[6] = (d && d->bpp == 4) ? 0x000000FF : 0x001F;
-    pfd[7] = 0;
+    write_pixel_format((u32*)((u8*)out + 72), d ? d->bpp : 4);
   }
   return DD_OK_;
 }
@@ -909,15 +1042,7 @@ int TRT_GUEST_ABI dds_Lock(void* self, void*, void* desc_out, u32, void*) {
   dsc[4] = (u32)d->pitch;  // lPitch
   if (size >= 120) {
     *(void**)((u8*)desc_out + 32) = d->pixels;  // lpSurface
-    u32* pfd = (u32*)((u8*)desc_out + 72);
-    pfd[0] = 32;
-    pfd[1] = 0x00000040;
-    pfd[2] = 0;
-    pfd[3] = d->bpp * 8;
-    pfd[4] = (d->bpp == 4) ? 0x00FF0000 : 0xF800;
-    pfd[5] = (d->bpp == 4) ? 0x0000FF00 : 0x07E0;
-    pfd[6] = (d->bpp == 4) ? 0x000000FF : 0x001F;
-    pfd[7] = 0;
+    write_pixel_format((u32*)((u8*)desc_out + 72), d->bpp);
   }
   return DD_OK_;
 }
@@ -934,8 +1059,17 @@ int TRT_GUEST_ABI dds_SetColorKey(void*, u32, void*) { return DD_OK_; }
 int TRT_GUEST_ABI dds_SetOverlayPosition(void*, i32, i32) {
   return DDERR_NOOVERLAYDEST_;
 }
-int TRT_GUEST_ABI dds_SetPalette(void*, void*) {
-  return E_NOTIMPL_DD;
+int TRT_GUEST_ABI dds_SetPalette(void* self, void* pal_obj) {
+  dd_obj* d = (dd_obj*)self;
+  dd_obj* pal = (dd_obj*)pal_obj;
+  if (!d || d->kind != 2) return DDERR_INVALIDPARAM_;
+  if (pal && pal->kind != 4) return DDERR_INVALIDPARAM_;
+  // Attach (retained) or detach with nullptr. No present: colors
+  // apply on the next Flip/Unlock upload.
+  if (pal) dd_AR(pal);
+  if (d->palette) dd_Rel(d->palette);
+  d->palette = pal;
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dds_Unlock(void* self, void*) {
   dd_obj* d = (dd_obj*)self;
@@ -944,7 +1078,10 @@ int TRT_GUEST_ABI dds_Unlock(void* self, void*) {
   // Unlock on the primary = the frame is complete: upload + draw +
   // present through the same path as Flip. No host backend means a
   // named failure, never a counted stale/black frame.
-  if (d->is_primary) return present_store(d);
+  if (d->is_primary)
+    return present_store(d, d->palette ? d->palette
+                                       : (g_primary ? g_primary->palette
+                                                    : nullptr));
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_UpdateOverlay(void*, void*, void*, u32, void*) {

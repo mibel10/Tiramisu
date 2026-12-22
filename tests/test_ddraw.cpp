@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
   CHECK(trt_seal_image(&be, img) == TRT_OK, "image sealed (W^X)");
 
   const u64 ret = win64_call(img->base + img->entry_rva, 0, 0, 0);
-  printf("  guest returned 0x%llx (want 0xfffff)\n", (unsigned long long)ret);
+  printf("  guest returned 0x%llx (want 0x3fffff)\n", (unsigned long long)ret);
 
   CHECK(ret & 0x001u, "DirectDrawCreateEx -> IDirectDraw7");
   CHECK(ret & 0x002u, "SetCooperativeLevel accepted");
@@ -229,7 +229,9 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x20000u, "invalid flip caps named DDERR_INVALIDCAPS");
   CHECK(ret & 0x40000u, "Add/DeleteAttachedSurface real + named");
   CHECK(ret & 0x80000u, "BltFast partial dst + src-rect clip");
-  CHECK(ret == 0xFFFFFu, "guest bitmask exact");
+  CHECK(ret & 0x100000u, "palette object create/entries/QI/named depths");
+  CHECK(ret & 0x200000u, "8bpp palette present + primary palette wins");
+  CHECK(ret == 0x3FFFFFu, "guest bitmask exact");
 
   // host-side present truth: every present was preceded by an upload
   // and a draw, and the presented front-buffer pixel sequence is the
@@ -248,6 +250,11 @@ int main(int argc, char** argv) {
       0xFF00FF00u,  // BltFast corner, front pixel0 still green
       0xFF0000FFu,  // BltFast src-rect clip wrote blue at (0,0)
       0xFF0000FFu,  // final read-back Unlock
+      0xFFFF0000u,  // 8bpp Unlock: index 1 through palette = red
+      0xFF0000FFu,  // Flip after SetEntries recolor = blue (SetEntries
+                    // itself presented nothing: exact count pins it)
+      0xFFFF0000u,  // chain Flip: primary palette red wins over
+                    // backbuffer palette green
   };
   const int k_want_n = (int)(sizeof(k_want_px0) / sizeof(k_want_px0[0]));
   CHECK(g_present_count == k_want_n, "backend: exact present count");
