@@ -9,7 +9,12 @@
 // beyond the detail the tier permits.
 //
 // The functions are pure and header-only so the mapping can be checked without
-// a device; bridge_d3d12 applies them to the sampler records it mirrors.
+// a device; bridge_d3d12 applies them to the sampler records it mirrors, and
+// the D3D11 device wrapper (bridge_d3d.cpp) applies the same clamp to guest
+// CreateSamplerState calls, which is the path rendered titles actually take.
+//
+// This header also owns the resolution_scale / TFX interaction: two scaling
+// systems must never stack (see trt_effective_resolution_scale below).
 #ifndef TIRAMISU_QUALITY_POLICY_H
 #define TIRAMISU_QUALITY_POLICY_H
 
@@ -40,6 +45,35 @@ static inline u32 trt_quality_clamp_aniso(int quality, u32 requested) {
 // per tier at startup, not one per sampler).
 static inline bool trt_quality_aniso_clamped(int quality, u32 requested) {
   return requested > trt_quality_clamp_aniso(quality, requested);
+}
+
+// ---- resolution_scale vs TFX ---------------------------------------------
+// Two scaling systems exist and they must not stack:
+//   * resolution_scale shrinks the host swapchain; DXGI bilinear-stretches
+//     the result to the panel. The guest is told the scaled size.
+//   * TFX renders at an internal resolution and FSR-upscales to the
+//     swapchain size.
+// With both on, the guest renders at TFX internal res, FSR scales to the
+// already-shrunk swapchain, and DXGI bilinear-stretches that to the panel:
+// a second, worse scaler on top of FSR, buying nothing. TFX wins (it is the
+// quality scaler and its internal resolution is the explicit perf knob), so
+// resolution_scale is ignored while TFX upscale is on. The swapchain is
+// created once at boot, so this guard reads the boot-time TFX setting; a
+// per-title profile that enables TFX later still double-scales until the
+// next boot, which the settings comment says out loud.
+static inline int trt_effective_resolution_scale(int requested_scale,
+                                                 bool tfx_upscale) {
+  if (tfx_upscale) return 100;
+  if (requested_scale < 50) return 50;
+  if (requested_scale > 200) return 200;
+  return requested_scale;
+}
+
+// True when the guard actually suppressed a non-native scale (worth one log
+// line at swapchain creation, so the setting never silently does nothing).
+static inline bool trt_resolution_scale_suppressed(int requested_scale,
+                                                   bool tfx_upscale) {
+  return tfx_upscale && requested_scale != 100;
 }
 
 #endif

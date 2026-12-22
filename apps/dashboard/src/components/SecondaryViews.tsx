@@ -611,8 +611,8 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
               },
               {
                 id: 'shadercache',
-                label: 'DX12 Shader & NVMe',
-                sub: 'RDNA2 Pipeline Cache',
+                label: 'Shader Cache',
+                sub: 'Compiled on first launch',
                 Icon: HardDrive,
               },
             ].map((tool) => {
@@ -884,10 +884,10 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
               <div className="flex items-center justify-between border-b border-white/10 pb-4">
                 <div>
                   <h2 className="text-xl font-bold text-white">
-                    DirectX 12 RDNA2 Shader Cache & Storage Partitions
+                    Shader Cache
                   </h2>
                   <p className="text-xs text-[#a8a0a3] mt-0.5">
-                    Manage precompiled DXIL shader archives on E:\ and D:\Tiramisu\Cache
+                    Compiled shaders are cached on this console as games run, so later launches skip recompiling them. There are no precompiled archives to manage.
                   </p>
                 </div>
                 <button
@@ -905,11 +905,11 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
                     <div>
                       <div className="font-semibold text-white">{g.title}</div>
                       <div className="text-xs font-mono text-[#9e9699]">
-                        D:\Tiramisu\Cache\{g.titleId}_dx12.pso · Verified RDNA2 Wave64
+                        Cache fills in the first time this game runs
                       </div>
                     </div>
                     <span className="text-xs font-mono text-[#cbbab5] tabular-nums">
-                      Compiled
+                      On first launch
                     </span>
                   </div>
                 ))}

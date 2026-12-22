@@ -18,6 +18,7 @@
 #include "../trt/bridge_d3d12.h"
 #include "../trt/bridge_d3dx.h"
 #include "../trt/tfx_policy.h"
+#include "../trt/quality_policy.h"
 #include "../trt/fsr1/tfx_fsr1_embedded.h"
 #include "../trt/fsr3_fg/tfx_fg_embedded.h"
 #include "../trt/fsr3_fg/tfx_fg_dxbc_embedded.h"
@@ -3310,7 +3311,20 @@ swapchain_result swapchain_create(winrt::Windows::UI::Core::CoreWindow const& w)
   auto bounds = w.Bounds();
   // Settings knob: resolution_scale (%) renders below native size and lets
   // DXGI scale up — the main GPU headroom lever on Series S-class targets.
-  const int scale = trt_settings_resolution_scale();
+  // Guard: never stack it under TFX FSR upscaling (quality_policy.h); TFX
+  // owns scaling while it is on, so the scale is ignored and said so.
+  const int requested_scale = trt_settings_resolution_scale();
+  const bool tfx_upscale_on = trt_settings_tfx_upscale();
+  const int scale =
+      trt_effective_resolution_scale(requested_scale, tfx_upscale_on);
+  if (trt_resolution_scale_suppressed(requested_scale, tfx_upscale_on)) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "[swapchain] resolution_scale=%d ignored: TFX upscale owns "
+             "scaling (double-scale guard)",
+             requested_scale);
+    trt_core_log(line);
+  }
   g_w = (unsigned)bounds.Width;
   g_h = (unsigned)bounds.Height;
   if (scale > 0 && scale != 100) {

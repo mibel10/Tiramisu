@@ -1385,6 +1385,14 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_spirv_cache"
 "$out/test_spirv_cache"
 
+# --- 48a. HLSL -> DXBC cache core: key separates entry/target/flags/source
+#          (the old key omitted the entry point), corrupt blobs rejected,
+#          prune bounded and never touches the SPIR-V cache's entries ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_hlsl_cache.cpp \
+  -o "$out/test_hlsl_cache"
+"$out/test_hlsl_cache"
+
 # --- 49. Crash report bundle: fault/registers/settings/census/log sections,
 #         explicit empty sections, and a bounded report directory ---
 clang++ -std=c++20 -O2 -Wall -no-pie \

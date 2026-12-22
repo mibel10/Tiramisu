@@ -317,6 +317,23 @@ int main() {
     CHECK(trt_quality_clamp_aniso(2, 99) == 16, "invalid anisotropy falls back to the cap");
     CHECK(trt_quality_aniso_clamped(1, 16), "a real clamp is reported");
     CHECK(!trt_quality_aniso_clamped(2, 16), "the default tier reports no clamp");
+    // resolution_scale vs TFX: the two scalers must never stack.
+    CHECK(trt_effective_resolution_scale(75, false) == 75,
+          "scale applies when TFX is off");
+    CHECK(trt_effective_resolution_scale(75, true) == 100,
+          "TFX on suppresses resolution_scale (no double-scale)");
+    CHECK(trt_effective_resolution_scale(150, true) == 100,
+          "TFX on also suppresses supersampling scale");
+    CHECK(trt_effective_resolution_scale(10, false) == 50,
+          "scale clamps to the 50 floor");
+    CHECK(trt_effective_resolution_scale(400, false) == 200,
+          "scale clamps to the 200 ceiling");
+    CHECK(trt_resolution_scale_suppressed(75, true),
+          "a suppressed scale is reported for the log line");
+    CHECK(!trt_resolution_scale_suppressed(100, true),
+          "native scale under TFX is not a suppression");
+    CHECK(!trt_resolution_scale_suppressed(75, false),
+          "scale without TFX is not a suppression");
     longan::settings_load(root);
     CHECK(longan::trt_settings_texture_quality_int() == 2,
           "bridge getter reports the live quality tier");
