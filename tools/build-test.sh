@@ -1506,6 +1506,14 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_conformance"
 "$out/test_conformance"
 
+# --- 50b. SSPI: real NTLMv2 client+server for NTLM/Negotiate; enumeration
+#         lists only implemented packages, wrong password / tampered MIC /
+#         signature / sealed message fail, Kerberos/Schannel named-fail ---
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -no-pie \
+  tests/test_sspi.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_sspi"
+"$out/test_sspi"
+
 # --- 51. waveOut is a REAL device: enumerable, readable caps, PCM-only open,
 #         and write/prepare/position honour the WAVEHDR contract ---
 clang++ -std=c++20 -O2 -Wall -no-pie \
