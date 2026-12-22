@@ -194,6 +194,14 @@ static bool x86_invoke_bridge_seh(x86_generic_bridge_fn gfn, int ncall,
             case 14: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); break;
             case 15: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14]); break;
             case 16: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]); break;
+            case 17: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16]); break;
+            case 18: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17]); break;
+            case 19: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18]); break;
+            case 20: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19]); break;
+            case 21: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20]); break;
+            case 22: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21]); break;
+            case 23: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22]); break;
+            case 24: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]); break;
             default: break;
         }
         *r_out = r;
@@ -278,6 +286,223 @@ static u32 reg_key32(x86_context* ctx, void* fn, const char* symbol, const u32* 
     }
     if (!rc) x86_mem_write32(ctx,output,(u32)(uintptr_t)key);
     return rc;
+}
+
+// ---- x86 variadic bridge calls (wsprintf / printf family) ----
+// The arity tables list only the NAMED arguments of a variadic bridge
+// (wsprintfW=2, sprintf=2, printf=1), so the generic call below used to
+// invoke the 64-bit bridge with exactly those and the formatter's va_list
+// read register/stack garbage: the first %s dereferenced a garbage host
+// pointer (15 queued host faults: CurseForge/SteamSetup wsprintfW,
+// Half-Life wsprintfA). The fix expands the guest variadic arguments the
+// same way the versioned-CRT special lane does (x86_crt_expand_va):
+// parse the format string in guest memory, read each variadic argument
+// at its true x86 width (4-byte slots, 8 for double / 64-bit integers),
+// translate %s/%S guest pointers into the arena, and pass fixed +
+// counted arguments to the ms_abi bridge, whose va_arg then reads the
+// slots in order. The v* forms take a guest va_list pointer to 4-byte
+// guest slots while the bridge expects a host array of 8-byte slots, so
+// the arglist is expanded into a host array and its address substituted.
+// Conversion consumption mirrors the bridge formatters exactly
+// (trt_crt_format_va / format_ms_ws_impl consume nothing for an unknown
+// specifier, %a or %n; ws_wformat_impl consumes one slot for every
+// specifier) so the argument order can never drift from what the
+// formatter reads. %p passes the raw guest VA: the formatter prints it
+// and never dereferences it, so the guest sees its own address.
+enum x86_var_fmt_kind { X86_VAR_NARROW, X86_VAR_WIDE, X86_VAR_WSPRINTF_W };
+struct x86_variadic_spec {
+    const char* symbol;
+    int fixed;              // named arguments before the variadic tail
+    int fmt_arg;            // index of the format string argument
+    int va_arg;             // index of guest va_list, -1 for a true ...
+    uint32_t fixed_ptr_mask;  // fixed args that are guest pointers
+    int file_arg;           // FILE* arg index (heuristic translation), -1
+    x86_var_fmt_kind kind;
+    bool user32;            // module gate: user32 vs the CRT family
+};
+static const x86_variadic_spec* x86_variadic_lookup(const char* module,
+                                                    const char* symbol) {
+    if (!module || !symbol) return nullptr;
+    static const x86_variadic_spec k_specs[] = {
+        {"wsprintfA",    2, 1, -1, 0x3, -1, X86_VAR_NARROW,     true},
+        {"wsprintfW",    2, 1, -1, 0x3, -1, X86_VAR_WSPRINTF_W, true},
+        {"wvsprintfA",   3, 1,  2, 0x3, -1, X86_VAR_NARROW,     true},
+        {"wvsprintfW",   3, 1,  2, 0x3, -1, X86_VAR_WSPRINTF_W, true},
+        {"printf",       1, 0, -1, 0x1, -1, X86_VAR_NARROW,     false},
+        {"fprintf",      2, 1, -1, 0x2,  0, X86_VAR_NARROW,     false},
+        {"sprintf",      2, 1, -1, 0x3, -1, X86_VAR_NARROW,     false},
+        {"sprintf_s",    3, 2, -1, 0x5, -1, X86_VAR_NARROW,     false},
+        {"snprintf",     3, 2, -1, 0x5, -1, X86_VAR_NARROW,     false},
+        {"_snprintf",    3, 2, -1, 0x5, -1, X86_VAR_NARROW,     false},
+        {"_snprintf_s",  4, 3, -1, 0x9, -1, X86_VAR_NARROW,     false},
+        {"wprintf",      1, 0, -1, 0x1, -1, X86_VAR_WIDE,       false},
+        {"fwprintf",     2, 1, -1, 0x2,  0, X86_VAR_WIDE,       false},
+        {"swprintf",     3, 2, -1, 0x5, -1, X86_VAR_WIDE,       false},
+        {"swprintf_s",   3, 2, -1, 0x5, -1, X86_VAR_WIDE,       false},
+        {"_snwprintf",   3, 2, -1, 0x5, -1, X86_VAR_WIDE,       false},
+        {"_snwprintf_s", 4, 3, -1, 0x9, -1, X86_VAR_WIDE,       false},
+        {"vfprintf",     3, 1,  2, 0x2,  0, X86_VAR_NARROW,     false},
+        {"vsprintf",     3, 1,  2, 0x3, -1, X86_VAR_NARROW,     false},
+        {"vsprintf_s",   4, 2,  3, 0x5, -1, X86_VAR_NARROW,     false},
+        {"vsnprintf",    4, 2,  3, 0x5, -1, X86_VAR_NARROW,     false},
+        {"_vsnprintf",   4, 2,  3, 0x5, -1, X86_VAR_NARROW,     false},
+        {"_vsnprintf_s", 5, 3,  4, 0x9, -1, X86_VAR_NARROW,     false},
+        {"_vscprintf",   2, 0,  1, 0x1, -1, X86_VAR_NARROW,     false},
+        {"vswprintf",    4, 2,  3, 0x5, -1, X86_VAR_WIDE,       false},
+        {"_vsnwprintf",  4, 2,  3, 0x5, -1, X86_VAR_WIDE,       false},
+        {"_vsnwprintf_s",5, 3,  4, 0x9, -1, X86_VAR_WIDE,       false},
+        {"_vscwprintf",  2, 0,  1, 0x1, -1, X86_VAR_WIDE,       false},
+    };
+    for (const auto& spec : k_specs) {
+        if (!sym_eq(symbol, spec.symbol)) continue;
+        if (spec.user32) return mod_eq(module, "user32") ? &spec : nullptr;
+        // msvcr100/120 never reach the generic call for these symbols
+        // (special lane / refused host CRT); the other CRTs do.
+        if (x86_ansi_crt(module) && !mod_eq(module, "msvcr100") &&
+            !mod_eq(module, "msvcr120"))
+            return &spec;
+        return nullptr;
+    }
+    return nullptr;
+}
+
+struct x86_variadic_plan {
+    int ncall = 0;
+    uint64_t host_args[24] = {0};
+    uint64_t va_slots[16] = {0};  // expanded variadic args (v* arglist)
+};
+
+// Expand one variadic bridge call. Returns false when the symbol is not
+// a known variadic bridge or the format/arglist pointer is null (the
+// bridge itself then reports the error through the old path). args[]
+// holds the guest stack slots; a true ... tail is read from the guest
+// stack at esp+4+fixed*4, the same assumption the special CRT lane's
+// fprintf handler makes.
+static bool x86_plan_variadic(x86_context* ctx, const char* module,
+                              const char* symbol, const uint32_t* args,
+                              x86_variadic_plan* plan) {
+    const x86_variadic_spec* spec = x86_variadic_lookup(module, symbol);
+    if (!spec || !ctx->mem.base) return false;
+    const uint32_t fmt_va = args[spec->fmt_arg];
+    if (!fmt_va || (uint64_t)fmt_va + 16384 > 0x100000000ull) return false;
+    uint32_t cur;
+    if (spec->va_arg >= 0) {
+        cur = args[spec->va_arg];
+        if (!cur) return false;
+    } else {
+        cur = ctx->regs.esp + 4 + (uint32_t)spec->fixed * 4;
+    }
+    const bool wide_fmt = spec->kind != X86_VAR_NARROW;
+    auto fmt_at = [&](int i) -> int {
+        if (i >= 8192) return 0;  // malformed format: stop counting here
+        return wide_fmt ? x86_mem_read16(ctx, fmt_va + 2u * (uint32_t)i)
+                        : x86_mem_read8(ctx, fmt_va + (uint32_t)i);
+    };
+    int nvar = 0;
+    auto push = [&](uint64_t v) {
+        if (nvar < 16) plan->va_slots[nvar] = v;
+        ++nvar;
+    };
+    auto read32 = [&]() -> uint32_t {
+        uint32_t v = x86_mem_read32(ctx, cur);
+        cur += 4;
+        return v;
+    };
+    auto read64 = [&]() -> uint64_t {
+        uint64_t lo = read32();
+        return lo | ((uint64_t)read32() << 32);
+    };
+    for (int i = 0;;) {
+        int c = fmt_at(i);
+        if (!c) break;
+        ++i;
+        if (c != '%') continue;
+        c = fmt_at(i);
+        if (c == '%') { ++i; continue; }
+        if (!c) break;  // trailing '%': formatter stops, consumes nothing
+        while (c == '-' || c == '+' || c == ' ' || c == '#' || c == '0')
+            c = fmt_at(++i);
+        bool width_star = false, prec_star = false;
+        if (c == '*') { width_star = true; c = fmt_at(++i); }
+        else while (c >= '0' && c <= '9') c = fmt_at(++i);
+        if (c == '.') {
+            c = fmt_at(++i);
+            if (c == '*') { prec_star = true; c = fmt_at(++i); }
+            else while (c >= '0' && c <= '9') c = fmt_at(++i);
+        }
+        bool is64 = false;
+        if (c == 'I' && fmt_at(i + 1) == '6' && fmt_at(i + 2) == '4') {
+            is64 = true; i += 3;
+        } else if (c == 'I' && fmt_at(i + 1) == '3' && fmt_at(i + 2) == '2') {
+            i += 3;
+        } else if (c == 'l' && fmt_at(i + 1) == 'l') {
+            is64 = true; i += 2;
+        } else if (c == 'l') {
+            ++i;
+        } else if (c == 'h') {
+            ++i;
+            if (fmt_at(i) == 'h') ++i;
+        } else if (spec->kind == X86_VAR_WSPRINTF_W && (c == 'w' || c == 'I')) {
+            ++i;
+        } else if (spec->kind != X86_VAR_WSPRINTF_W && c == 'j') {
+            is64 = true; ++i;
+        } else if (spec->kind != X86_VAR_WSPRINTF_W &&
+                   (c == 'z' || c == 't' || c == 'I')) {
+            ++i;  // guest size_t/ptrdiff_t are 32-bit slots
+        }
+        c = fmt_at(i);
+        if (!c) break;
+        ++i;
+        if (width_star) push(read32());
+        if (prec_star) push(read32());
+        if (c == 's' || c == 'S') {
+            uint32_t v = read32();
+            push(v ? (uint64_t)(uintptr_t)(ctx->mem.base + v) : 0);
+        } else if (c == 'p' || c == 'c' || c == 'C') {
+            push(read32());
+        } else if (c == 'd' || c == 'i' || c == 'u' || c == 'x' ||
+                   c == 'X' || c == 'o') {
+            push(is64 ? read64() : read32());
+        } else if (spec->kind != X86_VAR_WSPRINTF_W &&
+                   (c == 'f' || c == 'F' || c == 'e' || c == 'E' ||
+                    c == 'g' || c == 'G')) {
+            push(read64());  // x86 double: two guest slots, one host slot
+        } else if (spec->kind == X86_VAR_WSPRINTF_W) {
+            push(read32());  // ws_wformat_impl consumes a slot per spec
+        }
+        // CRT formatters print an unknown specifier (%a, %n, %L, ...)
+        // literally and consume no argument; mirror that exactly.
+    }
+    if (nvar > 16 && ctx->log) {
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+                 "x86_bridge: %s!%s variadic args truncated %d -> 16",
+                 module, symbol, nvar);
+        ctx->log(buf);
+    }
+    for (int i = 0; i < spec->fixed; i++) {
+        uint32_t v = args[i];
+        bool ptr = (spec->fixed_ptr_mask & (1u << i)) != 0;
+        if (i == spec->file_arg) {
+            // Keep the page-mapped heuristic for FILE*: the bridge's
+            // os_file_of expects whatever the generic path used to pass.
+            ptr = v >= 0x10000u && v < 0x80000000u &&
+                  x86_page_mapped(ctx, v >> X86_PAGE_SHIFT);
+        }
+        plan->host_args[i] =
+            (ptr && v) ? (uint64_t)(uintptr_t)(ctx->mem.base + v) : v;
+    }
+    if (spec->va_arg >= 0) {
+        plan->host_args[spec->va_arg] =
+            (uint64_t)(uintptr_t)plan->va_slots;
+        plan->ncall = spec->fixed;
+    } else {
+        const int passed = nvar < 16 ? nvar : 16;
+        for (int i = 0; i < passed; i++)
+            plan->host_args[spec->fixed + i] = plan->va_slots[i];
+        plan->ncall = spec->fixed + passed;
+    }
+    return true;
 }
 
 // Call an already-resolved 64-bit bridge function with 32-bit arguments.
@@ -649,7 +874,7 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
                  module, symbol, nargs, args[0], nargs > 1 ? args[1] : 0u, mask);
         ctx->log(t);
     }
-    uint64_t a[16] = {0};
+    uint64_t a[24] = {0};
     // A 64-bit parameter arrives as two guest stack slots (low dword then high
     // dword) and has to be re-joined into one host argument; everything after
     // it shifts down by a slot.  Only entries the table marks wide take this
@@ -659,8 +884,14 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         call_gl_doubles(fn, args, nargs);
         return 0;
     }
+    x86_variadic_plan var_plan;
+    const bool variadic =
+        !wide && x86_plan_variadic(ctx, module, symbol, args, &var_plan);
     int ncall = nargs;
-    if (wide) {
+    if (variadic) {
+        ncall = var_plan.ncall;
+        for (int i = 0; i < ncall; i++) a[i] = var_plan.host_args[i];
+    } else if (wide) {
         int slot = 0, p = 0;
         while (slot < nargs && p < 16) {
             if (wide & (1u << p)) {
@@ -693,7 +924,7 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         }
     }
 
-    if (ncall < 0 || ncall > 16) {
+    if (ncall < 0 || ncall > 24) {
         char buf[256];
         snprintf(buf, sizeof(buf), "x86_bridge: too many args (%d) for %s!%s", ncall, module, symbol);
         if (ctx->log) ctx->log(buf);
@@ -747,6 +978,14 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         case 14: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); break;
         case 15: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14]); break;
         case 16: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]); break;
+        case 17: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16]); break;
+        case 18: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17]); break;
+        case 19: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18]); break;
+        case 20: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19]); break;
+        case 21: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20]); break;
+        case 22: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21]); break;
+        case 23: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22]); break;
+        case 24: r = gfn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]); break;
         default: break;
     }
 #endif
@@ -1813,6 +2052,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"kernel32","FindActCtxSectionGuid",5},
         // msvcrt / ucrtbase
         {"msvcrt","printf",1},{"msvcrt","sprintf",2},{"msvcrt","snprintf",3},
+        {"msvcrt","wprintf",1},{"msvcrt","swprintf",3},{"msvcrt","vsnprintf",4},{"msvcrt","vswprintf",4},
         {"msvcrt","malloc",1},{"msvcrt","calloc",2},{"msvcrt","realloc",2},
         {"msvcrt","free",1},{"msvcrt","memcpy",3},{"msvcrt","memset",3},
         {"msvcrt","memmove",3},{"msvcrt","memcmp",3},{"msvcrt","strlen",1},
