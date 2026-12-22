@@ -364,7 +364,7 @@ int main() {
   dm.hwnd = (u64)(uintptr_t)parent;
   dm.message = 0x0100;
   CHECK(trt_IsDialogMessageW(parent, &dm) == 0,
-        "IsDialogMessage FALSE (no dialog host)");
+        "IsDialogMessage FALSE for a non-dialog window");
   g_custom_count = 0;
   CHECK(trt_SendMessageCallbackW(parent, 0x8001, 0, 0,
                                  (void*)&send_callback, 777) == 1 &&

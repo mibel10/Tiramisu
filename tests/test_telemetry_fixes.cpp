@@ -11852,8 +11852,10 @@ static void test_run105_gmod_tools_user32() {
       memcpy(ctx.mem.base+0x11000,"abc",4);
       check(call_menu("OemToCharA",{0x11000,0x12000})==1 &&
             !memcmp(ctx.mem.base+0x12000,"abc",4),"PE32 translates both OEM pointers");
+      memset(ctx.mem.base+0x11000,0,32);
+      ctx.mem.base[0x11008]=0xff; ctx.mem.base[0x11009]=0xff;  // cdit=65535
       check(call_menu("DialogBoxIndirectParamA",{0,0x11000,0,0,0})==~0u &&
-            ctx.last_error==50,"no modal dialog host reports unsupported, never an OK click");
+            ctx.last_error==87,"malformed DLGTEMPLATE -> -1, never an OK click");
       check(call_menu("SetLastErrorEx",{42,0})==0 && ctx.last_error==42,
             "PE32 SetLastErrorEx updates interpreter thread state");
     } else check(false,"PE32 menu test memory");
