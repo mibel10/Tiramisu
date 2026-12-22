@@ -206,6 +206,20 @@ typedef struct trt_gpu_hooks {
   // waitable signal, 1 on timeout/unavailable, <0 on failure). Null in offline
   // tests and when waitable swapchain is inactive.
   int (TRT_GUEST_ABI *wait_tfx_present_slot)(u32 timeout_ms);
+  // DXGI frame-latency waitable (2026-12-22, audit fix 9): the guest asked
+  // for DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT. Host makes the
+  // CoreWindow chain itself waitable (real DXGI object matches the guest
+  // desc); the guest-visible waitable HANDLE is a bridge-owned synthetic
+  // event (guest handles are object-table ids, never raw host HANDLEs), so
+  // latency enforcement lives in the bridge either way. Null offline.
+  int (TRT_GUEST_ABI *set_guest_waitable_swapchain)(u32 waitable);
+  // D3D12 acquire with the guest DXGI_SWAP_CHAIN_DESC1 Flags word, so a
+  // waitable request reaches CreateSwapChainForCoreWindow. Preferred over
+  // acquire_d3d12_swapchain when set; the old hook stays for other hosts.
+  int (TRT_GUEST_ABI *acquire_d3d12_swapchain2)(void* queue, u32 width,
+                                                  u32 height, u32 fmt,
+                                                  u32 count, u32 flags,
+                                                  void** out_swapchain);
 } trt_gpu_hooks;
 
 void trt_gpu_set_hooks(const trt_gpu_hooks* hooks);

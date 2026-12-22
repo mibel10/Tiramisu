@@ -31,6 +31,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -42,6 +44,13 @@ extern "C" int TRT_STDCALL trt_SetWindowPos(void* hwnd, void* after, i32 x, i32 
 extern "C" void** trt_enter_native_tls(void);
 extern "C" void trt_leave_native_tls(void** saved_guest);
 extern "C" void trt_telemetry_gfx_error(const char* err) __attribute__((weak));
+// Guest sync objects (bridge_thread.cpp): guest HANDLEs are synthetic
+// object-table ids. The frame-latency waitable object handed to the guest
+// must be one of these, never a raw host HANDLE the guest cannot wait on.
+extern "C" u64 TRT_STDCALL trt_CreateEventW(void* attrs, bool manual,
+                                            bool initial, const u16* name);
+extern "C" int TRT_STDCALL trt_SetEvent(u64 handle);
+extern "C" int TRT_STDCALL trt_ResetEvent(u64 handle);
 extern "C" void trt_telemetry_progress(const char* name) __attribute__((weak));
 #if defined(__clang__) || defined(__GNUC__)
 extern "C" int trt_settings_tfx_upscale_int(void) __attribute__((weak));
@@ -161,6 +170,253 @@ u32 g_sc_width = 1280;
 u32 g_sc_height = 720;
 u32 g_sc_colorspace = 0;
 std::atomic<bool> g_sc_presented{false};
+
+// ---------------------------------------------------------------------------
+// DXGI frame-latency waitable object + SetMaximumFrameLatency (audit fix 9).
+//
+// Old behaviour: the guest's DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_
+// OBJECT request was dropped at create, GetFrameLatencyWaitableObject
+// returned nullptr (or, when frame-gen had made the host chain waitable, a
+// RAW HOST HANDLE the guest's WaitForSingleObject cannot resolve -- guest
+// handles are synthetic object-table ids), and SetMaximumFrameLatency was
+// a fake-success no-op with Get hardcoded to 2.
+//
+// Now: the bridge owns a guest auto-reset event and a frame-queue model.
+// Each successful guest Present enqueues a frame whose display completion
+// is anchored at the Present call start on the advertised 60Hz clock
+// (sync interval vblanks, in-order, one frame per period; sync 0 completes
+// immediately behind any already-queued frame). The event is signalled
+// whenever queued frames drop below the maximum frame latency -- on
+// create (empty queue), on Present, on a completion (timer thread), and
+// when SetMaximumFrameLatency raises the cap. Present itself blocks while
+// the queue is at the cap (DXGI queue-full semantics) when the guest
+// asked for a waitable chain or set a latency explicitly; the block is
+// capped at 250ms so a wrong clock model can never wedge a title -- the
+// host Present remains the final arbiter. The host CoreWindow chain is
+// also created waitable when the guest asks (set_guest_waitable_swapchain
+// / acquire_d3d12_swapchain2 hooks), so the real DXGI object matches the
+// guest desc; if the host driver refuses a waitable chain the bridge
+// model still enforces the guest-visible semantics and logs the fallback
+// host-side. Defaults follow DXGI: latency 1 for a waitable chain, 3
+// otherwise. Valid SetMaximumFrameLatency range is 1..16; anything else
+// fails DXGI_ERROR_INVALID_CALL and leaves the cap unchanged.
+// ---------------------------------------------------------------------------
+constexpr u32 k_sc_flag_waitable = 0x40u;       // FRAME_LATENCY_WAITABLE_OBJECT
+constexpr u32 k_sc_flag_allow_tearing = 0x800u; // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+constexpr u32 k_present_allow_tearing = 0x200u; // DXGI_PRESENT_ALLOW_TEARING
+constexpr int k_dxgi_invalid_call = static_cast<int>(0x887A0001u);
+constexpr int k_dxgi_unsupported = static_cast<int>(0x887A0004u);
+constexpr int k_dxgi_not_found = static_cast<int>(0x887A0002u);
+
+struct sc_latency_state {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<std::chrono::steady_clock::time_point> completions;
+  u32 guest_flags = 0;       // effective flags (tearing stripped, see below)
+  u32 max_latency = 3;
+  bool waitable = false;
+  bool max_explicit = false;
+  u64 event = 0;             // guest auto-reset event handle (synthetic id)
+  bool thread_started = false;
+};
+sc_latency_state g_sc_latency;
+std::atomic<bool> g_tearing_strip_logged{false};
+std::atomic<bool> g_latency_gate_cap_logged{false};
+
+// Tearing is honestly unsupported, not silently dropped: the console
+// display path is a CoreWindow flip chain with 60Hz modes only (no
+// 120Hz/VRR/HDR advertising -- parked pending console proof), and
+// CheckFeatureSupport(ALLOW_TEARING) reports FALSE, so a guest that
+// checked knows. A guest that sets the flag anyway gets its frame
+// presented vsynced instead of a failed Present, with the strip logged
+// once per chain and the flag never claimed back in GetDesc/GetDesc1.
+void log_tearing_stripped(const char* where) {
+  if (!g_tearing_strip_logged.exchange(true)) {
+    char line[224];
+    snprintf(line, sizeof(line),
+             "dxgi: %s ALLOW_TEARING stripped: CoreWindow flip chain has no "
+             "tearing present path (60Hz modes only, CheckFeatureSupport "
+             "reports FALSE); presenting vsynced",
+             where);
+    trt_core_log(line);
+  }
+}
+
+u32 sc_present_flags_sanitized(u32 flags) {
+  if (flags & k_present_allow_tearing) log_tearing_stripped("Present");
+  return flags & ~k_present_allow_tearing;
+}
+
+u32 sc_effective_guest_flags() {
+  std::lock_guard<std::mutex> lock(g_sc_latency.mu);
+  return g_sc_latency.guest_flags;
+}
+bool sc_waitable_requested() {
+  std::lock_guard<std::mutex> lock(g_sc_latency.mu);
+  return g_sc_latency.waitable;
+}
+
+void sc_latency_signal_if_slot_locked() {
+  if (g_sc_latency.waitable && g_sc_latency.event &&
+      g_sc_latency.completions.size() < g_sc_latency.max_latency)
+    trt_SetEvent(g_sc_latency.event);
+}
+
+void sc_latency_prune_locked(std::chrono::steady_clock::time_point now) {
+  while (!g_sc_latency.completions.empty() &&
+         g_sc_latency.completions.front() <= now)
+    g_sc_latency.completions.pop_front();
+}
+
+void sc_latency_timer_main() {
+  std::unique_lock<std::mutex> lock(g_sc_latency.mu);
+  for (;;) {
+    if (g_sc_latency.completions.empty()) {
+      g_sc_latency.cv.wait(lock);
+      continue;
+    }
+    const auto due = g_sc_latency.completions.front();
+    if (g_sc_latency.cv.wait_until(lock, due) == std::cv_status::timeout) {
+      sc_latency_prune_locked(std::chrono::steady_clock::now());
+      sc_latency_signal_if_slot_locked();
+      g_sc_latency.cv.notify_all();  // wake a gated Present
+    }
+  }
+}
+
+void sc_latency_ensure_event_locked() {
+  if (!g_sc_latency.event)
+    g_sc_latency.event = trt_CreateEventW(nullptr, false, false, nullptr);
+  if (!g_sc_latency.thread_started) {
+    g_sc_latency.thread_started = true;
+    std::thread(sc_latency_timer_main).detach();
+  }
+}
+
+// Called on every successful swapchain create with the guest desc Flags.
+void sc_latency_on_create(u32 guest_flags) {
+  if (guest_flags & k_sc_flag_allow_tearing)
+    log_tearing_stripped("CreateSwapChain");
+  std::lock_guard<std::mutex> lock(g_sc_latency.mu);
+  g_tearing_strip_logged.store((guest_flags & k_sc_flag_allow_tearing) != 0);
+  g_sc_latency.completions.clear();
+  g_sc_latency.guest_flags = guest_flags & ~k_sc_flag_allow_tearing;
+  g_sc_latency.waitable = (guest_flags & k_sc_flag_waitable) != 0;
+  g_sc_latency.max_latency = g_sc_latency.waitable ? 1u : 3u;
+  g_sc_latency.max_explicit = false;
+  if (g_sc_latency.waitable) {
+    sc_latency_ensure_event_locked();
+    // Empty queue: the waitable object starts signalled (DXGI semantics).
+    sc_latency_signal_if_slot_locked();
+    char line[160];
+    snprintf(line, sizeof(line),
+             "dxgi: waitable swapchain honoured (guest event=%llx, "
+             "default maximum frame latency=1)",
+             (unsigned long long)g_sc_latency.event);
+    trt_core_log(line);
+  } else if (g_sc_latency.event) {
+    trt_ResetEvent(g_sc_latency.event);
+  }
+  g_sc_latency.cv.notify_all();
+}
+
+// ResizeBuffers flags: FRAME_LATENCY_WAITABLE_OBJECT enables the waitable
+// object if the chain was created without it. Omitting the flag does not
+// tear down a waitable chain (guests routinely ResizeBuffers(...,0) on a
+// waitable chain and keep waiting on the same handle). Queued frames are
+// invalidated by a resize, so the queue resets and the slot re-signals.
+void sc_latency_on_resize(u32 flags) {
+  if (flags & k_sc_flag_allow_tearing) log_tearing_stripped("ResizeBuffers");
+  std::lock_guard<std::mutex> lock(g_sc_latency.mu);
+  g_sc_latency.completions.clear();
+  if ((flags & k_sc_flag_waitable) && !g_sc_latency.waitable) {
+    g_sc_latency.waitable = true;
+    g_sc_latency.guest_flags |= k_sc_flag_waitable;
+    if (!g_sc_latency.max_explicit) g_sc_latency.max_latency = 1;
+    sc_latency_ensure_event_locked();
+    trt_core_log("dxgi: waitable object enabled via ResizeBuffers flags");
+  }
+  sc_latency_signal_if_slot_locked();
+  g_sc_latency.cv.notify_all();
+}
+
+int sc_latency_set_max(u32 max_latency) {
+  if (max_latency < 1 || max_latency > 16) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "dxgi: SetMaximumFrameLatency(%u) -> DXGI_ERROR_INVALID_CALL "
+             "(valid range 1..16, cap unchanged)",
+             max_latency);
+    trt_core_log(line);
+    return k_dxgi_invalid_call;
+  }
+  std::lock_guard<std::mutex> lock(g_sc_latency.mu);
+  g_sc_latency.max_latency = max_latency;
+  g_sc_latency.max_explicit = true;
+  sc_latency_prune_locked(std::chrono::steady_clock::now());
+  sc_latency_signal_if_slot_locked();  // a raised cap opens a slot at once
+  g_sc_latency.cv.notify_all();
+  return 0;
+}
+
+int sc_latency_get_max(u32* max_latency) {
+  if (!max_latency) return TRT_E_INVALIDARG;
+  std::lock_guard<std::mutex> lock(g_sc_latency.mu);
+  *max_latency = g_sc_latency.max_latency;
+  return 0;
+}
+
+void* sc_latency_waitable_object() {
+  std::lock_guard<std::mutex> lock(g_sc_latency.mu);
+  if (!g_sc_latency.waitable) return nullptr;  // DXGI: NULL if not waitable
+  sc_latency_ensure_event_locked();
+  return reinterpret_cast<void*>(static_cast<uintptr_t>(g_sc_latency.event));
+}
+
+// DXGI queue-full Present blocking, only when the guest opted into frame
+// latency control (waitable chain or explicit SetMaximumFrameLatency).
+// Other guests keep the host chain's own queue behaviour untouched.
+void sc_latency_gate_present() {
+  std::unique_lock<std::mutex> lock(g_sc_latency.mu);
+  if (!g_sc_latency.waitable && !g_sc_latency.max_explicit) return;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+  for (;;) {
+    sc_latency_prune_locked(std::chrono::steady_clock::now());
+    if (g_sc_latency.completions.size() < g_sc_latency.max_latency) return;
+    const auto wake = std::min(g_sc_latency.completions.front(), deadline);
+    if (g_sc_latency.cv.wait_until(lock, wake) == std::cv_status::timeout &&
+        std::chrono::steady_clock::now() >= deadline) {
+      if (!g_latency_gate_cap_logged.exchange(true))
+        trt_core_log("dxgi: frame-latency Present gate hit its 250ms safety "
+                     "cap; forwarding to host Present (host queue arbitrates)");
+      return;
+    }
+  }
+}
+
+void sc_latency_on_present(u32 sync, u32 flags,
+                           std::chrono::steady_clock::time_point start,
+                           int hr) {
+  if (hr < 0 || (flags & 1u /* DXGI_PRESENT_TEST */)) return;
+  constexpr auto period = std::chrono::microseconds(1000000 / 60);
+  std::lock_guard<std::mutex> lock(g_sc_latency.mu);
+  sc_latency_prune_locked(std::chrono::steady_clock::now());
+  std::chrono::steady_clock::time_point completion;
+  if (sync == 0) {
+    completion = g_sc_latency.completions.empty()
+                     ? start
+                     : std::max(start, g_sc_latency.completions.back());
+  } else {
+    completion = start + period * sync;
+    if (!g_sc_latency.completions.empty())
+      completion = std::max(completion,
+                            g_sc_latency.completions.back() + period);
+  }
+  g_sc_latency.completions.push_back(completion);
+  sc_latency_signal_if_slot_locked();
+  g_sc_latency.cv.notify_all();
+}
 
 // These counters describe the current launch and carry no game data.
 std::atomic<u32> g_output_mode_changes_logged{0};
@@ -1625,23 +1881,28 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
 
 int TRT_GUEST_ABI fake_sc_Present(void* self, u32 sync, u32 flags) {
   (void)self;
-  // DXGI_PRESENT_ALLOW_TEARING (0x200) fails on UWP FLIP_SEQUENTIAL swapchains
-  const u32 safe_flags = flags & ~0x200u;
+  const auto start = std::chrono::steady_clock::now();
+  const u32 safe_flags = sc_present_flags_sanitized(flags);
+  if (!(safe_flags & 1u /*DXGI_PRESENT_TEST*/)) sc_latency_gate_present();
   void* sc = active_sc();
   void* slot = real_sc_slot(8);
+  int hr;
   if (slot && sc) {
-    if (!g_sc_is_d3d12 && !(safe_flags & 1u /*DXGI_PRESENT_TEST*/))
-      return present_d3d11_or_tfx(sc, slot, sync, safe_flags, nullptr);
-    using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
-    const int hr = ((fn_t)slot)(sc, sync, safe_flags);
-    record_present(safe_flags, hr);
-    return hr;
-  }
-  if (g_sc_is_d3d12) {
+    if (!g_sc_is_d3d12 && !(safe_flags & 1u /*DXGI_PRESENT_TEST*/)) {
+      hr = present_d3d11_or_tfx(sc, slot, sync, safe_flags, nullptr);
+    } else {
+      using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
+      hr = ((fn_t)slot)(sc, sync, safe_flags);
+      record_present(safe_flags, hr);
+    }
+  } else if (g_sc_is_d3d12) {
     g_sc_backbuf_idx = (g_sc_backbuf_idx + 1u) % (g_sc_buf_count ? g_sc_buf_count : 2u);
-    return 0;
+    hr = 0;
+  } else {
+    hr = TRT_E_NOTIMPL;
   }
-  return TRT_E_NOTIMPL;
+  sc_latency_on_present(sync, safe_flags, start, hr);
+  return hr;
 }
 int TRT_GUEST_ABI fake_sc_GetBuffer(void* self, u32 buffer, const void* riid, void** out) {
   (void)self;
@@ -1690,6 +1951,7 @@ int TRT_GUEST_ABI fake_sc_GetDesc(void* self, void* desc) {
     const int hr = ((fn_t)slot)(sc, desc);
     if (hr >= 0) {
       describe_guest_backbuffer(d, &d[4], &d[10], &d[15], &d[7]);
+      d[16] = sc_effective_guest_flags();
       if (!g_sc_is_d3d12 && g_d3d11_hwnd)
         memcpy(d + 12, &g_d3d11_hwnd, sizeof(g_d3d11_hwnd));
     }
@@ -1706,6 +1968,7 @@ int TRT_GUEST_ABI fake_sc_GetDesc(void* self, void* desc) {
   d[10] = g_sc_buf_count ? g_sc_buf_count : 2u;  // BufferCount
   d[14] = 1;   // Windowed = TRUE
   describe_guest_backbuffer(d, &d[4], &d[10], &d[15], &d[7]);
+  d[16] = sc_effective_guest_flags();
   if (!g_sc_is_d3d12 && g_d3d11_hwnd)
     memcpy(d + 12, &g_d3d11_hwnd, sizeof(g_d3d11_hwnd));
   return 0;
@@ -1720,17 +1983,31 @@ void update_d3d12_buffers(u32 count, u32 width, u32 height) {
 
 int TRT_GUEST_ABI fake_sc_ResizeBuffers(void* self, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
   (void)self;
-  if (!g_sc_is_d3d12 && g_hooks.configure_d3d11_swapchain)
-    return configure_guest_swapchain(w, h, fmt, count, g_d3d11_swap_effect.load(),
-                                     g_d3d11_hwnd, false);
+  const bool was_waitable = sc_waitable_requested();
+  if (!g_sc_is_d3d12 && g_hooks.configure_d3d11_swapchain) {
+    // Enabling waitable via resize: make the host chain waitable first.
+    if ((flags & k_sc_flag_waitable) && !was_waitable &&
+        g_hooks.set_guest_waitable_swapchain)
+      g_hooks.set_guest_waitable_swapchain(1u);
+    const int hr = configure_guest_swapchain(
+        w, h, fmt, count, g_d3d11_swap_effect.load(), g_d3d11_hwnd, false);
+    if (hr >= 0) sc_latency_on_resize(flags);
+    return hr;
+  }
   void* sc = active_sc();
   void* slot = real_sc_slot(13);
   if (slot && sc) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u32, u32, u32);
-    // Mode switches and tearing cannot be requested of the CoreWindow chain.
-    const int hr = ((fn_t)slot)(sc, count, w, h, fmt, flags & ~0x802u);
+    // Mode switches and tearing cannot be requested of the CoreWindow chain
+    // (tearing strip is logged in sc_latency_on_resize). The waitable flag
+    // is forwarded only when the host chain was created waitable; enabling
+    // it on a non-waitable host chain is enforced by the bridge model.
+    u32 host_flags = flags & ~0x802u;
+    if (!was_waitable) host_flags &= ~k_sc_flag_waitable;
+    const int hr = ((fn_t)slot)(sc, count, w, h, fmt, host_flags);
     if (hr >= 0) {
       update_d3d12_buffers(count, w, h);
+      sc_latency_on_resize(flags);
     } else {
       char line[128];
       snprintf(line, sizeof(line), "trt: DXGI ResizeBuffers(%ux%u fmt=%u) rejected: 0x%08x",
@@ -1741,6 +2018,7 @@ int TRT_GUEST_ABI fake_sc_ResizeBuffers(void* self, u32 count, u32 w, u32 h, u32
   }
   if (!g_sc_is_d3d12 || sc) return TRT_E_NOTIMPL;
   update_d3d12_buffers(count, w, h);
+  sc_latency_on_resize(flags);
   return 0;  // Software-only D3D12 backbuffer used by the offline harness.
 }
 int TRT_GUEST_ABI fake_sc_ResizeTarget(void*, const void* mode) {
@@ -1830,7 +2108,10 @@ int TRT_GUEST_ABI fake_sc_GetDesc1(void* self, void* desc1) {
   if (slot && sc) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
     const int hr = ((fn_t)slot)(sc, desc1);
-    if (hr >= 0) describe_guest_backbuffer(d, &d[2], &d[7], &d[9], &d[4]);
+    if (hr >= 0) {
+      describe_guest_backbuffer(d, &d[2], &d[7], &d[9], &d[4]);
+      d[11] = sc_effective_guest_flags();
+    }
     return hr;
   }
   memset(d, 0, 48);
@@ -1842,6 +2123,7 @@ int TRT_GUEST_ABI fake_sc_GetDesc1(void* self, void* desc1) {
   d[7] = g_sc_buf_count ? g_sc_buf_count : 2u;  // BufferCount
   d[9] = 3;    // DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
   describe_guest_backbuffer(d, &d[2], &d[7], &d[9], &d[4]);
+  d[11] = sc_effective_guest_flags();
   return 0;
 }
 int TRT_GUEST_ABI fake_sc_GetFullscreenDesc(void* self, void* fdesc) {
@@ -1875,12 +2157,18 @@ int TRT_GUEST_ABI fake_sc_Present1(void* self, u32 sync, u32 flags, const void* 
   void* sc = active_sc();
   void* slot = real_sc_slot(22);
   if (slot && sc) {
-    const u32 safe_flags = flags & ~0x200u;
-    if (!g_sc_is_d3d12 && !(safe_flags & 1u /*DXGI_PRESENT_TEST*/))
-      return present_d3d11_or_tfx(sc, slot, sync, safe_flags, params);
-    using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, const void*);
-    const int hr = ((fn_t)slot)(sc, sync, safe_flags, params);
-    record_present(safe_flags, hr);
+    const auto start = std::chrono::steady_clock::now();
+    const u32 safe_flags = sc_present_flags_sanitized(flags);
+    if (!(safe_flags & 1u /*DXGI_PRESENT_TEST*/)) sc_latency_gate_present();
+    int hr;
+    if (!g_sc_is_d3d12 && !(safe_flags & 1u /*DXGI_PRESENT_TEST*/)) {
+      hr = present_d3d11_or_tfx(sc, slot, sync, safe_flags, params);
+    } else {
+      using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, const void*);
+      hr = ((fn_t)slot)(sc, sync, safe_flags, params);
+      record_present(safe_flags, hr);
+    }
+    sc_latency_on_present(sync, safe_flags, start, hr);
     return hr;
   }
   return fake_sc_Present(self, sync, flags);
@@ -1890,14 +2178,26 @@ int TRT_GUEST_ABI fake_sc_GetRestrictToOutput(void*, void** out) {
   if (out) *out = nullptr;
   return 0;
 }
-int TRT_GUEST_ABI fake_sc_SetBackgroundColor(void*, const void*) { return 0; }
-int TRT_GUEST_ABI fake_sc_GetBackgroundColor(void*, void* color) {
-  if (color) memset(color, 0, 16);
+float g_sc_background_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+int TRT_GUEST_ABI fake_sc_SetBackgroundColor(void*, const void* color) {
+  if (!color) return TRT_E_INVALIDARG;
+  memcpy(g_sc_background_color, color, sizeof(g_sc_background_color));
   return 0;
 }
-int TRT_GUEST_ABI fake_sc_SetRotation(void*, u32) { return 0; }
+int TRT_GUEST_ABI fake_sc_GetBackgroundColor(void*, void* color) {
+  if (!color) return TRT_E_INVALIDARG;
+  memcpy(color, g_sc_background_color, sizeof(g_sc_background_color));
+  return 0;
+}
+int TRT_GUEST_ABI fake_sc_SetRotation(void*, u32 rotation) {
+  // Only identity (and unspecified) exist on the fixed console display;
+  // a rotated chain is refused, not fake-accepted.
+  if (rotation == 0 || rotation == 1) return 0;
+  return k_dxgi_unsupported;
+}
 int TRT_GUEST_ABI fake_sc_GetRotation(void*, u32* rot) {
-  if (rot) *rot = 1;  // DXGI_MODE_ROTATION_IDENTITY
+  if (!rot) return TRT_E_INVALIDARG;
+  *rot = 1;  // DXGI_MODE_ROTATION_IDENTITY
   return 0;
 }
 int TRT_GUEST_ABI fake_sc_SetSourceSize(void*, u32 w, u32 h) {
@@ -1910,27 +2210,37 @@ int TRT_GUEST_ABI fake_sc_GetSourceSize(void*, u32* w, u32* h) {
   if (h) *h = g_sc_height ? g_sc_height : (g_hooks.height ? g_hooks.height : 720);
   return 0;
 }
-int TRT_GUEST_ABI fake_sc_SetMaxFrameLatency(void*, u32) { return 0; }
+// IDXGISwapChain2 frame latency: enforced by the bridge queue model (see
+// sc_latency_* above), not forwarded to the host chain -- the host chain's
+// own latency is tuned for frame generation, and the guest-visible cap is
+// what the waitable event + Present gate enforce. No fake success: an
+// out-of-range cap fails and leaves the enforced cap unchanged.
+int TRT_GUEST_ABI fake_sc_SetMaxFrameLatency(void*, u32 max_lat) {
+  return sc_latency_set_max(max_lat);
+}
 int TRT_GUEST_ABI fake_sc_GetMaxFrameLatency(void*, u32* max_lat) {
-  if (max_lat) *max_lat = 2;
-  return 0;
+  return sc_latency_get_max(max_lat);
 }
 void* TRT_GUEST_ABI fake_sc_GetWaitableObject(void*) {
-  void* sc = active_sc3();
-  void* slot = real_sc_slot(33);
-  if (slot && sc) {
-    using fn_t = void* (TRT_GUEST_ABI *)(void*);
-    return ((fn_t)slot)(sc);
-  }
-  return nullptr;
+  // Bridge-owned guest event, or nullptr when the chain was not created
+  // waitable (DXGI semantics). Never the raw host HANDLE: guest handles
+  // are synthetic object-table ids and a host handle cannot be waited on.
+  return sc_latency_waitable_object();
 }
-int TRT_GUEST_ABI fake_sc_SetMatrixTransform(void*, const void*) { return 0; }
+int TRT_GUEST_ABI fake_sc_SetMatrixTransform(void*, const void* m) {
+  if (!m) return TRT_E_INVALIDARG;
+  const float* f = (const float*)m;  // DXGI_MATRIX_3X2_F
+  const bool identity = f[0] == 1.0f && f[1] == 0.0f && f[2] == 0.0f &&
+                        f[3] == 1.0f && f[4] == 0.0f && f[5] == 0.0f;
+  // The CoreWindow chain has no guest matrix transform; identity is the
+  // real state, anything else fails instead of fake-succeeding.
+  return identity ? 0 : TRT_E_NOTIMPL;
+}
 int TRT_GUEST_ABI fake_sc_GetMatrixTransform(void*, void* m) {
-  if (m) {
-    float* f = (float*)m;
-    memset(f, 0, 24);
-    f[0] = 1.0f; f[3] = 1.0f;
-  }
+  if (!m) return TRT_E_INVALIDARG;
+  float* f = (float*)m;
+  memset(f, 0, 24);
+  f[0] = 1.0f; f[3] = 1.0f;
   return 0;
 }
 u32 TRT_GUEST_ABI fake_sc_GetCurrentBackBufferIndex(void*) {
@@ -1950,7 +2260,11 @@ int TRT_GUEST_ABI fake_sc_CheckColorSpaceSupport(void*, u32 cs, u32* flags) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32*);
     return ((fn_t)slot)(sc, cs, flags);
   }
-  if (flags) *flags = (cs == 0 || cs == 12) ? 1u : 0u;
+  // No host chain to ask: only the SDR default (0 = RGB full G22 P709) is
+  // real. HDR colorspaces (e.g. 12 = RGB full G2084 P2020) are parked
+  // pending console display proof and are not advertised.
+  if (!flags) return TRT_E_INVALIDARG;
+  *flags = (cs == 0) ? 1u : 0u;
   return 0;
 }
 int TRT_GUEST_ABI fake_sc_SetColorSpace1(void*, u32 cs) {
@@ -1960,6 +2274,7 @@ int TRT_GUEST_ABI fake_sc_SetColorSpace1(void*, u32 cs) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32);
     return ((fn_t)slot)(sc, cs);
   }
+  if (cs != 0) return k_dxgi_unsupported;  // HDR colorspace parked, see above
   g_sc_colorspace = cs;
   return 0;
 }
@@ -1972,16 +2287,29 @@ int TRT_GUEST_ABI fake_sc_ResizeBuffers1(void* self, u32 count, u32 w, u32 h,
   void* slot = real_sc_slot(39);
   if (slot && sc) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u32, u32, u32, const u32*, void* const*);
-    const int hr = ((fn_t)slot)(sc, count, w, h, fmt, flags & ~0x802u, mask, queues);
-    if (hr >= 0) update_d3d12_buffers(count, w, h);
+    u32 host_flags = flags & ~0x802u;
+    if (!sc_waitable_requested()) host_flags &= ~k_sc_flag_waitable;
+    const int hr = ((fn_t)slot)(sc, count, w, h, fmt, host_flags, mask, queues);
+    if (hr >= 0) {
+      update_d3d12_buffers(count, w, h);
+      sc_latency_on_resize(flags);
+    }
     return hr;
   }
   if (mask || queues) return TRT_E_NOTIMPL;
   return fake_sc_ResizeBuffers(self, count, w, h, fmt, flags);
 }
 int TRT_GUEST_ABI fake_sc_SetHDRMetaData(void*, u32 type, u32 size, const void* data) {
-  (void)type; (void)size; (void)data;
-  return 0;
+  (void)size; (void)data;
+  // DXGI_HDR_METADATA_TYPE_NONE (0) is the real state. HDR10/HDR10+ output
+  // is parked pending console display proof; accepting metadata we would
+  // silently drop would be a fake HDR claim.
+  if (type == 0) return 0;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true))
+    trt_core_log("dxgi: SetHDRMetaData(HDR) -> DXGI_ERROR_UNSUPPORTED: HDR "
+                 "output parked pending console display proof");
+  return k_dxgi_unsupported;
 }
 
 const void* g_swapchain_proxy_vtbl[41] = {
@@ -2495,16 +2823,22 @@ int TRT_GUEST_ABI fake_GetParent(void*, const void*, void** parent) {
 
 int create_swapchain_impl(void* device, u32 w, u32 h, u32 fmt, u32 count,
                           u32 swap_effect, void** swapchain, void* hwnd,
-                          swapchain_sampling sampling) {
+                          swapchain_sampling sampling, u32 guest_flags = 0) {
   if (!swapchain) return TRT_E_NOINTERFACE;
   *swapchain = nullptr;
   g_sc_presented.store(false);
   if (trt_d3d12_is_queue(device)) {
     if (sampling.count > 1 || sampling.quality) return static_cast<int>(0x887a0001u);
-    if (g_hooks.acquire_d3d12_swapchain) {
+    if (g_hooks.acquire_d3d12_swapchain2 || g_hooks.acquire_d3d12_swapchain) {
       void* sc12 = nullptr;
-      const int hr = g_hooks.acquire_d3d12_swapchain(
-          device, w, h, fmt, count < 2 ? 2 : count, &sc12);
+      // Guest desc Flags reach the host create so a waitable request makes
+      // a waitable host chain; tearing is stripped host-side with a log.
+      const int hr = g_hooks.acquire_d3d12_swapchain2
+          ? g_hooks.acquire_d3d12_swapchain2(device, w, h, fmt,
+                                             count < 2 ? 2 : count,
+                                             guest_flags, &sc12)
+          : g_hooks.acquire_d3d12_swapchain(device, w, h, fmt,
+                                            count < 2 ? 2 : count, &sc12);
       if (hr < 0) {
         *swapchain = nullptr;
         return hr;
@@ -2516,14 +2850,22 @@ int create_swapchain_impl(void* device, u32 w, u32 h, u32 fmt, u32 count,
     g_sc_buf_count = count >= 2 ? count : 2;
     g_sc_width = w ? w : (g_hooks.width ? g_hooks.width : 1280);
     g_sc_height = h ? h : (g_hooks.height ? g_hooks.height : 720);
+    sc_latency_on_create(guest_flags);
     *swapchain = &g_swapchain_proxy_obj;
     ++g_swapchain_proxy_obj.refcount;
     return 0;
   }
+  // Honour the guest waitable flag at configure time: the host CoreWindow
+  // chain itself becomes waitable (or stops being guest-waitable) before
+  // the guest chain is configured over it.
+  if (g_hooks.set_guest_waitable_swapchain)
+    g_hooks.set_guest_waitable_swapchain(
+        (guest_flags & k_sc_flag_waitable) ? 1u : 0u);
   if (!g_hooks.swapchain) return TRT_E_NOTIMPL;
   const int hr = configure_guest_swapchain(w, h, fmt, count, swap_effect, hwnd, true, sampling);
   if (hr < 0) return hr;
   g_sc_is_d3d12 = false;
+  sc_latency_on_create(guest_flags);
   *swapchain = &g_swapchain_proxy_obj;
   ++g_swapchain_proxy_obj.refcount;
   g_d3d11_swapchains.fetch_add(1, std::memory_order_relaxed);
@@ -3960,8 +4302,19 @@ int TRT_GUEST_ABI fake_EnumAdapters(void* self, u32 index, void** adapter) {
   *adapter = nullptr;
   return (int)0x887A0002u;  // DXGI_ERROR_NOT_FOUND
 }
-int TRT_GUEST_ABI fake_MakeWindowAssociation(void*, void*, u32) { return 0; }
-int TRT_GUEST_ABI fake_GetWindowAssociation(void*, void**) { return TRT_E_NOTIMPL; }
+void* g_factory_associated_hwnd = nullptr;
+int TRT_GUEST_ABI fake_MakeWindowAssociation(void*, void* hwnd, u32) {
+  // Stored and reported back by GetWindowAssociation. Alt-enter/fullscreen
+  // association has no CoreWindow equivalent; SetFullscreenState already
+  // fails honestly with DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.
+  g_factory_associated_hwnd = hwnd;
+  return 0;
+}
+int TRT_GUEST_ABI fake_GetWindowAssociation(void*, void** hwnd) {
+  if (!hwnd) return TRT_E_INVALIDARG;
+  *hwnd = g_factory_associated_hwnd;
+  return 0;
+}
 // IDXGIFactory::CreateSwapChain(pDevice, pDesc, ppSwapChain)
 int TRT_GUEST_ABI fake_CreateSwapChain(void* self, void* device, void* desc,
                                        void** swapchain) {
@@ -3978,7 +4331,8 @@ int TRT_GUEST_ABI fake_CreateSwapChain(void* self, void* device, void* desc,
   trt_core_log(line);
   return create_swapchain_impl(device, w, h, fmt, cnt, d ? d[15] : 3,
                                swapchain, desktop_swapchain_window(d),
-                               d ? swapchain_sampling{d[7], d[8]} : swapchain_sampling{});
+                               d ? swapchain_sampling{d[7], d[8]} : swapchain_sampling{},
+                               d ? d[16] : 0);
 }
 int TRT_GUEST_ABI fake_CreateSoftwareAdapter(void*, void*, void**) { return TRT_E_NOTIMPL; }
 
@@ -4030,7 +4384,8 @@ int TRT_GUEST_ABI fake_CreateSwapChainForHwnd(void* self, void* device, void* hw
            w, h, fmt, cnt, (void*)swapchain);
   trt_core_log(line);
   return create_swapchain_impl(device, w, h, fmt, cnt, d ? d[9] : 3, swapchain, hwnd,
-                               d ? swapchain_sampling{d[4], d[5]} : swapchain_sampling{});
+                               d ? swapchain_sampling{d[4], d[5]} : swapchain_sampling{},
+                               d ? d[11] : 0);
 }
 int TRT_GUEST_ABI fake_CreateSwapChainForCoreWindow(void* self, void* device,
                                                    void* core_window, const void* desc,
@@ -4040,7 +4395,8 @@ int TRT_GUEST_ABI fake_CreateSwapChainForCoreWindow(void* self, void* device,
   const u32* d = (const u32*)desc;
   return create_swapchain_impl(device, d ? d[0] : 0, d ? d[1] : 0,
                                d ? d[2] : 87, d ? d[7] : 2, d ? d[9] : 3, swapchain, nullptr,
-                               d ? swapchain_sampling{d[4], d[5]} : swapchain_sampling{});
+                               d ? swapchain_sampling{d[4], d[5]} : swapchain_sampling{},
+                               d ? d[11] : 0);
 }
 int TRT_GUEST_ABI fake_GetSharedResourceAdapterLuid(void*, void*, void*) { return TRT_E_NOTIMPL; }
 int TRT_GUEST_ABI fake_RegisterStereoStatusWindow(void*, u32, void*) { return TRT_E_NOTIMPL; }
@@ -4055,36 +4411,55 @@ int TRT_GUEST_ABI fake_CreateSwapChainForComposition(void* self, void* device, v
   const u32* d = (const u32*)desc;
   return create_swapchain_impl(device, d ? d[0] : 0, d ? d[1] : 0,
                                d ? d[2] : 87, d ? d[7] : 2, d ? d[9] : 3, swapchain, nullptr,
-                               d ? swapchain_sampling{d[4], d[5]} : swapchain_sampling{});
+                               d ? swapchain_sampling{d[4], d[5]} : swapchain_sampling{},
+                               d ? d[11] : 0);
 }
 
 // --- IDXGIFactory3 / IDXGIFactory4 / IDXGIFactory5 / IDXGIFactory6 ---------
 u32 TRT_GUEST_ABI fake_GetCreationFlags(void*) { return 0; }
 int TRT_GUEST_ABI fake_EnumAdapterByLuid(void* self, u64 luid, const void* riid, void** out) {
-  (void)luid; (void)riid;
+  if (!out) return TRT_E_INVALIDARG;
   void* slot = g_real_vtbl_slot(26);
   if (slot && g_hooks.factory6) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, u64, const void*, void**);
     return ((fn_t)slot)(g_hooks.factory6, luid, riid, out);
   }
+  // Offline adapter reports AdapterLuid {LowPart=0x1337, HighPart=0}
+  // (fill_adapter_desc). Any other LUID does not exist here.
+  if (luid != 0x1337u) {
+    *out = nullptr;
+    return k_dxgi_not_found;
+  }
   return fake_EnumAdapters1(self, 0, out);
 }
-int TRT_GUEST_ABI fake_EnumWarpAdapter(void* self, const void* riid, void** out) {
-  (void)riid;
+int TRT_GUEST_ABI fake_EnumWarpAdapter(void*, const void* riid, void** out) {
+  if (!out) return TRT_E_INVALIDARG;
   void* slot = g_real_vtbl_slot(27);
   if (slot && g_hooks.factory6) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
     return ((fn_t)slot)(g_hooks.factory6, riid, out);
   }
-  return fake_EnumAdapters1(self, 0, out);
+  // No WARP/software adapter exists in this runtime. Returning the
+  // hardware adapter labelled as WARP would be a fake object.
+  *out = nullptr;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true))
+    trt_core_log("dxgi: EnumWarpAdapter -> DXGI_ERROR_NOT_FOUND: no "
+                 "WARP/software adapter in this runtime");
+  return k_dxgi_not_found;
 }
 int TRT_GUEST_ABI fake_CheckFeatureSupport(void*, u32 feature, void* data, u32 sz) {
   if (!data || sz < 4) return TRT_E_INVALIDARG;
   if (feature == 0) {
-    *(u32*)data = 0;  // DXGI_FEATURE_PRESENT_ALLOW_TEARING: unsupported on CoreWindow
+    // DXGI_FEATURE_PRESENT_ALLOW_TEARING: FALSE. The CoreWindow flip chain
+    // presents vsynced at the advertised 60Hz modes; there is no tearing
+    // present path and no 120Hz/VRR mode to tear into (parked pending
+    // console display proof). Guests that check this get the truth and
+    // pace with the waitable object instead.
+    *(u32*)data = 0;
     return 0;
   }
-  return TRT_E_INVALIDARG;
+  return TRT_E_INVALIDARG;  // the only DXGI_FEATURE the SDK defines
 }
 int TRT_GUEST_ABI fake_EnumAdapterByGpuPreference(void* self, u32 idx, u32 pref,
                                                  const void* riid, void** out) {
@@ -4100,15 +4475,43 @@ int TRT_GUEST_ABI fake_EnumAdapterByGpuPreference(void* self, u32 idx, u32 pref,
 // ---- IDXGIFactory7 (SDK dxgi1_6.h; IID a4966eed-76db-44da-84c1-ee9a7afb20a8)
 // The QI accepts the Factory7 IID (is_factory_iid), so the vtbl MUST cover
 // its slots — a 30-slot table handed to a Factory7 QI is the exact BUG-1
-// class (call off the end of the vtbl). Adapters never change under the
-// runtime (one RDNA2 SoC), so register=success+cookie, unregister=S_OK.
+// class (call off the end of the vtbl). The Factory7 subset is real:
+// registrations are stored with their guest event handle and validated
+// (null event / null cookie / unknown cookie fail E_INVALIDARG instead of
+// fake-succeeding). The adapter set is fixed for the life of the runtime
+// (one RDNA2 SoC, no hot-plug path), so a registered event correctly
+// never signals -- the same observable behaviour as Windows on a machine
+// whose adapters never change.
+struct adapters_changed_registration {
+  u32 cookie;
+  u64 event;
+};
+std::mutex g_adapters_changed_mu;
+std::vector<adapters_changed_registration> g_adapters_changed;
+std::atomic<u32> g_adapters_changed_next_cookie{1};
+
 int TRT_GUEST_ABI fake_RegisterAdaptersChangedEvent(void*, void* hEvent, u32* cookie) {
-  static std::atomic<u32> s_cookie{1};
-  if (cookie) *cookie = s_cookie.fetch_add(1);
-  (void)hEvent;
+  if (!hEvent || !cookie) return TRT_E_INVALIDARG;
+  const u32 assigned = g_adapters_changed_next_cookie.fetch_add(1);
+  {
+    std::lock_guard<std::mutex> lock(g_adapters_changed_mu);
+    g_adapters_changed.push_back(
+        {assigned, static_cast<u64>(reinterpret_cast<uintptr_t>(hEvent))});
+  }
+  *cookie = assigned;
   return 0;  // S_OK
 }
-int TRT_GUEST_ABI fake_UnregisterAdaptersChangedEvent(void*, u32) { return 0; }
+int TRT_GUEST_ABI fake_UnregisterAdaptersChangedEvent(void*, u32 cookie) {
+  std::lock_guard<std::mutex> lock(g_adapters_changed_mu);
+  for (auto it = g_adapters_changed.begin(); it != g_adapters_changed.end();
+       ++it) {
+    if (it->cookie == cookie) {
+      g_adapters_changed.erase(it);
+      return 0;  // S_OK
+    }
+  }
+  return TRT_E_INVALIDARG;  // unknown cookie: fail, do not fake-succeed
+}
 
 // IDXGIFactory7 vtable: 32 slots
 const void* g_factory_vtbl[32] = {
@@ -4256,7 +4659,8 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDeviceAndSwapChain(void* adapter, u3
     const int result = create_swapchain_impl(g_hooks.device, desc ? desc[0] : 0,
         desc ? desc[1] : 0, desc ? desc[4] : 0, desc ? desc[10] : 0,
         desc ? desc[15] : 3, out_swapchain, desktop_swapchain_window(desc),
-        desc ? swapchain_sampling{desc[7], desc[8]} : swapchain_sampling{});
+        desc ? swapchain_sampling{desc[7], desc[8]} : swapchain_sampling{},
+        desc ? desc[16] : 0);
     if (result < 0) {
       record_gfx_hr("d3d11_createdevice", static_cast<u32>(result));
       return result;
@@ -4290,7 +4694,14 @@ extern "C" int TRT_GUEST_ABI trt_CreateDXGIFactory1(void* riid, void** out_facto
 // CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) — 3 args!
 extern "C" int TRT_GUEST_ABI trt_CreateDXGIFactory2(u32 flags, void* riid,
                                                    void** out_factory) {
-  (void)flags;
+  if (flags & 1u /* DXGI_CREATE_FACTORY_DEBUG */) {
+    // No DXGI debug layer exists here; GetCreationFlags reports 0, which
+    // is the honest signal that debug was not enabled.
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+      trt_core_log("dxgi: CreateDXGIFactory2(DEBUG) requested; no DXGI debug "
+                   "layer in this runtime, factory created without it");
+  }
   return trt_CreateDXGIFactory(riid, out_factory);
 }
 

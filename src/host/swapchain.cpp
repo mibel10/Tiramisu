@@ -639,6 +639,13 @@ void release_tfx_easu_target();
 void release_tfx_fg_targets();
 HANDLE g_tfx_waitable_handle = nullptr;
 bool g_tfx_waitable_active = false;
+// Guest asked for a frame-latency waitable swapchain (DXGI audit fix 9):
+// the host chain is created waitable for the guest too, not only for
+// frame generation. Guest-visible latency is enforced in the bridge.
+bool g_guest_waitable = false;
+// Latched when the driver refused a waitable CoreWindow chain, so
+// configure does not recreate the chain on every call retrying it.
+bool g_waitable_unavailable = false;
 void close_tfx_waitable_handle();
 bool ensure_tfx_waitable_swapchain(bool want_waitable);
 
@@ -660,7 +667,8 @@ int TRT_GUEST_ABI configure_d3d11_swapchain(u32 width, u32 height, u32 format,
                                           u32 buffer_count, u32 swap_effect,
                                           u32 sample_count, u32 sample_quality) {
   if (!g_swap || !g_device || !width || !height) return E_INVALIDARG;
-  ensure_tfx_waitable_swapchain(trt_gpu_tfx_fg_is_active() != 0);
+  ensure_tfx_waitable_swapchain(trt_gpu_tfx_fg_is_active() != 0 ||
+                                g_guest_waitable);
   const bool tfx_scaled = trt_gpu_tfx_is_enabled() != 0 && (width != g_w || height != g_h);
   const u32 swap_w = tfx_scaled ? g_w : width;
   const u32 swap_h = tfx_scaled ? g_h : height;
@@ -3048,6 +3056,61 @@ void publish_gpu_hooks() {
   };
   hooks.restore_d3d11_swapchain = &swapchain_restore_d3d11;
   hooks.configure_d3d11_swapchain = &configure_d3d11_swapchain;
+  hooks.set_guest_waitable_swapchain = [](u32 waitable) -> int TRT_GUEST_ABI {
+    g_guest_waitable = waitable != 0;
+    if (!g_guest_waitable) g_waitable_unavailable = false;
+    const bool ok = ensure_tfx_waitable_swapchain(
+        trt_gpu_tfx_fg_is_active() != 0 || g_guest_waitable);
+    // A driver-refused waitable chain still returns S_OK: the bridge
+    // queue model enforces the guest-visible semantics, and the fallback
+    // is logged in create_d3d11_corewindow_swapchain.
+    return ok ? (int)S_OK : (int)E_FAIL;
+  };
+  hooks.acquire_d3d12_swapchain2 = [](void* queue, u32 w, u32 h, u32 fmt,
+                                      u32 count, u32 flags,
+                                      void** out_sc) -> int TRT_GUEST_ABI {
+    if (!queue || !g_window || !g_factory) return (int)E_INVALIDARG;
+    close_tfx_waitable_handle();
+    g_rtv = nullptr;
+    g_swap3 = nullptr;
+    g_swap = nullptr;
+    g_d3d12_swap = nullptr;
+    if (g_ctx) g_ctx->Flush();
+
+    DXGI_SWAP_CHAIN_DESC1 sc{};
+    sc.Width = w ? w : g_w;
+    sc.Height = h ? h : g_h;
+    sc.Format = sanitize_flip_fmt(fmt);
+    sc.SampleDesc.Count = 1;
+    sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sc.BufferCount = (count < 2) ? 2 : (count > 4 ? 4 : count);
+    sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    const bool want_waitable =
+        (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+    if (flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+      longan::log_line("dxgi: D3D12 CreateSwapChain ALLOW_TEARING stripped: "
+                       "CoreWindow flip chain has no tearing present path");
+    sc.Flags = want_waitable
+                   ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                   : 0u;
+    winrt::com_ptr<IDXGISwapChain1> sc1;
+    HRESULT hr = g_factory->CreateSwapChainForCoreWindow(
+        (IUnknown*)queue, g_window.get(), &sc, nullptr, sc1.put());
+    if (FAILED(hr) && want_waitable) {
+      // Host chain falls back non-waitable; the bridge model still
+      // enforces guest frame latency. Logged, not silent.
+      longan::log_line("dxgi: host refused waitable D3D12 CoreWindow chain; "
+                       "bridge frame-latency model enforces guest semantics");
+      sc.Flags = 0u;
+      hr = g_factory->CreateSwapChainForCoreWindow(
+          (IUnknown*)queue, g_window.get(), &sc, nullptr, sc1.put());
+    }
+    if (FAILED(hr)) return (int)hr;
+    g_d3d12_swap = sc1.try_as<IDXGISwapChain3>();
+    g_in_d3d12 = true;
+    if (out_sc) *out_sc = g_d3d12_swap ? (void*)g_d3d12_swap.get() : (void*)sc1.get();
+    return S_OK;
+  };
   hooks.get_d3d11_backbuffer = &get_d3d11_backbuffer;
   hooks.prepare_d3d11_present = &prepare_d3d11_present;
   hooks.composite_overlay = &composite_overlay;
@@ -3127,7 +3190,11 @@ void close_tfx_waitable_handle() {
   g_tfx_waitable_active = false;
 }
 
-HRESULT create_d3d11_corewindow_swapchain(bool waitable_fg = false) {
+// waitable: frame generation and/or the guest requested a frame-latency
+// waitable object. The host handle below is for the FG present-slot wait;
+// the guest waits on a bridge-owned synthetic event (guest handles are
+// object-table ids), with latency enforced by the bridge queue model.
+HRESULT create_d3d11_corewindow_swapchain(bool waitable = false) {
   if (!g_device || !g_factory || !g_window) return E_FAIL;
   close_tfx_waitable_handle();
   g_rtv = nullptr;
@@ -3139,14 +3206,19 @@ HRESULT create_d3d11_corewindow_swapchain(bool waitable_fg = false) {
   sc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
   sc.SampleDesc.Count = 1;
   sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  sc.BufferCount = waitable_fg ? 3u : 2u;
+  sc.BufferCount = waitable ? 3u : 2u;
   sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-  sc.Flags = waitable_fg ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
+  sc.Flags = waitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
   HRESULT hr = g_factory->CreateSwapChainForCoreWindow(
       g_device.get(), g_window.get(), &sc, nullptr, g_swap.put());
-  if (FAILED(hr) && waitable_fg) {
-    // Graceful fallback if driver rejects waitable CoreWindow swapchain.
-    waitable_fg = false;
+  if (FAILED(hr) && waitable) {
+    // Driver rejects a waitable CoreWindow swapchain: fall back, latch it
+    // so configure stops recreating the chain retrying, and log it. The
+    // bridge frame-latency model still enforces guest semantics.
+    waitable = false;
+    g_waitable_unavailable = true;
+    longan::log_line("dxgi: host refused waitable CoreWindow chain; bridge "
+                     "frame-latency model enforces guest semantics");
     sc.BufferCount = 2u;
     sc.Flags = 0u;
     hr = g_factory->CreateSwapChainForCoreWindow(
@@ -3157,13 +3229,15 @@ HRESULT create_d3d11_corewindow_swapchain(bool waitable_fg = false) {
   g_backbuffer_height = sc.Height;
   g_backbuffer_format = sc.Format;
   g_swap3 = g_swap.try_as<IDXGISwapChain3>();
-  if (waitable_fg && g_swap3) {
+  if (waitable && g_swap3) {
+    // Host-internal latency (FG present-slot pacing). The guest-visible
+    // maximum frame latency is enforced in the bridge, not here.
     g_swap3->SetMaximumFrameLatency(2u);
     HANDLE h = g_swap3->GetFrameLatencyWaitableObject();
     if (h) {
       g_tfx_waitable_handle = h;
       g_tfx_waitable_active = true;
-      longan::log_line("tfx: CoreWindow waitable swapchain active (latency=2, buffers=3)");
+      longan::log_line("dxgi: CoreWindow waitable swapchain active (host latency=2, buffers=3)");
     }
   }
   winrt::com_ptr<ID3D11Texture2D> back;
@@ -3185,6 +3259,8 @@ HRESULT create_d3d11_corewindow_swapchain(bool waitable_fg = false) {
 bool ensure_tfx_waitable_swapchain(bool want_waitable) {
   if (g_in_d3d12 || !g_device || !g_factory || !g_window) return false;
   if (want_waitable == g_tfx_waitable_active) return true;
+  if (want_waitable && g_waitable_unavailable) return true;  // latched fallback
+  if (!want_waitable) g_waitable_unavailable = false;
   unbind_launcher_target();
   longan::ui_set_swapchain(nullptr);
   g_rtv = nullptr;
@@ -3495,7 +3571,8 @@ void swapchain_restore_d3d11() {
   g_d3d12_swap = nullptr;
   g_in_d3d12 = false;
   ui_set_swapchain(nullptr);
-  create_d3d11_corewindow_swapchain(false);
+  create_d3d11_corewindow_swapchain(trt_gpu_tfx_fg_is_active() != 0 ||
+                                    g_guest_waitable);
   ui_set_swapchain(g_swap.get());
   publish_gpu_hooks();
 }
@@ -3505,6 +3582,7 @@ void swapchain_restore_launcher_format() {
   if (g_guest_backbuffer) release_guest_backbuffer();
   release_tfx_easu_target();
   release_tfx_fg_targets();
+  g_guest_waitable = false;  // guest chain is gone; launcher owns the chain
   if (g_tfx_waitable_active) {
     ensure_tfx_waitable_swapchain(false);
   }
