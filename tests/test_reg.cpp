@@ -814,8 +814,8 @@ int main(int argc, char** argv) {
           resolve("bcrypt.dll", "BCryptDestroySecret"),
           "all 6 new bcrypt exports resolve");
     u32 acnt = 0; void* alist = nullptr;
-    CHECK(fn_BCEnum(0, &acnt, &alist, 0) == 0 && acnt == 5 && alist != nullptr,
-          "BCryptEnumAlgorithms returns 5 supported algorithms");
+    CHECK(fn_BCEnum(0, &acnt, &alist, 0) == 0 && acnt == 11 && alist != nullptr,
+          "BCryptEnumAlgorithms returns 11 supported algorithms");
     fn_BCFree(alist);
     void* cfg_ev = nullptr;
     CHECK(fn_BCRegC(&cfg_ev) == 0 && cfg_ev != nullptr && fn_BCUnrC(cfg_ev) == 0,

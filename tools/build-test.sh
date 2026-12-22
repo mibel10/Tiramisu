@@ -1787,3 +1787,11 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_net_services.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_net_services"
 "$out/test_net_services"
+# --- 73. R12 crypt slice 1: SHA-384/512 + HMAC, AES ECB/CBC vectors,
+#         RSA PKCS1/PSS verify + PKCS1/OAEP encrypt, ECDSA P-256/384/521
+#         verify, legacy CALG_SHA_384/512, base64/hex, empty cert store,
+#         DPAPI local round-trip, ncrypt honest named-fails. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_crypt.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_crypt"
+"$out/test_crypt"

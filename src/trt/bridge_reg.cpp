@@ -1948,6 +1948,8 @@ int TRT_GUEST_ABI trt_CryptCreateHash(void* hProv, u32 alg_id, void* hKey,
   if (alg_id == 0x8003u) ha = TRT_HASH_MD5;          // CALG_MD5
   else if (alg_id == 0x8004u) ha = TRT_HASH_SHA1;    // CALG_SHA1
   else if (alg_id == 0x800Cu) ha = TRT_HASH_SHA256;  // CALG_SHA_256
+  else if (alg_id == 0x800Du) ha = TRT_HASH_SHA384;  // CALG_SHA_384
+  else if (alg_id == 0x800Eu) ha = TRT_HASH_SHA512;  // CALG_SHA_512
   if (!ha) { token_set_last_error(0x80090008u); return 0; }  // NTE_BAD_ALGID
   for (u32 i = 0; i < 32; ++i) {
     if (!g_crypt_hashes[i].used) {
