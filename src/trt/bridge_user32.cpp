@@ -153,17 +153,34 @@ extern "C" i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd, u32 msg,
                                                       u64 wp, i64 lp)
     __attribute__((weak));
 
-i64 dispatch(u64 hwnd, u32 msg, u64 wp, i64 lp) {
+// Hook dispatch (bridge_user32_gap.cpp registry, weak so user32-only
+// test binaries still link): WH_CALLWNDPROC before sent-message
+// delivery, WH_GETMESSAGE/WH_KEYBOARD/WH_MOUSE at queue retrieval.
+extern "C" int trt_user32_hooks_on_retrieve(void* msg, int removed)
+    __attribute__((weak));
+extern "C" void trt_user32_hooks_on_send(u64 hwnd, u32 msg, u64 wp,
+                                         i64 lp, u32 window_tid)
+    __attribute__((weak));
+
+// sent=true only for synchronous delivery (SendMessage family and
+// system-sent messages below); posted messages retrieved from the
+// queue and passed to DispatchMessage are not sent, so they do not
+// fire WH_CALLWNDPROC, matching Win32.
+i64 dispatch(u64 hwnd, u32 msg, u64 wp, i64 lp, bool sent = false) {
   i64 proc = 0;
+  u32 window_tid = 0;
   u16 class_name[64] = {};
   {
     std::lock_guard<std::mutex> lk(g_win_mu);
     if (const guest_window* w = find_win_locked(hwnd)) {
       proc = w->proc;
+      window_tid = w->thread_id;
       for (int i = 0; i < 63 && w->class_name[i]; ++i)
         class_name[i] = w->class_name[i];
     }
   }
+  if (sent && trt_user32_hooks_on_send)
+    trt_user32_hooks_on_send(hwnd, msg, wp, lp, window_tid);
   if (trt_comctl_dispatch) {
     i64 out = 0;
     if (trt_comctl_dispatch(hwnd, class_name, msg, wp, lp, proc, &out))
@@ -413,10 +430,10 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
   log_line(msg);
   if (sync_create) {
     const i64 creation = reinterpret_cast<i64>(cs_ptr);
-    const bool nonclient_created = dispatch(hwnd, 0x0081u /*WM_NCCREATE*/, 0, creation) != 0;
-    if (!nonclient_created || dispatch(hwnd, 0x0001u /*WM_CREATE*/, 0, creation) == -1) {
-      if (nonclient_created) dispatch(hwnd, 0x0002u /*WM_DESTROY*/, 0, 0);
-      dispatch(hwnd, 0x0082u /*WM_NCDESTROY*/, 0, 0);
+    const bool nonclient_created = dispatch(hwnd, 0x0081u /*WM_NCCREATE*/, 0, creation, true) != 0;
+    if (!nonclient_created || dispatch(hwnd, 0x0001u /*WM_CREATE*/, 0, creation, true) == -1) {
+      if (nonclient_created) dispatch(hwnd, 0x0002u /*WM_DESTROY*/, 0, 0, true);
+      dispatch(hwnd, 0x0082u /*WM_NCDESTROY*/, 0, 0, true);
       std::lock_guard<std::mutex> lock(g_win_mu);
       if (auto* rejected = find_win_locked(hwnd)) {
         rejected->handle = 0;
@@ -459,8 +476,8 @@ void* TRT_STDCALL trt_CreateWindowExW(u32 exstyle, const u16* cls,
           current_size = (u32)(u16)window->cx | ((u32)(u16)window->cy << 16);
         }
       }
-      dispatch(hwnd, 0x0003u /*WM_MOVE*/, 0, current_pos);
-      dispatch(hwnd, 0x0005u /*WM_SIZE*/, 0 /*SIZE_RESTORED*/, current_size);
+      dispatch(hwnd, 0x0003u /*WM_MOVE*/, 0, current_pos, true);
+      dispatch(hwnd, 0x0005u /*WM_SIZE*/, 0 /*SIZE_RESTORED*/, current_size, true);
     } else {
       trt_msg_post_to(hwnd, 0x0003u /*WM_MOVE*/, 0, pos);
       trt_msg_post_to(hwnd, 0x0005u /*WM_SIZE*/, 0 /*SIZE_RESTORED*/, size);
@@ -543,8 +560,8 @@ int TRT_STDCALL trt_DestroyWindow(void* hwnd) {
       }
     }
   }
-  dispatch(hv, 0x0002u /*WM_DESTROY*/, 0, 0);
-  dispatch(hv, 0x0082u /*WM_NCDESTROY*/, 0, 0);
+  dispatch(hv, 0x0002u /*WM_DESTROY*/, 0, 0, true);
+  dispatch(hv, 0x0082u /*WM_NCDESTROY*/, 0, 0, true);
   drop_window_dc(hv);  // frees (and dumps) the window's raster surface
   {
     std::lock_guard<std::mutex> lk(g_win_mu);
@@ -593,7 +610,7 @@ int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd) {
   trt_SetWindowLongPtrW(hv, -16 /*GWL_STYLE*/, (i64)(i32)new_style);
   const int now_visible = (new_style & 0x10000000u) ? 1 : 0;
   if (now_visible != was_visible)
-    dispatch(hv, 0x0018u /*WM_SHOWWINDOW*/, (u64)now_visible, 0);
+    dispatch(hv, 0x0018u /*WM_SHOWWINDOW*/, (u64)now_visible, 0, true);
   if (cmd == 0 /*SW_HIDE*/) {
     if (trt_GetFocus() == hwnd) trt_SetFocus(nullptr);
   } else if (cmd != 4 /*SW_SHOWNOACTIVATE*/ && cmd != 7 /*SW_SHOWMINNOACTIVE*/ &&
@@ -605,7 +622,7 @@ int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd) {
 }
 int TRT_STDCALL trt_UpdateWindow(void* hwnd) {
   // Real UpdateWindow sends WM_PAINT synchronously when the window is dirty.
-  if (hwnd) dispatch((u64)(uintptr_t)hwnd, 0x000Fu /*WM_PAINT*/, 0, 0);
+  if (hwnd) dispatch((u64)(uintptr_t)hwnd, 0x000Fu /*WM_PAINT*/, 0, 0, true);
   return 1;
 }
 
@@ -764,8 +781,15 @@ int TRT_STDCALL trt_GetMessageW(guest_msg* out, void* hwnd, u32 min, u32 max) {
   gap_trace_record("GetMessageW");
   for (;;) {
     if (g_pump) g_pump();  // keep CoreWindow/XInput alive inside the guest
-    if (fill_msg(out, hwnd, min, max, true))
+    if (fill_msg(out, hwnd, min, max, true)) {
+      // WH_GETMESSAGE/WH_KEYBOARD/WH_MOUSE fire at retrieval; a
+      // keyboard/mouse hook returning nonzero suppresses the message,
+      // so drop it and fetch the next, as Windows does not deliver it.
+      if (out && trt_user32_hooks_on_retrieve &&
+          trt_user32_hooks_on_retrieve(out, 1))
+        continue;
       return out ? ((int)out->message != 0x0012) : 1;  // WM_QUIT->0
+    }
 #ifdef _WIN32
     ::Sleep(4);
 #else
@@ -794,9 +818,21 @@ int TRT_STDCALL trt_PeekMessageW(guest_msg* out, void* hwnd, u32 min, u32 max,
                                  u32 remove) {
   gap_trace_record("PeekMessageW");
   const bool do_remove = (remove & 1u) != 0;
-  if (fill_msg(out, hwnd, min, max, do_remove)) return 1;
-  if (g_pump) g_pump();
-  return fill_msg(out, hwnd, min, max, do_remove) ? 1 : 0;
+  bool pumped = false;
+  for (;;) {
+    if (fill_msg(out, hwnd, min, max, do_remove)) {
+      // Retrieval hooks fire for PM_NOREMOVE too (WH_GETMESSAGE wParam
+      // says which); suppression can only drop a removed message, a
+      // peeked message stays queued and refires on removal.
+      if (out && trt_user32_hooks_on_retrieve &&
+          trt_user32_hooks_on_retrieve(out, do_remove ? 1 : 0) && do_remove)
+        continue;
+      return 1;
+    }
+    if (pumped) return 0;
+    pumped = true;
+    if (g_pump) g_pump();
+  }
 }
 
 int TRT_STDCALL trt_PostMessageW(void* hwnd, u32 msg, u64 wp, i64 lp) {
@@ -828,6 +864,10 @@ int TRT_STDCALL trt_TranslateMessage(const void* lpMsg) {
   return 1;
 }
 
+// Set by SendMessageW around its DispatchMessageW call so dispatch()
+// can fire WH_CALLWNDPROC for sent messages only.
+static thread_local bool t_dispatch_sent = false;
+
 i64 TRT_STDCALL trt_DispatchMessageW(const guest_msg* m) {
   if (!m) return 0;
   if (m->message == 0x0113u && m->lParam != 0) {
@@ -844,7 +884,8 @@ i64 TRT_STDCALL trt_DispatchMessageW(const guest_msg* m) {
              static_cast<unsigned long long>(target));
     log_line(line);
   }
-  const i64 rc = dispatch(target, m->message, m->wParam, m->lParam);
+  const i64 rc = dispatch(target, m->message, m->wParam, m->lParam,
+                          t_dispatch_sent);
   // Dialog default processing (DefDlgProc contract) when the guest
   // DLGPROC returned FALSE for WM_CLOSE / WM_COMMAND IDOK-IDCANCEL.
   trt_dialog_after_message((void*)(uintptr_t)target, m->message,
@@ -1398,7 +1439,11 @@ i64 TRT_STDCALL trt_SendMessageW(void* hwnd, u32 msg, u64 wp, i64 lp) {
   m.message = msg;
   m.wParam = wp;
   m.lParam = lp;
-  return trt_DispatchMessageW(&m);
+  const bool prev_sent = t_dispatch_sent;
+  t_dispatch_sent = true;
+  const i64 rc = trt_DispatchMessageW(&m);
+  t_dispatch_sent = prev_sent;
+  return rc;
 }
 
 // PostQuitMessage(code): the guest asks the loop to end
@@ -1432,10 +1477,10 @@ void* TRT_STDCALL trt_SetFocus(void* hwnd) {
   }
 
   const u64 old_target = reinterpret_cast<u64>(previous);
-  if (previous) dispatch(old_target, 0x0008u /*WM_KILLFOCUS*/, target, 0);
+  if (previous) dispatch(old_target, 0x0008u /*WM_KILLFOCUS*/, target, 0, true);
   // The old window can redirect focus from its callback.
   if (hwnd && trt_GetFocus() == hwnd)
-    dispatch(target, 0x0007u /*WM_SETFOCUS*/, old_target, 0);
+    dispatch(target, 0x0007u /*WM_SETFOCUS*/, old_target, 0, true);
   return previous;
 }
 
@@ -1492,8 +1537,8 @@ int TRT_STDCALL trt_SetWindowPos(void* hwnd, void* after, i32 x, i32 y,
     return static_cast<i64>(static_cast<u32>(static_cast<u16>(low)) |
                             (static_cast<u32>(static_cast<u16>(high)) << 16));
   };
-  if (moved) dispatch(id, 0x0003u /*WM_MOVE*/, 0, pack_dims(x, y));
-  if (resized) dispatch(id, 0x0005u /*WM_SIZE*/, 0, pack_dims(cx, cy));
+  if (moved) dispatch(id, 0x0003u /*WM_MOVE*/, 0, pack_dims(x, y), true);
+  if (resized) dispatch(id, 0x0005u /*WM_SIZE*/, 0, pack_dims(cx, cy), true);
   return 1;
 }
 

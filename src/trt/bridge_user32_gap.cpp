@@ -5264,10 +5264,31 @@ int TRT_STDCALL trt_wvsprintfW(u16* out, const u16* fmt, void* arglist) {
 
 // ---- Hooks & HotKeys ----
 // R17: WH_MSGFILTER/WH_SYSMSGFILTER hooks are stored and really
-// invoked by CallMsgFilter. Every other hook type used to return a
-// fake handle and never fire, so a guest that disabled its own input
-// path in favour of WH_KEYBOARD_LL silently got no input at all;
-// those now fail named (ERROR_NOT_SUPPORTED) so the guest falls back.
+// invoked by CallMsgFilter; every other type failed named instead of
+// returning a handle that never fires.
+// Hooks depth (2026-12-22): WH_KEYBOARD (2), WH_GETMESSAGE (3),
+// WH_CALLWNDPROC (4) and WH_MOUSE (7) now really fire in-process for
+// hooks installed on a known in-process thread -- WH_GETMESSAGE /
+// WH_KEYBOARD / WH_MOUSE at queue retrieval in GetMessage/PeekMessage
+// (bridge_user32.cpp), WH_CALLWNDPROC before a sent message reaches
+// its window proc. Named honest, never fake success:
+//  - global hooks (dwThreadId==0) for those four types would have to
+//    inject into other processes: parked, ERROR_NOT_SUPPORTED. (The
+//    msgfilter pair keeps R17 behaviour: dwThreadId 0 means this
+//    process's CallMsgFilter chain, which is all that exists here.)
+//  - low-level WH_KEYBOARD_LL/WH_MOUSE_LL: no host low-level input
+//    hook in the AppContainer, parked ERROR_NOT_SUPPORTED so a guest
+//    that would disable its own input path in favour of LL falls back
+//    instead of silently getting no input.
+//  - every other hook type (CBT, shell, journal, debug, ...):
+//    ERROR_NOT_SUPPORTED; WH_CALLWNDPROCRET included.
+//  - a dwThreadId that is neither the calling thread nor any window
+//    record's creating thread: ERROR_INVALID_THREAD_ID (1444).
+// Chain: newest first; a hook that does not call CallNextHookEx stops
+// the chain, as Windows. Hook procs run through trt_call_guest, the
+// same host->guest boundary as window procs. Re-entering the same
+// hook type on one thread (a hook that pumps/sends) does not refire
+// that type, which bounds recursion the way the queue bounds it.
 // Hot keys are a real registry: duplicate (hwnd,id) fails with
 // ERROR_HOTKEY_ALREADY_REGISTERED; WM_HOTKEY delivery on a real key
 // press is not wired (host input has no hotkey dispatch), so
@@ -5279,6 +5300,65 @@ std::vector<hook_rec> g_hooks;
 std::atomic<uintptr_t> g_next_hook{0x000A1000ULL};
 struct hotkey_rec { u64 hwnd; int id; u32 mods; u32 vk; };
 std::vector<hotkey_rec> g_hotkeys;
+
+bool hook_type_invoked(int t) {
+  return t == -1 /*WH_MSGFILTER*/ || t == 6 /*WH_SYSMSGFILTER*/ ||
+         t == 2 /*WH_KEYBOARD*/ || t == 3 /*WH_GETMESSAGE*/ ||
+         t == 4 /*WH_CALLWNDPROC*/ || t == 7 /*WH_MOUSE*/;
+}
+bool hook_thread_known(u32 tid) {
+  if (tid == trt_GetCurrentThreadId()) return true;
+  for (const trt_window_info& w : win_snapshot())
+    if (w.thread_id == tid) return true;
+  return false;
+}
+bool hook_still_registered(void* handle) {
+  std::lock_guard<std::mutex> lk(g_hook_mu);
+  for (const hook_rec& h : g_hooks)
+    if (h.handle == handle) return true;
+  return false;
+}
+i64 hook_invoke(const hook_rec& r, int code, u64 wp, i64 lp) {
+  return (i64)trt_call_guest(r.proc, (u64)(i64)code, wp, (u64)lp, 0);
+}
+// One in-flight chain per nesting level; CallNextHookEx advances the
+// innermost frame. Snapshot procs are guest code, never freed, and a
+// hook unhooked mid-chain is skipped by the still-registered check.
+struct hook_chain_frame {
+  std::vector<hook_rec> chain;  // newest first
+  size_t pos = 0;
+};
+thread_local std::vector<hook_chain_frame> t_hook_frames;
+thread_local unsigned t_hook_firing_mask = 0;  // bit (type + 1)
+
+// Fire the newest matching hook; older hooks run only via its
+// CallNextHookEx. Returns the chain result (0 when no hook matches).
+// Matches type (or also_type, for the msgfilter pair) installed on
+// scope_tid, plus tid 0 when match_tid0 (msgfilter only). No template:
+// this TU lives inside extern "C".
+i64 hook_fire(int type, int also_type, u32 scope_tid, bool match_tid0,
+              int code, u64 wp, i64 lp) {
+  const unsigned bit = 1u << (unsigned)(type + 1);
+  if (t_hook_firing_mask & bit) return 0;  // same-type re-entry guard
+  hook_chain_frame frame;
+  {
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    for (size_t i = g_hooks.size(); i > 0; --i) {
+      const hook_rec& h = g_hooks[i - 1];
+      if ((h.type == type || h.type == also_type) &&
+          (h.tid == scope_tid || (match_tid0 && h.tid == 0)))
+        frame.chain.push_back(h);
+    }
+  }
+  if (frame.chain.empty()) return 0;
+  t_hook_firing_mask |= bit;
+  t_hook_frames.push_back(std::move(frame));
+  const hook_rec first = t_hook_frames.back().chain[0];
+  const i64 rc = hook_invoke(first, code, wp, lp);
+  t_hook_frames.pop_back();
+  t_hook_firing_mask &= ~bit;
+  return rc;
+}
 }  // namespace
 int TRT_STDCALL trt_RegisterHotKey(void* hWnd, int id, u32 fsModifiers, u32 vk) {
   const u64 hv = (u64)(uintptr_t)hWnd;
@@ -5312,13 +5392,41 @@ int TRT_STDCALL trt_UnregisterHotKey(void* hWnd, int id) {
 void* TRT_STDCALL trt_SetWindowsHookExW(int idHook, void* lpfn, void* hmod, u32 dwThreadId) {
   (void)hmod;
   if (!lpfn) { trt_SetLastError(87); return nullptr; }
-  if (idHook != -1 /*WH_MSGFILTER*/ && idHook != 6 /*WH_SYSMSGFILTER*/) {
-    char line[128];
-    snprintf(line, sizeof(line),
-             "user32: SetWindowsHookEx(type=%d) -> ERROR_NOT_SUPPORTED "
-             "(only WH_MSGFILTER/WH_SYSMSGFILTER are invoked)", idHook);
+  if (!hook_type_invoked(idHook)) {
+    char line[192];
+    if (idHook == 13 /*WH_KEYBOARD_LL*/ || idHook == 14 /*WH_MOUSE_LL*/)
+      snprintf(line, sizeof(line),
+               "user32: SetWindowsHookEx(type=%d) -> ERROR_NOT_SUPPORTED "
+               "(low-level hooks parked: no host LL input hook; use a "
+               "thread WH_KEYBOARD/WH_MOUSE hook)", idHook);
+    else
+      snprintf(line, sizeof(line),
+               "user32: SetWindowsHookEx(type=%d) -> ERROR_NOT_SUPPORTED "
+               "(hook type parked: not invoked in-process)", idHook);
     LOG(line);
     trt_SetLastError(50);  // ERROR_NOT_SUPPORTED
+    return nullptr;
+  }
+  const bool msgfilter = idHook == -1 || idHook == 6;
+  if (dwThreadId == 0 && !msgfilter) {
+    char line[192];
+    snprintf(line, sizeof(line),
+             "user32: SetWindowsHookEx(type=%d, global) -> "
+             "ERROR_NOT_SUPPORTED (global hooks parked: cross-process "
+             "injection does not exist here; install on a thread)",
+             idHook);
+    LOG(line);
+    trt_SetLastError(50);  // ERROR_NOT_SUPPORTED
+    return nullptr;
+  }
+  if (dwThreadId != 0 && !hook_thread_known(dwThreadId)) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "user32: SetWindowsHookEx(type=%d, tid=%u) -> "
+             "ERROR_INVALID_THREAD_ID (not an in-process thread)",
+             idHook, dwThreadId);
+    LOG(line);
+    trt_SetLastError(1444);  // ERROR_INVALID_THREAD_ID
     return nullptr;
   }
   void* handle = (void*)g_next_hook.fetch_add(1, std::memory_order_relaxed);
@@ -5341,38 +5449,123 @@ int TRT_STDCALL trt_UnhookWindowsHookEx(void* hhk) {
   return 0;
 }
 i64 TRT_STDCALL trt_CallNextHookEx(void* hhk, int nCode, u64 wParam, i64 lParam) {
-  // Invoke the next older hook of the same type, as Windows does.
-  void* next_proc = nullptr;
+  // Inside a hook proc: advance the innermost in-flight chain to the
+  // next older hook (hhk is ignored by Windows here too), skipping
+  // hooks unhooked since the chain snapshot was taken.
+  if (!t_hook_frames.empty()) {
+    const size_t depth = t_hook_frames.size() - 1;
+    size_t next = t_hook_frames[depth].pos + 1;
+    while (next < t_hook_frames[depth].chain.size() &&
+           !hook_still_registered(t_hook_frames[depth].chain[next].handle))
+      ++next;
+    if (next >= t_hook_frames[depth].chain.size()) return 0;
+    t_hook_frames[depth].pos = next;
+    const hook_rec rec = t_hook_frames[depth].chain[next];
+    return hook_invoke(rec, nCode, wParam, lParam);
+  }
+  // Outside a hook proc: next older hook of the same type and thread
+  // scope as hhk, as Windows does.
+  hook_rec next{};
+  bool found = false;
   {
     std::lock_guard<std::mutex> lk(g_hook_mu);
-    for (size_t i = 0; i < g_hooks.size(); ++i) {
-      if (g_hooks[i].handle == hhk && i > 0 &&
-          g_hooks[i - 1].type == g_hooks[i].type)
-        next_proc = g_hooks[i - 1].proc;
+    for (size_t i = 0; i < g_hooks.size() && !found; ++i) {
+      if (g_hooks[i].handle != hhk) continue;
+      for (size_t j = i; j-- > 0;) {
+        if (g_hooks[j].type == g_hooks[i].type &&
+            (g_hooks[j].tid == g_hooks[i].tid || g_hooks[j].tid == 0)) {
+          next = g_hooks[j];
+          found = true;
+          break;
+        }
+      }
     }
   }
-  if (!next_proc) return 0;
-  using hook_proc_t = i64(TRT_GUEST_ABI*)(int, u64, i64);
-  return ((hook_proc_t)next_proc)(nCode, wParam, lParam);
+  if (!found) return 0;
+  return hook_invoke(next, nCode, wParam, lParam);
 }
 namespace {
-// Returns TRUE when a msgfilter hook consumed the message.
+// Returns TRUE when a msgfilter hook consumed the message. Both
+// msgfilter types share one chain, newest first, as R17 had them.
 bool call_msg_filter_hooks(const void* msg, int code) {
-  std::vector<void*> procs;
-  {
-    std::lock_guard<std::mutex> lk(g_hook_mu);
-    for (size_t i = g_hooks.size(); i > 0; --i)
-      if (g_hooks[i - 1].type == -1 || g_hooks[i - 1].type == 6)
-        procs.push_back(g_hooks[i - 1].proc);
-  }
-  using hook_proc_t = i64(TRT_GUEST_ABI*)(int, u64, i64);
-  for (void* proc : procs) {
-    if (((hook_proc_t)proc)(code, 0, (i64)(uintptr_t)msg) != 0)
-      return true;
-  }
-  return false;
+  const u32 cur = trt_GetCurrentThreadId();
+  const i64 rc = hook_fire(-1 /*WH_MSGFILTER*/, 6 /*WH_SYSMSGFILTER*/,
+                           cur, true, code, 0, (i64)(uintptr_t)msg);
+  return rc != 0;
+}
+
+struct hook_msg_layout {
+  u64 hwnd; u32 message; u32 pad; u64 wParam; i64 lParam; u32 time;
+  i32 pt[2];
+};
+bool hook_msg_is_key(u32 m) {
+  return m == 0x0100 /*WM_KEYDOWN*/ || m == 0x0101 /*WM_KEYUP*/ ||
+         m == 0x0104 /*WM_SYSKEYDOWN*/ || m == 0x0105 /*WM_SYSKEYUP*/;
+}
+bool hook_msg_is_mouse(u32 m) {
+  return (m >= 0x0200 && m <= 0x020E) /*WM_MOUSEMOVE..WM_MOUSEHWHEEL*/ ||
+         (m >= 0x00A0 && m <= 0x00AD) /*WM_NCMOUSEMOVE..*/;
 }
 }  // namespace
+
+// Queue-retrieval hooks, called by GetMessage/PeekMessage after a
+// message is filled. WH_GETMESSAGE fires first and may modify the
+// MSG; then WH_KEYBOARD (wParam=vkey, lParam=keystroke flags) or
+// WH_MOUSE (wParam=message, lParam=MOUSEHOOKSTRUCT*) for input
+// messages. Returns 1 when a keyboard/mouse hook returned nonzero
+// (suppress); the caller drops the message only if it was removed.
+extern "C" int trt_user32_hooks_on_retrieve(void* msg_ptr, int removed) {
+  if (!msg_ptr) return 0;
+  hook_msg_layout* m = (hook_msg_layout*)msg_ptr;
+  const u32 cur = trt_GetCurrentThreadId();
+  hook_fire(3 /*WH_GETMESSAGE*/, 3, cur, false, 0 /*HC_ACTION*/,
+            removed ? 1 /*PM_REMOVE*/ : 0 /*PM_NOREMOVE*/,
+            (i64)(uintptr_t)msg_ptr);
+  if (hook_msg_is_key(m->message)) {
+    const i64 rc = hook_fire(2 /*WH_KEYBOARD*/, 2, cur, false,
+                             0 /*HC_ACTION*/, m->wParam, m->lParam);
+    return rc != 0 ? 1 : 0;
+  }
+  if (hook_msg_is_mouse(m->message)) {
+    // MOUSEHOOKSTRUCT (Win64): pt, hwnd, wHitTestCode, dwExtraInfo.
+    // The queue carries no NC hit test, so wHitTestCode is HTCLIENT.
+    struct mouse_hook_struct {
+      i32 pt[2]; u64 hwnd; u32 hit; u32 pad; u64 extra;
+    };
+    mouse_hook_struct s{};
+    s.pt[0] = m->pt[0];
+    s.pt[1] = m->pt[1];
+    s.hwnd = m->hwnd;
+    s.hit = 1;  // HTCLIENT
+    s.extra = (u64)t_msg_extra_info;
+    const i64 rc = hook_fire(7 /*WH_MOUSE*/, 7, cur, false,
+                             0 /*HC_ACTION*/, m->message,
+                             (i64)(uintptr_t)&s);
+    return rc != 0 ? 1 : 0;
+  }
+  return 0;
+}
+
+// WH_CALLWNDPROC, called by dispatch() before a sent message reaches
+// its window proc. Scope is the destination window's thread, as
+// Windows; wParam is nonzero when the sender is that same thread.
+// The hook return value is ignored, as Windows.
+extern "C" void trt_user32_hooks_on_send(u64 hwnd, u32 msg, u64 wp,
+                                         i64 lp, u32 window_tid) {
+  const u32 scope = window_tid ? window_tid : trt_GetCurrentThreadId();
+  // CWPSTRUCT (Win64): lParam, wParam, message, hwnd.
+  struct cwp_struct {
+    i64 lParam; u64 wParam; u32 message; u32 pad; u64 hwnd;
+  };
+  cwp_struct cwp{};
+  cwp.lParam = lp;
+  cwp.wParam = wp;
+  cwp.message = msg;
+  cwp.hwnd = hwnd;
+  hook_fire(4 /*WH_CALLWNDPROC*/, 4, scope, false, 0 /*HC_ACTION*/,
+            trt_GetCurrentThreadId() == scope ? 1 : 0,
+            (i64)(uintptr_t)&cwp);
+}
 static std::atomic<u32> g_winevent_hook_count{0};
 static std::atomic<uintptr_t> g_next_winevent_hook{0x000A0002ULL};
 void* TRT_STDCALL trt_SetWinEventHook(u32 eventMin, u32 eventMax, void* hmodWinEventProc,
@@ -6314,7 +6507,17 @@ u64 TRT_STDCALL trt_SetSystemTimer(void* hwnd, u64 id, u32 ms, void* cb) { retur
 int TRT_STDCALL trt_KillSystemTimer(void* hwnd, u64 id) { return trt_KillTimer(hwnd, id); }
 void* TRT_STDCALL trt_SetWindowsHookA(int t, void* fn) { return trt_SetWindowsHookExA(t, fn, nullptr, 0); }
 void* TRT_STDCALL trt_SetWindowsHookW(int t, void* fn) { return trt_SetWindowsHookExW(t, fn, nullptr, 0); }
-int TRT_STDCALL trt_UnhookWindowsHook(int nCode, void* fn) { (void)nCode; (void)fn; return 1; }
+int TRT_STDCALL trt_UnhookWindowsHook(int nCode, void* fn) {
+  std::lock_guard<std::mutex> lk(g_hook_mu);
+  for (size_t i = g_hooks.size(); i-- > 0;) {
+    if (g_hooks[i].type == nCode && g_hooks[i].proc == fn) {
+      g_hooks.erase(g_hooks.begin() + (long)i);
+      return 1;
+    }
+  }
+  trt_SetLastError(87);
+  return 0;
+}
 
 
 // ============================================================================
