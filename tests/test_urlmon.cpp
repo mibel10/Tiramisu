@@ -16,10 +16,12 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <signal.h>
 #include <unistd.h>
 
 extern "C" {
 int trt_bridge_register_kernel32(void);
+int trt_bridge_register_ole(void);
 void trt_vfs_mount(const char* drive_prefix, const char* host_path);
 }
 
@@ -86,6 +88,20 @@ static void* server_thread(void*) {
                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
                      "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                      "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    } else if (strstr(req, "GET /drip")) {
+      // 30 bytes in three 10-byte chunks, 250ms apart: async tests use
+      // this to observe in-flight state, E_PENDING, abort, suspend.
+      len = snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                     "Content-Length: 30\r\nConnection: close\r\n\r\n");
+      send(c, resp, len, MSG_NOSIGNAL);
+      send(c, "0123456789", 10, MSG_NOSIGNAL);
+      usleep(250000);
+      send(c, "ABCDEFGHIJ", 10, MSG_NOSIGNAL);
+      usleep(250000);
+      send(c, "0123456789", 10, MSG_NOSIGNAL);
+      close(c);
+      continue;
     } else if (strstr(req, "GET /big")) {
       // 200000 bytes of 'x' with content-length (progress in chunks).
       len = snprintf(resp, sizeof(resp),
@@ -139,7 +155,31 @@ struct rec_cb {
   u32 last_progress, last_max, last_status;
   int saw_begin, saw_downloading, saw_end, saw_mime, saw_cache_name;
   int abort_on_progress;
+  // async binding recording (written from the download worker thread)
+  pthread_mutex_t mu;
+  u32 bindf;
+  int bindf_set;
+  void* binding;      // addref'd in OnStartBinding
+  int data_calls;
+  u32 data_bscf[16];
+  u32 data_size[16];
+  void* data_stream;  // addref'd from first OnDataAvailable
+  int object_calls;
+  void* object_ptr;   // addref'd in OnObjectAvailable
+  char seq[256];
+  int seq_len;
 };
+static void rec_seq(rec_cb* r, char c) {
+  pthread_mutex_lock(&r->mu);
+  if (r->seq_len + 1 < (int)sizeof(r->seq)) {
+    r->seq[r->seq_len++] = c;
+    r->seq[r->seq_len] = 0;
+  }
+  pthread_mutex_unlock(&r->mu);
+}
+static void rec_addref_obj(void* o) {
+  if (o) ((u32(TRT_GUEST_ABI*)(void*))(*(void***)o)[1])(o);
+}
 static i32 TRT_GUEST_ABI rec_qi(void*, const void*, void** out) {
   if (out) *out = nullptr;
   return (i32)0x80004002u;
@@ -147,8 +187,14 @@ static i32 TRT_GUEST_ABI rec_qi(void*, const void*, void** out) {
 static u32 TRT_GUEST_ABI rec_addref(void* s) { return ++((rec_cb*)s)->ref; }
 static u32 TRT_GUEST_ABI rec_release(void* s) { return --((rec_cb*)s)->ref; }
 static i32 TRT_GUEST_ABI rec_start(void* s, u32, void* binding) {
-  ((rec_cb*)s)->started++;
+  auto* r = (rec_cb*)s;
+  r->started++;
   CHECK(binding != nullptr, "OnStartBinding gets an IBinding");
+  if (binding && !r->binding) {
+    r->binding = binding;
+    rec_addref_obj(binding);
+  }
+  rec_seq(r, 'S');
   return 0;
 }
 static i32 TRT_GUEST_ABI rec_progress(void* s, u32 done, u32 max, u32 status,
@@ -167,23 +213,133 @@ static i32 TRT_GUEST_ABI rec_progress(void* s, u32 done, u32 max, u32 status,
 }
 static i32 TRT_GUEST_ABI rec_stop(void* s, i32 hr, const u16*) {
   auto* r = (rec_cb*)s;
+  rec_seq(r, 'T');
+  pthread_mutex_lock(&r->mu);
   r->stopped++;
   r->stop_hr = hr;
+  pthread_mutex_unlock(&r->mu);
   return 0;
 }
 static i32 TRT_GUEST_ABI rec_notimpl(void*) { return (i32)0x80004001u; }
+static i32 TRT_GUEST_ABI rec_get_bind_info(void* s, u32* bindf, void* info) {
+  auto* r = (rec_cb*)s;
+  if (!r->bindf_set) return (i32)0x80004001u;
+  *bindf = r->bindf;
+  // BINDINFO.cbSize must be honoured: report the size we were given.
+  u32 cb_size = *(u32*)info;
+  CHECK(cb_size >= 76, "GetBindInfo receives a sized BINDINFO");
+  return 0;
+}
+struct rec_stgmedium {
+  u32 tymed;
+  void* pstm;
+  void* punk;
+};
+static i32 TRT_GUEST_ABI rec_data(void* s, u32 bscf, u32 size, void* fmt,
+                                  void* med) {
+  auto* r = (rec_cb*)s;
+  rec_seq(r, 'D');
+  pthread_mutex_lock(&r->mu);
+  if (r->data_calls < 16) {
+    r->data_bscf[r->data_calls] = bscf;
+    r->data_size[r->data_calls] = size;
+  }
+  r->data_calls++;
+  auto* m = (rec_stgmedium*)med;
+  CHECK(m && m->tymed == 4 && m->pstm,
+        "OnDataAvailable STGMEDIUM is TYMED_ISTREAM with a stream");
+  CHECK(fmt && *(u32*)((u8*)fmt + 24) == 4,
+        "OnDataAvailable FORMATETC tymed is TYMED_ISTREAM");
+  if (m && m->pstm && !r->data_stream) {
+    r->data_stream = m->pstm;
+    rec_addref_obj(m->pstm);
+  }
+  pthread_mutex_unlock(&r->mu);
+  return 0;
+}
+static i32 TRT_GUEST_ABI rec_object(void* s, const void*, void* obj) {
+  auto* r = (rec_cb*)s;
+  rec_seq(r, 'O');
+  pthread_mutex_lock(&r->mu);
+  r->object_calls++;
+  if (obj && !r->object_ptr) {
+    r->object_ptr = obj;
+    rec_addref_obj(obj);
+  }
+  pthread_mutex_unlock(&r->mu);
+  return 0;
+}
 static void* g_rec_vtbl[11] = {
     (void*)&rec_qi,      (void*)&rec_addref,  (void*)&rec_release,
     (void*)&rec_start,   (void*)&rec_notimpl, (void*)&rec_notimpl,
-    (void*)&rec_progress, (void*)&rec_stop,   (void*)&rec_notimpl,
-    (void*)&rec_notimpl, (void*)&rec_notimpl,
+    (void*)&rec_progress, (void*)&rec_stop,   (void*)&rec_get_bind_info,
+    (void*)&rec_data,    (void*)&rec_object,
 };
 static rec_cb make_cb() {
   rec_cb r{};
   r.vtbl = g_rec_vtbl;
   r.ref = 1;
+  pthread_mutex_init(&r.mu, nullptr);
   return r;
 }
+static bool wait_stopped(rec_cb* r, int timeout_ms) {
+  for (int waited = 0; waited < timeout_ms; waited += 10) {
+    pthread_mutex_lock(&r->mu);
+    int done = r->stopped > 0;
+    pthread_mutex_unlock(&r->mu);
+    if (done) return true;
+    usleep(10000);
+  }
+  return false;
+}
+static bool wait_data(rec_cb* r, int at_least, int timeout_ms) {
+  for (int waited = 0; waited < timeout_ms; waited += 10) {
+    pthread_mutex_lock(&r->mu);
+    int n = r->data_calls;
+    pthread_mutex_unlock(&r->mu);
+    if (n >= at_least) return true;
+    usleep(10000);
+  }
+  return false;
+}
+// Fake IStream for IPersistStream Save/Load round-trip.
+struct fake_stream {
+  void** vtbl;
+  u32 ref;
+  u8 buf[8192];
+  u64 len, pos;
+};
+static i32 TRT_GUEST_ABI fake_qi(void*, const void*, void** out) {
+  if (out) *out = nullptr;
+  return (i32)0x80004002u;
+}
+static u32 TRT_GUEST_ABI fake_addref(void* s) { return ++((fake_stream*)s)->ref; }
+static u32 TRT_GUEST_ABI fake_release(void* s) { return --((fake_stream*)s)->ref; }
+static i32 TRT_GUEST_ABI fake_read(void* s, void* out, u32 n, u32* got) {
+  auto* f = (fake_stream*)s;
+  u64 avail = f->len > f->pos ? f->len - f->pos : 0;
+  u32 g = (u32)(avail < n ? avail : n);
+  memcpy(out, f->buf + f->pos, g);
+  f->pos += g;
+  if (got) *got = g;
+  return g == n ? 0 : 1;
+}
+static i32 TRT_GUEST_ABI fake_write(void* s, const void* in, u32 n, u32* w) {
+  auto* f = (fake_stream*)s;
+  memcpy(f->buf + f->pos, in, n);
+  f->pos += n;
+  if (f->pos > f->len) f->len = f->pos;
+  if (w) *w = n;
+  return 0;
+}
+static i32 TRT_GUEST_ABI fake_notimpl(void*) { return (i32)0x80004001u; }
+static void* g_fake_vtbl[14] = {
+    (void*)&fake_qi,    (void*)&fake_addref, (void*)&fake_release,
+    (void*)&fake_read,  (void*)&fake_write,  (void*)&fake_notimpl,
+    (void*)&fake_notimpl, (void*)&fake_notimpl, (void*)&fake_notimpl,
+    (void*)&fake_notimpl, (void*)&fake_notimpl, (void*)&fake_notimpl,
+    (void*)&fake_notimpl, (void*)&fake_notimpl,
+};
 
 using DlFileA = i32(TRT_GUEST_ABI*)(void*, const char*, const char*, u32, void*);
 using DlFileW = i32(TRT_GUEST_ABI*)(void*, const u16*, const u16*, u32, void*);
@@ -202,8 +358,10 @@ static bool read_host_file(const char* path, char* out, size_t cap) {
 }
 
 int main() {
+  signal(SIGPIPE, SIG_IGN);  // abort tests close sockets mid-send
   trt_bridge_boot(nullptr);
   trt_bridge_register_kernel32();
+  trt_bridge_register_ole();
   trt_bridge_register_urlmon();
 
   char drive[128];
@@ -580,6 +738,700 @@ int main() {
           "QUERY_USES_NETWORK http");
     CHECK(query(url, 14, 0, &value, 4, &needed, 0) == (i32)0x80004001u,
           "QUERY_IS_SAFE -> E_NOTIMPL (no safety claim)");
+  }
+
+  // 14. Async moniker binding: CreateURLMoniker + RegisterBindStatusCallback
+  //     + BindToStorage over file:// and loopback http (drip server).
+  {
+    using CreateMonikerFn = i32(TRT_GUEST_ABI*)(void*, const u16*, void**);
+    using RegisterCbFn = i32(TRT_GUEST_ABI*)(void*, void*, void**, u32);
+    using RevokeCbFn = i32(TRT_GUEST_ABI*)(void*, void*);
+    using CreateBindCtxFn = i32(TRT_GUEST_ABI*)(u32, void**);
+    using CreateAsyncBindCtxFn = i32(TRT_GUEST_ABI*)(u32, void*, void*, void**);
+    auto create_moniker = sym<CreateMonikerFn>("CreateURLMoniker");
+    auto create_moniker_ex =
+        sym<i32(TRT_GUEST_ABI*)(void*, const u16*, void**, u32)>(
+            "CreateURLMonikerEx");
+    auto register_cb = sym<RegisterCbFn>("RegisterBindStatusCallback");
+    auto revoke_cb = sym<RevokeCbFn>("RevokeBindStatusCallback");
+    auto create_bctx = reinterpret_cast<CreateBindCtxFn>(
+        trt_resolve_export("ole32.dll", "CreateBindCtx", 0));
+    auto create_async_bctx = reinterpret_cast<CreateAsyncBindCtxFn>(
+        trt_resolve_export("ole32.dll", "CreateAsyncBindCtx", 0));
+    CHECK(create_moniker && create_moniker_ex && register_cb && revoke_cb &&
+              create_bctx && create_async_bctx,
+          "moniker/bindctx exports resolve");
+
+    // Identity: display name, IsEqual, Hash, IsSystemMoniker, parse.
+    {
+      u16 wurl[256];
+      char url[256];
+      snprintf(url, sizeof(url), "%s/a/b.txt", base);
+      a2w(url, wurl, 256);
+      void* mon = nullptr;
+      CHECK(create_moniker(nullptr, wurl, &mon) == 0 && mon,
+            "CreateURLMoniker absolute");
+      void** mv = *(void***)mon;
+      using DisplayFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, u16**);
+      u16* disp = nullptr;
+      CHECK(((DisplayFn)mv[20])(mon, nullptr, nullptr, &disp) == 0 && disp &&
+                w_eq(disp, url),
+            "IMoniker::GetDisplayName returns the URL");
+      if (disp) free((u64*)disp - 1);
+      u32 mksys = 99;
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, u32*))mv[22])(mon, &mksys) == 0 &&
+                mksys == 6,
+            "IsSystemMoniker -> MKSYS_URLMONIKER (6)");
+      void* mon2 = nullptr;
+      CHECK(create_moniker(nullptr, wurl, &mon2) == 0 && mon2,
+            "CreateURLMoniker second instance");
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, void*))mv[13])(mon, mon2) == 0,
+            "IsEqual same URL -> S_OK");
+      u32 h1 = 0, h2 = 0;
+      ((i32(TRT_GUEST_ABI*)(void*, u32*))mv[14])(mon, &h1);
+      ((i32(TRT_GUEST_ABI*)(void*, u32*))mv[14])(mon2, &h2);
+      CHECK(h1 != 0 && h1 == h2, "Hash stable for equal monikers");
+      // ParseDisplayName relative to this moniker.
+      u16 wrel[64];
+      a2w("../c.txt", wrel, 64);
+      void* parsed = nullptr;
+      u32 eaten = 0;
+      using ParseFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, const u16*,
+                                          u32*, void**);
+      CHECK(((ParseFn)mv[21])(mon, nullptr, nullptr, wrel, &eaten,
+                              &parsed) == 0 &&
+                parsed && eaten == 8,
+            "ParseDisplayName relative");
+      if (parsed) {
+        void** pv = *(void***)parsed;
+        disp = nullptr;
+        char want[256];
+        snprintf(want, sizeof(want), "%s/c.txt", base);
+        CHECK(((DisplayFn)pv[20])(parsed, nullptr, nullptr, &disp) == 0 &&
+                  disp && w_eq(disp, want),
+              "ParseDisplayName resolves ../ against the base URL");
+        if (disp) free((u64*)disp - 1);
+        ((u32(TRT_GUEST_ABI*)(void*))pv[2])(parsed);
+      }
+      // Relative with no context is a syntax error, named.
+      void* bad = (void*)1;
+      CHECK(create_moniker(nullptr, wrel, &bad) == (i32)0x800401E4u &&
+                bad == nullptr,
+            "relative URL without context -> MK_E_SYNTAX");
+      CHECK(create_moniker_ex(nullptr, wurl, &bad, 0x40) ==
+                (i32)0x80070057u,
+            "CreateURLMonikerEx unknown flag -> E_INVALIDARG");
+      // ComposeWith onlyIfNotGeneric -> MK_E_NEEDGENERIC.
+      void* composed = nullptr;
+      using ComposeFn = i32(TRT_GUEST_ABI*)(void*, void*, int, void**);
+      CHECK(((ComposeFn)mv[11])(mon, mon2, 1, &composed) ==
+                (i32)0x800401E2u,
+            "ComposeWith(TRUE) -> MK_E_NEEDGENERIC");
+      // GetClassID is a named fail (CLSID value unverified, not invented).
+      u8 clsid[16];
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, void*))mv[3])(mon, clsid) ==
+                (i32)0x80004001u,
+            "GetClassID -> E_NOTIMPL (named, no invented GUID)");
+      CHECK(((i32(TRT_GUEST_ABI*)(void*))mv[4])(mon) == 1,
+            "IsDirty -> S_FALSE");
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon2);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+
+    // Async BindToStorage over file:// with full callback sequence.
+    {
+      char host[256];
+      snprintf(host, sizeof(host), "%s/async-src.txt", drive);
+      FILE* f = fopen(host, "wb");
+      fputs("async file payload 12345", f);
+      fclose(f);
+      u16 wurl[128];
+      a2w("file:///C:/async-src.txt", wurl, 128);
+      void* mon = nullptr;
+      create_moniker(nullptr, wurl, &mon);
+      void* bctx = nullptr;
+      CHECK(create_bctx(0, &bctx) == 0 && bctx, "CreateBindCtx");
+      rec_cb cb = make_cb();
+      cb.bindf = 0x1 | 0x2;  // BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE
+      cb.bindf_set = 1;
+      void* prev = (void*)1;
+      CHECK(register_cb(bctx, &cb, &prev, 0) == 0 && prev == nullptr,
+            "RegisterBindStatusCallback, no previous");
+      void* stream = nullptr;
+      void** mv = *(void***)mon;
+      using BindFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, const void*,
+                                         void**);
+      static const u8 kIidIStream[16] = {0x0C, 0x00, 0, 0, 0, 0, 0, 0,
+                                         0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+      i32 hr = ((BindFn)mv[9])(mon, bctx, nullptr, kIidIStream, &stream);
+      CHECK(hr == 0x000401E8 && stream != nullptr,
+            "async BindToStorage -> MK_S_ASYNCHRONOUS + stream");
+      CHECK(wait_stopped(&cb, 5000), "async file bind completes");
+      CHECK(cb.started == 1 && cb.stopped == 1 && cb.stop_hr == 0,
+            "async file: start/stop once, S_OK");
+      CHECK(cb.data_calls >= 2 && (cb.data_bscf[0] & 1) &&
+                (cb.data_bscf[cb.data_calls - 1] & 4) &&
+                (cb.data_bscf[cb.data_calls - 1] & 8),
+            "OnDataAvailable FIRST then LAST|DATAFULLYAVAILABLE");
+      CHECK(cb.data_size[cb.data_calls - 1] == 24,
+            "final OnDataAvailable dwSize is the real byte count");
+      const char* s_pos = strchr(cb.seq, 'S');
+      const char* d_pos = strchr(cb.seq, 'D');
+      const char* t_pos = strrchr(cb.seq, 'T');
+      CHECK(s_pos && d_pos && t_pos && s_pos < d_pos && d_pos < t_pos,
+            "callback order start < data < stop");
+      if (stream) {
+        void** sv = *(void***)stream;
+        using ReadFn = i32(TRT_GUEST_ABI*)(void*, void*, u32, u32*);
+        char buf[64] = {0};
+        u32 got = 0;
+        CHECK(((ReadFn)sv[3])(stream, buf, 63, &got) == 1 && got == 24 &&
+                  memcmp(buf, "async file payload 12345", 24) == 0,
+              "async stream reads exact file bytes, S_FALSE at EOF");
+        // Write must fail honestly on a download stream.
+        CHECK(((i32(TRT_GUEST_ABI*)(void*, const void*, u32, u32*))sv[4])(
+                  stream, "x", 1, &got) == (i32)0x80030005u,
+              "download stream Write -> STG_E_ACCESSDENIED");
+        ((u32(TRT_GUEST_ABI*)(void*))sv[2])(stream);
+      }
+      if (cb.data_stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.data_stream)[2])(
+            cb.data_stream);
+      if (cb.binding)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.binding)[2])(cb.binding);
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bctx)[2])(bctx);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+
+    // Async http drip: E_PENDING reads, then full body.
+    {
+      char url[256];
+      snprintf(url, sizeof(url), "%s/drip", base);
+      u16 wurl[256];
+      a2w(url, wurl, 256);
+      void* mon = nullptr;
+      create_moniker(nullptr, wurl, &mon);
+      void* bctx = nullptr;
+      rec_cb cb = make_cb();
+      cb.bindf = 0x1 | 0x2;
+      cb.bindf_set = 1;
+      CHECK(create_async_bctx(0, &cb, nullptr, &bctx) == 0 && bctx,
+            "CreateAsyncBindCtx with callback");
+      void* stream = nullptr;
+      void** mv = *(void***)mon;
+      using BindFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, const void*,
+                                         void**);
+      static const u8 kIidIStream[16] = {0x0C, 0x00, 0, 0, 0, 0, 0, 0,
+                                         0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+      i32 hr = ((BindFn)mv[9])(mon, bctx, nullptr, kIidIStream, &stream);
+      CHECK(hr == 0x000401E8 && stream, "drip bind is asynchronous");
+      CHECK(cb.stopped == 0, "drip bind returns before completion");
+      CHECK(wait_data(&cb, 1, 5000), "first drip chunk notified");
+      void** sv = *(void***)stream;
+      using ReadFn = i32(TRT_GUEST_ABI*)(void*, void*, u32, u32*);
+      using SeekFn = i32(TRT_GUEST_ABI*)(void*, i64, u32, u64*);
+      char buf[64] = {0};
+      u32 got = 0;
+      hr = ((ReadFn)sv[3])(stream, buf, 30, &got);
+      CHECK(hr == (i32)0x8000000Au && got >= 10 && got < 30 &&
+                memcmp(buf, "0123456789", 10) == 0,
+            "async-storage Read -> E_PENDING with bytes available so far");
+      CHECK(wait_stopped(&cb, 5000) && cb.stop_hr == 0,
+            "drip bind completes S_OK");
+      CHECK(cb.data_size[cb.data_calls - 1] == 30,
+            "drip final dwSize == 30 real bytes");
+      u64 pos = 99;
+      CHECK(((SeekFn)sv[5])(stream, 0, 0, &pos) == 0 && pos == 0,
+            "async stream Seek to start after completion");
+      memset(buf, 0, sizeof(buf));
+      got = 0;
+      CHECK(((ReadFn)sv[3])(stream, buf, 30, &got) == 0 && got == 30 &&
+                memcmp(buf, "0123456789ABCDEFGHIJ0123456789", 30) == 0,
+            "async stream full body exact");
+      ((u32(TRT_GUEST_ABI*)(void*))sv[2])(stream);
+      if (cb.data_stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.data_stream)[2])(
+            cb.data_stream);
+      if (cb.binding)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.binding)[2])(cb.binding);
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bctx)[2])(bctx);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+
+    // Abort mid-transfer: stops delivery, E_ABORT, no LAST flag.
+    {
+      char url[256];
+      snprintf(url, sizeof(url), "%s/drip", base);
+      u16 wurl[256];
+      a2w(url, wurl, 256);
+      void* mon = nullptr;
+      create_moniker(nullptr, wurl, &mon);
+      void* bctx = nullptr;
+      create_bctx(0, &bctx);
+      rec_cb cb = make_cb();
+      cb.bindf = 0x1 | 0x2;
+      cb.bindf_set = 1;
+      register_cb(bctx, &cb, nullptr, 0);
+      void* stream = nullptr;
+      void** mv = *(void***)mon;
+      using BindFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, const void*,
+                                         void**);
+      static const u8 kIidIStream[16] = {0x0C, 0x00, 0, 0, 0, 0, 0, 0,
+                                         0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+      ((BindFn)mv[9])(mon, bctx, nullptr, kIidIStream, &stream);
+      CHECK(wait_data(&cb, 1, 5000) && cb.binding,
+            "abort test: first chunk + IBinding captured");
+      void** bv = *(void***)cb.binding;
+      CHECK(((i32(TRT_GUEST_ABI*)(void*))bv[3])(cb.binding) == 0,
+            "IBinding::Abort");
+      CHECK(wait_stopped(&cb, 5000) && cb.stop_hr == (i32)0x80004004u,
+            "aborted bind stops with E_ABORT");
+      int saw_last = 0;
+      for (int i = 0; i < cb.data_calls; ++i)
+        if (cb.data_bscf[i] & 4) saw_last = 1;
+      CHECK(!saw_last && cb.data_size[cb.data_calls - 1] < 30,
+            "abort: no LAST notification, partial byte count truthful");
+      if (stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)stream)[2])(stream);
+      if (cb.data_stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.data_stream)[2])(
+            cb.data_stream);
+      ((u32(TRT_GUEST_ABI*)(void*))bv[2])(cb.binding);
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bctx)[2])(bctx);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+
+    // Suspend/Resume parks the worker between chunks.
+    {
+      char url[256];
+      snprintf(url, sizeof(url), "%s/drip", base);
+      u16 wurl[256];
+      a2w(url, wurl, 256);
+      void* mon = nullptr;
+      create_moniker(nullptr, wurl, &mon);
+      void* bctx = nullptr;
+      create_bctx(0, &bctx);
+      rec_cb cb = make_cb();
+      cb.bindf = 0x1 | 0x2;
+      cb.bindf_set = 1;
+      register_cb(bctx, &cb, nullptr, 0);
+      void* stream = nullptr;
+      void** mv = *(void***)mon;
+      using BindFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, const void*,
+                                         void**);
+      static const u8 kIidIStream[16] = {0x0C, 0x00, 0, 0, 0, 0, 0, 0,
+                                         0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+      ((BindFn)mv[9])(mon, bctx, nullptr, kIidIStream, &stream);
+      CHECK(wait_data(&cb, 1, 5000) && cb.binding,
+            "suspend test: first chunk + IBinding");
+      void** bv = *(void***)cb.binding;
+      CHECK(((i32(TRT_GUEST_ABI*)(void*))bv[4])(cb.binding) == 0,
+            "IBinding::Suspend on async binding");
+      usleep(800000);  // drip would finish in ~500ms unsuspended
+      CHECK(cb.stopped == 0 &&
+                cb.data_size[cb.data_calls - 1] <= 20,
+            "suspended binding does not complete or deliver final chunk");
+      CHECK(((i32(TRT_GUEST_ABI*)(void*))bv[5])(cb.binding) == 0,
+            "IBinding::Resume");
+      CHECK(wait_stopped(&cb, 5000) && cb.stop_hr == 0 &&
+                cb.data_size[cb.data_calls - 1] == 30,
+            "resumed binding completes with full body");
+      if (stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)stream)[2])(stream);
+      if (cb.data_stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.data_stream)[2])(
+            cb.data_stream);
+      ((u32(TRT_GUEST_ABI*)(void*))bv[2])(cb.binding);
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bctx)[2])(bctx);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+
+    // Async 404: honest failure through OnStopBinding, no data.
+    {
+      char url[256];
+      snprintf(url, sizeof(url), "%s/missing", base);
+      u16 wurl[256];
+      a2w(url, wurl, 256);
+      void* mon = nullptr;
+      create_moniker(nullptr, wurl, &mon);
+      void* bctx = nullptr;
+      create_bctx(0, &bctx);
+      rec_cb cb = make_cb();
+      cb.bindf = 0x1;
+      cb.bindf_set = 1;
+      register_cb(bctx, &cb, nullptr, 0);
+      void* stream = nullptr;
+      void** mv = *(void***)mon;
+      using BindFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, const void*,
+                                         void**);
+      static const u8 kIidIStream[16] = {0x0C, 0x00, 0, 0, 0, 0, 0, 0,
+                                         0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+      i32 hr = ((BindFn)mv[9])(mon, bctx, nullptr, kIidIStream, &stream);
+      CHECK(hr == 0x000401E8, "404 bind starts async");
+      CHECK(wait_stopped(&cb, 5000) &&
+                cb.stop_hr == (i32)0x800C0005u && cb.data_calls == 0,
+            "async 404 -> OnStopBinding INET_E_RESOURCE_NOT_FOUND, no data");
+      if (stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)stream)[2])(stream);
+      if (cb.binding)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.binding)[2])(cb.binding);
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bctx)[2])(bctx);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+
+    // Sync BindToStorage: no callback, and callback clearing ASYNC.
+    {
+      u16 wurl[128];
+      a2w("file:///C:/async-src.txt", wurl, 128);
+      void* mon = nullptr;
+      create_moniker(nullptr, wurl, &mon);
+      void** mv = *(void***)mon;
+      using BindFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, const void*,
+                                         void**);
+      static const u8 kIidIStream[16] = {0x0C, 0x00, 0, 0, 0, 0, 0, 0,
+                                         0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+      void* stream = nullptr;
+      CHECK(((BindFn)mv[9])(mon, nullptr, nullptr, kIidIStream, &stream) ==
+                    0 &&
+                stream,
+            "sync BindToStorage without bind context");
+      if (stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)stream)[2])(stream);
+      void* bctx = nullptr;
+      create_bctx(0, &bctx);
+      rec_cb cb = make_cb();
+      cb.bindf = 0;  // explicitly synchronous
+      cb.bindf_set = 1;
+      register_cb(bctx, &cb, nullptr, 0);
+      stream = nullptr;
+      i32 hr = ((BindFn)mv[9])(mon, bctx, nullptr, kIidIStream, &stream);
+      CHECK(hr == 0 && cb.stopped == 1 && cb.stop_hr == 0 &&
+                cb.data_calls >= 1 &&
+                (cb.data_bscf[cb.data_calls - 1] & 4),
+            "sync bind with callback completes inline, LAST fired");
+      if (stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)stream)[2])(stream);
+      if (cb.data_stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.data_stream)[2])(
+            cb.data_stream);
+      if (cb.binding)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.binding)[2])(cb.binding);
+      // Revoke: after revoke the callback receives nothing.
+      CHECK(revoke_cb(bctx, &cb) == 0, "RevokeBindStatusCallback");
+      rec_cb cb2 = make_cb();
+      cb2.bindf = 0x1;
+      cb2.bindf_set = 1;
+      stream = nullptr;
+      hr = ((BindFn)mv[9])(mon, bctx, nullptr, kIidIStream, &stream);
+      CHECK(hr == 0 && cb.started == 1,
+            "after revoke, bind is sync and old callback not called");
+      if (stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)stream)[2])(stream);
+      // Register previous hand-back.
+      void* prev = nullptr;
+      CHECK(register_cb(bctx, &cb, &prev, 0) == 0 && prev == nullptr,
+            "register after revoke: no previous");
+      prev = nullptr;
+      CHECK(register_cb(bctx, &cb2, &prev, 0) == 0 && prev == &cb,
+            "register returns previous callback");
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bctx)[2])(bctx);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+
+    // BindToObject async: ppv NULL, OnObjectAvailable delivers stream.
+    {
+      char url[256];
+      snprintf(url, sizeof(url), "%s/payload.txt", base);
+      u16 wurl[256];
+      a2w(url, wurl, 256);
+      void* mon = nullptr;
+      create_moniker(nullptr, wurl, &mon);
+      void* bctx = nullptr;
+      create_bctx(0, &bctx);
+      rec_cb cb = make_cb();
+      cb.bindf = 0x1;
+      cb.bindf_set = 1;
+      register_cb(bctx, &cb, nullptr, 0);
+      void** mv = *(void***)mon;
+      using BindFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, const void*,
+                                         void**);
+      static const u8 kIidIStream[16] = {0x0C, 0x00, 0, 0, 0, 0, 0, 0,
+                                         0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+      void* obj = (void*)1;
+      i32 hr = ((BindFn)mv[8])(mon, bctx, nullptr, kIidIStream, &obj);
+      CHECK(hr == 0x000401E8 && obj == nullptr,
+            "async BindToObject -> MK_S_ASYNCHRONOUS, ppv NULL");
+      CHECK(wait_stopped(&cb, 5000) && cb.stop_hr == 0 &&
+                cb.object_calls == 1 && cb.object_ptr,
+            "OnObjectAvailable delivers the stream before stop");
+      if (cb.object_ptr) {
+        void** sv = *(void***)cb.object_ptr;
+        char buf[64] = {0};
+        u32 got = 0;
+        CHECK(((i32(TRT_GUEST_ABI*)(void*, void*, u32, u32*))sv[3])(
+                  cb.object_ptr, buf, 63, &got) == 1 &&
+                  got == strlen(kBody) && strcmp(buf, kBody) == 0,
+              "OnObjectAvailable stream has exact bytes");
+        ((u32(TRT_GUEST_ABI*)(void*))sv[2])(cb.object_ptr);
+      }
+      // Non-stream interface: honest E_NOINTERFACE, no fake object.
+      static const u8 kIidBogus[16] = {0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4,
+                                       5, 6, 7, 8, 9, 10, 11, 12};
+      obj = (void*)1;
+      CHECK(((BindFn)mv[8])(mon, bctx, nullptr, kIidBogus, &obj) ==
+                    (i32)0x80004002u &&
+                obj == nullptr,
+            "BindToObject unknown IID -> E_NOINTERFACE");
+      if (cb.data_stream)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.data_stream)[2])(
+            cb.data_stream);
+      if (cb.binding)
+        ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.binding)[2])(cb.binding);
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bctx)[2])(bctx);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+
+    // IBindCtx object-param table + enum (ole32 side of the contract).
+    {
+      void* bctx = nullptr;
+      create_bctx(0, &bctx);
+      void** bv = *(void***)bctx;
+      using RegParamFn = i32(TRT_GUEST_ABI*)(void*, const u16*, void*);
+      using GetParamFn = i32(TRT_GUEST_ABI*)(void*, const u16*, void**);
+      rec_cb cb = make_cb();
+      u16 wkey[32];
+      a2w("MyParam", wkey, 32);
+      CHECK(((RegParamFn)bv[9])(bctx, wkey, &cb) == 0,
+            "IBindCtx::RegisterObjectParam");
+      void* got_obj = nullptr;
+      CHECK(((GetParamFn)bv[10])(bctx, wkey, &got_obj) == 0 &&
+                got_obj == &cb,
+            "IBindCtx::GetObjectParam round-trip");
+      void* en = nullptr;
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, void**))bv[11])(bctx, &en) == 0 &&
+                en,
+            "IBindCtx::EnumObjectParam");
+      if (en) {
+        void** ev = *(void***)en;
+        u16* keys[2] = {nullptr, nullptr};
+        u32 fetched = 0;
+        using NextFn = i32(TRT_GUEST_ABI*)(void*, u32, u16**, u32*);
+        CHECK(((NextFn)ev[3])(en, 2, keys, &fetched) == 1 && fetched == 1 &&
+                  keys[0] && w_eq(keys[0], "MyParam"),
+              "IEnumString::Next yields the registered key");
+        if (keys[0]) free((u64*)keys[0] - 1);
+        ((u32(TRT_GUEST_ABI*)(void*))ev[2])(en);
+      }
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, const u16*))bv[12])(bctx, wkey) ==
+                0,
+            "IBindCtx::RevokeObjectParam");
+      got_obj = (void*)1;
+      CHECK(((GetParamFn)bv[10])(bctx, wkey, &got_obj) ==
+                    (i32)0x80004005u &&
+                got_obj == nullptr,
+            "GetObjectParam after revoke -> E_FAIL");
+      ((u32(TRT_GUEST_ABI*)(void*))bv[2])(bctx);
+    }
+
+    // IPersistStream Save/Load round-trip ([MS-OSHARED] format).
+    {
+      char url[256];
+      snprintf(url, sizeof(url), "%s/payload.txt", base);
+      u16 wurl[256];
+      a2w(url, wurl, 256);
+      void* mon = nullptr;
+      create_moniker(nullptr, wurl, &mon);
+      fake_stream fs{};
+      fs.vtbl = g_fake_vtbl;
+      fs.ref = 1;
+      void** mv = *(void***)mon;
+      using SaveFn = i32(TRT_GUEST_ABI*)(void*, void*, int);
+      u64 size_max = 0;
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, u64*))mv[7])(mon, &size_max) == 0 &&
+                size_max == 4 + (strlen(url) + 1) * 2,
+            "GetSizeMax is the real serialized size");
+      CHECK(((SaveFn)mv[6])(mon, &fs, 1) == 0 && fs.len == size_max,
+            "IPersistStream::Save writes length + UTF-16 URL");
+      void* mon2 = nullptr;
+      u16 wother[128];
+      a2w("file:///C:/other.txt", wother, 128);
+      create_moniker(nullptr, wother, &mon2);
+      fs.pos = 0;
+      using LoadFn = i32(TRT_GUEST_ABI*)(void*, void*);
+      void** mv2 = *(void***)mon2;
+      CHECK(((LoadFn)mv2[5])(mon2, &fs) == 0, "IPersistStream::Load");
+      u16* disp = nullptr;
+      using DisplayFn = i32(TRT_GUEST_ABI*)(void*, void*, void*, u16**);
+      CHECK(((DisplayFn)mv2[20])(mon2, nullptr, nullptr, &disp) == 0 &&
+                disp && w_eq(disp, url),
+            "loaded moniker has the saved URL");
+      if (disp) free((u64*)disp - 1);
+      ((u32(TRT_GUEST_ABI*)(void*))mv2[2])(mon2);
+      ((u32(TRT_GUEST_ABI*)(void*))mv[2])(mon);
+    }
+  }
+
+  // 15. URLOpenStream async + URLOpenPullStream + session CreateBinding.
+  {
+    auto open_async = sym<OpenStreamA>("URLOpenStreamA");
+    auto open_pull = sym<OpenStreamA>("URLOpenPullStreamA");
+    CHECK(open_async && open_pull, "URLOpenStream/PullStream resolve");
+    char url[256];
+    snprintf(url, sizeof(url), "%s/drip", base);
+    rec_cb cb = make_cb();
+    cb.bindf = 0x1 | 0x2;
+    cb.bindf_set = 1;
+    void* stream = nullptr;
+    i32 hr = open_async(nullptr, url, &stream, 0, &cb);
+    CHECK(hr == 0 && stream && cb.stopped == 0,
+          "URLOpenStream returns immediately, download in flight");
+    CHECK(wait_stopped(&cb, 5000) && cb.stop_hr == 0 && cb.data_calls >= 2 &&
+              (cb.data_bscf[cb.data_calls - 1] & 4),
+          "URLOpenStream OnDataAvailable sequence + S_OK stop");
+    if (stream) {
+      void** sv = *(void***)stream;
+      char buf[64] = {0};
+      u32 got = 0;
+      ((i32(TRT_GUEST_ABI*)(void*, i64, u32, u64*))sv[5])(stream, 0, 0,
+                                                          nullptr);
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, void*, u32, u32*))sv[3])(
+                stream, buf, 30, &got) == 0 &&
+                got == 30 &&
+                memcmp(buf, "0123456789ABCDEFGHIJ0123456789", 30) == 0,
+            "URLOpenStream stream exact bytes");
+      ((u32(TRT_GUEST_ABI*)(void*))sv[2])(stream);
+    }
+    if (cb.data_stream)
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.data_stream)[2])(
+          cb.data_stream);
+    if (cb.binding)
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb.binding)[2])(cb.binding);
+
+    // Pull stream: blocking reads, no callback needed.
+    snprintf(url, sizeof(url), "%s/payload.txt", base);
+    stream = nullptr;
+    hr = open_pull(nullptr, url, &stream, 0, nullptr);
+    CHECK(hr == 0 && stream, "URLOpenPullStream opens");
+    if (stream) {
+      void** sv = *(void***)stream;
+      char buf[64] = {0};
+      u32 got = 0;
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, void*, u32, u32*))sv[3])(
+                stream, buf, 63, &got) == 1 &&
+                got == strlen(kBody) && strcmp(buf, kBody) == 0,
+            "pull stream blocking Read returns full body");
+      ((u32(TRT_GUEST_ABI*)(void*))sv[2])(stream);
+    }
+
+    // IInternetSession::CreateBinding async + IBinding surface.
+    using SessionFn = i32(TRT_GUEST_ABI*)(u32, void**, u32);
+    auto get_session = sym<SessionFn>("CoInternetGetSession");
+    void* session = nullptr;
+    CHECK(get_session(0, &session, 0) == 0 && session, "session for binding");
+    using CreateBindCtxFn = i32(TRT_GUEST_ABI*)(u32, void**);
+    auto create_bctx = reinterpret_cast<CreateBindCtxFn>(
+        trt_resolve_export("ole32.dll", "CreateBindCtx", 0));
+    using RegisterCbFn = i32(TRT_GUEST_ABI*)(void*, void*, void**, u32);
+    auto register_cb = sym<RegisterCbFn>("RegisterBindStatusCallback");
+    void* bctx = nullptr;
+    create_bctx(0, &bctx);
+    rec_cb cb2 = make_cb();
+    cb2.bindf = 0x1;
+    cb2.bindf_set = 1;
+    register_cb(bctx, &cb2, nullptr, 0);
+    snprintf(url, sizeof(url), "%s/drip", base);
+    u16 wurl[256];
+    a2w(url, wurl, 256);
+    void** sv2 = *(void***)session;
+    using CreateBindingFn = i32(TRT_GUEST_ABI*)(void*, void*, const u16*,
+                                                void*, void**, void**, u32);
+    void* unk = nullptr;
+    void* binding = nullptr;
+    hr = ((CreateBindingFn)sv2[7])(session, bctx, wurl, nullptr, &unk,
+                                   &binding, 0);
+    CHECK(hr == 0 && unk && binding && cb2.stopped == 0,
+          "CreateBinding starts async, stream+binding returned");
+    if (binding) {
+      void** bv = *(void***)binding;
+      static const u8 kIidIBinding[16] = {0xC0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA,
+                                          0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA,
+                                          0x00, 0x4B, 0xA9, 0x0B};
+      void* qi = nullptr;
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, const void*, void**))bv[0])(
+                binding, kIidIBinding, &qi) == 0 &&
+                qi == binding,
+            "IBinding::QueryInterface(IID_IBinding)");
+      if (qi) ((u32(TRT_GUEST_ABI*)(void*))bv[2])(qi);
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, i32))bv[6])(binding, 2) == 0,
+            "IBinding::SetPriority");
+      i32 prio = 99;
+      CHECK(((i32(TRT_GUEST_ABI*)(void*, i32*))bv[7])(binding, &prio) == 0 &&
+                prio == 2,
+            "IBinding::GetPriority round-trip");
+    }
+    CHECK(wait_stopped(&cb2, 5000) && cb2.stop_hr == 0,
+          "CreateBinding download completes");
+    if (binding) {
+      void** bv = *(void***)binding;
+      u32 result = 0xFFFFFFFF;
+      u16* err = nullptr;
+      using GetResultFn = i32(TRT_GUEST_ABI*)(void*, u32*, u32*, u16**);
+      CHECK(((GetResultFn)bv[8])(binding, nullptr, &result, &err) == 0 &&
+                result == 0 && err == nullptr,
+            "IBinding::GetBindResult S_OK after completion");
+      ((u32(TRT_GUEST_ABI*)(void*))bv[2])(binding);
+    }
+    if (unk) ((u32(TRT_GUEST_ABI*)(void*))(*(void***)unk)[2])(unk);
+    if (cb2.data_stream)
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb2.data_stream)[2])(
+          cb2.data_stream);
+    if (cb2.binding)
+      ((u32(TRT_GUEST_ABI*)(void*))(*(void***)cb2.binding)[2])(cb2.binding);
+    ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bctx)[2])(bctx);
+    ((u32(TRT_GUEST_ABI*)(void*))sv2[2])(session);
+  }
+
+  // 16. FindMimeFromData extra vectors + proposal rules.
+  {
+    auto find_mime = sym<FindMime>("FindMimeFromData");
+    struct {
+      const u8* data;
+      u32 size;
+      const char* want;
+    } cases[] = {
+        {(const u8*)"RIFF\x24\x00\x00\x00WEBPVP8 ", 16, "image/webp"},
+        {(const u8*)"RIFF\x24\x00\x00\x00WAVEfmt ", 16, "audio/x-wav"},
+        {(const u8*)"%PDF-1.7\n", 9, "application/pdf"},
+        {(const u8*)"<svg xmlns='x'>", 15, "image/svg+xml"},
+        {(const u8*)"\x1f\x8b\x08\x00", 4, "application/x-gzip"},
+        {(const u8*)"fLaC\x00\x00", 6, "audio/flac"},
+    };
+    for (auto& c : cases) {
+      u16* mime = nullptr;
+      i32 hr = find_mime(nullptr, nullptr, c.data, c.size, nullptr, 0,
+                         &mime, 0);
+      CHECK(hr == 0 && mime && w_eq(mime, c.want), c.want);
+      if (mime) free((u64*)mime - 1);
+    }
+    // No data: proposal wins; no data + no proposal: octet-stream.
+    u16 proposed[64];
+    a2w("text/html", proposed, 64);
+    u16* mime = nullptr;
+    find_mime(nullptr, nullptr, nullptr, 0, proposed, 0, &mime, 0);
+    CHECK(mime && w_eq(mime, "text/html"), "empty data keeps proposal");
+    if (mime) free((u64*)mime - 1);
+    mime = nullptr;
+    find_mime(nullptr, nullptr, nullptr, 0, nullptr, 0, &mime, 0);
+    CHECK(mime && w_eq(mime, "application/octet-stream"),
+          "empty data no proposal -> octet-stream");
+    if (mime) free((u64*)mime - 1);
+    // FMFD_SERVERMIME: server type beats a text sniff.
+    mime = nullptr;
+    find_mime(nullptr, nullptr, (const u8*)"plain text\n", 11, proposed,
+              0x08, &mime, 0);
+    CHECK(mime && w_eq(mime, "text/html"),
+          "FMFD_SERVERMIME proposal beats text/plain sniff");
+    if (mime) free((u64*)mime - 1);
   }
 
   printf("test_urlmon: %d passed, %d failed\n", g_pass, g_fail);

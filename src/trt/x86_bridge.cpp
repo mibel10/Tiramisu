@@ -2118,7 +2118,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"ole32","CoInitialize",1},{"ole32","CoInitializeEx",2},
         {"ole32","CoUninitialize",0},{"ole32","CoCreateInstance",5},
         {"ole32","CoTaskMemAlloc",1},{"ole32","CoTaskMemFree",1},
-        {"ole32","CoGetMalloc",2},
+        {"ole32","CoGetMalloc",2},{"ole32","CreateAsyncBindCtx",4},
         {"crypt32","CryptDecodeObjectEx",8},{"crypt32","CryptDecodeObject",7},
         {"crypt32","PFXImportCertStore",3},{"crypt32","PFXIsPFXBlob",1},
         {"crypt32","PFXVerifyPassword",3},
@@ -5234,6 +5234,12 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     ARGENTRY("urlmon", "CoInternetQueryInfo", 7)
     ARGENTRY("urlmon", "IsValidURL", 3)
     ARGENTRY("urlmon", "ObtainUserAgentString", 3)
+    ARGENTRY("urlmon", "URLOpenPullStreamA", 5)
+    ARGENTRY("urlmon", "URLOpenPullStreamW", 5)
+    ARGENTRY("urlmon", "CreateURLMoniker", 3)
+    ARGENTRY("urlmon", "CreateURLMonikerEx", 4)
+    ARGENTRY("urlmon", "RegisterBindStatusCallback", 4)
+    ARGENTRY("urlmon", "RevokeBindStatusCallback", 2)
 
     // R10 setupapi/cfgmgr32 slice 1 (bridge_hid): stdcall pops. Hand
     // entries until the next gen_abi regen; hand table wins where both exist.
