@@ -1229,6 +1229,9 @@ int trt_bridge_register_audio(void) {
 
   static const trt_named_fn k_fns[] = {
       {"XAudio2Create", (void*)&trt_XAudio2Create},
+      // Ordinal 1 is XAudio2Create in xaudio2_9.dll and in the
+      // redistributable xaudio2_9redist.dll (TLOU imports it by ordinal).
+      {"#1", (void*)&trt_XAudio2Create},
       {"XAudio2CreateWithVersionInfo", (void*)&trt_XAudio2Create},
       {"X3DAudioInitialize", (void*)&trt_X3DAudioInitialize},
       {"X3DAudioCalculate", (void*)&trt_X3DAudioCalculate},
@@ -1239,7 +1242,8 @@ int trt_bridge_register_audio(void) {
       {"trt_audio_note_start", (void*)&trt_audio_note_start},
   };
   static const char* const k_xa_dlls[] = {
-      "xaudio2_9.dll", "xaudio2_8.dll", "xaudio2_7.dll", "xaudio2_6.dll",
+      "xaudio2_9redist.dll", "xaudio2_9.dll", "xaudio2_8.dll",
+      "xaudio2_7.dll", "xaudio2_6.dll",
       "xaudio2_5.dll", "xaudio2_4.dll", "xaudio2_3.dll", "xaudio2_2.dll",
       "xaudio2_1.dll", "xaudio2_0.dll", "xaudio2.dll",
   };

@@ -39,6 +39,9 @@ extern "C" {
 int trt_bridge_register_kernel32(void);
 int trt_bridge_register_wasapi(void);
 int trt_bridge_register_msvcrt(void);
+int trt_bridge_register_dbghelp(void);
+int trt_bridge_register_nvapi(void);
+int trt_bridge_register_audio(void);
 }
 
 namespace {
@@ -144,6 +147,14 @@ int capture_voice(u64 voice_id, const void* pcm, u32 bytes, u32 rate,
   g_cap.bytes = bytes <= sizeof(g_cap.buf) ? bytes : (u32)sizeof(g_cap.buf);
   if (pcm && g_cap.bytes) memcpy(g_cap.buf, pcm, g_cap.bytes);
   ++g_cap.calls;
+  return 0;
+}
+
+// ActivateAudioInterfaceAsync completion handler (guest ABI: the bridge
+// calls it through trt_call_guest, which marshals Win64 registers).
+void* g_async_seen_op = nullptr;
+i32 TRT_GUEST_ABI async_completed(void*, void* op) {
+  g_async_seen_op = op;
   return 0;
 }
 
@@ -505,6 +516,413 @@ int main() {
         }
       }
       ((i32(TRT_GUEST_ABI*)(void*))cvt2[2])(client2);
+    }
+    trt_audio_set_voice_hook(nullptr, nullptr);
+  }
+  // ---- test 6: ISpatialAudioClient (TLOU "Couldn't activate
+  // SpatialAudioClient") + documented-failure import surface ----
+  {
+    trt_bridge_register_dbghelp();
+    trt_bridge_register_nvapi();
+    trt_bridge_register_audio();
+    trt_audio_set_voice_hook(&capture_voice, nullptr);
+
+    // IID_ISpatialAudioClient {BBF8E066-AAAA-49BE-9A4D-FD2A858EA27F}
+    const u8 iid_spatial[16] = {0x66, 0xE0, 0xF8, 0xBB, 0xAA, 0xAA, 0xBE, 0x49,
+                                0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F};
+    // IID_ISpatialAudioObjectRenderStream
+    // {BAB5F473-B423-477B-85F5-B5A332A04153}
+    const u8 iid_stream[16] = {0x73, 0xF4, 0xB5, 0xBA, 0x23, 0xB4, 0x7B, 0x47,
+                               0x85, 0xF5, 0xB5, 0xA3, 0x32, 0xA0, 0x41, 0x53};
+    const u8 iid_unknown[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                                0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00};
+    void* spatial = nullptr;
+    const int sp_hr =
+        ((i32(TRT_GUEST_ABI*)(void*, const void*, u32, void*, void**))(
+            *(void***)dev)[3])(dev, iid_spatial, 0, nullptr, &spatial);
+    CHECK(sp_hr == 0 && spatial != nullptr,
+          "spatial: IMMDevice::Activate(ISpatialAudioClient) -> S_OK");
+    void* bogus = nullptr;
+    const int bogus_hr =
+        ((i32(TRT_GUEST_ABI*)(void*, const void*, u32, void*, void**))(
+            *(void***)dev)[3])(dev, iid_unknown, 0, nullptr, &bogus);
+    CHECK(bogus_hr == (i32)0x80004002u && bogus == nullptr,
+          "spatial: Activate(unknown IID) still E_NOINTERFACE");
+
+    if (spatial) {
+      void** svt = *(void***)spatial;
+      // QI round-trip + unknown
+      void* qi = nullptr;
+      const int qi_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, const void*, void**))svt[0])(
+              spatial, iid_spatial, &qi);
+      CHECK(qi_hr == 0 && qi == spatial, "spatial: QI(ISpatialAudioClient)");
+      if (qi) ((u32(TRT_GUEST_ABI*)(void*))svt[2])(qi);
+      void* qi_bad = nullptr;
+      const int qi_bad_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, const void*, void**))svt[0])(
+              spatial, iid_unknown, &qi_bad);
+      CHECK(qi_bad_hr == (i32)0x80004002u && qi_bad == nullptr,
+            "spatial: QI(unknown) -> E_NOINTERFACE");
+
+      // GetStaticObjectPosition(FrontLeft=0x2) slot 3
+      float px = 0, py = 0, pz = 0;
+      const int pos_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, u32, float*, float*, float*))svt[3])(
+              spatial, 0x2, &px, &py, &pz);
+      CHECK(pos_hr == 0 && px < -0.7f && pz < -0.7f,
+            "spatial: GetStaticObjectPosition(FrontLeft) is front-left");
+      // GetNativeStaticObjectTypeMask slot 4: 7.1 bed = 0x1FE
+      u32 mask = 0;
+      ((i32(TRT_GUEST_ABI*)(void*, u32*))svt[4])(spatial, &mask);
+      CHECK(mask == 0x1FEu, "spatial: native static mask is the 7.1 bed");
+      // GetMaxDynamicObjectCount slot 5
+      u32 max_dyn = 0;
+      ((i32(TRT_GUEST_ABI*)(void*, u32*))svt[5])(spatial, &max_dyn);
+      CHECK(max_dyn == 64, "spatial: GetMaxDynamicObjectCount == 64");
+      // GetSupportedAudioObjectFormatEnumerator slot 6
+      void* fmt_enum = nullptr;
+      const int fe_hr = ((i32(TRT_GUEST_ABI*)(void*, void**))svt[6])(
+          spatial, &fmt_enum);
+      CHECK(fe_hr == 0 && fmt_enum != nullptr,
+            "spatial: format enumerator created");
+      if (fmt_enum) {
+        void** fevt = *(void***)fmt_enum;
+        u32 fmt_count = 0;
+        ((i32(TRT_GUEST_ABI*)(void*, u32*))fevt[3])(fmt_enum, &fmt_count);
+        CHECK(fmt_count == 2, "spatial: enumerator lists 2 object formats");
+        void* fmt0 = nullptr;
+        const int gf_hr =
+            ((i32(TRT_GUEST_ABI*)(void*, u32, void**))fevt[4])(fmt_enum, 0,
+                                                               &fmt0);
+        // WAVEFORMATEX: tag u16 @0, channels u16 @2, rate u32 @4
+        CHECK(gf_hr == 0 && fmt0 && *(u16*)fmt0 == 3 &&
+                  *((u16*)fmt0 + 1) == 1 && *(u32*)((u8*)fmt0 + 4) == 48000,
+              "spatial: preferred object format is mono float32 48k");
+        ((u32(TRT_GUEST_ABI*)(void*))fevt[2])(fmt_enum);
+      }
+      // Mono float32 object format for IsFormatSupported/GetMaxFrameCount/
+      // ActivateSpatialAudioStream.
+      struct wavefmt {
+        u16 tag; u16 ch; u32 rate; u32 avg; u16 align; u16 bits; u16 cb;
+      };
+      wavefmt obj_fmt{};
+      obj_fmt.tag = 3; obj_fmt.ch = 1; obj_fmt.rate = 48000;
+      obj_fmt.avg = 48000 * 4; obj_fmt.align = 4; obj_fmt.bits = 32;
+      const int fmt_ok_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, const void*))svt[8])(spatial, &obj_fmt);
+      CHECK(fmt_ok_hr == 0, "spatial: IsAudioObjectFormatSupported(mono f32)");
+      wavefmt bad_fmt = obj_fmt;
+      bad_fmt.ch = 8; bad_fmt.align = 32; bad_fmt.avg = 48000 * 32;
+      const int fmt_bad_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, const void*))svt[8])(spatial, &bad_fmt);
+      CHECK(fmt_bad_hr == (i32)0x88890008u,
+            "spatial: 8ch object format -> AUDCLNT_E_UNSUPPORTED_FORMAT");
+      u32 max_frames = 0;
+      ((i32(TRT_GUEST_ABI*)(void*, const void*, u32*))svt[7])(
+          spatial, &obj_fmt, &max_frames);
+      CHECK(max_frames == 480, "spatial: GetMaxFrameCount == 480 (10ms)");
+      // IsSpatialAudioStreamAvailable slot 9
+      const int avail_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, const void*, const void*))svt[9])(
+              spatial, iid_stream, nullptr);
+      CHECK(avail_hr == 0, "spatial: render stream available");
+      const int unavail_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, const void*, const void*))svt[9])(
+              spatial, iid_unknown, nullptr);
+      CHECK(unavail_hr == (i32)0x88890107u,
+            "spatial: unknown stream -> SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE");
+
+      // ActivateSpatialAudioStream slot 10, PROPVARIANT VT_BLOB params.
+      auto pCreateEvent2 =
+          (CreateEventW_t)trt_resolve_module(nullptr, "kernel32.dll",
+                                             "CreateEventW", 0);
+      auto pWait2 = (WaitForSingleObject_t)trt_resolve_module(
+          nullptr, "kernel32.dll", "WaitForSingleObject", 0);
+      const u64 stream_ev =
+          pCreateEvent2 ? pCreateEvent2(nullptr, false, false, nullptr) : 0;
+      struct activation_params {
+        const void* object_format;
+        u32 static_mask;
+        u32 min_dynamic;
+        u32 max_dynamic;
+        u32 category;
+        void* event_handle;
+        void* notify;
+      };
+      activation_params ap{};
+      ap.object_format = &obj_fmt;
+      ap.static_mask = 0x2 | 0x8;  // FrontLeft | FrontCenter
+      ap.min_dynamic = 0;
+      ap.max_dynamic = 4;
+      ap.category = 0;
+      ap.event_handle = (void*)(uintptr_t)stream_ev;
+      ap.notify = nullptr;
+      struct propvariant_blob {
+        u16 vt; u16 r1; u16 r2; u16 r3; u32 cb; u32 pad; const void* data;
+      };
+      propvariant_blob pv{};
+      pv.vt = 65;  // VT_BLOB
+      pv.cb = (u32)sizeof(ap);
+      pv.data = &ap;
+      void* stream = nullptr;
+      const int stream_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, const void*, const void*, void**))
+               svt[10])(spatial, &pv, iid_stream, &stream);
+      CHECK(stream_hr == 0 && stream != nullptr,
+            "spatial: ActivateSpatialAudioStream -> S_OK");
+      void* stream_bad = nullptr;
+      const int stream_bad_hr =
+          ((i32(TRT_GUEST_ABI*)(void*, const void*, const void*, void**))
+               svt[10])(spatial, &pv, iid_unknown, &stream_bad);
+      CHECK(stream_bad_hr == (i32)0x80004002u && stream_bad == nullptr,
+            "spatial: ActivateSpatialAudioStream(unknown riid) E_NOINTERFACE");
+
+      if (stream) {
+        void** stvt = *(void***)stream;
+        using Begin_t = i32(TRT_GUEST_ABI*)(void*, u32*, u32*);
+        using End_t = i32(TRT_GUEST_ABI*)(void*);
+        using ActivateObj_t = i32(TRT_GUEST_ABI*)(void*, u32, void**);
+        using ObjGetBuffer_t = i32(TRT_GUEST_ABI*)(void*, u8**, u32*);
+        const auto begin = (Begin_t)stvt[8];
+        const auto end = (End_t)stvt[9];
+        const auto activate_obj = (ActivateObj_t)stvt[10];
+
+        // Start signals the stream event at period cadence.
+        ((i32(TRT_GUEST_ABI*)(void*))stvt[5])(stream);  // Start
+        int wakes = 0;
+        if (pWait2 && stream_ev) {
+          const u64 deadline = now_ms() + 120;
+          while (now_ms() < deadline) {
+            if (pWait2(stream_ev, 0) == 0) ++wakes;
+            usleep(1000);
+          }
+        }
+        CHECK(wakes >= 3, "spatial: Start signals event at 10ms cadence");
+        ((i32(TRT_GUEST_ABI*)(void*))stvt[6])(stream);  // Stop
+
+        // End without Begin is out of order.
+        CHECK(end(stream) == (i32)0x88890101u,
+              "spatial: EndUpdating without Begin -> OUT_OF_ORDER");
+
+        // Pass 1: one dynamic object hard right, constant 0.5.
+        void* dyn_right = nullptr;
+        const int dyn_hr = activate_obj(stream, 0x1 /*Dynamic*/, &dyn_right);
+        CHECK(dyn_hr == 0 && dyn_right != nullptr,
+              "spatial: ActivateSpatialAudioObject(Dynamic)");
+        u32 avail = 0, frames = 0;
+        CHECK(begin(stream, &avail, &frames) == 0 && frames == 480,
+              "spatial: BeginUpdating frameCount == 480");
+        CHECK(avail == 3, "spatial: available dynamic == max(4) - used(1)");
+        CHECK(begin(stream, &avail, &frames) == (i32)0x88890101u,
+              "spatial: BeginUpdating twice -> OUT_OF_ORDER");
+        if (dyn_right) {
+          void** ovt = *(void***)dyn_right;
+          u8* buf = nullptr;
+          u32 buf_len = 0;
+          const int gb_hr = ((ObjGetBuffer_t)ovt[3])(dyn_right, &buf, &buf_len);
+          CHECK(gb_hr == 0 && buf && buf_len == 480 * 4,
+                "spatial: object GetBuffer == 480 mono float frames");
+          if (buf) {
+            float* s = (float*)buf;
+            for (u32 i = 0; i < 480; ++i) s[i] = 0.5f;
+          }
+          ((i32(TRT_GUEST_ABI*)(void*, float, float, float))ovt[7])(
+              dyn_right, 1.0f, 0.0f, 0.0f);  // hard right, 1 m
+          int active = 0;
+          ((i32(TRT_GUEST_ABI*)(void*, int*))ovt[5])(dyn_right, &active);
+          CHECK(active == 1, "spatial: object IsActive after GetBuffer");
+        }
+        g_cap.calls = 0; g_cap.bytes = 0;
+        CHECK(end(stream) == 0, "spatial: EndUpdating pass 1");
+        CHECK(g_cap.calls == 1 && g_cap.bytes == 480 * 4 &&
+                  g_cap.channels == 2 && g_cap.rate == 48000,
+              "spatial: mix submitted as 480 stereo frames @48k");
+        {
+          const i16* pcm = (const i16*)g_cap.buf;
+          CHECK(pcm[0] == 0 && pcm[1] > 16000 && pcm[1] < 16700,
+                "spatial: hard-right object mixes to R only (~0.5 FS)");
+        }
+
+        // Pass 2: front dynamic object; the right object supplies no
+        // buffer, so it is implicitly ended (documented lifecycle).
+        void* dyn_front = nullptr;
+        activate_obj(stream, 0x1, &dyn_front);
+        begin(stream, &avail, &frames);
+        if (dyn_front) {
+          void** ovt = *(void***)dyn_front;
+          u8* buf = nullptr; u32 buf_len = 0;
+          ((ObjGetBuffer_t)ovt[3])(dyn_front, &buf, &buf_len);
+          if (buf) {
+            float* s = (float*)buf;
+            for (u32 i = 0; i < 480; ++i) s[i] = 0.5f;
+          }
+          ((i32(TRT_GUEST_ABI*)(void*, float, float, float))ovt[7])(
+              dyn_front, 0.0f, 0.0f, -1.0f);  // front centre, 1 m
+        }
+        g_cap.calls = 0;
+        end(stream);
+        {
+          const i16* pcm = (const i16*)g_cap.buf;
+          // equal-power centre: 0.5 * cos(pi/4) * 32767 ~= 11585
+          CHECK(pcm[0] > 11000 && pcm[0] < 12200 && pcm[0] == pcm[1],
+                "spatial: front object mixes equal-power L==R");
+        }
+        if (dyn_right) {
+          void** ovt = *(void***)dyn_right;
+          int active = 1;
+          ((i32(TRT_GUEST_ABI*)(void*, int*))ovt[5])(dyn_right, &active);
+          CHECK(active == 0,
+                "spatial: no-buffer pass implicitly ends the object");
+          begin(stream, &avail, &frames);
+          u8* buf = nullptr; u32 buf_len = 0;
+          const int gb_hr = ((ObjGetBuffer_t)ovt[3])(dyn_right, &buf, &buf_len);
+          CHECK(gb_hr == (i32)0x88890102u,
+                "spatial: ended object GetBuffer -> RESOURCES_INVALIDATED");
+          end(stream);
+        }
+
+        // Pass 3: static FrontLeft bed channel, constant 0.25. The front
+        // dynamic object is implicitly ended by this pass.
+        void* bed_left = nullptr;
+        const int bed_hr = activate_obj(stream, 0x2 /*FrontLeft*/, &bed_left);
+        CHECK(bed_hr == 0 && bed_left != nullptr,
+              "spatial: ActivateSpatialAudioObject(FrontLeft)");
+        void* bed_dup = nullptr;
+        CHECK(activate_obj(stream, 0x2, &bed_dup) == (i32)0x8889010Cu &&
+                  bed_dup == nullptr,
+              "spatial: duplicate static channel -> OBJECT_ALREADY_ACTIVE");
+        void* bed_top = nullptr;
+        CHECK(activate_obj(stream, 0x200 /*TopFrontLeft*/, &bed_top) ==
+                      (i32)0x8889010Bu &&
+                  bed_top == nullptr,
+              "spatial: static channel outside mask -> NOT_AVAILABLE");
+        begin(stream, &avail, &frames);
+        if (bed_left) {
+          void** ovt = *(void***)bed_left;
+          u8* buf = nullptr; u32 buf_len = 0;
+          ((ObjGetBuffer_t)ovt[3])(bed_left, &buf, &buf_len);
+          if (buf) {
+            float* s = (float*)buf;
+            for (u32 i = 0; i < 480; ++i) s[i] = 0.25f;
+          }
+          u32 otype = 0;
+          ((i32(TRT_GUEST_ABI*)(void*, u32*))ovt[6])(bed_left, &otype);
+          CHECK(otype == 0x2, "spatial: GetAudioObjectType == FrontLeft");
+        }
+        g_cap.calls = 0;
+        end(stream);
+        {
+          const i16* pcm = (const i16*)g_cap.buf;
+          CHECK(pcm[0] > 7800 && pcm[0] < 8600 && pcm[1] == 0,
+                "spatial: FrontLeft bed mixes to L only (~0.25 FS)");
+        }
+
+        // Pass 4: SetEndOfStream(10) truncates the mix; SetVolume(0.5)
+        // halves it. Front object, constant 1.0 -> L=R=0.5*0.7071 FS for
+        // the first 10 frames, silence after.
+        void* dyn_eos = nullptr;
+        activate_obj(stream, 0x1, &dyn_eos);
+        begin(stream, &avail, &frames);
+        if (dyn_eos) {
+          void** ovt = *(void***)dyn_eos;
+          u8* buf = nullptr; u32 buf_len = 0;
+          ((ObjGetBuffer_t)ovt[3])(dyn_eos, &buf, &buf_len);
+          if (buf) {
+            float* s = (float*)buf;
+            for (u32 i = 0; i < 480; ++i) s[i] = 1.0f;
+          }
+          ((i32(TRT_GUEST_ABI*)(void*, float, float, float))ovt[7])(
+              dyn_eos, 0.0f, 0.0f, -1.0f);
+          ((i32(TRT_GUEST_ABI*)(void*, float))ovt[8])(dyn_eos, 0.5f);
+          ((i32(TRT_GUEST_ABI*)(void*, u32))ovt[4])(dyn_eos, 10);
+        }
+        g_cap.calls = 0;
+        end(stream);
+        {
+          const i16* pcm = (const i16*)g_cap.buf;
+          CHECK(pcm[0] > 11000 && pcm[0] < 12200,
+                "spatial: SetVolume(0.5) halves the mix");
+          CHECK(pcm[100 * 2] == 0 && pcm[100 * 2 + 1] == 0,
+                "spatial: SetEndOfStream(10) silences later frames");
+        }
+        if (dyn_right) ((u32(TRT_GUEST_ABI*)(void*))(*(void***)dyn_right)[2])(dyn_right);
+        if (dyn_front) ((u32(TRT_GUEST_ABI*)(void*))(*(void***)dyn_front)[2])(dyn_front);
+        if (bed_left) ((u32(TRT_GUEST_ABI*)(void*))(*(void***)bed_left)[2])(bed_left);
+        if (dyn_eos) ((u32(TRT_GUEST_ABI*)(void*))(*(void***)dyn_eos)[2])(dyn_eos);
+        ((u32(TRT_GUEST_ABI*)(void*))stvt[2])(stream);
+      }
+      ((u32(TRT_GUEST_ABI*)(void*))svt[2])(spatial);
+    }
+
+    // ActivateAudioInterfaceAsync path (mmdevapi.dll).
+    {
+      using Async_t = i32(TRT_GUEST_ABI*)(const u16*, const void*, void*,
+                                          void*, void**);
+      auto pAsync = (Async_t)trt_resolve_module(
+          nullptr, "mmdevapi.dll", "ActivateAudioInterfaceAsync", 0);
+      CHECK(pAsync != nullptr, "spatial: ActivateAudioInterfaceAsync resolves");
+      if (pAsync) {
+        struct handler_obj { void** vtbl; };
+        static void* handler_vt[4] = {nullptr, nullptr, nullptr,
+                                      (void*)&async_completed};
+        handler_obj handler{handler_vt};
+        void* op = nullptr;
+        const int async_hr = pAsync(nullptr, iid_spatial, nullptr, &handler,
+                                    &op);
+        CHECK(async_hr == 0 && op != nullptr && g_async_seen_op == op,
+              "spatial: async activation completes via handler");
+        if (op) {
+          void** ovt = *(void***)op;
+          i32 result = -1;
+          void* iface = nullptr;
+          const int gr_hr =
+              ((i32(TRT_GUEST_ABI*)(void*, i32*, void**))ovt[3])(op, &result,
+                                                                 &iface);
+          CHECK(gr_hr == 0 && result == 0 && iface != nullptr,
+                "spatial: GetActivateResult -> S_OK + ISpatialAudioClient");
+          if (iface) ((u32(TRT_GUEST_ABI*)(void*))(*(void***)iface)[2])(iface);
+          ((u32(TRT_GUEST_ABI*)(void*))ovt[2])(op);
+        }
+      }
+    }
+
+    // Documented-failure import surface (TLOU missing imports).
+    {
+      using Fail_t = i32(TRT_GUEST_ABI*)(void*, void*, void*, void*);
+      auto ags_dx12 = (Fail_t)trt_resolve_module(
+          nullptr, "amd_ags_x64.dll",
+          "agsDriverExtensionsDX12_CreateDevice", 0);
+      CHECK(ags_dx12 && ags_dx12(nullptr, nullptr, nullptr, nullptr) == 1,
+            "imports: agsDriverExtensionsDX12_CreateDevice -> AGS_FAILURE");
+      auto ags_ver = (i32(TRT_GUEST_ABI*)(const char*, unsigned))
+          trt_resolve_module(nullptr, "amd_ags_x64.dll",
+                             "agsCheckDriverVersion", 0);
+      CHECK(ags_ver && ags_ver("0.0", 0) == 1,
+            "imports: agsCheckDriverVersion -> AGS_FAILURE");
+      auto enum_certs =
+          (i32(TRT_GUEST_ABI*)(void*, u32, u32*, u32*, u32))
+              trt_resolve_module(nullptr, "imagehlp.dll",
+                                 "ImageEnumerateCertificates", 0);
+      u32 cert_count = 99;
+      CHECK(enum_certs &&
+                enum_certs(nullptr, 0, &cert_count, nullptr, 0) == 0 &&
+                cert_count == 0,
+            "imports: ImageEnumerateCertificates -> FALSE, count 0");
+      void* redist_ord1 = trt_resolve_module(nullptr, "xaudio2_9redist.dll",
+                                             "#1", 0);
+      void* xa_create = trt_resolve_module(nullptr, "xaudio2_9.dll",
+                                           "XAudio2Create", 0);
+      CHECK(redist_ord1 && redist_ord1 == xa_create,
+            "imports: XAudio2_9Redist #1 == XAudio2Create");
+      auto sql_alloc = (i16(TRT_GUEST_ABI*)(void*, void*, void*, void*))
+          trt_resolve_module(nullptr, "odbc32.dll", "SQLAllocHandle", 0);
+      CHECK(sql_alloc &&
+                sql_alloc(nullptr, nullptr, nullptr, nullptr) == -1,
+            "imports: SQLAllocHandle -> SQL_ERROR");
+      void* sql_ord = trt_resolve_module(nullptr, "odbc32.dll", "#24", 0);
+      CHECK(sql_ord && sql_ord == (void*)sql_alloc,
+            "imports: odbc32 #24 == SQLAllocHandle");
     }
     trt_audio_set_voice_hook(nullptr, nullptr);
   }
