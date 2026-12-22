@@ -1,10 +1,18 @@
 // tiramisu/src/trt/dynamic_api.h
-// Universal Dynamic API Synthesizer & Intelligent Blanket Thunking.
+// Honest-fail thunking for unresolved imports (R1, 2026-12-22).
 //
-// Automatically synthesizes fail-visible, adaptive thunks for any unknown
-// or uncataloged symbol/module so no game fails at load time with TRT_ERR_IMPORT.
-// Deduces return types (valid pseudo-handles, TRUE, S_OK, version numbers)
-// and calling conventions (32-bit stdcall argument counts) from API signatures.
+// An import no bridge, native DLL, or console SYSTEM DLL resolved is bound
+// to a named thunk that FAILS honestly at call time: NULL handle, FALSE,
+// E_NOTIMPL, or the middleware family's documented failure code. It never
+// synthesizes success (no pseudo-handles, no SteamAPI_Init -> true, no
+// universal COM object answering S_OK to any IID). Binding still happens
+// so optional imports do not kill the load; the failure is named in the
+// log at bind time and at call time, and telemetry records the import in
+// missing_imports + last_events (imp:/honestfail: mod!sym).
+//
+// Exceptions that must never even bind are unchanged: strict mode and
+// runtime-depot modules (loader-side), and UnityPlayer!UnityMain[2]
+// (choke point in trt_dynamic_synthesize_api).
 #ifndef TIRAMISU_DYNAMIC_API_H
 #define TIRAMISU_DYNAMIC_API_H
 
@@ -14,31 +22,42 @@
 extern "C" {
 #endif
 
-// Synthesize a callable thunk for unmapped module!symbol (or ordinal).
-// Returns an adaptive machine-code thunk. Never returns nullptr if backend is initialized.
+// Bind an honest-fail thunk for unmapped module!symbol (or ordinal).
+// Returns nullptr only for engine entrypoints (UnityMain) or when no
+// thunk backend is initialized; the loader then fails the import by name.
 void* trt_dynamic_synthesize_api(const char* module, const char* symbol, uint16_t ordinal);
 
-// Universal COM stub object: an IUnknown-shaped object whose 256-slot vtable
-// answers S_OK, so an uncataloged interface pointer can be probed instead of
-// dereferencing a fake handle.
-void* trt_dynamic_universal_com_object(void);
+// Documented failure return for module!symbol, deduced from the API
+// family's calling convention where knowable (HRESULT E_NOTIMPL, FALSE,
+// NULL/INVALID_HANDLE_VALUE, FMOD_ERR_UNSUPPORTED, AK_Fail,
+// EOS_NotConfigured, NVAPI_*_NOT_*, AGS_FAILURE, TBS_E_TPM_NOT_FOUND...).
+// Unknown symbols return 0 (FALSE/NULL), never a success value.
+uint64_t trt_dynamic_honest_fail_return(const char* module, const char* symbol);
 
-// Deduces expected return value (pseudo-handle, TRUE, S_OK, version) from API naming.
+// Legacy name, kept for existing callers/tests. Same honest-fail value;
+// the old success-inference semantics are gone.
 uint64_t trt_dynamic_deduce_return_val(const char* module, const char* symbol);
 
 // Deduces stdcall argument count (number of 32-bit stack dwords to clean).
+// ABI necessity for PE32 dispatch, not a success claim.
 int trt_dynamic_deduce_arg_count(const char* module, const char* symbol);
 
-// Check if a symbol was dynamically synthesized.
+// Check if a symbol was bound to an honest-fail thunk this launch.
+// (Legacy name; "synthesized" now means honest-fail bound.)
 int trt_dynamic_is_synthesized(const char* module, const char* symbol);
 
-// Reset per-launch synthesized symbol log deduplication state.
+// 1 when the module is a known anti-cheat / DRM / copy-protection module.
+// Those are NOT SUPPORTED plainly: never shimmed, emulated, or
+// fake-succeeded; the bind log and telemetry say so by name.
+int trt_dynamic_is_not_supported_module(const char* module);
+
+// Reset per-launch honest-fail symbol log deduplication state.
 void trt_dynamic_reset(void);
 
 // 1 when module!symbol is an engine entry point that must never be bound to a
-// synthesized thunk (UnityPlayer.dll!UnityMain / UnityMain2). A synthesized
-// UnityMain returns 0, so the Unity launcher EXE exits 0 with no error while
-// UnityPlayer.dll was never loaded.
+// thunk (UnityPlayer.dll!UnityMain / UnityMain2). A thunked UnityMain
+// returns failure, so the Unity launcher EXE exits while UnityPlayer.dll
+// was never loaded; the import must fail by name instead.
 int trt_dynamic_is_engine_entrypoint(const char* module, const char* symbol);
 
 #ifdef __cplusplus

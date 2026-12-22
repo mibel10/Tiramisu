@@ -186,20 +186,36 @@ int main() {
   be.log = [](const char* s) { printf("  [trt] %s\n", s); };
   trt_core_set_backend(&be);
 
-  printf("== 1. Dynamic API Return Value & Arity Deduction ==\n");
+  printf("== 1. Honest-Fail Return Values & Arity Deduction (R1) ==\n");
   {
     uint64_t h = trt_dynamic_deduce_return_val("kernel32.dll", "CreateCustomDevice");
-    CHECK(h != 0 && h != (uint64_t)-1, "CreateCustomDevice deduces valid pseudo-handle");
-    CHECK((h & 0x77000000ULL) == 0x77000000ULL, "pseudo-handle is in 0x77000000 range");
+    CHECK(h == 0, "CreateCustomDevice honest-fails NULL, no pseudo-handle");
 
     uint64_t b = trt_dynamic_deduce_return_val("user32.dll", "SetCustomFeatureEnabled");
-    CHECK(b == 1, "SetCustomFeatureEnabled deduces TRUE (1)");
+    CHECK(b == 0, "SetCustomFeatureEnabled honest-fails FALSE (0)");
 
     uint64_t hr = trt_dynamic_deduce_return_val("d3d11.dll", "D3D11CustomCall");
-    CHECK(hr == 0, "D3D11CustomCall deduces S_OK (0)");
+    CHECK((uint32_t)hr == 0x80004001u, "D3D11CustomCall honest-fails E_NOTIMPL");
 
     uint64_t v = trt_dynamic_deduce_return_val("kernel32.dll", "GetVersionExW");
-    CHECK(v == 0x0A00, "GetVersionExW deduces Windows 10 version 0x0A00");
+    CHECK(v == 0, "GetVersionExW honest-fails FALSE, no invented version");
+
+    CHECK(trt_dynamic_honest_fail_return("kernel32.dll", "CreateFileW") == (uint64_t)-1,
+          "CreateFileW honest-fails INVALID_HANDLE_VALUE");
+    CHECK(trt_dynamic_honest_fail_return("ole32.dll", "CoCreateInstance") ==
+              (uint64_t)(int64_t)(int32_t)0x80004001,
+          "CoCreateInstance honest-fails E_NOTIMPL (no universal COM)");
+    CHECK(trt_dynamic_honest_fail_return("dxgi.dll", "CreateDXGIFactory") ==
+              (uint64_t)(int64_t)(int32_t)0x80004001,
+          "CreateDXGIFactory honest-fails E_NOTIMPL, not NULL-handle success");
+    CHECK(trt_dynamic_honest_fail_return("advapi32.dll", "RegOpenKeyExW") == 50,
+          "RegOpenKeyExW honest-fails ERROR_NOT_SUPPORTED (50)");
+    CHECK(trt_dynamic_honest_fail_return("ws2_32.dll", "WSAStartup") == 10093,
+          "WSAStartup honest-fails WSANOTINITIALISED (10093)");
+    CHECK(trt_dynamic_is_not_supported_module("EasyAntiCheat_x64.dll") == 1 &&
+              trt_dynamic_is_not_supported_module("BEClient_x64.dll") == 1 &&
+              trt_dynamic_is_not_supported_module("kernel32.dll") == 0,
+          "anti-cheat modules are named NOT SUPPORTED, ordinary modules are not");
 
     int a1 = trt_dynamic_deduce_arg_count("kernel32.dll", "CloseHandle");
     CHECK(a1 == 1, "CloseHandle deduced arity 1");
@@ -225,8 +241,7 @@ int main() {
     typedef uint64_t (TRT_STDCALL *portal_fn)(void);
     portal_fn pfn = (portal_fn)thunk;
     uint64_t res = pfn();
-    CHECK((res & 0x77000000ULL) == 0x77000000ULL,
-          "invoking synthesized thunk returns inferred pseudo-handle");
+    CHECK(res == 0, "invoking honest-fail thunk returns NULL, not a pseudo-handle");
   }
 
   printf("== 2b. Dynamic lookup stays honest for missing exports ==\n");
@@ -508,57 +523,42 @@ int main() {
     CHECK(has_windowed, "Unreal profile carries -windowed");
   }
 
-  printf("== 9. Universal COM Object Interface Dispatch ==\n");
+  printf("== 9. No Universal COM Object (R1) ==\n");
   {
-    void* com_obj = trt_dynamic_universal_com_object();
-    CHECK(com_obj != nullptr, "universal COM object is non-null");
-
-    void** vtbl = *(void***)com_obj;
-    CHECK(vtbl != nullptr, "universal COM object has valid vtable pointer");
-
-    // Slot 0: QueryInterface
-    typedef int (TRT_GUEST_ABI *qi_fn)(void*, const void*, void**);
-    qi_fn qi = (qi_fn)vtbl[0];
-    void* queried = nullptr;
-    int rc_qi = qi(com_obj, nullptr, &queried);
-    CHECK(rc_qi == 0, "QueryInterface returned S_OK (0)");
-    CHECK(queried == com_obj, "QueryInterface returned universal COM object pointer");
-
-    // Slot 1: AddRef
-    typedef uint32_t (TRT_GUEST_ABI *addref_fn)(void*);
-    addref_fn addref = (addref_fn)vtbl[1];
-    CHECK(addref(com_obj) == 2, "AddRef returned 2");
-
-    // Slot 2: Release
-    typedef uint32_t (TRT_GUEST_ABI *release_fn)(void*);
-    release_fn release = (release_fn)vtbl[2];
-    CHECK(release(com_obj) == 1, "Release returned 1");
-
-    // Slot 3 & 255: Arbitrary interface method slots
-    typedef int (TRT_GUEST_ABI *method_fn)(void*, void*, void*, void*);
-    method_fn m3 = (method_fn)vtbl[3];
-    CHECK(m3(com_obj, nullptr, nullptr, nullptr) == 0, "method slot 3 returned S_OK (0)");
-
-    method_fn m255 = (method_fn)vtbl[255];
-    CHECK(m255(com_obj, nullptr, nullptr, nullptr) == 0, "method slot 255 returned S_OK (0)");
+    // The universal COM object (QI-any-IID S_OK, 256 S_OK slots) is
+    // deleted: interface getters honest-fail NULL so callers take their
+    // no-interface fallback instead of probing a fake object.
+    CHECK(trt_dynamic_honest_fail_return("steam_api64.dll", "SteamInternal_CreateInterface") == 0,
+          "SteamInternal_CreateInterface honest-fails NULL");
+    CHECK(trt_dynamic_honest_fail_return("steam_api64.dll", "SteamFriends") == 0,
+          "SteamFriends honest-fails NULL");
+    CHECK(trt_dynamic_honest_fail_return("ole32.dll", "CoGetClassObject") ==
+              (uint64_t)(int64_t)(int32_t)0x80004001,
+          "CoGetClassObject honest-fails E_NOTIMPL");
   }
 
-  printf("== 10. Extended Game Middleware Return Value Deduction ==\n");
+  printf("== 10. Middleware Honest-Fail Return Values (R1) ==\n");
   {
-    CHECK(trt_dynamic_deduce_return_val("fmod.dll", "FMOD_System_Create") == 0, "FMOD_System_Create -> FMOD_OK (0)");
-    CHECK(trt_dynamic_deduce_return_val("AkSoundEngine.dll", "AK::SoundEngine::Init") == 1, "AK::SoundEngine::Init -> AK_Success (1)");
-    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamAPI_Init") == 1, "SteamAPI_Init -> true (1)");
-    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamAPI_RestartAppIfNecessary") == 0, "SteamAPI_RestartAppIfNecessary -> false (0)");
-    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamInternal_CreateInterface") == (uint64_t)(uintptr_t)trt_dynamic_universal_com_object(), "SteamInternal_CreateInterface -> COM object pointer");
-    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamFriends") == (uint64_t)(uintptr_t)trt_dynamic_universal_com_object(), "SteamFriends -> COM object pointer");
-    CHECK(trt_dynamic_deduce_return_val("amd_ags_x64.dll", "agsInitialize") == 0, "agsInitialize -> AGS_SUCCESS (0)");
-    CHECK(trt_dynamic_deduce_return_val("GFSDK_SSAO_D3D11.win64.dll", "GFSDK_SSAO_D3D11_CreateContext") == 0, "GFSDK_SSAO_D3D11_CreateContext -> GFSDK_OK (0)");
-    CHECK(trt_dynamic_deduce_return_val("crashpad.dll", "Crashpad_Initialize") == 0, "Crashpad_Initialize -> 0");
-    CHECK(trt_dynamic_deduce_return_val("EOSSDK-Win64-Shipping.dll", "EOS_Initialize") == 0, "EOS_Initialize -> EOS_Success (0)");
-    CHECK(trt_dynamic_deduce_return_val("discord_game_sdk.dll", "DiscordCreate") == 0, "DiscordCreate -> DiscordResult_Ok (0)");
-    CHECK(trt_dynamic_deduce_return_val("nvapi64.dll", "NvAPI_Initialize") == 0, "NvAPI_Initialize -> NVAPI_OK (0)");
-    CHECK(trt_dynamic_deduce_return_val("kernel32.dll", "VirtualAlloc") != 0, "VirtualAlloc -> valid memory handle");
-    CHECK(trt_dynamic_deduce_return_val("kernel32.dll", "VirtualFree") == 1, "VirtualFree -> TRUE (1)");
+    CHECK(trt_dynamic_deduce_return_val("fmod.dll", "FMOD_System_Create") == 64, "FMOD_System_Create -> FMOD_ERR_UNSUPPORTED (64)");
+    CHECK(trt_dynamic_deduce_return_val("AkSoundEngine.dll", "AK::SoundEngine::Init") == 2, "AK::SoundEngine::Init -> AK_Fail (2)");
+    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamAPI_Init") == 0, "SteamAPI_Init -> false (0), never fake success");
+    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamAPI_InitFlat") == 1, "SteamAPI_InitFlat -> k_ESteamAPIInitResult_FailedGeneric (1)");
+    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamAPI_IsSteamRunning") == 0, "SteamAPI_IsSteamRunning -> false (0)");
+    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamAPI_RestartAppIfNecessary") == 0, "SteamAPI_RestartAppIfNecessary -> false (0, documented exception; Init fails next)");
+    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamInternal_CreateInterface") == 0, "SteamInternal_CreateInterface -> NULL");
+    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamFriends") == 0, "SteamFriends -> NULL");
+    CHECK(trt_dynamic_deduce_return_val("steam_api64.dll", "SteamAPI_GetHSteamUser") == 0, "SteamAPI_GetHSteamUser -> invalid handle (0)");
+    CHECK(trt_dynamic_deduce_return_val("amd_ags_x64.dll", "agsInitialize") == 1, "agsInitialize -> AGS_FAILURE (1)");
+    CHECK(trt_dynamic_deduce_return_val("GFSDK_SSAO_D3D11.win64.dll", "GFSDK_SSAO_D3D11_CreateContext") == 1, "GFSDK_SSAO_D3D11_CreateContext -> nonzero GFSDK failure");
+    CHECK(trt_dynamic_deduce_return_val("crashpad.dll", "Crashpad_Initialize") == 1, "Crashpad_Initialize -> failure (1), reporter not faked running");
+    CHECK(trt_dynamic_deduce_return_val("EOSSDK-Win64-Shipping.dll", "EOS_Initialize") == 17, "EOS_Initialize -> EOS_NotConfigured (17)");
+    CHECK(trt_dynamic_deduce_return_val("EOSSDK-Win64-Shipping.dll", "EOS_Platform_Create") == 0, "EOS_Platform_Create -> NULL");
+    CHECK(trt_dynamic_deduce_return_val("discord_game_sdk.dll", "DiscordCreate") == 1, "DiscordCreate -> DiscordResult_ServiceUnavailable (1)");
+    CHECK(trt_dynamic_deduce_return_val("nvapi64.dll", "NvAPI_Initialize") == (uint64_t)(int64_t)-160, "NvAPI_Initialize -> NVAPI_NVIDIA_NOT_FOUND (-160)");
+    CHECK(trt_dynamic_deduce_return_val("nvapi64.dll", "NvAPI_D3D11_CreateDevice") == (uint64_t)(int64_t)-178, "NvAPI_* -> NVAPI_API_NOT_INITIALIZED (-178)");
+    CHECK(trt_dynamic_deduce_return_val("bink2w64.dll", "BinkOpen") == 0, "BinkOpen -> NULL, no pseudo-handle");
+    CHECK(trt_dynamic_deduce_return_val("kernel32.dll", "VirtualAlloc") == 0, "VirtualAlloc -> NULL, no pseudo-handle");
+    CHECK(trt_dynamic_deduce_return_val("kernel32.dll", "VirtualFree") == 0, "VirtualFree -> FALSE (0)");
   }
 
   printf("== 11. Runtime Provisioning & Provider Lookup ==\n");
@@ -658,16 +658,16 @@ int main() {
               sf_prof.is_pe32 && sf_prof.main_exe_rel == "Bin/SingleGame.exe",
           "the complete Steam path wins over a root executable with the same name");
 
-    CHECK(trt_dynamic_deduce_return_val("kernel32.dll", "QueryPerformanceCounter") == 1,
-          "QueryPerformanceCounter -> TRUE (1)");
-    CHECK(trt_dynamic_deduce_return_val("kernel32.dll", "QueryPerformanceFrequency") == 1,
-          "QueryPerformanceFrequency -> TRUE (1)");
-    CHECK(trt_dynamic_deduce_return_val("user32.dll", "GetSystemMetrics") == 1080,
-          "GetSystemMetrics -> 1080");
-    CHECK(trt_dynamic_deduce_return_val("user32.dll", "GetClientRect") == 1,
-          "GetClientRect -> TRUE (1)");
-    CHECK(trt_dynamic_deduce_return_val("user32.dll", "AdjustWindowRectEx") == 1,
-          "AdjustWindowRectEx -> TRUE (1)");
+    CHECK(trt_dynamic_deduce_return_val("kernel32.dll", "QueryPerformanceCounter") == 0,
+          "QueryPerformanceCounter -> FALSE (0)");
+    CHECK(trt_dynamic_deduce_return_val("kernel32.dll", "QueryPerformanceFrequency") == 0,
+          "QueryPerformanceFrequency -> FALSE (0)");
+    CHECK(trt_dynamic_deduce_return_val("user32.dll", "GetSystemMetrics") == 0,
+          "GetSystemMetrics -> 0, no invented dimension");
+    CHECK(trt_dynamic_deduce_return_val("user32.dll", "GetClientRect") == 0,
+          "GetClientRect -> FALSE (0)");
+    CHECK(trt_dynamic_deduce_return_val("user32.dll", "AdjustWindowRectEx") == 0,
+          "AdjustWindowRectEx -> FALSE (0)");
   }
 
   printf("== 13. Middleware Routes & Module Alias Tests ==\n");

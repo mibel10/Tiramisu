@@ -313,7 +313,7 @@ int main() {
     longan::telemetry_observe_log(
         "[tid=2] x86: GetProcAddress(winmm.dll!timeBeginPeriod) -> 0 (NAMED GAP: no bridge for this symbol)");
     longan::telemetry_observe_log(
-        "[tid=3] trt: [AUTONOMOUS SYNTHESIS] synthesized dynamic API foo.dll!BarFunc (inferred ret=0x1)");
+        "[tid=3] trt: [HONEST-FAIL] unresolved import foo.dll!BarFunc -> honest-fail thunk (ret=0x0)");
     longan::telemetry_observe_log(
         "trt: FAIL IMPORT (unresolvable symbol): baz.dll!MissingFn");
     longan::telemetry_observe_log(
@@ -328,9 +328,12 @@ int main() {
     // handle-0xXXXXXXXX!symbol, not swallowed.
     longan::telemetry_observe_log(
         "[tid=6] x86: GetProcAddress(handle 0x00001000, \"?SomeFunc@Foo@@QAEXXZ\") -> 0 (unknown module)");
+    // R1: anti-cheat module bound honest-fail is named NOT SUPPORTED.
+    longan::telemetry_observe_log(
+        "trt: [HONEST-FAIL] unresolved import EasyAntiCheat_x64.dll!CreateGameClient -> honest-fail thunk (ret=0x0) NOT SUPPORTED (anti-cheat/DRM module)");
 
     const auto imps = longan::telemetry_session_missing_imports();
-    CHECK(imps.size() == 9 &&
+    CHECK(imps.size() == 10 &&
               imps[0] == "ddraw.dll!DirectDrawCreate" &&
               imps[1] == "ole32.dll!CoCreateInstanceEx" &&
               imps[2] == "winmm.dll!timeBeginPeriod" &&
@@ -339,8 +342,21 @@ int main() {
               imps[5] == "d3dcompiler_47.dll!D3DCompile" &&
               imps[6] == "cyc.dll!Init" &&
               imps[7] == "kernel32.dll!OptApi" &&
-              imps[8] == "handle-0x00001000!?SomeFunc@Foo@@QAEXXZ",
-          "missing_imports parses and dedups NAMED GAP, SYNTH, FAIL IMPORT, DELAY, cyclic, GetProcAddress, and unknown-module handle");
+              imps[8] == "handle-0x00001000!?SomeFunc@Foo@@QAEXXZ" &&
+              imps[9] == "EasyAntiCheat_x64.dll!CreateGameClient",
+          "missing_imports parses and dedups NAMED GAP, HONEST-FAIL, FAIL IMPORT, DELAY, cyclic, GetProcAddress, unknown-module handle, and anti-cheat NOT SUPPORTED");
+    {
+      const auto evs = longan::telemetry_session_last_events(64);
+      bool has_honestfail = false, has_imp = false, has_notsupported = false;
+      for (const auto& e : evs) {
+        if (e == "honestfail:foo.dll!BarFunc") has_honestfail = true;
+        if (e == "imp:foo.dll!BarFunc") has_imp = true;
+        if (e == "notsupported:anticheat-drm:EasyAntiCheat_x64.dll")
+          has_notsupported = true;
+      }
+      CHECK(has_honestfail && has_imp && has_notsupported,
+            "last_events carries honestfail:/imp: mod!sym and notsupported:anticheat-drm:module");
+    }
 
     longan::telemetry_observe_log("[tid=1] trt: cannot read C:\\Games\\Demo\\physx.dll");
     longan::telemetry_observe_log("[tid=1] trt: cannot read /tmp/Demo/physx.dll");

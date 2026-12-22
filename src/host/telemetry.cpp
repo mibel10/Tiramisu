@@ -1741,7 +1741,53 @@ void telemetry_observe_log(const char* line) {
     return;
   }
 
-  // 4) "trt: [AUTONOMOUS SYNTHESIS] synthesized dynamic API mod!sym (inferred ret=...)"
+  // 4a) "trt: [HONEST-FAIL] unresolved import mod!sym -> honest-fail
+  //     thunk (ret=0x...)[ NOT SUPPORTED (anti-cheat/DRM module)]"
+  //     R1: the unresolved import is bound to a thunk that fails
+  //     honestly at call time. Census it in missing_imports (which also
+  //     notes imp:mod!sym in last_events) plus an honestfail: event so
+  //     the queue/verdict can tell bound-honest-fail from load failure.
+  if (sv.starts_with("trt: [HONEST-FAIL] unresolved import ")) {
+    const std::string_view rest = sv.substr(37);
+    const size_t end = rest.find(" -> honest-fail thunk");
+    if (end != std::string_view::npos && end > 0) {
+      const std::string_view imp = rest.substr(0, end);
+      if (imp.find('!') != std::string_view::npos) {
+        telemetry_record_missing_import(std::string(imp));
+        telemetry_note_event(
+            "honestfail:" +
+            std::string(imp.substr(0, std::min<size_t>(imp.size(), 60))));
+        if (sv.find("NOT SUPPORTED (anti-cheat/DRM module)") !=
+            std::string_view::npos) {
+          const std::string_view mod = imp.substr(0, imp.find('!'));
+          telemetry_note_event(
+              "notsupported:anticheat-drm:" +
+              std::string(mod.substr(0, std::min<size_t>(mod.size(), 40))));
+        }
+      }
+    }
+    return;
+  }
+
+  // 4b) "x86_bridge: [HONEST-FAIL] unresolved mod!sym -> honest-fail
+  //     return 0x..." (PE32 trap path, same census).
+  if (sv.starts_with("x86_bridge: [HONEST-FAIL] unresolved ")) {
+    const std::string_view rest = sv.substr(37);
+    const size_t end = rest.find(" -> honest-fail return");
+    if (end != std::string_view::npos && end > 0) {
+      const std::string_view imp = rest.substr(0, end);
+      if (imp.find('!') != std::string_view::npos) {
+        telemetry_record_missing_import(std::string(imp));
+        telemetry_note_event(
+            "honestfail:" +
+            std::string(imp.substr(0, std::min<size_t>(imp.size(), 60))));
+      }
+    }
+    return;
+  }
+
+  // 4) Legacy: "trt: [AUTONOMOUS SYNTHESIS] synthesized dynamic API mod!sym (inferred ret=...)"
+  //    Kept so logs from pre-R1 builds still census correctly.
   if (sv.starts_with("trt: [AUTONOMOUS SYNTHESIS] synthesized dynamic API ")) {
     const std::string_view rest = sv.substr(52);
     const size_t sp = rest.find(" (");
