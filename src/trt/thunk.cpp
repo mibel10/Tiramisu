@@ -187,6 +187,16 @@ extern "C" u64 trt_thunk_dispatch(u64 index) {
     }
   }
   if (found) {
+    // e127log: calling a delay-load thunk means the delay import never
+    // resolved (absent DLL or missing export) and the guest just got 0
+    // back -- a prime exit-127 suspect. Name it in the exit ring.
+    if (kind == "DELAY") {
+      const size_t slash = mod.find_last_of("/\\");
+      const char* leaf = slash == std::string::npos ? mod.c_str() : mod.c_str() + slash + 1;
+      char entry[192];
+      snprintf(entry, sizeof(entry), "delay:%.64s!%.96s", leaf, sym.c_str());
+      trt_failed_gpa_record(entry);
+    }
     bool should_log = false;
     {
       std::lock_guard<std::mutex> lk(g_thunk_log_mu);

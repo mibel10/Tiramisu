@@ -25,6 +25,8 @@
 
 extern "C" void trt_video_set_app_mem_mb(uint64_t mb);
 extern "C" void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name);
+extern "C" void* trt_thunk_make(const trt_backend* be, const char* kind,
+                                const char* mod, const char* sym);
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -779,6 +781,10 @@ int main() {
     longan::telemetry_crash_input dci;
     dci.fault_code = 0xc0000005;
     dci.fault_addr = "0x1a2b3";
+    dci.fault_access = "w:0x10@lua51.dll+0x55ec0";
+    dci.fault_regs = "rip=7ff600005ec0 rsp=14f8d0 rbp=14f920 rax=0 rbx=10 "
+                     "rcx=20 rdx=30 rsi=40 rdi=50 r8=60 r9=70 r10=80 r11=90 "
+                     "r12=a0 r13=b0 r14=c0 r15=d0";
     dci.thread_id = 4242;
     dci.fault_thread = "guest";
     dci.app_version = "0.2.6.1";
@@ -804,6 +810,11 @@ int main() {
               djson2.find("\"peak_mem_mb\":") != std::string::npos &&
               djson2.find("\"presents\":0") != std::string::npos &&
               djson2.find("\"fault_addr\":\"0x1a2b3\"") != std::string::npos &&
+              djson2.find("\"fault_access\":\"w:0x10@lua51.dll+0x55ec0\"") !=
+                  std::string::npos &&
+              djson2.find("\"fault_regs\":\"rip=7ff600005ec0 rsp=14f8d0") !=
+                  std::string::npos &&
+              djson2.find("r15=d0\"") != std::string::npos &&
               djson2.find("\"thread_id\":4242") != std::string::npos &&
               djson2.find("\"fault_thread\":\"guest\"") != std::string::npos &&
               djson2.find("\"guard_hit\":\"valid_file_handle h=0x1bad\"") !=
@@ -1133,6 +1144,100 @@ int main() {
     CHECK(has_ev("dbg:player init aborted"), "5-family survival: dbg: kept");
     CHECK(has_ev("exit:err=127"), "5-family survival: exit:err= kept");
     CHECK(has_ev("exit:apis:CreateWindowExW,MessageBoxW"), "5-family survival: exit:apis: kept");
+  }
+
+  // 8. Instrumentation (2026-12-22): failed-resolution ring dedupes with
+  //    move-to-newest, holds 32, and records failed LoadLibrary + called
+  //    delay-load thunks; launch records carry fault_access/fault_regs.
+  {
+    gap_trace_begin_launch();
+    for (int i = 0; i < 8; ++i)
+      trt_failed_gpa_record("kernel32.dll!SetSearchPathMode");
+    trt_failed_gpa_record("unityplayer.dll!DStorageSDKVersion");
+    trt_failed_gpa_record("kernel32.dll!SetSearchPathMode");
+    char ring_buf[32 * 128];
+    int n = trt_telemetry_failed_gpa_tail(ring_buf, (int)sizeof(ring_buf));
+    CHECK(n == 2 &&
+              std::string(ring_buf) ==
+                  "unityplayer.dll!DStorageSDKVersion\n"
+                  "kernel32.dll!SetSearchPathMode",
+          "instrumentation: ring dedupe collapses repeats, newest last");
+    gap_trace_begin_launch();
+    for (int i = 0; i < 40; ++i) {
+      char e[64];
+      snprintf(e, sizeof(e), "mod%d.dll!Sym%d", i, i);
+      trt_failed_gpa_record(e);
+    }
+    n = trt_telemetry_failed_gpa_tail(ring_buf, (int)sizeof(ring_buf));
+    const std::string ring(ring_buf);
+    CHECK(n == 32 && ring.rfind("mod8.dll!Sym8", 0) == 0 &&
+              ring.find("mod39.dll!Sym39") != std::string::npos &&
+              ring.find("mod7.dll!Sym7") == std::string::npos,
+          "instrumentation: ring holds last 32 distinct failures");
+
+    // Failed LoadLibrary (A wrapper -> W impl) names leaf + error.
+    gap_trace_begin_launch();
+    auto load_a = reinterpret_cast<void* (TRT_GUEST_ABI*)(const char*)>(
+        trt_resolve_export("kernel32.dll", "LoadLibraryA", 0));
+    CHECK(load_a && load_a("NoSuchPluginXYZ.dll") == nullptr,
+          "instrumentation: LoadLibraryA missing DLL returns NULL");
+    n = trt_telemetry_failed_gpa_tail(ring_buf, (int)sizeof(ring_buf));
+    CHECK(n >= 1 &&
+              std::string(ring_buf).find("load:NoSuchPluginXYZ.dll:err=") !=
+                  std::string::npos,
+          "instrumentation: failed LoadLibrary recorded with leaf + err");
+
+    // Called delay-load thunk names module + symbol.
+    gap_trace_begin_launch();
+    trt_backend be{};
+    be.alloc = [](size_t bytes, u64) -> void* {
+      void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      return p == MAP_FAILED ? nullptr : p;
+    };
+    be.protect = [](void* base, size_t bytes, unsigned) -> int {
+      return mprotect(base, bytes, PROT_READ | PROT_EXEC);
+    };
+    be.release = [](void* base, size_t bytes) {
+      if (base && bytes) munmap(base, bytes);
+    };
+    be.log = [](const char*) {};
+    void* thunk = trt_thunk_make(&be, "DELAY", "d3dcompiler_47.dll",
+                                 "D3DCompileNoSuch");
+    CHECK(thunk != nullptr, "instrumentation: delay thunk created");
+    if (thunk) {
+      auto call = reinterpret_cast<u64 (*)()>(thunk);
+      CHECK(call() == 0, "instrumentation: delay thunk returns 0");
+    }
+    n = trt_telemetry_failed_gpa_tail(ring_buf, (int)sizeof(ring_buf));
+    CHECK(n == 1 &&
+              std::string(ring_buf) == "delay:d3dcompiler_47.dll!D3DCompileNoSuch",
+          "instrumentation: called delay-load thunk recorded");
+
+    // Launch record: fault_access/fault_regs + exit_gpa carries load/delay.
+    longan::telemetry_begin_session("BalatroLike", "balatro.exe");
+    longan::telemetry_note_event("fault:acc=w:0x10@lua51.dll+0x55ec0");
+    longan::telemetry_launch_input fli;
+    fli.phase = longan::launch_phase::native_entry;
+    fli.outcome = longan::launch_outcome::guest_fault;
+    fli.code = 0xc0000005;
+    fli.fault_module = "lua51.dll";
+    fli.fault_offset = "0x55ec0";
+    fli.fault_access = "w:0x10@lua51.dll+0x55ec0";
+    fli.fault_regs = "rip=7ff600005ec0 rsp=14f8d0 rax=0";
+    CHECK(longan::telemetry_record_launch(local_state, true, fli),
+          "instrumentation: guest_fault launch record queued");
+    const auto ffiles = longan::telemetry_queue_files(local_state);
+    const std::string fjson = ffiles.empty() ? std::string() : slurp(ffiles.back());
+    CHECK(fjson.find("\"fault_access\":\"w:0x10@lua51.dll+0x55ec0\"") !=
+                  std::string::npos &&
+              fjson.find("\"fault_regs\":\"rip=7ff600005ec0") !=
+                  std::string::npos &&
+              fjson.find("fault:acc=w:0x10@lua51.dll+0x55ec0") !=
+                  std::string::npos &&
+              fjson.find("\"delay:d3dcompiler_47.dll!D3DCompileNoSuch\"") !=
+                  std::string::npos,
+          "instrumentation: launch JSON carries access, regs, acc event, delay entry");
   }
 
   system((std::string("rm -rf ") + root_tmpl).c_str());

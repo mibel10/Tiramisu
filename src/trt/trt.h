@@ -510,9 +510,10 @@ void trt_sync_reset_launch_stats(void);
 void trt_sync_get_launch_stats(trt_sync_launch_stats* stats);
 u32 gap_trace_launch_tail(trt_launch_api_entry* entries, u32 capacity, u64* calls);
 void gap_trace_record(const char* name);
-// e127log: ring of the last failed GetProcAddress resolutions ("mod!sym").
-// trt_failed_gpa_record is called by trt_GetProcAddress on every NULL
-// return; trt_telemetry_failed_gpa_tail dumps the ring oldest-first
+// e127log: ring of the last 32 failed dynamic resolutions, deduplicated:
+// "mod!sym" (failed GetProcAddress), "load:<leaf>:err=<n>" (failed
+// LoadLibrary/Ex), "delay:<mod>!<sym>" (called unresolved delay-load
+// thunk). trt_telemetry_failed_gpa_tail dumps the ring oldest-first
 // (newline-separated) for the exit-time diagnostic and telemetry.
 void trt_failed_gpa_record(const char* entry);
 extern "C" int trt_telemetry_failed_gpa_tail(char* buf, int cap);
