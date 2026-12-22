@@ -816,6 +816,254 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- R9 slice 2: ShellExecute routing ----
+  {
+    typedef void* (TRT_GUEST_ABI * fn_se_w)(void*, const u16*, const u16*,
+                                             const u16*, const u16*, int);
+    typedef void* (TRT_GUEST_ABI * fn_se_a)(void*, const char*, const char*,
+                                             const char*, const char*, int);
+    typedef int (TRT_GUEST_ABI * fn_se_ex)(void*);
+    typedef void* (TRT_GUEST_ABI * fn_find_exe)(const u16*, const u16*,
+                                                 u16*);
+    typedef u32 (TRT_GUEST_ABI * fn_last_err)(void);
+    typedef u32 (TRT_GUEST_ABI * fn_wait)(void*, u32);
+    auto se_w = (fn_se_w)trt_resolve_module(nullptr, "shell32.dll",
+                                            "ShellExecuteW", 0);
+    auto se_a = (fn_se_a)trt_resolve_module(nullptr, "shell32.dll",
+                                            "ShellExecuteA", 0);
+    auto se_ex_w = (fn_se_ex)trt_resolve_module(nullptr, "shell32.dll",
+                                                "ShellExecuteExW", 0);
+    auto se_ex_a = (fn_se_ex)trt_resolve_module(nullptr, "shell32.dll",
+                                                "ShellExecuteExA", 0);
+    auto find_exe = (fn_find_exe)trt_resolve_module(
+        nullptr, "shell32.dll", "FindExecutableW", 0);
+    auto last_err = (fn_last_err)trt_resolve_module(
+        nullptr, "kernel32.dll", "GetLastError", 0);
+    auto wait_one = (fn_wait)trt_resolve_module(nullptr, "kernel32.dll",
+                                                "WaitForSingleObject", 0);
+    CHECK(se_w && se_a && se_ex_w && se_ex_a && find_exe && last_err &&
+              wait_one,
+          "R9s2: ShellExecute/Ex A/W + FindExecutableW resolve");
+
+    auto W = [](const char* v) {
+      std::vector<u16> out;
+      for (; *v; ++v) out.push_back((u16)(u8)*v);
+      out.push_back(0);
+      return out;
+    };
+    // scratch files on the VFS mount
+    auto host_mkdir_p2 = [](const std::string& p) {
+      std::string cur = p;
+      for (size_t i = 1; i < cur.size(); ++i)
+        if (cur[i] == '/') { cur[i] = 0; mkdir(cur.c_str(), 0755); cur[i] = '/'; }
+      mkdir(cur.c_str(), 0755);
+    };
+    auto host_write2 = [&](const std::string& p, const void* data,
+                           size_t n) {
+      host_mkdir_p2(p.substr(0, p.find_last_of('/')));
+      FILE* f = fopen(p.c_str(), "wb");
+      if (f) { fwrite(data, 1, n, f); fclose(f); }
+    };
+    const std::string se_dir = std::string(drive) + "/se";
+    host_write2(se_dir + "/game.exe", "MZ", 2);
+    host_write2(se_dir + "/doc.txt", "hi", 2);
+    host_write2(se_dir + "/run.bat", "@echo hi", 8);
+
+    // minimal .lnk -> C:\se\game.exe with arguments "-lnkarg"
+    {
+      std::vector<u8> lnk(0x4C, 0);
+      auto put32 = [&](size_t off, u32 v) { memcpy(&lnk[off], &v, 4); };
+      put32(0, 0x4C);
+      static const u8 clsid[16] = {1, 0x14, 2, 0, 0, 0, 0, 0,
+                                   0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+      memcpy(&lnk[4], clsid, 16);
+      put32(20, 0x2u | 0x80u | 0x20u);  // LinkInfo|IsUnicode|HasArguments
+      const char* target = "C:\\se\\game.exe";
+      const u32 info_size = 0x1C + (u32)strlen(target) + 1 + 1;
+      std::vector<u8> info(info_size, 0);
+      auto iput32 = [&](size_t off, u32 v) { memcpy(&info[off], &v, 4); };
+      iput32(0, info_size);
+      iput32(4, 0x1C);                 // header size
+      iput32(8, 1);                    // VolumeIDAndLocalBasePath
+      iput32(16, 0x1C);                // LocalBasePathOffset
+      iput32(24, 0x1C + (u32)strlen(target) + 1);  // suffix offset ("")
+      memcpy(&info[0x1C], target, strlen(target) + 1);
+      lnk.insert(lnk.end(), info.begin(), info.end());
+      const char* arg = "-lnkarg";
+      const u16 count = (u16)strlen(arg);
+      lnk.push_back((u8)(count & 0xFF));
+      lnk.push_back((u8)(count >> 8));
+      for (const char* c = arg; *c; ++c) {
+        lnk.push_back((u8)*c);
+        lnk.push_back(0);
+      }
+      host_write2(se_dir + "/game.lnk", lnk.data(), lnk.size());
+    }
+
+    struct se_info {
+      u32 cb_size; u32 f_mask; void* hwnd; const void* verb;
+      const void* file; const void* params; const void* dir; i32 show;
+      u32 pad; void* h_inst_app; const void* id_list;
+      const void* class_name; void* hkey_class; u32 hot_key; u32 pad2;
+      void* h_icon; void* h_process;
+    };
+    static_assert(sizeof(se_info) == 112, "SHELLEXECUTEINFO PE64");
+
+    // offline spawn hook: records what CreateProcess policy was asked
+    static std::string g_spawn_app, g_spawn_cmd;
+    static int g_spawn_calls = 0;
+    trt_boot_spawn_hook = [](const char* app, const char* cmd, int* pid) {
+      g_spawn_app = app ? app : "";
+      g_spawn_cmd = cmd ? cmd : "";
+      ++g_spawn_calls;
+      *pid = 4242;
+    };
+
+    // .exe + open -> delegate, success, params in cmdline
+    {
+      auto f = W("C:\\se\\game.exe");
+      auto verb = W("open");
+      auto args = W("-windowed");
+      void* r = se_w(nullptr, verb.data(), f.data(), args.data(), nullptr,
+                     1);
+      CHECK((uintptr_t)r > 32 && g_spawn_calls == 1 &&
+                g_spawn_cmd.find("-windowed") != std::string::npos,
+            "R9s2: ShellExecuteW(.exe,open) spawns via CreateProcess hook");
+    }
+    // Ex + SEE_MASK_NOCLOSEPROCESS -> real waitable hProcess
+    {
+      auto f = W("C:\\se\\game.exe");
+      se_info info{};
+      info.cb_size = sizeof(info);
+      info.f_mask = 0x40;  // SEE_MASK_NOCLOSEPROCESS
+      info.file = f.data();
+      info.show = 1;
+      const int ok = se_ex_w(&info);
+      CHECK(ok == 1 && info.h_process != nullptr &&
+                wait_one(info.h_process, 0) == 0 /*WAIT_OBJECT_0*/,
+            "R9s2: ShellExecuteExW NOCLOSEPROCESS -> signaled hProcess");
+      if (info.h_process) trt_CloseHandle(info.h_process);
+    }
+    // crash helper absent from VFS -> signaled handle, hook NOT called
+    {
+      const int before = g_spawn_calls;
+      auto f = W("C:\\se\\UnityCrashHandler64.exe");
+      se_info info{};
+      info.cb_size = sizeof(info);
+      info.f_mask = 0x40;
+      info.file = f.data();
+      const int ok = se_ex_w(&info);
+      CHECK(ok == 1 && info.h_process != nullptr &&
+                wait_one(info.h_process, 0) == 0 &&
+                g_spawn_calls == before,
+            "R9s2: crash-helper -> signaled handle, no spawn");
+      if (info.h_process) trt_CloseHandle(info.h_process);
+    }
+    // .lnk -> target exe with link arguments
+    {
+      auto f = W("C:\\se\\game.lnk");
+      void* r = se_w(nullptr, nullptr, f.data(), nullptr, nullptr, 1);
+      CHECK((uintptr_t)r > 32 &&
+                g_spawn_cmd.find("-lnkarg") != std::string::npos &&
+                g_spawn_cmd.find("game.exe") != std::string::npos,
+            "R9s2: ShellExecuteW(.lnk) resolves target + link args");
+    }
+    // honest failures: exact SE_ERR codes, no spawn
+    {
+      const int before = g_spawn_calls;
+      auto url = W("https://example.com/game");
+      auto steam = W("steam://run/1234");
+      auto missing = W("C:\\se\\nope.exe");
+      auto folder = W("C:\\se");
+      auto doc = W("C:\\se\\doc.txt");
+      auto bat = W("C:\\se\\run.bat");
+      auto runas = W("runas");
+      auto game = W("C:\\se\\game.exe");
+      CHECK((uintptr_t)se_w(nullptr, nullptr, url.data(), nullptr,
+                            nullptr, 1) == 31,
+            "R9s2: https URL -> SE_ERR_NOASSOC (31), not faked");
+      CHECK((uintptr_t)se_w(nullptr, nullptr, steam.data(), nullptr,
+                            nullptr, 1) == 31,
+            "R9s2: steam: URL -> SE_ERR_NOASSOC (31)");
+      CHECK((uintptr_t)se_w(nullptr, nullptr, missing.data(), nullptr,
+                            nullptr, 1) == 2,
+            "R9s2: missing exe -> SE_ERR_FNF (2)");
+      CHECK((uintptr_t)se_w(nullptr, nullptr, folder.data(), nullptr,
+                            nullptr, 1) == 31,
+            "R9s2: folder -> SE_ERR_NOASSOC (31), no explorer");
+      CHECK((uintptr_t)se_w(nullptr, nullptr, doc.data(), nullptr,
+                            nullptr, 1) == 31,
+            "R9s2: document -> SE_ERR_NOASSOC (31)");
+      CHECK((uintptr_t)se_w(nullptr, nullptr, bat.data(), nullptr,
+                            nullptr, 1) == 31,
+            "R9s2: .bat -> SE_ERR_NOASSOC (31), no interpreter");
+      CHECK((uintptr_t)se_w(nullptr, runas.data(), game.data(), nullptr,
+                            nullptr, 1) == 5,
+            "R9s2: runas -> SE_ERR_ACCESSDENIED (5)");
+      CHECK(g_spawn_calls == before,
+            "R9s2: no spawn attempted for any honest-fail case");
+    }
+    // Ex failure shape: FALSE + hInstApp=SE_ERR + last-error
+    {
+      auto url = W("https://example.com/");
+      se_info info{};
+      info.cb_size = sizeof(info);
+      info.file = url.data();
+      info.h_process = (void*)(uintptr_t)1;  // stale: must be cleared
+      const int ok = se_ex_w(&info);
+      CHECK(ok == 0 && (uintptr_t)info.h_inst_app == 31 &&
+                info.h_process == nullptr && last_err() == 1155,
+            "R9s2: ShellExecuteExW(URL) FALSE+hInstApp31+lasterr1155");
+      CHECK(se_ex_w(nullptr) == 0 && last_err() == 87,
+            "R9s2: ShellExecuteExW(NULL) FALSE+lasterr87");
+      se_info small{};
+      small.cb_size = 60;
+      small.file = url.data();
+      CHECK(se_ex_w(&small) == 0 && last_err() == 87,
+            "R9s2: ShellExecuteExW(cbSize=60) FALSE+lasterr87");
+    }
+    // ANSI twins
+    {
+      void* r = se_a(nullptr, "open", "C:\\se\\game.exe", "-ansi",
+                     nullptr, 1);
+      CHECK((uintptr_t)r > 32 &&
+                g_spawn_cmd.find("-ansi") != std::string::npos,
+            "R9s2: ShellExecuteA(.exe) spawns via policy");
+      se_info info{};
+      info.cb_size = sizeof(info);
+      info.file = "https://example.com/";
+      CHECK(se_ex_a(&info) == 0 && (uintptr_t)info.h_inst_app == 31,
+            "R9s2: ShellExecuteExA(URL) FALSE+hInstApp31");
+    }
+    // console policy: hook removed -> exe present but denied, named
+    {
+      trt_boot_spawn_hook = nullptr;
+      auto game = W("C:\\se\\game.exe");
+      CHECK((uintptr_t)se_w(nullptr, nullptr, game.data(), nullptr,
+                            nullptr, 1) == 5 && last_err() == 5,
+            "R9s2: no hook (console) exe -> SE_ERR_ACCESSDENIED (5)");
+    }
+    // FindExecutable honesty
+    {
+      u16 result[260];
+      auto game = W("C:\\se\\game.exe");
+      auto doc = W("C:\\se\\doc.txt");
+      auto missing = W("C:\\se\\nope.exe");
+      auto lnk = W("C:\\se\\game.lnk");
+      CHECK((uintptr_t)find_exe(game.data(), nullptr, result) > 32 &&
+                result[0] == 'C',
+            "R9s2: FindExecutableW(.exe) -> itself");
+      CHECK((uintptr_t)find_exe(doc.data(), nullptr, result) == 31 &&
+                result[0] == 0,
+            "R9s2: FindExecutableW(.txt) -> SE_ERR_NOASSOC (31)");
+      CHECK((uintptr_t)find_exe(missing.data(), nullptr, result) == 2,
+            "R9s2: FindExecutableW(missing) -> SE_ERR_FNF (2)");
+      CHECK((uintptr_t)find_exe(lnk.data(), nullptr, result) > 32 &&
+                result[0] == 'C',
+            "R9s2: FindExecutableW(.lnk) -> target exe");
+    }
+  }
+
   free(file);
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);

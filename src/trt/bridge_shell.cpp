@@ -30,6 +30,7 @@
 // SHFileOperationA/W is a real VFS copy/move/delete/rename (R9 slice
 // 1), not the old 0xDE7A named failure. See the fileop section.
 #include "bridge_shell.h"
+#include "shell_link.h"  // R9 slice 2: .lnk resolution
 #include "bridge_user32.h"
 #include "pe.h"
 #include "thunk.h"
@@ -498,48 +499,403 @@ int TRT_GUEST_ABI shell_SHGetMalloc(void** out) {
   return S_OK_;
 }
 
-// ---- ShellExecute: no shell on console; fail visibly and name the verb ----
-int TRT_GUEST_ABI shell_ShellExecuteExW(void* info) {
-  char line[128];
+// ---- R9 slice 2: ShellExecute routing -------------------------------------
+// No Explorer/browser/association registry exists on console, so this is
+// NOT a general shell: it routes exactly one thing honestly -- a local
+// .exe/.com target (directly, or via a .lnk) with verb NULL/"open" --
+// through the SAME CreateProcessW policy as kernel32 (crash-helper
+// signaled handle, offline spawn/chainload hooks, console
+// ERROR_ACCESS_DENIED named). Success is returned ONLY when that policy
+// actually spawned/signaled. Everything else fails with the real
+// SE_ERR_* code and a named log line; nothing is faked as launched:
+//   URL scheme (http/https/mailto/steam:/...)  SE_ERR_NOASSOC (31)
+//   folder / "explore" / document file         SE_ERR_NOASSOC (31)
+//   .bat/.cmd/.msi/script (no interpreter)     SE_ERR_NOASSOC (31)
+//   "runas" (no elevation on console)          SE_ERR_ACCESSDENIED (5)
+//   missing target                             SE_ERR_FNF (2)
+//   exe present but console denies child       SE_ERR_ACCESSDENIED (5)
+// ShellExecuteEx additionally sets last-error (ERROR_NO_ASSOCIATION
+// 1155 / ERROR_FILE_NOT_FOUND 2 / ERROR_ACCESS_DENIED 5 /
+// ERROR_INVALID_PARAMETER 87) and hInstApp to the SE_ERR_* value, and
+// returns hProcess only under SEE_MASK_NOCLOSEPROCESS.
+extern "C" {
+int TRT_GUEST_ABI trt_CreateProcessW(const u16* app, u16* cmdline,
+                                     void* proc_attr, void* thread_attr,
+                                     int inherit, u32 flags, void* env,
+                                     const u16* dir, const void* startup,
+                                     void* info_out);
+void TRT_GUEST_ABI trt_SetLastError(u32 err);
+int TRT_GUEST_ABI trt_CloseHandle(void* h);
+}
+
+namespace {
+
+constexpr u32 kSeErrFnf = 2;            // SE_ERR_FNF
+constexpr u32 kSeErrAccessDenied = 5;   // SE_ERR_ACCESSDENIED
+constexpr u32 kSeErrNoAssoc = 31;       // SE_ERR_NOASSOC
+constexpr u32 kErrNoAssociation = 1155; // ERROR_NO_ASSOCIATION
+constexpr u32 kSeeMaskNoCloseProcess = 0x00000040u;
+constexpr u32 kSeeMaskInvokeIdList = 0x0000000Cu;
+
+std::string se_utf8(const u16* w) {
+  if (!w) return {};
+  size_t n = 0;
+  while (w[n]) ++n;
+  std::string out(n * 3 + 4, '\0');
+  if (trt_utf16_to_utf8(w, &out[0], out.size()) != 0) return {};
+  out.resize(strlen(out.c_str()));
+  return out;
+}
+std::string se_lower(std::string v) {
+  for (char& c : v)
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  return v;
+}
+std::u16string se_widen(const std::string& v) {
+  std::vector<u16> buf(v.size() + 1);
+  utf8_to_utf16(v.c_str(), buf.data(), (u32)buf.size());
+  return std::u16string((const char16_t*)buf.data());
+}
+// existence through the VFS only; also reports directory-ness
+bool se_stat(const std::u16string& guest, bool* is_dir) {
+  char host[1024];
+  if (trt_vfs_resolve_utf16((const u16*)guest.c_str(), host,
+                            sizeof(host)) != 0)
+    return false;
+#ifdef _WIN32
+  struct _stat st;
+  if (_stat(host, &st) != 0) return false;
+  if (is_dir) *is_dir = (st.st_mode & _S_IFDIR) != 0;
+#else
+  struct stat st;
+  if (stat(host, &st) != 0) return false;
+  if (is_dir) *is_dir = S_ISDIR(st.st_mode);
+#endif
+  return true;
+}
+std::string se_extension(const std::string& path) {
+  const size_t slash = path.find_last_of("\\/");
+  const size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos ||
+      (slash != std::string::npos && dot < slash))
+    return {};
+  return se_lower(path.substr(dot));
+}
+std::string se_basename_lower(const std::string& path) {
+  const size_t slash = path.find_last_of("\\/");
+  return se_lower(slash == std::string::npos ? path
+                                             : path.substr(slash + 1));
+}
+// crash helpers are skipped by CreateProcess policy even when the helper
+// binary is absent from the VFS, so a missing one must still delegate
+// (mirror of is_crash_helper_exe in bridge_kernel32.cpp -- keep in sync;
+// the delegate call itself is the authority, this only gates the
+// missing-file pre-check).
+bool se_is_crash_helper(const std::string& base) {
+  static const char* k_helpers[] = {
+      "unitycrashhandler64.exe", "unitycrashhandler32.exe",
+      "unitycrashhandler.exe",   "crashpad_handler.exe",
+      "crashreportclient.exe",   "crashreporter.exe",
+      "crashsender.exe",         "crashsender1402.exe",
+      "bugsplat.exe",            "bugsplat64.exe",
+      "werfault.exe",            "wermgr.exe",
+      "breakpad_handler.exe",    "sentry_crashpad.exe",
+      "bssndrpt.exe",            "bssndrpt64.exe",
+      "conhost.exe",             "dxsetup.exe",
+      "ueprereqsetup_x64.exe",   "vc_redist.x64.exe",
+      "vc_redist.x86.exe",       "epicwebhelper.exe",
+      "steamwebhelper.exe",      "cefprocess.exe",
+  };
+  for (const char* h : k_helpers)
+    if (base == h) return true;
+  return false;
+}
+
+struct se_outcome {
+  u32 se_err = kSeErrNoAssoc;  // SE_ERR_* on failure
+  u32 win_err = kErrNoAssociation;
+  void* hprocess = nullptr;    // valid only on success
+  bool ok = false;
+};
+
+se_outcome se_fail(const char* api, const std::string& verb,
+                   const std::string& file, u32 se_err, u32 win_err,
+                   const char* why) {
+  char line[512];
   snprintf(line, sizeof(line),
-           "shell: ShellExecuteExW -> 0 (no shell on console; %s)",
-           info ? "info struct present" : "null info");
+           "shell: %s verb=%s file='%.160s' -> SE_ERR %u (%s; nothing "
+           "launched)",
+           api, verb.empty() ? "(null)" : verb.c_str(), file.c_str(),
+           se_err, why);
   log_line(line);
-  return 0;  // FALSE: the caller checks and falls back
+  se_outcome o;
+  o.se_err = se_err;
+  o.win_err = win_err;
+  return o;
+}
+
+// The one launch path: delegate to CreateProcessW policy verbatim.
+se_outcome se_spawn(const char* api, const std::u16string& file,
+                    const std::u16string& params,
+                    const std::u16string& dir, int show) {
+  (void)show;  // no window station choice to honour; policy decides
+  std::u16string cmd = u"\"" + file + u"\"";
+  if (!params.empty()) cmd += u" " + params;
+  std::vector<u16> cmd_buf(cmd.begin(), cmd.end());
+  cmd_buf.push_back(0);
+  u8 startup[104] = {};
+  u64 pi[3] = {};  // PROCESS_INFORMATION: hProcess, hThread, pid/tid
+  const int spawned = trt_CreateProcessW(
+      (const u16*)file.c_str(), cmd_buf.data(), nullptr, nullptr, 0, 0,
+      nullptr, dir.empty() ? nullptr : (const u16*)dir.c_str(), startup,
+      pi);
+  const std::string file8 = se_utf8((const u16*)file.c_str());
+  if (!spawned) {
+    // CreateProcessW already logged the named denial (console blocks
+    // child processes / hook fork failure) and set last-error.
+    return se_fail(api, "open", file8, kSeErrAccessDenied, 5,
+                   "CreateProcess policy denied the child");
+  }
+  char line[384];
+  snprintf(line, sizeof(line),
+           "shell: %s file='%.200s' -> launched via CreateProcess policy "
+           "(hProcess=%p)",
+           api, file8.c_str(), (void*)(uintptr_t)pi[0]);
+  log_line(line);
+  se_outcome o;
+  o.ok = true;
+  o.se_err = 0;
+  o.win_err = 0;
+  o.hprocess = (void*)(uintptr_t)pi[0];
+  return o;
+}
+
+se_outcome se_route(const char* api, const std::string& verb_in,
+                    const std::u16string& file_in,
+                    const std::u16string& params_in,
+                    const std::u16string& dir_in, int show, int depth) {
+  const std::string verb = se_lower(verb_in);
+  std::u16string file = file_in;
+  // strip one pair of surrounding quotes / spaces some callers add
+  while (!file.empty() && (file.front() == u' ' || file.front() == u'"'))
+    file.erase(file.begin());
+  while (!file.empty() && (file.back() == u' ' || file.back() == u'"'))
+    file.pop_back();
+  const std::string file8 = se_utf8((const u16*)file.c_str());
+
+  if (file.empty())
+    return se_fail(api, verb, file8, kSeErrFnf, 2, "empty lpFile");
+  if (verb == "runas")
+    return se_fail(api, verb, file8, kSeErrAccessDenied, 5,
+                   "no elevation (runas) on console");
+  if (!verb.empty() && verb != "open")
+    return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                   "verb has no shell handler on console");
+
+  // URL / protocol scheme: "steam:...", "https://...", "mailto:..." --
+  // a drive path has its colon at index 1 followed by a separator.
+  {
+    const size_t colon = file8.find(':');
+    const size_t slash = file8.find_first_of("\\/");
+    if (colon != std::string::npos && colon >= 2 &&
+        (slash == std::string::npos || colon < slash))
+      return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                     "URL/protocol has no handler (no browser on console)");
+    if (file8.rfind("::{", 0) == 0)
+      return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                     "shell namespace item has no handler on console");
+  }
+
+  const std::string ext = se_extension(file8);
+  const bool bare = file8.find_first_of("\\/") == std::string::npos &&
+                    !(file8.size() >= 2 && file8[1] == ':');
+
+  // Resolve candidates for the existence check: as given, under
+  // lpDirectory, and (bare names) System32/Windows like the real shell.
+  std::vector<std::u16string> candidates{file};
+  if (!dir_in.empty() && bare) {
+    std::u16string d = dir_in;
+    if (d.back() != u'\\' && d.back() != u'/') d += u'\\';
+    candidates.push_back(d + file);
+  }
+  if (bare && ext.empty()) {
+    candidates.push_back(u"C:\\Windows\\System32\\" + file + u".exe");
+    candidates.push_back(u"C:\\Windows\\" + file + u".exe");
+  } else if (bare) {
+    candidates.push_back(u"C:\\Windows\\System32\\" + file);
+    candidates.push_back(u"C:\\Windows\\" + file);
+  }
+  std::u16string found;
+  bool found_is_dir = false;
+  for (const auto& c : candidates) {
+    bool is_dir = false;
+    if (se_stat(c, &is_dir)) {
+      found = c;
+      found_is_dir = is_dir;
+      break;
+    }
+  }
+  const std::string found8 =
+      found.empty() ? file8 : se_utf8((const u16*)found.c_str());
+  const std::string found_ext = se_extension(found8);
+
+  if (found_is_dir)
+    return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                   "folder open has no explorer on console");
+
+  if (found_ext == ".lnk" && !found.empty()) {
+    if (depth > 0)
+      return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                     "shortcut-to-shortcut chain not followed");
+    trt_shelllink link;
+    if (!trt_shelllink_load((const u16*)found.c_str(), &link))
+      return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                     "unparseable .lnk");
+    const std::u16string target =
+        trt_shelllink_launch_target(link, found);
+    if (target.empty())
+      return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                     ".lnk carries no filesystem target (IDList-only)");
+    std::u16string params = link.arguments;
+    if (!params_in.empty()) {
+      if (!params.empty()) params += u' ';
+      params += params_in;
+    }
+    const std::u16string dir =
+        !dir_in.empty() ? dir_in : link.working_dir;
+    char line[384];
+    snprintf(line, sizeof(line),
+             "shell: %s .lnk '%.120s' -> target '%.160s'",
+             api, file8.c_str(),
+             se_utf8((const u16*)target.c_str()).c_str());
+    log_line(line);
+    return se_route(api, verb, target, params, dir, show, depth + 1);
+  }
+
+  if (found_ext == ".exe" || found_ext == ".com" ||
+      (found.empty() && (ext == ".exe" || ext == ".com"))) {
+    if (found.empty() && !se_is_crash_helper(se_basename_lower(file8)))
+      return se_fail(api, verb, file8, kSeErrFnf, 2,
+                     "executable not found in VFS");
+    return se_spawn(api, found.empty() ? file : found, params_in, dir_in,
+                    show);
+  }
+  if (found.empty())
+    return se_fail(api, verb, file8, kSeErrFnf, 2,
+                   "target not found in VFS");
+  if (found_ext == ".bat" || found_ext == ".cmd" || found_ext == ".msi" ||
+      found_ext == ".ps1" || found_ext == ".vbs" || found_ext == ".js" ||
+      found_ext == ".scr")
+    return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                   "script/installer has no interpreter on console");
+  return se_fail(api, verb, file8, kSeErrNoAssoc, kErrNoAssociation,
+                 "no file association on console");
+}
+
+struct se_info {
+  u32 cb_size;
+  u32 f_mask;
+  void* hwnd;
+  const void* verb;
+  const void* file;
+  const void* params;
+  const void* dir;
+  i32 show;
+  u32 pad;
+  void* h_inst_app;
+  const void* id_list;
+  const void* class_name;
+  void* hkey_class;
+  u32 hot_key;
+  u32 pad2;
+  void* h_icon;
+  void* h_process;
+};
+static_assert(sizeof(se_info) == 112, "SHELLEXECUTEINFO PE64 layout");
+
+int se_execute_ex(const char* api, se_info* info, bool ansi) {
+  if (!info || info->cb_size < sizeof(se_info)) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "shell: %s -> FALSE ERROR_INVALID_PARAMETER (cbSize=%u, "
+             "want %u; nothing launched)",
+             api, info ? info->cb_size : 0u, (u32)sizeof(se_info));
+    log_line(line);
+    trt_SetLastError(87);
+    return 0;
+  }
+  info->h_process = nullptr;
+  auto widen = [&](const void* p) -> std::u16string {
+    if (!p) return {};
+    if (!ansi) return std::u16string((const char16_t*)p);
+    return se_widen((const char*)p);
+  };
+  se_outcome o;
+  if ((info->f_mask & kSeeMaskInvokeIdList) && !info->file) {
+    o = se_fail(api, se_utf8((const u16*)widen(info->verb).c_str()), "",
+                kSeErrNoAssoc, kErrNoAssociation,
+                "SEE_MASK_INVOKEIDLIST PIDL launch unsupported");
+  } else {
+    o = se_route(api, se_utf8((const u16*)widen(info->verb).c_str()),
+                 widen(info->file), widen(info->params), widen(info->dir),
+                 info->show, 0);
+  }
+  info->h_inst_app = (void*)(uintptr_t)(o.ok ? 33u : o.se_err);
+  if (!o.ok) {
+    trt_SetLastError(o.win_err);
+    return 0;
+  }
+  if (info->f_mask & kSeeMaskNoCloseProcess) {
+    info->h_process = o.hprocess;
+  } else if (o.hprocess) {
+    trt_CloseHandle(o.hprocess);
+  }
+  return 1;
+}
+
+}  // namespace
+
+int TRT_GUEST_ABI shell_ShellExecuteExW(void* info) {
+  return se_execute_ex("ShellExecuteExW", (se_info*)info, false);
 }
 
 int TRT_GUEST_ABI shell_ShellExecuteExA(void* info) {
-  return shell_ShellExecuteExW(info);
+  return se_execute_ex("ShellExecuteExA", (se_info*)info, true);
 }
 
 void* TRT_GUEST_ABI shell_ShellExecuteW(void* hwnd, const u16* verb,
-                                        const u16* /*file*/, const u16* args,
+                                        const u16* file, const u16* args,
                                         const u16* dir, int show) {
-  (void)hwnd; (void)show; (void)dir; (void)args;
-  char verb8[32] = "?";
-  if (verb) {
-    u32 i = 0;
-    for (; verb[i] && i < sizeof(verb8) - 1; ++i) verb8[i] = (char)verb[i];
-    verb8[i] = 0;
+  (void)hwnd;
+  const se_outcome o = se_route(
+      "ShellExecuteW", se_utf8(verb),
+      file ? std::u16string((const char16_t*)file) : std::u16string(),
+      args ? std::u16string((const char16_t*)args) : std::u16string(),
+      dir ? std::u16string((const char16_t*)dir) : std::u16string(), show,
+      0);
+  if (!o.ok) {
+    trt_SetLastError(o.win_err);
+    return (void*)(uintptr_t)o.se_err;
   }
-  char line[128];
-  snprintf(line, sizeof(line),
-           "shell: ShellExecuteW verb=%s -> 2 (SE_ERR_NOASSOC: no shell)",
-           verb8);
-  log_line(line);
-  return (void*)(uintptr_t)2;  // SE_ERR_NOASSOC, a named failure
+  if (o.hprocess) trt_CloseHandle(o.hprocess);
+  return (void*)(uintptr_t)33;  // > 32: launched (policy spawned/signaled)
 }
 
 void* TRT_GUEST_ABI shell_ShellExecuteA(void* hwnd, const char* verb,
-                                        const char* /*file*/, const char* args,
+                                        const char* file, const char* args,
                                         const char* dir, int show) {
-  (void)hwnd; (void)show; (void)dir; (void)args;
-  char line[128];
-  snprintf(line, sizeof(line),
-           "shell: ShellExecuteA verb=%s -> 2 (SE_ERR_NOASSOC: no shell)",
-           verb ? verb : "?");
-  log_line(line);
-  return (void*)(uintptr_t)2;  // SE_ERR_NOASSOC, a named failure
+  (void)hwnd;
+  const se_outcome o =
+      se_route("ShellExecuteA", verb ? verb : "",
+               file ? se_widen(file) : std::u16string(),
+               args ? se_widen(args) : std::u16string(),
+               dir ? se_widen(dir) : std::u16string(), show, 0);
+  if (!o.ok) {
+    trt_SetLastError(o.win_err);
+    return (void*)(uintptr_t)o.se_err;
+  }
+  if (o.hprocess) trt_CloseHandle(o.hprocess);
+  return (void*)(uintptr_t)33;
 }
 
 // ---- ILFree/ILCreateFromPath come in pairs; no shell item parsing here ----
@@ -2867,7 +3223,40 @@ void* TRT_GUEST_ABI shell_FindExecutableW(const u16* file, const u16* dir,
   struct stat st;
   if (stat(host, &st) != 0) return (void*)(uintptr_t)2;
 #endif
-  // Copy resolved guest path to result
+  // R9 slice 2: only an executable resolves to itself (or a .lnk to its
+  // target); a document has NO association on console -- say so with
+  // SE_ERR_NOASSOC instead of pretending the document is runnable.
+  {
+    const std::string cand8 = se_utf8(candidate);
+    const std::string ext = se_extension(cand8);
+    if (ext == ".lnk") {
+      trt_shelllink link;
+      const std::u16string target =
+          trt_shelllink_load(candidate, &link)
+              ? trt_shelllink_launch_target(
+                    link, std::u16string((const char16_t*)candidate))
+              : std::u16string();
+      if (!target.empty() &&
+          se_extension(se_utf8((const u16*)target.c_str())) == ".exe" &&
+          target.size() < k_max_path) {
+        for (size_t i = 0; i <= target.size(); ++i)
+          result[i] = (u16)target[i];
+        return (void*)(uintptr_t)33;
+      }
+      log_line("shell: FindExecutableW .lnk -> 31 (SE_ERR_NOASSOC: no "
+               "executable target)");
+      return (void*)(uintptr_t)31;
+    }
+    if (ext != ".exe" && ext != ".com") {
+      char line[256];
+      snprintf(line, sizeof(line),
+               "shell: FindExecutableW '%.160s' -> 31 (SE_ERR_NOASSOC: "
+               "no association on console)",
+               cand8.c_str());
+      log_line(line);
+      return (void*)(uintptr_t)31;
+    }
+  }
   for (u32 i = 0; i <= n; ++i) result[i] = candidate[i];
   return (void*)(uintptr_t)33;  // > 32 indicates success
 }
