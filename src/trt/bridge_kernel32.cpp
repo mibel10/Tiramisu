@@ -10359,7 +10359,7 @@ void gap_trace_dump_if_changed(void) {
   // the 5GB-cap kill is REFUTED (no growth toward the cap).
 #ifdef _WIN32
   if (final_dump) {
-    char budget[256];
+    char budget[384];
     trt_mem_budget_report(budget, sizeof(budget));
     char bl[512];
     snprintf(bl, sizeof(bl), "gap: commit-at-death %s", budget);

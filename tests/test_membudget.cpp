@@ -12,6 +12,7 @@
 // entry points (the same functions the guest IAT resolves to).
 #include "../src/trt/trt.h"
 #include "../src/trt/bridge_mem.h"
+#include "../src/trt/bridge_d3d9.h"
 #include <signal.h>
 
 #include <stdio.h>
@@ -58,6 +59,19 @@ void trt_mem_budget_unregister_pressure_cb(u64 (*cb)(int level_pct,
                                                      u64 budget));
 u64 trt_mem_budget_pressure_triggers(void);
 u64 trt_mem_budget_pressure_reclaimed(void);
+// GPU subclass ledger + Vulkan shader cache hooks
+int trt_mem_budget_charge_gpu(u32 cls, u64 bytes);
+void trt_mem_budget_discharge_gpu(u32 cls, u64 bytes);
+u64 trt_mem_budget_gpu_bytes(void);
+u64 trt_mem_budget_gpu_class_bytes(u32 cls);
+u64 trt_mem_budget_gpu_peak(void);
+u64 trt_mem_budget_gpu_refusals(void);
+u64 trt_vk_shader_cache_bytes(void);
+u64 trt_vk_shader_cache_entries(void);
+u64 trt_vk_shader_cache_trim(u64 keep_bytes);
+int trt_vk_shader_cache_test_seed(int slot, u64 bytes);
+void* TRT_GUEST_ABI trt_Direct3DCreate9(u32 sdk_version);
+void* TRT_GUEST_ABI trt_Direct3DCreate8(u32 sdk_version);
 
 // kernel32 surfaces under test
 void* TRT_STDCALL trt_VirtualAlloc(void* addr, u64 bytes, u32 type, u32 prot);
@@ -294,6 +308,55 @@ int run_small_budget_probe() {
   CHECK(trt_UnmapViewOfFile(v) == 1, "unmap succeeds");
   CHECK(trt_mem_budget_mapped() == 0 && trt_mem_budget_committed() == before,
         "unmap discharges the view bytes fully");
+
+  // --- GPU subclass: refusal at 100% is named, ledger untouched ---
+  {
+    const u64 gpu0 = trt_mem_budget_gpu_bytes();
+    const u64 refusals0 = trt_mem_budget_gpu_refusals();
+    CHECK(trt_mem_budget_charge_gpu(TRT_GPU_CLASS_TEXTURE, 20ULL * MB) == -1,
+          "GPU charge over the 16 MB budget refuses (-1)");
+    CHECK(trt_GetLastError() == 1455,
+          "GPU refusal sets ERROR_COMMITMENT_LIMIT (1455)");
+    CHECK(trt_mem_budget_gpu_bytes() == gpu0 &&
+              trt_mem_budget_committed() == before,
+          "refused GPU charge leaves both ledgers untouched");
+    CHECK(trt_mem_budget_gpu_refusals() == refusals0 + 1,
+          "GPU refusal counter increments");
+
+    // D3D9 CreateTexture past the budget: D3DERR_OUTOFVIDEOMEMORY,
+    // no charge; a small texture charges its exact footprint and
+    // Release discharges it.
+    d3d9_hooks hooks{};
+    hooks.present = [](void*) {};
+    trt_d3d9_set_hooks(&hooks);
+    void* d3d = trt_Direct3DCreate9(32);
+    CHECK(d3d != nullptr, "Direct3DCreate9 for governor probe");
+    u32 pp[16] = {1280, 720};
+    void* dev = nullptr;
+    using create_dev_fn = int TRT_GUEST_ABI (*)(void*, u32, u32, void*, u32,
+                                                void*, void**);
+    auto create_dev = (create_dev_fn)(*(void***)d3d)[16];
+    CHECK(create_dev(d3d, 0, 1, nullptr, 0, pp, &dev) == 0 && dev,
+          "D3D9 CreateDevice for governor probe");
+    using create_tex_fn = int TRT_GUEST_ABI (*)(void*, u32, u32, u32, u32,
+                                                u32, u32, void**);
+    auto create_tex = (create_tex_fn)(*(void***)dev)[23];
+    void* tex = (void*)1;
+    const int hr_big = create_tex(dev, 4096, 4096, 1, 0, 21, 0, &tex);
+    CHECK(hr_big == (int)0x8876017C && tex == nullptr,
+          "oversized CreateTexture refuses D3DERR_OUTOFVIDEOMEMORY");
+    CHECK(trt_mem_budget_gpu_bytes() == gpu0,
+          "refused CreateTexture charges nothing");
+    CHECK(create_tex(dev, 64, 64, 1, 0, 21, 0, &tex) == 0 && tex,
+          "small CreateTexture succeeds under the budget");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_TEXTURE) ==
+              64ULL * 64 * 4,
+          "texture class charges the exact 64x64x4 footprint");
+    using release_fn = u32 TRT_GUEST_ABI (*)(void*);
+    CHECK(((release_fn)(*(void***)tex)[2])(tex) == 0, "texture Release");
+    CHECK(trt_mem_budget_gpu_bytes() == gpu0,
+          "texture Release discharges the charge fully");
+  }
 
   // --- report line ---
   char rep[256];
@@ -612,6 +675,194 @@ int main(int argc, char** argv) {
     trt_fmod_studio_trim_pcm_cache(0);
     CHECK(trt_fmod_studio_pcm_cache_bytes() == 0,
           "explicit FMOD PCM cache trim reclaims all unused entries to 0");
+  }
+
+  // --- GPU subclass ledger: per-class balance, peak, refusal, report ---
+  {
+    trt_mem_budget_set_mb(5120);
+    const u64 committed0 = trt_mem_budget_committed();
+    const u64 gpu0 = trt_mem_budget_gpu_bytes();
+    u64 class0[TRT_GPU_CLASS_COUNT];
+    for (u32 c = 0; c < TRT_GPU_CLASS_COUNT; ++c)
+      class0[c] = trt_mem_budget_gpu_class_bytes(c);
+    u64 charged_sum = 0;
+    for (u32 c = 0; c < TRT_GPU_CLASS_COUNT; ++c) {
+      const u64 bytes = (u64)(c + 1) * MB;
+      CHECK(trt_mem_budget_charge_gpu(c, bytes) == 0,
+            "GPU class charge succeeds");
+      CHECK(trt_mem_budget_gpu_class_bytes(c) == class0[c] + bytes,
+            "GPU class counter tracks its own bytes");
+      charged_sum += bytes;
+    }
+    CHECK(trt_mem_budget_gpu_bytes() == gpu0 + charged_sum,
+          "GPU total is the sum of class charges");
+    CHECK(trt_mem_budget_committed() == committed0 + charged_sum,
+          "GPU charges join the shared commit ledger");
+    CHECK(trt_mem_budget_gpu_peak() >= gpu0 + charged_sum,
+          "GPU peak tracks the high-water mark");
+    // Out-of-range class clamps to DEVICE_MEMORY, balance preserved.
+    CHECK(trt_mem_budget_charge_gpu(99, MB) == 0, "clamped class charge");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_DEVICE_MEMORY) ==
+              class0[TRT_GPU_CLASS_DEVICE_MEMORY] + 5ULL * MB + MB,
+          "out-of-range class lands on DEVICE_MEMORY");
+    trt_mem_budget_discharge_gpu(99, MB);
+    for (u32 c = 0; c < TRT_GPU_CLASS_COUNT; ++c)
+      trt_mem_budget_discharge_gpu(c, (u64)(c + 1) * MB);
+    CHECK(trt_mem_budget_gpu_bytes() == gpu0 &&
+              trt_mem_budget_committed() == committed0,
+          "GPU discharge returns both ledgers to baseline");
+    const u64 refusals0 = trt_mem_budget_gpu_refusals();
+    CHECK(trt_mem_budget_charge_gpu(TRT_GPU_CLASS_TEXTURE, 6000ULL * MB) ==
+              -1,
+          "GPU charge past the whole budget refuses");
+    CHECK(trt_mem_budget_gpu_refusals() == refusals0 + 1 &&
+              trt_mem_budget_committed() == committed0,
+          "GPU refusal counted, ledger untouched");
+    trt_mem_budget_report(rep, sizeof(rep));
+    CHECK(strstr(rep, "GPU ") != nullptr && strstr(rep, "tex ") != nullptr,
+          "report line carries the GPU class split");
+  }
+
+  // --- D3D9/D3D8 resource charge balance + leak cycle ---
+  {
+    d3d9_hooks hooks{};
+    hooks.present = [](void*) {};
+    trt_d3d9_set_hooks(&hooks);
+    using create_dev_fn = int TRT_GUEST_ABI (*)(void*, u32, u32, void*, u32,
+                                                void*, void**);
+    using release_fn = u32 TRT_GUEST_ABI (*)(void*);
+    auto release = [](void* o) {
+      return ((release_fn)(*(void***)o)[2])(o);
+    };
+    void* d3d = trt_Direct3DCreate9(32);
+    u32 pp[16] = {1280, 720};
+    void* dev = nullptr;
+    CHECK(((create_dev_fn)(*(void***)d3d)[16])(d3d, 0, 1, nullptr, 0, pp,
+                                            &dev) == 0 && dev,
+          "D3D9 device for GPU charge balance");
+    const u64 tex0 = trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_TEXTURE);
+    const u64 buf0 = trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_BUFFER);
+    const u64 surf0 = trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_SURFACE);
+    using create_tex_fn = int TRT_GUEST_ABI (*)(void*, u32, u32, u32, u32,
+                                                u32, u32, void**);
+    auto create_tex = (create_tex_fn)(*(void***)dev)[23];
+    void* tex = nullptr;
+    // 256x256 A8R8G8B8, 2 mip levels: 262144 + 65536
+    CHECK(create_tex(dev, 256, 256, 2, 0, 21, 0, &tex) == 0 && tex,
+          "CreateTexture 256x256x2 succeeds");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_TEXTURE) ==
+              tex0 + 262144 + 65536,
+          "texture footprint includes the mip chain");
+    using create_vb_fn = int TRT_GUEST_ABI (*)(void*, u32, u32, u32, u32,
+                                               void**, void**);
+    void* vb = nullptr;
+    CHECK(((create_vb_fn)(*(void***)dev)[26])(dev, 100000, 0, 0, 0, &vb,
+                                            nullptr) == 0 && vb,
+          "CreateVertexBuffer succeeds");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_BUFFER) ==
+              buf0 + 100000,
+          "vertex buffer charges its byte size");
+    using create_rt_fn = int TRT_GUEST_ABI (*)(void*, u32, u32, u32, u32,
+                                               u32, int, void**, void**);
+    void* rt = nullptr;
+    CHECK(((create_rt_fn)(*(void***)dev)[28])(dev, 128, 128, 21, 0, 0, 1, &rt,
+                                            nullptr) == 0 && rt,
+          "CreateRenderTarget succeeds");
+    using create_off_fn = int TRT_GUEST_ABI (*)(void*, u32, u32, u32, u32,
+                                                void**, void**);
+    void* off = nullptr;
+    CHECK(((create_off_fn)(*(void***)dev)[36])(dev, 64, 64, 21, 0, &off,
+                                             nullptr) == 0 && off,
+          "CreateOffscreenPlainSurface succeeds");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_SURFACE) ==
+              surf0 + 128ULL * 128 * 4 + 64ULL * 64 * 4,
+          "render target + offscreen surface charge their footprints");
+    release(tex);
+    release(vb);
+    release(rt);
+    release(off);
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_TEXTURE) == tex0 &&
+              trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_BUFFER) == buf0 &&
+              trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_SURFACE) == surf0,
+          "D3D9 Releases discharge every class to baseline");
+    // Leak check: 100 create/release cycles leave no charge drift.
+    for (int i = 0; i < 100; ++i) {
+      void* t = nullptr;
+      if (create_tex(dev, 64, 64, 1, 0, 21, 0, &t) == 0 && t) release(t);
+    }
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_TEXTURE) == tex0,
+          "100 texture create/release cycles leak no charge");
+
+    // D3D8 CPU backing stores charge exact calloc bytes.
+    void* d3d8 = trt_Direct3DCreate8(220);
+    void* dev8 = nullptr;
+    u32 pp8[16] = {1280, 720, 21};
+    CHECK(((create_dev_fn)(*(void***)d3d8)[15])(d3d8, 0, 1, nullptr, 0, pp8,
+                                              &dev8) == 0 && dev8,
+          "D3D8 device for GPU charge balance");
+    const u64 tex8_0 = trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_TEXTURE);
+    const u64 buf8_0 = trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_BUFFER);
+    void* tex8 = nullptr;
+    CHECK(((create_tex_fn)(*(void***)dev8)[20])(dev8, 128, 128, 1, 0, 21, 0,
+                                              &tex8) == 0 && tex8,
+          "D3D8 CreateTexture succeeds");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_TEXTURE) ==
+              tex8_0 + 128ULL * 128 * 4,
+          "D3D8 texture charges its CPU backing store");
+    using create_vb8_fn = int TRT_GUEST_ABI (*)(void*, u32, u32, u32, u32,
+                                                void**);
+    void* vb8 = nullptr;
+    CHECK(((create_vb8_fn)(*(void***)dev8)[23])(dev8, 50000, 0, 0, 0, &vb8) ==
+                  0 && vb8,
+          "D3D8 CreateVertexBuffer succeeds");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_BUFFER) ==
+              buf8_0 + 50000,
+          "D3D8 vertex buffer charges its CPU backing store");
+    release(tex8);
+    release(vb8);
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_TEXTURE) == tex8_0 &&
+              trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_BUFFER) == buf8_0,
+          "D3D8 Releases discharge backing-store charges");
+  }
+
+  // --- Vulkan shader cache: charged, oldest-first pressure eviction ---
+  {
+    trt_mem_budget_set_mb(100);
+    trt_vk_shader_cache_trim(0);
+    const u64 shader0 = trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_SHADER);
+    const u64 kChunk = 64ULL * 1024ULL;
+    for (int s = 0; s < 4; ++s) {
+      CHECK(trt_vk_shader_cache_test_seed(s, kChunk) == 0,
+            "seed Vulkan shader cache entry");
+    }
+    CHECK(trt_vk_shader_cache_entries() == 4,
+          "shader cache holds 4 seeded entries");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_SHADER) ==
+              shader0 + trt_vk_shader_cache_bytes(),
+          "shader cache bytes are charged to the GPU shader class");
+    const u64 cache_full = trt_vk_shader_cache_bytes();
+    // 80% pressure sheds the oldest half.
+    const u64 c_base = trt_mem_budget_committed();
+    const u64 to82 = (82ULL * MB > c_base) ? (82ULL * MB - c_base) : 0;
+    CHECK(trt_mem_budget_charge_commit(to82) == 0,
+          "commit crosses 80% with shader cache populated");
+    CHECK(trt_vk_shader_cache_entries() == 2 &&
+              trt_vk_shader_cache_bytes() == cache_full / 2,
+          "80% pressure evicts oldest half of the shader cache");
+    CHECK(trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_SHADER) ==
+              shader0 + trt_vk_shader_cache_bytes(),
+          "evicted shader bytes discharge from the ledger");
+    trt_mem_budget_discharge_commit(to82);
+    // 90% pressure sheds the rest (3/4 target over 2 equal entries).
+    const u64 c_base2 = trt_mem_budget_committed();
+    const u64 to92 = (92ULL * MB > c_base2) ? (92ULL * MB - c_base2) : 0;
+    CHECK(trt_mem_budget_charge_commit(to92) == 0,
+          "commit crosses 90% with shader cache populated");
+    CHECK(trt_vk_shader_cache_entries() == 0 &&
+              trt_mem_budget_gpu_class_bytes(TRT_GPU_CLASS_SHADER) == shader0,
+          "90% pressure evicts the remaining shader cache, ledger clean");
+    trt_mem_budget_discharge_commit(to92);
+    trt_mem_budget_set_mb(5120);
   }
 
   printf("RESULT: %s (%d failures)\n", failures ? "FAILURES" : "ALL PASS",

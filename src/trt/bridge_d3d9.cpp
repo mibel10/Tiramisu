@@ -112,6 +112,8 @@ struct gpu_obj {
   u32 alive = 0;
   u32 kind = 0;
   u32 w = 0, h = 0, depth = 1, levels = 1, bytes = 0, usage = 0, fmt = 0;
+  u64 charged = 0;       // governor GPU charge held by this object
+  u32 charged_class = 0; // TRT_GPU_CLASS_* the charge was made under
   u32 offline = 0;
   u32 lock_face = 0, lock_level = 0, is_index32 = 0;
   std::vector<u32> bytecode;
@@ -128,6 +130,10 @@ gpu_obj* gpu_bind(u32 h, u32 kind, u32 w, u32 hh, u32 depth, u32 levels,
   if (!h) return nullptr;
   if (h >= g_gpu.size()) g_gpu.resize((size_t)h + 1);
   gpu_obj& g = g_gpu[h];
+  if (g.alive && g.charged) {
+    trt_mem_budget_discharge_gpu(g.charged_class, g.charged);
+    g.charged = 0;
+  }
   if (g.parsed) {
     MOJOSHADER_freeParseData(g.parsed);
     g.parsed = nullptr;
@@ -148,6 +154,8 @@ gpu_obj* gpu_bind(u32 h, u32 kind, u32 w, u32 hh, u32 depth, u32 levels,
   g.bytecode.clear();
   g.decl_elems.clear();
   g.cpu_copy.clear();
+  g.charged = 0;
+  g.charged_class = 0;
   return &g;
 }
 
@@ -172,6 +180,10 @@ gpu_obj* gpu_at(u32 h) {
 void gpu_free_meta(u32 h) {
   if (!h || h >= g_gpu.size() || !g_gpu[h].alive) return;
   gpu_obj& g = g_gpu[h];
+  if (g.charged) {
+    trt_mem_budget_discharge_gpu(g.charged_class, g.charged);
+    g.charged = 0;
+  }
   if (g.parsed) {
     MOJOSHADER_freeParseData(g.parsed);
     g.parsed = nullptr;
@@ -181,6 +193,76 @@ void gpu_free_meta(u32 h) {
   g.cpu_copy.clear();
   g.alive = 0;
   if (g.offline) g_gpu_free.push_back(h);
+}
+
+// ---- governor GPU charging (bridge_membudget.cpp) ----
+// Every resource this bridge creates stands for real bytes on the
+// unified console pool (backend D3D11 allocation, or the offline
+// metadata + cpu_copy mirror), so creation charges the footprint to
+// the governor BEFORE the backend allocates and refusal is the named
+// D3DERR_OUTOFVIDEOMEMORY a title's low-memory path already handles —
+// never a platform kill at 5 GB. The charge is stored on the gpu_obj
+// and discharged exactly once by gpu_free_meta on Release. Guest-owned
+// resources are NOT pressure-evictable (the guest holds the pointer;
+// evicting would be a use-after-free), so this bridge registers no
+// evictor — EvictManagedResources runs the cache evictors instead.
+// Footprint = what this bridge allocates: levels as passed (levels=0
+// full-chain is not materialised by the bridge today, parked), MSAA
+// at 1x (multi-sample count is not materialised either, parked), the
+// lazy cpu_copy lock mirror not charged twice (bounded by level 0).
+constexpr int D3DERR_OUTOFVIDEOMEMORY_ = (int)0x8876017C;
+
+u64 d9_tex_footprint(u32 w, u32 h, u32 depth, u32 faces, u32 levels,
+                     u32 fmt) {
+  if (!w || !h) return 4;
+  if (w > 65536u || h > 65536u) return ~0ULL / 4;  // refuses by budget
+  const bool bc = trt_texfmt_d3d9_block_bytes(fmt) != 0u;
+  u64 total = 0;
+  for (u32 f = 0; f < faces; ++f) {
+    for (u32 l = 0; l < levels; ++l) {
+      const u32 mw = (w >> l) ? (w >> l) : 1u;
+      const u32 mh = (h >> l) ? (h >> l) : 1u;
+      const u32 md = depth > 1 ? ((depth >> l) ? (depth >> l) : 1u) : 1u;
+      const u64 pitch = (u64)(u32)trt_d3d9_row_pitch(mw, fmt);
+      const u64 rows = bc ? (u64)((mh + 3u) / 4u) : (u64)mh;
+      total += pitch * rows * (u64)md;
+    }
+  }
+  return total ? total : 4;
+}
+
+bool d9_charge_or_refuse(u32 cls, u64 bytes, const char* what) {
+  if (trt_mem_budget_charge_gpu(cls, bytes) == 0) return true;
+  char line[192];
+  snprintf(line, sizeof(line),
+           "d3d9: %s of %llu bytes refused by the memory governor -> "
+           "D3DERR_OUTOFVIDEOMEMORY",
+           what, (unsigned long long)bytes);
+  trt_core_log(line);
+  return false;
+}
+
+// Store a successful charge on the object's metadata; if there is no
+// metadata slot to discharge from later (backend failure handle 0, or
+// a handle past the tracked range), discharge now rather than leak.
+void d9_attach_charge(u32 hnd, u32 cls, u64 bytes) {
+  gpu_obj* g = (hnd && hnd < 65536u) ? gpu_at(hnd) : nullptr;
+  if (!g) {
+    trt_mem_budget_discharge_gpu(cls, bytes);
+    return;
+  }
+  if (g->charged) trt_mem_budget_discharge_gpu(g->charged_class, g->charged);
+  g->charged = bytes;
+  g->charged_class = cls;
+  g->bytes = bytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)bytes;
+}
+
+// Creation failed after the backend allocated: release the backend
+// object and free metadata (which discharges the stored charge).
+void d9_rollback_create(u32 hnd) {
+  if (!hnd) return;
+  if (g_hooks.release) g_hooks.release(hnd, g_hooks.user);
+  gpu_free_meta(hnd);
 }
 
 // singleton interfaces the guest holds for the process lifetime
@@ -413,6 +495,7 @@ u32 scan_dx9_shader_bytes(const u32* code) {
 struct d9_shader_blob {
   std::vector<u32> bytecode;
   const MOJOSHADER_parseData* parsed = nullptr;
+  u64 charged = 0;  // governor GPU shader charge (bytecode + HLSL)
 };
 
 struct d9_decl_blob {
@@ -422,6 +505,7 @@ struct d9_decl_blob {
 struct d9_surf_cpu {
   u32 w = 0, h = 0, depth = 1, pitch = 0, fmt = 0;
   std::vector<u8> pixels;
+  u64 charged = 0;  // governor charge when this store is the resource
 };
 
 }  // namespace
@@ -624,6 +708,8 @@ u32 TRT_GUEST_ABI d9_Rel(void* self) {
     } else {
       if ((o->kind == 5 || o->kind == 6) && o->extra) {
         d9_shader_blob* sb = (d9_shader_blob*)o->extra;
+        if (sb->charged)
+          trt_mem_budget_discharge_gpu(TRT_GPU_CLASS_SHADER, sb->charged);
         if (sb->parsed) MOJOSHADER_freeParseData(sb->parsed);
         delete sb;
         o->extra = nullptr;
@@ -631,7 +717,10 @@ u32 TRT_GUEST_ABI d9_Rel(void* self) {
         delete (d9_decl_blob*)o->extra;
         o->extra = nullptr;
       } else if ((o->kind == 4 || o->kind == 9 || o->kind == 10) && o->extra) {
-        delete (d9_surf_cpu*)o->extra;
+        d9_surf_cpu* cpu = (d9_surf_cpu*)o->extra;
+        if (cpu->charged)
+          trt_mem_budget_discharge_gpu(TRT_GPU_CLASS_SURFACE, cpu->charged);
+        delete cpu;
         o->extra = nullptr;
       } else if (o->kind == 11 && o->extra) {
         delete (d9_state_block*)o->extra;
@@ -1077,15 +1166,20 @@ int TRT_GUEST_ABI dev_CreateTexture(void*, u32 w, u32 h, u32 levels, u32 usage,
                                     u32 fmt, u32 pool, void** out) {
   (void)pool;
   if (!out) return D3DERR_INVALIDCALL_;
+  *out = nullptr;
   const u32 lv = levels ? levels : 1u;
+  const u64 footprint = d9_tex_footprint(w, h, 1, 1, lv, fmt);
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_TEXTURE, footprint, "CreateTexture"))
+    return D3DERR_OUTOFVIDEOMEMORY_;
   const u32 hnd = g_hooks.create_tex
                       ? g_hooks.create_tex(w, h, lv, usage, fmt, g_hooks.user)
                       : gpu_alloc(1, w, h, lv, 0, usage, fmt);
   if (hnd && hnd < 65536u && !gpu_at(hnd)) {
     gpu_bind(hnd, 1, w, h, 1, lv, 0, usage, fmt, 0);
   }
+  d9_attach_charge(hnd, TRT_GPU_CLASS_TEXTURE, footprint);
   d9_obj* o = obj_alloc(g_tex9_vtbl, hnd, 1, w, h, fmt);
-  if (!o) return D3DERR_NOTIMPL_;
+  if (!o) { d9_rollback_create(hnd); return D3DERR_NOTIMPL_; }
   o->sub_level = lv;
   *out = o;
   char line[160];
@@ -1099,8 +1193,13 @@ int TRT_GUEST_ABI dev_CreateVolumeTexture(void*, u32 w, u32 h, u32 depth,
                                           u32 pool, void** out, void**) {
   (void)pool;
   if (!out) return D3DERR_INVALIDCALL_;
+  *out = nullptr;
   const u32 lv = levels ? levels : 1u;
   const u32 d = depth ? depth : 1u;
+  const u64 footprint = d9_tex_footprint(w, h, d, 1, lv, fmt);
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_TEXTURE, footprint,
+                           "CreateVolumeTexture"))
+    return D3DERR_OUTOFVIDEOMEMORY_;
   const u32 hnd = g_hooks.create_tex_ex
                       ? g_hooks.create_tex_ex(9, w, h, d, lv, usage, fmt,
                                               g_hooks.user)
@@ -1108,8 +1207,9 @@ int TRT_GUEST_ABI dev_CreateVolumeTexture(void*, u32 w, u32 h, u32 depth,
   if (hnd && hnd < 65536u && !gpu_at(hnd)) {
     gpu_bind(hnd, 9, w, h, d, lv, 0, usage, fmt, 0);
   }
+  d9_attach_charge(hnd, TRT_GPU_CLASS_TEXTURE, footprint);
   d9_obj* o = obj_alloc(g_voltex9_vtbl, hnd, 9, w, h, fmt);
-  if (!o) return D3DERR_NOTIMPL_;
+  if (!o) { d9_rollback_create(hnd); return D3DERR_NOTIMPL_; }
   o->sub_face = d;
   o->sub_level = lv;
   auto* cpu = new d9_surf_cpu();
@@ -1124,7 +1224,12 @@ int TRT_GUEST_ABI dev_CreateCubeTexture(void*, u32 edge, u32 levels, u32 usage,
                                         u32 fmt, u32 pool, void** out, void**) {
   (void)pool;
   if (!out) return D3DERR_INVALIDCALL_;
+  *out = nullptr;
   const u32 lv = levels ? levels : 1u;
+  const u64 footprint = d9_tex_footprint(edge, edge, 1, 6, lv, fmt);
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_TEXTURE, footprint,
+                           "CreateCubeTexture"))
+    return D3DERR_OUTOFVIDEOMEMORY_;
   const u32 hnd = g_hooks.create_tex_ex
                       ? g_hooks.create_tex_ex(8, edge, edge, 6, lv, usage, fmt,
                                               g_hooks.user)
@@ -1132,8 +1237,9 @@ int TRT_GUEST_ABI dev_CreateCubeTexture(void*, u32 edge, u32 levels, u32 usage,
   if (hnd && hnd < 65536u && !gpu_at(hnd)) {
     gpu_bind(hnd, 8, edge, edge, 6, lv, 0, usage, fmt, 0);
   }
+  d9_attach_charge(hnd, TRT_GPU_CLASS_TEXTURE, footprint);
   d9_obj* o = obj_alloc(g_cube9_vtbl, hnd, 8, edge, edge, fmt);
-  if (!o) return D3DERR_NOTIMPL_;
+  if (!o) { d9_rollback_create(hnd); return D3DERR_NOTIMPL_; }
   o->sub_face = 6;
   o->sub_level = lv;
   *out = o;
@@ -1143,11 +1249,18 @@ int TRT_GUEST_ABI dev_CreateVertexBuffer(void*, u32 bytes, u32 usage, u32 fvf,
                                          u32 pool, void** out, void** handle) {
   (void)pool; (void)handle;
   if (!out) return D3DERR_INVALIDCALL_;
+  *out = nullptr;
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_BUFFER, bytes, "CreateVertexBuffer"))
+    return D3DERR_OUTOFVIDEOMEMORY_;
   const u32 hnd = g_hooks.create_buf
                       ? g_hooks.create_buf(bytes, 0, g_hooks.user)
                       : gpu_alloc(2, 0, 0, 1, bytes, usage, fvf);
+  if (hnd && hnd < 65536u && !gpu_at(hnd)) {
+    gpu_bind(hnd, 2, 0, 0, 1, 1, bytes, usage, fvf, 0);
+  }
+  d9_attach_charge(hnd, TRT_GPU_CLASS_BUFFER, bytes);
   d9_obj* o = obj_alloc(g_vb9_vtbl, hnd, 2);
-  if (!o) return D3DERR_NOTIMPL_;
+  if (!o) { d9_rollback_create(hnd); return D3DERR_NOTIMPL_; }
   *out = o;
   return D3D_OK_;
 }
@@ -1155,17 +1268,21 @@ int TRT_GUEST_ABI dev_CreateIndexBuffer(void*, u32 bytes, u32 usage, u32 fmt,
                                         u32 pool, void** out, void** handle) {
   (void)pool; (void)handle;
   if (!out) return D3DERR_INVALIDCALL_;
+  *out = nullptr;
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_BUFFER, bytes, "CreateIndexBuffer"))
+    return D3DERR_OUTOFVIDEOMEMORY_;
   const u32 hnd = g_hooks.create_buf
                       ? g_hooks.create_buf(bytes, 1, g_hooks.user)
                       : gpu_alloc(3, 0, 0, 1, bytes, usage, fmt);
   if (hnd && hnd < 65536u && !gpu_at(hnd)) {
     gpu_bind(hnd, 3, 0, 0, 1, 1, bytes, usage, fmt, 0);
   }
+  d9_attach_charge(hnd, TRT_GPU_CLASS_BUFFER, bytes);
   if (g_hooks.set_index_fmt && hnd) {
     g_hooks.set_index_fmt(hnd, fmt == 102u ? 1u : 0u, g_hooks.user);
   }
   d9_obj* o = obj_alloc(g_ib9_vtbl, hnd, 3, 0, 0, fmt);
-  if (!o) return D3DERR_NOTIMPL_;
+  if (!o) { d9_rollback_create(hnd); return D3DERR_NOTIMPL_; }
   *out = o;
   return D3D_OK_;
 }
@@ -1174,6 +1291,11 @@ int TRT_GUEST_ABI dev_CreateRenderTarget(void*, u32 w, u32 h, u32 fmt, u32 multi
                                          void** handle) {
   (void)multi; (void)msq; (void)windowed; (void)handle;
   if (!out) return D3DERR_INVALIDCALL_;
+  *out = nullptr;
+  const u64 footprint = d9_tex_footprint(w, h, 1, 1, 1, fmt);
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_SURFACE, footprint,
+                           "CreateRenderTarget"))
+    return D3DERR_OUTOFVIDEOMEMORY_;
   const u32 hnd = g_hooks.create_tex
                       ? g_hooks.create_tex(w, h, 1, 1 /*RENDERTARGET*/, fmt,
                                            g_hooks.user)
@@ -1181,8 +1303,9 @@ int TRT_GUEST_ABI dev_CreateRenderTarget(void*, u32 w, u32 h, u32 fmt, u32 multi
   if (hnd && hnd < 65536u && !gpu_at(hnd)) {
     gpu_bind(hnd, 4, w, h, 1, 1, 0, 1 /*RENDERTARGET*/, fmt, 0);
   }
+  d9_attach_charge(hnd, TRT_GPU_CLASS_SURFACE, footprint);
   d9_obj* o = obj_alloc(g_surf9_vtbl, hnd, 4, w, h, fmt);
-  if (!o) return D3DERR_NOTIMPL_;
+  if (!o) { d9_rollback_create(hnd); return D3DERR_NOTIMPL_; }
   *out = o;
   return D3D_OK_;
 }
@@ -1192,12 +1315,21 @@ int TRT_GUEST_ABI dev_CreateDepthStencilSurface(void*, u32 w, u32 h,
                                                 void** out) {
   (void)multi; (void)msq; (void)discard; (void)zenable;
   if (!out) return D3DERR_INVALIDCALL_;
+  *out = nullptr;
+  const u64 footprint = d9_tex_footprint(w, h, 1, 1, 1, fmt);
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_SURFACE, footprint,
+                           "CreateDepthStencilSurface"))
+    return D3DERR_OUTOFVIDEOMEMORY_;
   const u32 hnd = g_hooks.create_tex
                       ? g_hooks.create_tex(w, h, 1, 2u /*DEPTHSTENCIL*/, fmt,
                                            g_hooks.user)
                       : gpu_alloc(4, w, h, 1, 0, 2u, fmt);
+  if (hnd && hnd < 65536u && !gpu_at(hnd)) {
+    gpu_bind(hnd, 4, w, h, 1, 1, 0, 2u /*DEPTHSTENCIL*/, fmt, 0);
+  }
+  d9_attach_charge(hnd, TRT_GPU_CLASS_SURFACE, footprint);
   d9_obj* o = obj_alloc(g_surf9_vtbl, hnd, 4, w, h, fmt);
-  if (!o) return D3DERR_NOTIMPL_;
+  if (!o) { d9_rollback_create(hnd); return D3DERR_NOTIMPL_; }
   *out = o;
   return D3D_OK_;
 }
@@ -1205,11 +1337,20 @@ int TRT_GUEST_ABI dev_CreateOffscreenPlainSurface(void*, u32 w, u32 h, u32 fmt,
                                                   u32 pool, void** out, void**) {
   (void)pool;
   if (!out || !w || !h) return D3DERR_INVALIDCALL_;
+  *out = nullptr;
   const u32 pitch = (u32)trt_d3d9_row_pitch(w, fmt);
+  const u64 footprint = (u64)pitch * (u64)h;
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_SURFACE, footprint,
+                           "CreateOffscreenPlainSurface"))
+    return D3DERR_OUTOFVIDEOMEMORY_;
   d9_obj* o = obj_alloc(g_offscreen_surf9_vtbl, 0, 4, w, h, fmt);
-  if (!o) return D3DERR_NOTIMPL_;
+  if (!o) {
+    trt_mem_budget_discharge_gpu(TRT_GPU_CLASS_SURFACE, footprint);
+    return D3DERR_NOTIMPL_;
+  }
   auto* cpu = new d9_surf_cpu();
   cpu->w = w; cpu->h = h; cpu->depth = 1; cpu->pitch = pitch; cpu->fmt = fmt;
+  cpu->charged = footprint;
   cpu->pixels.resize((size_t)pitch * h, 0);
   o->extra = cpu;
   *out = o;
@@ -1232,14 +1373,26 @@ int TRT_GUEST_ABI dev_CreateShaderCommon(u32 is_ps, const u32* code, void** out)
       (g_hooks.create_shader && hnd == 0)) {
     if (trt_telemetry_gfx_shader_fail) trt_telemetry_gfx_shader_fail();
   }
+  const u64 footprint =
+      (u64)bytes + (pd && pd->output ? (u64)pd->output_len : 0);
+  if (!d9_charge_or_refuse(TRT_GPU_CLASS_SHADER, footprint,
+                           is_ps ? "CreatePixelShader"
+                                 : "CreateVertexShader")) {
+    if (g_hooks.release && hnd) g_hooks.release(hnd, g_hooks.user);
+    if (pd) MOJOSHADER_freeParseData(pd);
+    *out = nullptr;
+    return D3DERR_OUTOFVIDEOMEMORY_;
+  }
   d9_obj* o = obj_alloc(is_ps ? g_ps9_vtbl : g_vs9_vtbl, hnd, is_ps ? 6u : 5u);
   if (!o) {
+    trt_mem_budget_discharge_gpu(TRT_GPU_CLASS_SHADER, footprint);
     if (pd) MOJOSHADER_freeParseData(pd);
     return D3DERR_NOTIMPL_;
   }
   auto* sb = new d9_shader_blob();
   sb->bytecode.assign(code, code + (bytes / 4u));
   sb->parsed = pd;
+  sb->charged = footprint;
   o->extra = sb;
   *out = o;
   return D3D_OK_;
@@ -1794,7 +1947,20 @@ u32 TRT_GUEST_ABI dev_GetAvailableTextureMem(void*) {
   if (avail > 0x7F000000ULL) avail = 0x7F000000ULL;
   return (u32)avail;
 }
-int TRT_GUEST_ABI dev_EvictManagedResources(void*) { return D3D_OK_; }
+int TRT_GUEST_ABI dev_EvictManagedResources(void*) {
+  // Managed resources here are guest-owned objects (no separate managed
+  // pool to discard), so the honest eviction is the governor's cache
+  // evictors (mapped views, FMOD PCM, Vulkan shader cache): real bytes
+  // freed, counted, and logged — not a silent no-op success.
+  const u64 reclaimed = trt_mem_budget_pressure_evict_now(90);
+  char line[128];
+  snprintf(line, sizeof(line),
+           "d3d9: EvictManagedResources reclaimed %llu KB via governor "
+           "cache evictors",
+           (unsigned long long)(reclaimed / 1024ULL));
+  trt_core_log(line);
+  return D3D_OK_;
+}
 int TRT_GUEST_ABI dev_GetDisplayMode(void*, u32 swapchain, void* out) {
   (void)swapchain;
   return d9_GetAdapterDisplayMode(nullptr, 0, out);
