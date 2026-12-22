@@ -15,6 +15,7 @@ extern "C" {
 int trt_bridge_register_kernel32(void);
 int trt_bridge_register_user32(void);
 int trt_bridge_register_ddraw(void);
+int trt_bridge_register_gdi(void);
 // telemetry_present.h (backend ids: 4 = ddraw)
 void trt_telemetry_note_present_backend(int backend, int hr, u32 w, u32 h);
 int trt_telemetry_take_present_source(void);
@@ -119,7 +120,7 @@ int g_last_present_seq = 0;
 bool g_order_ok = true;
 u32* g_tex = nullptr;
 u32 g_tex_w = 0, g_tex_h = 0;
-u32 g_presented_px0[32];
+u32 g_presented_px0[64];
 int g_presented_n = 0;
 
 int failures = 0;
@@ -146,6 +147,7 @@ int main(int argc, char** argv) {
   trt_bridge_register_kernel32();
   trt_bridge_register_user32();
   trt_bridge_register_ddraw();
+  trt_bridge_register_gdi();  // surface GetDC draws through gdi32
 
   // observe the presentation path the host backend binds on console
   d3d9_hooks hk{};
@@ -182,7 +184,7 @@ int main(int argc, char** argv) {
           g_last_upload_seq < g_last_draw_seq && g_last_draw_seq < seq))
       g_order_ok = false;
     g_last_present_seq = seq;
-    if (g_presented_n < 32)
+    if (g_presented_n < 64)
       g_presented_px0[g_presented_n++] = g_tex ? g_tex[0] : 0;
     // act as the real host backend: consume the source tag and report
     // the completed present to telemetry
@@ -283,6 +285,55 @@ int main(int argc, char** argv) {
     trt_telemetry_present_breakdown(by, nullptr, nullptr, nullptr);
     CHECK(by[4] == (u64)k_want_n,
           "telemetry: ddraw bucket == real presents");
+  }
+
+  // Phase 3 (slice 5): GetDC GDI drawing lands in the surface and
+  // presents; gamma ramp applies in the present upload; overlays
+  // composite in z-order. Exact present count + front-pixel sequence
+  // pins immediate-present-on-show/gamma and composite order.
+  {
+    const int presents_before = g_present_count;
+    const int presented_before = g_presented_n;
+    const u64 ret3 = win64_call(img->base + img->entry_rva, 2, 0, 0);
+    printf("  guest phase3 returned 0x%llx (want 0x3f)\n",
+           (unsigned long long)ret3);
+    CHECK(ret3 == 0x3Fu,
+          "slice5: GetDC/formats/gamma/overlay/key-alpha/zorder");
+    static const u32 k_want3[] = {
+        0xFF000000u,  // fill black
+        0xFFFF0000u,  // Flip: GetDC SetPixel red presented
+        0xFF804020u,  // gamma test color, identity ramp
+        0xFF7F4020u,  // SetGammaRamp invert-red: immediate present
+        0xFF7F4020u,  // Flip under inverted ramp
+        0xFF804020u,  // identity ramp restored: immediate present
+        0xFF0000FFu,  // primary blue under overlay
+        0xFFFF0000u,  // UpdateOverlay SHOW red: immediate composite
+        0xFF0000FFu,  // SetOverlayPosition away: blue again
+        0xFF0000FFu,  // Flip, overlay still away
+        0xFFFF0000u,  // SetOverlayPosition back to origin
+        0xFF00FF00u,  // src-colorkey overlay, green corner survives
+        0xFF8080FFu,  // constant-alpha 128 white over blue
+        0xFF0000FFu,  // HIDE: blue again
+        0xFFFF0000u,  // z-order: overlay A shown
+        0xFF00FF00u,  // overlay B shown in front
+        0xFFFF0000u,  // A SENDTOFRONT
+        0xFF00FF00u,  // B INSERTINFRONTOF A
+        0xFF00FF00u,  // A hidden, B still front
+        0xFF0000FFu,  // B hidden, blue primary
+    };
+    const int k_want3_n = (int)(sizeof(k_want3) / sizeof(k_want3[0]));
+    CHECK(g_present_count - presents_before == k_want3_n,
+          "slice5: exact present count");
+    bool px3_ok = g_presented_n - presented_before == k_want3_n;
+    for (int i = 0; px3_ok && i < k_want3_n; ++i)
+      if (g_presented_px0[presented_before + i] != k_want3[i]) px3_ok = false;
+    if (!px3_ok) {
+      printf("  phase3 presented px0:");
+      for (int i = presented_before; i < g_presented_n; ++i)
+        printf(" %08x", g_presented_px0[i]);
+      printf("\n");
+    }
+    CHECK(px3_ok, "slice5: presented pixels (DC/gamma/overlay order)");
   }
 
   // Phase 2: remove the host backend. Flip/Unlock must fail named

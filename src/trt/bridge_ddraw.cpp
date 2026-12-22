@@ -54,8 +54,34 @@
 // Tiramisu identity at the real DDDEVICEIDENTIFIER2 offsets (vendor id
 // at +1032, zero -- no fake NVIDIA). GetCaps zero-fills the whole
 // DDCAPS the guest sized and claims only implemented bits.
+// GetDC / overlay / gamma (R16 slice 5): GetDC hands out a real GDI
+// DC record (the same record space user32 GetDC uses) whose raster
+// surface is synced in from the surface store at GetDC and synced
+// back at ReleaseDC, so GDI drawing (SetPixel/TextOut/Rectangle/...)
+// lands in the surface and presents on the next Flip/Unlock; format
+// conversion goes through the blit decode/encode pair (8bpp via the
+// palette, nearest-entry on the way back). A second GetDC is
+// DDERR_DCALREADYCREATED, Lock/Flip/Blt while a DC is out is
+// DDERR_WASSTILLDRAWING, ReleaseDC of a foreign DC is DDERR_NODC.
+// Overlays are software-composited into the present upload in
+// z-order (src/dest colorkey, constant-alpha, mirror, stretch);
+// UpdateOverlay SHOW/HIDE/position/z-order and SetGammaRamp attempt
+// an immediate present of the front store when a host backend exists
+// (a real upload+draw+present, counted) and otherwise store state
+// for the next Flip -- never a counted frame that did not run.
+// Unsupported overlay alpha/bob/autoflip/interleaved flags are named
+// DDERR_UNSUPPORTED with state unchanged; FOURCC/YUV overlay formats
+// stay DDERR_INVALIDPIXELFORMAT (no OVERLAYFOURCC cap). Gamma is
+// IDirectDrawGammaControl QI'd from the primary only, identity by
+// default, applied per-channel after overlay composite in the
+// present upload; DDSGR_CALIBRATE is named unsupported (no
+// CANCALIBRATEGAMMA cap). Caps claim GDI|OVERLAY|OVERLAYSTRETCH and
+// COLORCONTROLPRIMARY only because all three are now backed.
 #include "bridge_ddraw.h"
 #include "bridge_d3d9.h"
+#include "bridge_gdi.h"
+#include "bridge_user32.h"
+#include "gdi_raster.h"
 #include "images.h"
 #include "telemetry_present.h"
 #include "trt.h"
@@ -88,6 +114,8 @@ constexpr int DDERR_SURFACENOTATTACHED_ = (int)0x887601CC;  // 460
 constexpr int DDERR_NOTFLIPPABLE_ = (int)0x88760246;        // 582
 constexpr int DDERR_NOOVERLAYDEST_ = (int)0x88760242;       // 578
 constexpr int DDERR_INVALIDPIXELFORMAT_ = (int)0x88760091;  // 145
+constexpr int DDERR_NOTAOVERLAYSURFACE_ = (int)0x88760244; // 580
+constexpr int DDERR_DCALREADYCREATED_ = (int)0x8876026C;   // 620
 // DDSCAPS bits used here.
 constexpr u32 DDSCAPS_BACKBUFFER_ = 0x00000004;
 constexpr u32 DDSCAPS_COMPLEX_ = 0x00000008;
@@ -95,6 +123,46 @@ constexpr u32 DDSCAPS_FLIP_ = 0x00000010;
 constexpr u32 DDSCAPS_OFFSCREENPLAIN_ = 0x00000040;
 constexpr u32 DDSCAPS_PRIMARYSURFACE_ = 0x00000200;
 constexpr u32 DDSCAPS_PALETTE_ = 0x00000100;
+constexpr u32 DDSCAPS_OVERLAY_ = 0x00000080;
+constexpr u32 DDSCAPS_SYSTEMMEMORY_ = 0x00000800;
+// DDOVER flags (ddraw.h).
+constexpr u32 DDOVER_ALPHADEST_ = 0x00000001;
+constexpr u32 DDOVER_ALPHADESTCONSTOVERRIDE_ = 0x00000002;
+constexpr u32 DDOVER_ALPHADESTNEG_ = 0x00000004;
+constexpr u32 DDOVER_ALPHADESTSURFACEOVERRIDE_ = 0x00000008;
+constexpr u32 DDOVER_ALPHAEDGEBLEND_ = 0x00000010;
+constexpr u32 DDOVER_ALPHASRC_ = 0x00000020;
+constexpr u32 DDOVER_ALPHASRCCONSTOVERRIDE_ = 0x00000040;
+constexpr u32 DDOVER_ALPHASRCNEG_ = 0x00000080;
+constexpr u32 DDOVER_ALPHASRCSURFACEOVERRIDE_ = 0x00000100;
+constexpr u32 DDOVER_HIDE_ = 0x00000200;
+constexpr u32 DDOVER_KEYDEST_ = 0x00000400;
+constexpr u32 DDOVER_KEYDESTOVERRIDE_ = 0x00000800;
+constexpr u32 DDOVER_KEYSRC_ = 0x00001000;
+constexpr u32 DDOVER_KEYSRCOVERRIDE_ = 0x00002000;
+constexpr u32 DDOVER_SHOW_ = 0x00004000;
+constexpr u32 DDOVER_ADDDIRTYRECT_ = 0x00008000;
+constexpr u32 DDOVER_REFRESHDIRTYRECTS_ = 0x00010000;
+constexpr u32 DDOVER_REFRESHALL_ = 0x00020000;
+constexpr u32 DDOVER_DDFX_ = 0x00080000;
+constexpr u32 DDOVER_AUTOFLIP_ = 0x00100000;
+constexpr u32 DDOVER_BOB_ = 0x00200000;
+constexpr u32 DDOVER_OVERRIDEBOBWEAVE_ = 0x00400000;
+constexpr u32 DDOVER_INTERLEAVED_ = 0x00800000;
+constexpr u32 DDOVER_MIRRORLEFTRIGHT_ = 0x01000000;
+constexpr u32 DDOVER_MIRRORUPDOWN_ = 0x02000000;
+constexpr u32 DDOVER_UNSUPPORTED_ =
+    DDOVER_ALPHADEST_ | DDOVER_ALPHADESTCONSTOVERRIDE_ |
+    DDOVER_ALPHADESTNEG_ | DDOVER_ALPHADESTSURFACEOVERRIDE_ |
+    DDOVER_ALPHAEDGEBLEND_ | DDOVER_ALPHASRC_ | DDOVER_ALPHASRCNEG_ |
+    DDOVER_ALPHASRCSURFACEOVERRIDE_ | DDOVER_AUTOFLIP_ | DDOVER_BOB_ |
+    DDOVER_OVERRIDEBOBWEAVE_ | DDOVER_INTERLEAVED_;
+constexpr u32 DDOVER_KNOWN_ = DDOVER_UNSUPPORTED_ |
+    DDOVER_ALPHASRCCONSTOVERRIDE_ | DDOVER_HIDE_ | DDOVER_KEYDEST_ |
+    DDOVER_KEYDESTOVERRIDE_ | DDOVER_KEYSRC_ | DDOVER_KEYSRCOVERRIDE_ |
+    DDOVER_SHOW_ | DDOVER_ADDDIRTYRECT_ | DDOVER_REFRESHDIRTYRECTS_ |
+    DDOVER_REFRESHALL_ | DDOVER_DDFX_ | DDOVER_MIRRORLEFTRIGHT_ |
+    DDOVER_MIRRORUPDOWN_;
 // DDPCAPS bits (ddraw.h).
 constexpr u32 DDPCAPS_4BIT_ = 0x00000001;
 constexpr u32 DDPCAPS_8BITENTRIES_ = 0x00000002;
@@ -182,7 +250,8 @@ extern "C" {
 struct dd_obj {
   const void** vtbl;
   u32 refcount;
-  u32 kind;  // 1 = DirectDraw, 2 = surface, 3 = clipper, 4 = palette
+  u32 kind;  // 1 = DirectDraw, 2 = surface, 3 = clipper, 4 = palette,
+             // 5 = gamma control (gamma_surf = its primary)
   // surface state
   u8* pixels;
   u32 w, h, bpp;     // bpp = bytes per pixel (1, 2, 3 or 4)
@@ -204,6 +273,21 @@ struct dd_obj {
   u32 cliplist_changed;
   dd_obj* clipper;    // surface only; retained
   dd_obj* palette;    // surface only; retained
+  void* dc_hdc;       // surface only: outstanding GetDC DC, or nullptr
+  // overlay state (surface with DDSCAPS_OVERLAY)
+  dd_obj* ov_dest;    // retained destination (usually the primary)
+  i32 ov_src[4];      // src rect l,t,r,b
+  i32 ov_dst[4];      // dst rect l,t,r,b
+  u32 ov_visible;
+  u32 ov_alpha;       // constant alpha 0..255, 255 = opaque
+  u32 ov_ks_lo, ov_ks_hi, ov_ks_set;
+  u32 ov_kd_lo, ov_kd_hi, ov_kd_set;
+  u32 ov_mirror_lr, ov_mirror_ud;
+  u32 ov_dirty;       // dirty-rect count (composite is whole-surface)
+  // gamma state (primary surface): DDGAMMARAMP red/green/blue x256
+  u16 gamma[3 * 256];
+  u32 gamma_set;
+  dd_obj* gamma_surf;  // kind 5 only; retained
   // palette state (kind 4): 256 PALETTEENTRYs, bytes R,G,B,peFlags
   u32 pal_caps;       // DDPCAPS the palette was created with
   u8 pal_entries[256 * 4];
@@ -215,6 +299,22 @@ dd_obj* g_surf[k_max_surf];  // raw pointers; freed on Release
 
 // the primary surface singleton (created lazily on first CreateSurface)
 dd_obj* g_primary = nullptr;
+
+// Visible-capable overlays in back-to-front z-order (last = front).
+// Registered on first successful UpdateOverlay, removed on Release.
+constexpr u32 k_max_overlays = 16;
+dd_obj* g_overlays[k_max_overlays];
+u32 g_overlay_count = 0;
+namespace {
+void dd_dc_teardown(dd_obj* s);      // sync back + free outstanding DC
+void dd_overlay_detach(dd_obj* s);   // unregister + drop ov_dest
+u32 dd_visible_overlays() {
+  u32 n = 0;
+  for (u32 i = 0; i < g_overlay_count; ++i)
+    if (g_overlays[i]->ov_visible) ++n;
+  return n;
+}
+}  // namespace
 
 // ---- DDSURFACEDESC layout, keyed by dwSize (R16 slice 4) ----
 // Common head on every layout: dwSize+0 dwFlags+4 dwHeight+8
@@ -280,6 +380,8 @@ static dd_obj* g_dd = nullptr;  // the one DirectDraw object (DD7 vtbl)
 extern const void* g_dd7_vtbl[30];
 extern const void* g_dds7_vtbl[49];
 extern const void* g_dds1_vtbl[23];
+extern const void* g_ddgamma_vtbl[5];
+u32 TRT_GUEST_ABI dd_AR(void* self);  // defined with IUnknown below
 
 // forward: surface helpers
 namespace {
@@ -323,14 +425,33 @@ static dd_obj* dd_ensure_dd() {
 // GammaControl, Palette, garbage) is E_NOINTERFACE with *ppv=null --
 // handing back the same vtable for a foreign IID made the guest call
 // ddraw functions through foreign slots. (Palette QI is real since
-// slice 2; GammaControl/IDirect3D7 stay E_NOINTERFACE.)
+// slice 2; GammaControl is real since slice 5, from the primary
+// surface only; IDirect3D7 stays E_NOINTERFACE.)
 int TRT_GUEST_ABI dd_QI(void* self, const void* iid, void** ppv) {
   if (!ppv) return DDERR_INVALIDPARAM_;
   *ppv = nullptr;
   dd_obj* o = (dd_obj*)self;
   if (!o || !iid) return DDERR_INVALIDPARAM_;
   bool ok = iid_is_iunknown(iid);
-  if (!ok && o->kind == 1) {
+  static const u8 k_gamma[8] = {0xAD,0x7A,0x00,0xC0,0x4F,0xC2,0x9B,0x4E};
+  const bool want_gamma =
+      guid_eq(iid, 0x69C11C3E, 0xB46B, 0x11D1, k_gamma);
+  if (want_gamma && o->kind == 2 && o->is_primary) {
+    // A fresh gamma-control object bound to this primary (retained);
+    // the ramp itself lives on the primary so it survives the
+    // control object's Release, like the DAC state it models.
+    dd_obj* g = (dd_obj*)calloc(1, sizeof(dd_obj));
+    if (!g) return DDERR_OUTOFMEMORY_;
+    g->vtbl = g_ddgamma_vtbl;
+    g->refcount = 1;
+    g->kind = 5;
+    dd_AR(o);
+    g->gamma_surf = o;
+    *ppv = g;
+    return DD_OK_;
+  }
+  if (!ok && o->kind == 5) ok = want_gamma;
+  else if (!ok && o->kind == 1) {
     static const u8 k_dd[8] = {0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
     static const u8 k_dd2[8] = {0xA2,0xDE,0x00,0xAA,0x00,0xB9,0x33,0x56};
     static const u8 k_dd4[8] = {0x8C,0x4A,0x00,0xC0,0x4F,0xD9,0x30,0xC5};
@@ -377,11 +498,18 @@ u32 TRT_GUEST_ABI dd_Rel(void* self) {
     free(o);
     return 0;
   }
+  if (o->kind == 5) {
+    if (o->gamma_surf) dd_Rel(o->gamma_surf);
+    free(o);
+    return 0;
+  }
   if (o->kind == 2) {
     // The live primary (and the DD singleton) live for the process:
     // refcount 0 keeps the object, AddRef revives it. A replaced
     // primary is no longer g_primary and frees normally below.
     if (o == g_primary) return 0;
+    dd_dc_teardown(o);       // sync back + free an outstanding DC
+    dd_overlay_detach(o);    // unregister + drop the overlay dest
     if (o->clipper) dd_Rel(o->clipper);
     if (o->palette) dd_Rel(o->palette);
     dd_obj* att = o->attached;
@@ -563,6 +691,11 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
   const u32 w = d[3];
   const u32 caps0 = *(const u32*)((const u8*)desc + lay.caps_off);
   const int is_primary = (caps0 & DDSCAPS_PRIMARYSURFACE_) ? 1 : 0;
+  const bool is_overlay = (caps0 & DDSCAPS_OVERLAY_) != 0;
+  // An overlay is composited over a destination; it cannot BE the
+  // primary. FOURCC/YUV overlay formats are rejected by the pixel-
+  // format check below (DDERR_INVALIDPIXELFORMAT, no OVERLAYFOURCC).
+  if (is_overlay && is_primary) return DDERR_INVALIDCAPS_;
 
   // Flip chain validation: FLIP requires COMPLEX, and a complex
   // flipping surface carries 1..3 backbuffers (dwBackBufferCount is
@@ -642,7 +775,9 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
   dd_obj* tail = s;
   for (u32 i = 0; i < back_count; ++i) {
     dd_obj* back = make_surface(
-        DDSCAPS_BACKBUFFER_ | DDSCAPS_FLIP_ | DDSCAPS_COMPLEX_, 0);
+        DDSCAPS_BACKBUFFER_ | DDSCAPS_FLIP_ | DDSCAPS_COMPLEX_ |
+            (is_overlay ? DDSCAPS_OVERLAY_ : 0u),
+        0);
     if (!back) {
       // unwind the partial chain; nothing was handed out yet
       dd_obj* cur = s;
@@ -682,8 +817,9 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
     for (u32 i = 0; i < k_max_surf; ++i)
       if (!g_surf[i]) { g_surf[i] = s; break; }
     char line[128];
-    snprintf(line, sizeof(line), "ddraw: offscreen surface %ux%u %u-bpp",
-             s->w, s->h, s->bpp * 8);
+    snprintf(line, sizeof(line), "ddraw: %s surface %ux%u %u-bpp",
+             is_overlay ? "overlay" : "offscreen", s->w, s->h,
+             s->bpp * 8);
     log_line(line);
   }
   *out_surf = (void**)s;
@@ -748,14 +884,25 @@ int TRT_GUEST_ABI dd_EnumDisplayModes(void*, u32 flags, void* filter,
 int TRT_GUEST_ABI dd_EnumSurfaces(void*, u32, void*, void*, void*) {
   return DD_OK_;
 }
-int TRT_GUEST_ABI dd_FlipToGDISurface(void*) { return DD_OK_; }
+int TRT_GUEST_ABI dd_FlipToGDISurface(void*) {
+  // The GDI surface is the primary front store in this bridge (GetDC
+  // syncs through it), so flipping to it is a no-op when a primary
+  // exists and a named failure when none does -- never fake-OK.
+  return g_primary ? DD_OK_ : DDERR_NOTFOUND_;
+}
 int TRT_GUEST_ABI dd_GetCaps(void*, void* caps, void* hel_caps) {
   // DDCAPS: dwSize at +0, dwCaps at +4, dwCaps2 at +8, dwPalCaps at
   // +24. Zero-fill the whole struct at the size the guest declared
   // (no guest garbage left in fields we do not claim), then set only
-  // implemented bits. Truthful caps (slice 3): BLT, BLTSTRETCH,
-  // PALETTE, COLORKEY, BLTCOLORFILL, CANCLIP, CANBLTSYSMEM. GDI
-  // dropped until GetDC is real (slice 5); no OVERLAY/ALPHA/Z claims.
+  // implemented bits. Truthful caps: BLT, BLTSTRETCH, PALETTE,
+  // COLORKEY, BLTCOLORFILL, CANCLIP, CANBLTSYSMEM (slice 3) plus
+  // GDI, OVERLAY, OVERLAYSTRETCH (slice 5, software composite; no
+  // OVERLAYFOURCC -- YUV overlays are named at CreateSurface -- and
+  // no OVERLAYCANTCLIP: the composite clips). dwCaps2 claims only
+  // COLORCONTROLPRIMARY (gamma ramp on the primary); calibration,
+  // color-control-overlay, autoflip and bob stay clear because they
+  // are named-unsupported. dwCKeyCaps/dwFXCaps claim exactly the
+  // blt+overlay colorkey/mirror/stretch the software paths do.
   // The HEL caps, when asked for, are honestly all-zero: there is no
   // separate emulation layer to claim capabilities for.
   auto fill = [](void* c, bool driver) -> bool {
@@ -766,10 +913,37 @@ int TRT_GUEST_ABI dd_GetCaps(void*, void* caps, void* hel_caps) {
     memset(c, 0, size);
     p[0] = size;
     if (!driver) return true;
-    p[1] = 0x94408240;  // dwCaps: BLT(0x40)|BLTSTRETCH(0x200)|
-                        //        PALETTE(0x8000)|COLORKEY(0x400000)|
+    p[1] = 0x9440CE40;  // dwCaps: BLT(0x40)|BLTSTRETCH(0x200)|
+                        //        GDI(0x400)|OVERLAY(0x800)|
+                        //        OVERLAYSTRETCH(0x4000)|PALETTE(0x8000)|
+                        //        COLORKEY(0x400000)|
                         //        BLTCOLORFILL(0x4000000)|CANCLIP(0x10000000)|
                         //        CANBLTSYSMEM(0x80000000)
+    const u32 words = size / 4;
+    if (words > 2) p[2] = 0x00000080;  // dwCaps2: COLORCONTROLPRIMARY
+    if (words > 3)
+      p[3] = 0x00006633;  // dwCKeyCaps: DESTBLT|DESTBLTCLRSPACE|
+                          // DESTOVERLAY|DESTOVERLAYCLRSPACE|SRCBLT|
+                          // SRCBLTCLRSPACE|SRCOVERLAY|SRCOVERLAYCLRSPACE
+    if (words > 4)
+      p[4] = 0x000000C0u | 0x00001400u | 0x00014000u |  // dwFXCaps:
+             0x00280000u | 0x02800000u | 0x18000000u;   // blt mirror/
+      // shrink/stretch + overlay shrink/stretch/mirror (see header)
+    if (words > 11) p[11] = 0x00000800;  // dwAlphaOverlayConstBitDepths: DDBD_8
+    if (words > 17) p[17] = k_max_overlays;      // dwMaxVisibleOverlays
+    if (words > 18) p[18] = dd_visible_overlays();  // dwCurrVisibleOverlays
+    if (words > 33)
+      p[33] = DDSCAPS_PRIMARYSURFACE_ | DDSCAPS_OVERLAY_ |
+              DDSCAPS_OFFSCREENPLAIN_ | DDSCAPS_FLIP_ | DDSCAPS_COMPLEX_ |
+              DDSCAPS_BACKBUFFER_ | DDSCAPS_PALETTE_ |
+              DDSCAPS_SYSTEMMEMORY_;  // ddsCaps (system-memory surfaces)
+    // Overlay stretch factors (x1000): the software composite scales
+    // arbitrarily; claim a wide honest range. The field index moves
+    // with the DDCAPS version the guest sized: DDSCAPS2 layouts
+    // (>=328 bytes) put dwMinOverlayStretch at word 37, the DX3
+    // layout (316) at word 34.
+    if (size >= 328 && words > 38) { p[37] = 100; p[38] = 16000; }
+    else if (size >= 316 && words > 35) { p[34] = 100; p[35] = 16000; }
     // dwPalCaps at +24: 8-bit palettes are real since slice 2, so
     // PALETTE above is no longer an overclaim.
     if (size >= 28)
@@ -866,9 +1040,22 @@ int TRT_GUEST_ABI dd_GetAvailableVidMem(void*, void* caps, u32* total,
   *free_ = 0;
   return DD_OK_;
 }
-int TRT_GUEST_ABI dd_GetSurfaceFromDC(void*, u32, void** out) {
-  if (out) *out = nullptr;
-  return DDERR_NOTFOUND_;
+int TRT_GUEST_ABI dd_GetSurfaceFromDC(void*, void* hdc, void** out) {
+  if (!out) return DDERR_INVALIDPARAM_;
+  *out = nullptr;
+  if (!hdc) return DDERR_NOTFOUND_;
+  auto scan = [&](dd_obj* head) -> dd_obj* {
+    for (dd_obj* s = head; s; s = s->attached)
+      if (s->dc_hdc == hdc) return s;
+    return nullptr;
+  };
+  dd_obj* found = scan(g_primary);
+  for (u32 i = 0; !found && i < k_max_surf; ++i)
+    if (g_surf[i]) found = scan(g_surf[i]);
+  if (!found) return DDERR_NOTFOUND_;
+  dd_AR(found);
+  *out = found;
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dd_RestoreAllSurfaces(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dd_TestCooperativeLevel(void*) { return DD_OK_; }
@@ -915,7 +1102,19 @@ int TRT_GUEST_ABI dds_AddAttachedSurface(void* self, void* other_obj) {
   }
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_AddOverlayDirtyRect(void*, void*) { return DD_OK_; }
+int TRT_GUEST_ABI dds_AddOverlayDirtyRect(void* self, void* rect) {
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2 || !(d->caps & DDSCAPS_OVERLAY_))
+    return DDERR_NOTAOVERLAYSURFACE_;
+  if (rect) {
+    const i32* r = (const i32*)rect;
+    if (r[2] <= r[0] || r[3] <= r[1]) return DDERR_INVALIDPARAM_;
+  }
+  // The composite redraws the whole overlay at the next present, so
+  // a dirty rect is recorded (and counted) but never narrows it.
+  ++d->ov_dirty;
+  return DD_OK_;
+}
 // ---- blt core (R16 slice 3) ----
 // Raw pixel access + mask-based format conversion. Same-format blits
 // copy raw bits (indices stay indices, exact 565 stays 565); cross-
@@ -1124,6 +1323,8 @@ int TRT_GUEST_ABI dds_Blt(void* self, void* dst_rect, void* src_obj,
   dd_obj* d = (dd_obj*)self;
   dd_obj* s = (dd_obj*)src_obj;
   if (!d || d->kind != 2 || !d->pixels) return DDERR_INVALIDPARAM_;
+  if (d->dc_hdc || (s && s->kind == 2 && s->dc_hdc))
+    return DDERR_WASSTILLDRAWING_;  // a DC is out on src or dst
   if (flags & DDBLT_UNSUPPORTED_) return DDERR_UNSUPPORTED_;
   if (flags & ~DDBLT_KNOWN_) return DDERR_UNSUPPORTED_;
   dd_rect dr;
@@ -1185,6 +1386,7 @@ int TRT_GUEST_ABI dds_BltFast(void* self, u32 dx_u, u32 dy_u, void* src_obj,
   dd_obj* s = (dd_obj*)src_obj;
   if (!d || d->kind != 2 || !d->pixels || !s || s->kind != 2 || !s->pixels)
     return DDERR_INVALIDPARAM_;
+  if (d->dc_hdc || s->dc_hdc) return DDERR_WASSTILLDRAWING_;
   const u32 known = DDBLTFAST_SRCCOLORKEY_ | DDBLTFAST_DESTCOLORKEY_ |
                     DDBLTFAST_NOCOLORKEY_ | DDBLTFAST_WAIT_ |
                     DDBLTFAST_DONOTWAIT_;
@@ -1220,7 +1422,30 @@ int TRT_GUEST_ABI dds_DeleteAttachedSurface(void* self, u32,
 int TRT_GUEST_ABI dds_EnumAttachedSurfaces(void*, void*, void*) {
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_EnumOverlayZOrders(void*, u32, void*, u32, void*) {
+int TRT_GUEST_ABI dds_EnumOverlayZOrders(void* self, u32 flags, void* ctx,
+                                         void* cb) {
+  // Real signature: (dwFlags, lpContext, lpEnumSurfacesCallback);
+  // the callback receives (surface, desc, context) and returns
+  // DDENUMRET_OK=1 to continue / DDENUMRET_CANCEL=0 to stop.
+  // DDENUMOVERLAYZ_BACKTOFRONT=0, FRONTTOBACK=1. Only overlays
+  // whose destination is this surface are enumerated.
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2 || !cb || flags > 1) return DDERR_INVALIDPARAM_;
+  for (u32 n = 0; n < g_overlay_count; ++n) {
+    dd_obj* ov = g_overlays[flags == 1 ? (g_overlay_count - 1 - n) : n];
+    if (ov->ov_dest != d) continue;
+    u8 buf[136];
+    desc_layout lay;
+    desc_layout_for(136, &lay);
+    u32 pf[8];
+    pf_words(ov->bits, ov->rmask, ov->gmask, ov->bmask, ov->amask, pf);
+    desc_write(buf, lay, 0x0000100F, ov->h, ov->w, ov->pitch, 0, 0,
+               nullptr, ov->caps, pf);
+    const u64 cont = trt_call_guest(cb, (u64)(uintptr_t)ov,
+                                    (u64)(uintptr_t)buf,
+                                    (u64)(uintptr_t)ctx, 0);
+    if ((u32)cont == 0) return DD_OK_;  // DDENUMRET_CANCEL
+  }
   return DD_OK_;
 }
 namespace {
@@ -1270,6 +1495,74 @@ int present_store(dd_obj* src, dd_obj* pal) {
                        src, dd_read_raw(src, src->pixels, x, y), pal) |
                    0xFF000000u;
   }
+  // Software overlay composite (slice 5), back-to-front, into the
+  // upload only -- the primary store itself is never written, like
+  // hardware scanout. Dest colorkey tests the displayed front
+  // store's raw pixel; src colorkey tests the overlay's raw pixel.
+  for (u32 oi = 0; oi < g_overlay_count; ++oi) {
+    dd_obj* ov = g_overlays[oi];
+    if (!ov->ov_visible || !ov->pixels || !ov->ov_dest) continue;
+    if (ov->ov_dest != src && !ov->ov_dest->is_primary) continue;
+    const i64 dw = (i64)ov->ov_dst[2] - ov->ov_dst[0];
+    const i64 dh = (i64)ov->ov_dst[3] - ov->ov_dst[1];
+    const i64 sw = (i64)ov->ov_src[2] - ov->ov_src[0];
+    const i64 sh = (i64)ov->ov_src[3] - ov->ov_src[1];
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) continue;
+    const i64 x0 = ov->ov_dst[0] < 0 ? 0 : ov->ov_dst[0];
+    const i64 y0 = ov->ov_dst[1] < 0 ? 0 : ov->ov_dst[1];
+    const i64 x1 = ov->ov_dst[2] > (i32)src->w ? src->w : ov->ov_dst[2];
+    const i64 y1 = ov->ov_dst[3] > (i32)src->h ? src->h : ov->ov_dst[3];
+    for (i64 y = y0; y < y1; ++y) {
+      const i64 v = ov->ov_mirror_ud ? (ov->ov_dst[3] - 1 - y)
+                                     : (y - ov->ov_dst[1]);
+      const i64 sy = ov->ov_src[1] + v * sh / dh;
+      if (sy < 0 || sy >= ov->h) continue;
+      u32* dst_row = (u32*)bits + (size_t)y * src->w;
+      for (i64 x = x0; x < x1; ++x) {
+        const i64 u = ov->ov_mirror_lr ? (ov->ov_dst[2] - 1 - x)
+                                       : (x - ov->ov_dst[0]);
+        const i64 sx = ov->ov_src[0] + u * sw / dw;
+        if (sx < 0 || sx >= ov->w) continue;
+        const u32 raw = dd_read_raw(ov, ov->pixels, (u32)sx, (u32)sy);
+        if (ov->ov_ks_set && dd_key_hit(raw, ov->ov_ks_lo, ov->ov_ks_hi))
+          continue;
+        if (ov->ov_kd_set &&
+            !dd_key_hit(dd_read_raw(src, src->pixels, (u32)x, (u32)y),
+                        ov->ov_kd_lo, ov->ov_kd_hi))
+          continue;
+        const u32 argb =
+            dd_decode_argb(ov, raw, ov->palette) | 0xFF000000u;
+        if (ov->ov_alpha >= 255) {
+          dst_row[x] = argb;
+        } else if (ov->ov_alpha > 0) {
+          const u32 a = ov->ov_alpha, ia = 255 - a;
+          const u32 dst = dst_row[x];
+          const u32 r = (((argb >> 16) & 0xFF) * a +
+                         ((dst >> 16) & 0xFF) * ia) / 255;
+          const u32 g = (((argb >> 8) & 0xFF) * a +
+                         ((dst >> 8) & 0xFF) * ia) / 255;
+          const u32 b = ((argb & 0xFF) * a + (dst & 0xFF) * ia) / 255;
+          dst_row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+      }
+    }
+    ov->ov_dirty = 0;
+  }
+  // Gamma (slice 5): the primary's ramp, applied last like the DAC.
+  {
+    dd_obj* gs = (g_primary && g_primary->gamma_set) ? g_primary
+                 : (src->gamma_set ? src : nullptr);
+    if (gs) {
+      u32* px = (u32*)bits;
+      for (size_t i = 0; i < (size_t)src->w * src->h; ++i) {
+        const u32 v = px[i];
+        px[i] = 0xFF000000u |
+                ((u32)(gs->gamma[((v >> 16) & 0xFF)] >> 8) << 16) |
+                ((u32)(gs->gamma[256 + ((v >> 8) & 0xFF)] >> 8) << 8) |
+                (u32)(gs->gamma[512 + (v & 0xFF)] >> 8);
+      }
+    }
+  }
   hk->unlock(s_dd_tex, hk->user);
   struct dd_vtx { float x, y, z, rhw; u32 col; float u, v; };
   const float W = (float)(hk->width ? hk->width : src->w);
@@ -1310,7 +1603,8 @@ int TRT_GUEST_ABI dds_Flip(void* self, void* override_obj, u32) {
   for (dd_obj* cur = head; cur && count < 8; cur = cur->attached)
     members[count++] = cur;
   for (u32 i = 0; i < count; ++i)
-    if (members[i]->locked) return DDERR_WASSTILLDRAWING_;
+    if (members[i]->locked || members[i]->dc_hdc)
+      return DDERR_WASSTILLDRAWING_;
   // Which store becomes the new front: the override surface's, else
   // the caller's own if it is a backbuffer, else the next in chain
   // (or the front itself for a single-buffer primary).
@@ -1398,21 +1692,97 @@ int TRT_GUEST_ABI dds_GetColorKey(void* self, u32 flags, void* out) {
   }
   return DDERR_INVALIDPARAM_;
 }
+namespace {
+// Sync the DC raster back into the surface store (format-encoded).
+bool dd_dc_sync_back(dd_obj* s) {
+  if (!s || !s->dc_hdc || !s->pixels) return false;
+  const size_t n = (size_t)s->w * s->h;
+  u32* argb = (u32*)malloc(n * 4);
+  if (!argb) return false;
+  bool ok = trt_raster::export_argb(s->dc_hdc, (i32)s->w, (i32)s->h, argb);
+  if (ok) {
+    for (u32 y = 0; y < s->h; ++y)
+      for (u32 x = 0; x < s->w; ++x)
+        dd_write_raw(s, x, y,
+                     dd_encode_argb(s, argb[(size_t)y * s->w + x]));
+  }
+  free(argb);
+  return ok;
+}
+void dd_dc_teardown(dd_obj* s) {
+  if (!s || !s->dc_hdc) return;
+  dd_dc_sync_back(s);  // best effort: release must not strand the DC
+  trt_gdi_forget_dc(s->dc_hdc);
+  trt_user32_dc_release(s->dc_hdc);
+  s->dc_hdc = nullptr;
+}
+void dd_overlay_detach(dd_obj* s) {
+  if (!s) return;
+  for (u32 i = 0; i < g_overlay_count; ++i) {
+    if (g_overlays[i] != s) continue;
+    for (u32 j = i + 1; j < g_overlay_count; ++j)
+      g_overlays[j - 1] = g_overlays[j];
+    --g_overlay_count;
+    break;
+  }
+  s->ov_visible = 0;
+  if (s->ov_dest) {
+    dd_obj* dest = s->ov_dest;
+    s->ov_dest = nullptr;
+    dd_Rel(dest);
+  }
+}
+// Overlay/gamma changes are visible immediately on real hardware
+// (scanout), so attempt a real present of the front store. With no
+// host backend present_store fails named and counts nothing; the
+// stored state then applies at the next Flip/Unlock. The result is
+// deliberately not propagated: the state change itself succeeded.
+void dd_try_present_front() {
+  if (g_primary) (void)present_store(g_primary, g_primary->palette);
+}
+}  // namespace
 int TRT_GUEST_ABI dds_GetDC(void* self, void* hdc_out) {
-  // engines that mix GDI drawing need an HDC; the console has no GDI.
-  // Fail-visible: log it, return the error engines treat as "no GDI".
-  (void)self;
-  char line[80];
-  snprintf(line, sizeof(line), "ddraw: GetDC (no GDI on console)");
-  log_line(line);
-  if (hdc_out) *(void**)hdc_out = nullptr;
-  return DDERR_NODC_;
+  dd_obj* d = (dd_obj*)self;
+  if (!hdc_out) return DDERR_INVALIDPARAM_;
+  *(void**)hdc_out = nullptr;
+  if (!d || d->kind != 2 || !d->pixels) return DDERR_INVALIDPARAM_;
+  if (d->dc_hdc) return DDERR_DCALREADYCREATED_;
+  if (d->locked) return DDERR_WASSTILLDRAWING_;
+  void* hdc = trt_user32_dc_alloc();
+  if (!hdc) return DDERR_NODC_;
+  trt_gdi_surface_hint(hdc, (i32)d->w, (i32)d->h);
+  const size_t n = (size_t)d->w * d->h;
+  u32* argb = (u32*)malloc(n * 4);
+  bool ok = argb != nullptr;
+  if (ok) {
+    for (u32 y = 0; y < d->h; ++y)
+      for (u32 x = 0; x < d->w; ++x)
+        argb[(size_t)y * d->w + x] =
+            dd_decode_argb(d, dd_read_raw(d, d->pixels, x, y), d->palette) |
+            0xFF000000u;
+    ok = trt_raster::import_argb(hdc, (i32)d->w, (i32)d->h, argb);
+  }
+  free(argb);
+  if (!ok) {
+    trt_gdi_forget_dc(hdc);
+    trt_user32_dc_release(hdc);
+    log_line("ddraw: GetDC raster sync-in failed (DDERR_NODC)");
+    return DDERR_NODC_;
+  }
+  d->dc_hdc = hdc;
+  *(void**)hdc_out = hdc;
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetFlipStatus(void*, u32) { return DD_OK_; }
-int TRT_GUEST_ABI dds_GetOverlayPosition(void*, i32* x, i32* y) {
-  if (x) *x = 0;
-  if (y) *y = 0;
-  return DDERR_NOOVERLAYDEST_;
+int TRT_GUEST_ABI dds_GetOverlayPosition(void* self, i32* x, i32* y) {
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2 || !(d->caps & DDSCAPS_OVERLAY_))
+    return DDERR_NOTAOVERLAYSURFACE_;
+  if (!x || !y) return DDERR_INVALIDPARAM_;
+  if (!d->ov_dest) return DDERR_NOOVERLAYDEST_;
+  *x = d->ov_dst[0];
+  *y = d->ov_dst[1];
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetPalette(void* self, void** out) {
   if (!out) return DDERR_INVALIDPARAM_;
@@ -1477,7 +1847,7 @@ int TRT_GUEST_ABI dds_Lock(void* self, void*, void* desc_out, u32, void*) {
   // named and leaves the surface unlocked, not half-locked.
   if (!desc_layout_for(*(const u32*)desc_out, &lay))
     return DDERR_INVALIDPARAM_;
-  if (d->locked) return DDERR_WASSTILLDRAWING_;
+  if (d->locked || d->dc_hdc) return DDERR_WASSTILLDRAWING_;
   d->locked = 1;
   u32 backs = 0;
   for (dd_obj* cur = d->attached; cur; cur = cur->attached) ++backs;
@@ -1489,7 +1859,19 @@ int TRT_GUEST_ABI dds_Lock(void* self, void*, void* desc_out, u32, void*) {
              d->pixels, d->caps, pf);
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_ReleaseDC(void*, void*) { return DD_OK_; }
+int TRT_GUEST_ABI dds_ReleaseDC(void* self, void* hdc) {
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2 || !hdc || d->dc_hdc != hdc) return DDERR_NODC_;
+  const bool ok = dd_dc_sync_back(d);
+  trt_gdi_forget_dc(hdc);
+  trt_user32_dc_release(hdc);
+  d->dc_hdc = nullptr;
+  if (!ok) {
+    log_line("ddraw: ReleaseDC raster sync-out failed (DDERR_NODC)");
+    return DDERR_NODC_;
+  }
+  return DD_OK_;
+}
 int TRT_GUEST_ABI dds_Restore(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dds_SetClipper(void* self, void* clip) {
   dd_obj* o = (dd_obj*)self;
@@ -1516,8 +1898,19 @@ int TRT_GUEST_ABI dds_SetColorKey(void* self, u32 flags, void* ck_arg) {
   }
   return any ? DD_OK_ : DDERR_INVALIDPARAM_;
 }
-int TRT_GUEST_ABI dds_SetOverlayPosition(void*, i32, i32) {
-  return DDERR_NOOVERLAYDEST_;
+int TRT_GUEST_ABI dds_SetOverlayPosition(void* self, i32 x, i32 y) {
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2 || !(d->caps & DDSCAPS_OVERLAY_))
+    return DDERR_NOTAOVERLAYSURFACE_;
+  if (!d->ov_dest) return DDERR_NOOVERLAYDEST_;
+  const i32 w = d->ov_dst[2] - d->ov_dst[0];
+  const i32 h = d->ov_dst[3] - d->ov_dst[1];
+  d->ov_dst[0] = x;
+  d->ov_dst[1] = y;
+  d->ov_dst[2] = x + w;
+  d->ov_dst[3] = y + h;
+  if (d->ov_visible) dd_try_present_front();
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dds_SetPalette(void* self, void* pal_obj) {
   dd_obj* d = (dd_obj*)self;
@@ -1534,6 +1927,7 @@ int TRT_GUEST_ABI dds_SetPalette(void* self, void* pal_obj) {
 int TRT_GUEST_ABI dds_Unlock(void* self, void*) {
   dd_obj* d = (dd_obj*)self;
   if (!d) return DDERR_INVALIDPARAM_;
+  if (d->dc_hdc && !d->locked) return DDERR_WASSTILLDRAWING_;
   d->locked = 0;
   // Unlock on the primary = the frame is complete: upload + draw +
   // present through the same path as Flip. No host backend means a
@@ -1544,14 +1938,183 @@ int TRT_GUEST_ABI dds_Unlock(void* self, void*) {
                                                     : nullptr));
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_UpdateOverlay(void*, void*, void*, u32, void*) {
-  return E_NOTIMPL_DD;
+namespace {
+// DDOVERLAYFX layout by dwSize: x86 sizeof=64 (alphaSrcConst +32,
+// dckDest +40, dckSrc +48, dwDDFX +56), x64 sizeof=80 (the two
+// surface-pointer unions widen: alphaSrcConst +36, dckDest +56,
+// dckSrc +64, dwDDFX +72). dwSize 0 is the x64 guest layout.
+struct dd_ovfx {
+  u32 alpha_src = 255;
+  u32 dck_lo = 0, dck_hi = 0, sck_lo = 0, sck_hi = 0;
+  u32 ddfx = 0;
+};
+bool dd_parse_ovfx(const void* fx, dd_ovfx* out) {
+  if (!fx) return false;
+  const u8* f = (const u8*)fx;
+  const u32 size = *(const u32*)f;
+  u32 a_depth_off, a_off, dck_off, sck_off, ddfx_off;
+  if (size == 0 || size >= 80) {
+    a_depth_off = 32; a_off = 36; dck_off = 56; sck_off = 64; ddfx_off = 72;
+  } else if (size == 64) {
+    a_depth_off = 28; a_off = 32; dck_off = 40; sck_off = 48; ddfx_off = 56;
+  } else {
+    return false;
+  }
+  const u32 depth = *(const u32*)(f + a_depth_off);
+  const u32 raw_alpha = *(const u32*)(f + a_off);
+  if (depth == 0 || depth == 8) {
+    out->alpha_src = raw_alpha > 255 ? 255 : raw_alpha;
+  } else if (depth == 1 || depth == 2 || depth == 4) {
+    const u32 maxv = (1u << depth) - 1;
+    out->alpha_src = (raw_alpha > maxv ? maxv : raw_alpha) * 255 / maxv;
+  } else {
+    return false;
+  }
+  out->dck_lo = *(const u32*)(f + dck_off);
+  out->dck_hi = *(const u32*)(f + dck_off + 4);
+  out->sck_lo = *(const u32*)(f + sck_off);
+  out->sck_hi = *(const u32*)(f + sck_off + 4);
+  out->ddfx = *(const u32*)(f + ddfx_off);
+  return true;
 }
-int TRT_GUEST_ABI dds_UpdateOverlayDisplay(void*, u32) {
-  return E_NOTIMPL_DD;
+}  // namespace
+int TRT_GUEST_ABI dds_UpdateOverlay(void* self, void* src_rect,
+                                    void* dest_obj, void* dst_rect,
+                                    u32 flags, void* fx) {
+  dd_obj* d = (dd_obj*)self;
+  dd_obj* dest = (dd_obj*)dest_obj;
+  if (!d || d->kind != 2 || !(d->caps & DDSCAPS_OVERLAY_))
+    return DDERR_NOTAOVERLAYSURFACE_;
+  if (flags & ~DDOVER_KNOWN_) return DDERR_UNSUPPORTED_;
+  if (flags & DDOVER_UNSUPPORTED_) {
+    log_line("ddraw: UpdateOverlay alpha/bob/autoflip flag named "
+             "DDERR_UNSUPPORTED, state unchanged");
+    return DDERR_UNSUPPORTED_;
+  }
+  if ((flags & DDOVER_SHOW_) && (flags & DDOVER_HIDE_))
+    return DDERR_INVALIDPARAM_;
+  if (!dest) {
+    if (!(flags & DDOVER_HIDE_)) return DDERR_NOOVERLAYDEST_;
+    if (!d->ov_dest) return DDERR_NOOVERLAYDEST_;
+    d->ov_visible = 0;
+    dd_try_present_front();
+    return DD_OK_;
+  }
+  if (dest->kind != 2 || dest == d) return DDERR_INVALIDPARAM_;
+  dd_rect sr, dr;
+  if (!dd_rect_arg(src_rect, d->w, d->h, &sr) ||
+      !dd_rect_arg(dst_rect, dest->w, dest->h, &dr))
+    return DDERR_INVALIDPARAM_;
+  if (sr.r <= 0 || sr.b <= 0 || sr.l >= d->w || sr.t >= d->h)
+    return DDERR_INVALIDPARAM_;  // src rect misses the overlay entirely
+  dd_ovfx f;
+  const bool fx_needed = flags & (DDOVER_ALPHASRCCONSTOVERRIDE_ |
+                                  DDOVER_KEYDESTOVERRIDE_ |
+                                  DDOVER_KEYSRCOVERRIDE_ | DDOVER_DDFX_);
+  if (fx_needed && !dd_parse_ovfx(fx, &f)) return DDERR_INVALIDPARAM_;
+  u32 ks_lo = 0, ks_hi = 0, kd_lo = 0, kd_hi = 0;
+  bool ks_set = false, kd_set = false;
+  if (flags & DDOVER_KEYSRCOVERRIDE_) {
+    ks_set = true; ks_lo = f.sck_lo; ks_hi = f.sck_hi;
+  } else if (flags & DDOVER_KEYSRC_) {
+    if (!d->ck_src_set) return DDERR_COLORKEYNOTSET_;
+    ks_set = true; ks_lo = d->ck_src_lo; ks_hi = d->ck_src_hi;
+  }
+  if (flags & DDOVER_KEYDESTOVERRIDE_) {
+    kd_set = true; kd_lo = f.dck_lo; kd_hi = f.dck_hi;
+  } else if (flags & DDOVER_KEYDEST_) {
+    if (!dest->ck_dst_set) return DDERR_COLORKEYNOTSET_;
+    kd_set = true; kd_lo = dest->ck_dst_lo; kd_hi = dest->ck_dst_hi;
+  }
+  bool mirror_lr = (flags & DDOVER_MIRRORLEFTRIGHT_) != 0;
+  bool mirror_ud = (flags & DDOVER_MIRRORUPDOWN_) != 0;
+  if (flags & DDOVER_DDFX_) {
+    // DDOVERFX: ARITHSTRETCHY=1 (nearest satisfies), MIRRORLR=2, UD=4.
+    if (f.ddfx & ~0x7u) return DDERR_UNSUPPORTED_;
+    mirror_lr = mirror_lr || (f.ddfx & 0x2u);
+    mirror_ud = mirror_ud || (f.ddfx & 0x4u);
+  }
+  bool registered = false;
+  for (u32 i = 0; i < g_overlay_count; ++i)
+    if (g_overlays[i] == d) registered = true;
+  if (!registered && g_overlay_count >= k_max_overlays) {
+    log_line("ddraw: UpdateOverlay overlay table full (DDERR_OUTOFMEMORY)");
+    return DDERR_OUTOFMEMORY_;
+  }
+  // All validation passed; commit state.
+  if (d->ov_dest != dest) {
+    dd_AR(dest);
+    if (d->ov_dest) dd_Rel(d->ov_dest);
+    d->ov_dest = dest;
+  }
+  d->ov_src[0] = (i32)sr.l; d->ov_src[1] = (i32)sr.t;
+  d->ov_src[2] = (i32)sr.r; d->ov_src[3] = (i32)sr.b;
+  d->ov_dst[0] = (i32)dr.l; d->ov_dst[1] = (i32)dr.t;
+  d->ov_dst[2] = (i32)dr.r; d->ov_dst[3] = (i32)dr.b;
+  d->ov_alpha = (flags & DDOVER_ALPHASRCCONSTOVERRIDE_) ? f.alpha_src : 255;
+  d->ov_ks_set = ks_set; d->ov_ks_lo = ks_lo; d->ov_ks_hi = ks_hi;
+  d->ov_kd_set = kd_set; d->ov_kd_lo = kd_lo; d->ov_kd_hi = kd_hi;
+  d->ov_mirror_lr = mirror_lr;
+  d->ov_mirror_ud = mirror_ud;
+  if (flags & DDOVER_ADDDIRTYRECT_) ++d->ov_dirty;
+  if (flags & DDOVER_SHOW_) d->ov_visible = 1;
+  if (flags & DDOVER_HIDE_) d->ov_visible = 0;
+  if (!registered) g_overlays[g_overlay_count++] = d;  // frontmost
+  if (d->ov_visible || (flags & (DDOVER_HIDE_ | DDOVER_REFRESHALL_ |
+                                 DDOVER_REFRESHDIRTYRECTS_)))
+    dd_try_present_front();
+  return DD_OK_;
 }
-int TRT_GUEST_ABI dds_UpdateOverlayZOrder(void*, u32, void*) {
-  return E_NOTIMPL_DD;
+int TRT_GUEST_ABI dds_UpdateOverlayDisplay(void* self, u32 flags) {
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2 || !(d->caps & DDSCAPS_OVERLAY_))
+    return DDERR_NOTAOVERLAYSURFACE_;
+  if (flags & ~(DDOVER_REFRESHDIRTYRECTS_ | DDOVER_REFRESHALL_))
+    return DDERR_UNSUPPORTED_;
+  if (!d->ov_dest) return DDERR_NOOVERLAYDEST_;
+  if (d->ov_visible) dd_try_present_front();
+  return DD_OK_;
+}
+int TRT_GUEST_ABI dds_UpdateOverlayZOrder(void* self, u32 flags,
+                                          void* ref_obj) {
+  dd_obj* d = (dd_obj*)self;
+  dd_obj* ref = (dd_obj*)ref_obj;
+  if (!d || d->kind != 2 || !(d->caps & DDSCAPS_OVERLAY_))
+    return DDERR_NOTAOVERLAYSURFACE_;
+  if (flags > 5) return DDERR_INVALIDPARAM_;
+  i32 idx = -1, ref_idx = -1;
+  for (u32 i = 0; i < g_overlay_count; ++i) {
+    if (g_overlays[i] == d) idx = (i32)i;
+    if (ref && g_overlays[i] == ref) ref_idx = (i32)i;
+  }
+  if (idx < 0) return DDERR_NOOVERLAYDEST_;
+  if ((flags == 4 || flags == 5) &&
+      (!ref || ref == d || ref_idx < 0 || ref->ov_dest != d->ov_dest))
+    return DDERR_INVALIDPARAM_;
+  // Remove, then insert at the target slot (array is back-to-front).
+  for (u32 i = (u32)idx + 1; i < g_overlay_count; ++i)
+    g_overlays[i - 1] = g_overlays[i];
+  --g_overlay_count;
+  u32 at;
+  switch (flags) {
+    case 0: at = g_overlay_count; break;              // SENDTOFRONT
+    case 1: at = 0; break;                            // SENDTOBACK
+    case 2: at = (u32)idx + 1 > g_overlay_count       // MOVEFORWARD
+                     ? g_overlay_count : (u32)idx + 1; break;
+    case 3: at = idx > 0 ? (u32)idx - 1 : 0; break;   // MOVEBACKWARD
+    default: {                                        // INSERTINFRONT/BACKOF
+      i32 r = -1;
+      for (u32 i = 0; i < g_overlay_count; ++i)
+        if (g_overlays[i] == ref) r = (i32)i;
+      at = flags == 4 ? (u32)r + 1 : (u32)r;
+      break;
+    }
+  }
+  for (u32 i = g_overlay_count; i > at; --i) g_overlays[i] = g_overlays[i - 1];
+  g_overlays[at] = d;
+  ++g_overlay_count;
+  if (d->ov_visible) dd_try_present_front();
+  return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetDDInterface(void*, void** out) {
   if (!out) return DDERR_INVALIDPARAM_;
@@ -1588,6 +2151,46 @@ int TRT_GUEST_ABI dds_GetLOD(void*, u32* out) {
   if (out) *out = 0;
   return DD_OK_;
 }
+
+// ---- IDirectDrawGammaControl (5 slots: IUnknown 3, GetGammaRamp,
+// SetGammaRamp). DDSGR_NO_CALIBRATION=0, DDSGR_CALIBRATE=1. ----
+int TRT_GUEST_ABI ddgamma_GetGammaRamp(void* self, u32 flags, void* ramp) {
+  dd_obj* g = (dd_obj*)self;
+  if (!g || g->kind != 5 || !g->gamma_surf || !ramp)
+    return DDERR_INVALIDPARAM_;
+  if (flags != 0) return DDERR_INVALIDPARAM_;
+  u16* out = (u16*)ramp;
+  if (g->gamma_surf->gamma_set) {
+    memcpy(out, g->gamma_surf->gamma, sizeof(g->gamma_surf->gamma));
+  } else {
+    for (u32 c = 0; c < 3; ++c)
+      for (u32 i = 0; i < 256; ++i) out[c * 256 + i] = (u16)(i * 257);
+  }
+  return DD_OK_;
+}
+int TRT_GUEST_ABI ddgamma_SetGammaRamp(void* self, u32 flags,
+                                       const void* ramp) {
+  dd_obj* g = (dd_obj*)self;
+  if (!g || g->kind != 5 || !g->gamma_surf || !ramp)
+    return DDERR_INVALIDPARAM_;
+  if (flags == 1) {  // DDSGR_CALIBRATE: no calibrator, cap stays clear
+    log_line("ddraw: SetGammaRamp DDSGR_CALIBRATE named "
+             "DDERR_UNSUPPORTED, ramp unchanged");
+    return DDERR_UNSUPPORTED_;
+  }
+  if (flags != 0) return DDERR_INVALIDPARAM_;
+  memcpy(g->gamma_surf->gamma, ramp, sizeof(g->gamma_surf->gamma));
+  g->gamma_surf->gamma_set = 1;
+  dd_try_present_front();  // DAC change is immediate when a host exists
+  return DD_OK_;
+}
+const void* g_ddgamma_vtbl[5] = {
+    (const void*)&dd_QI,                  // 0
+    (const void*)&dd_AR,                  // 1
+    (const void*)&dd_Rel,                 // 2
+    (const void*)&ddgamma_GetGammaRamp,   // 3
+    (const void*)&ddgamma_SetGammaRamp,   // 4
+};
 
 // ---- module entry points ----
 int TRT_GUEST_ABI trt_DirectDrawCreate(void* guid, void** out_dd, void*) {
