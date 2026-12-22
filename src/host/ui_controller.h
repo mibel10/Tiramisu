@@ -12,6 +12,15 @@
 
 namespace longan {
 
+// Root tools use two columns. Mod lists stay vertical, including eight-item lists.
+inline int tool_neighbor(int index, int count, bool grid, int dx, int dy) {
+  if (!dy && grid && ((dx < 0 && index % 2 == 0) || (dx > 0 && index % 2 == 1)))
+    return index;
+  const int next = index + (grid ? (dy ? 2 * dy : dx) : dy);
+  return next >= 0 && next < count ? next : index;
+}
+
+
 // ============================================================================
 // 1. Responsive Console-Standard D-Pad & Left-Stick Navigation Repeater
 // ============================================================================
@@ -242,11 +251,31 @@ class launch_failure_modal_nav {
 // ============================================================================
 // 3. Two-Zone Controller-First Settings Navigation & Scroll Model
 // ============================================================================
-// Single source of truth for all 39 settings rows (0..38) across 7 sections,
+// Pointer previews are transient. Never write them into the launch selection.
+struct title_preview {
+  int candidate = -1;
+  float dwell = 0;
+  int update(int selected, int hover, float dt) {
+    if (hover < 0 || hover == selected) {
+      *this = {};
+      return selected;
+    }
+    if (candidate != hover) {
+      candidate = hover;
+      dwell = 0;
+    } else {
+      dwell = std::min(.12f, dwell + std::clamp(dt, 0.f, .05f));
+    }
+    return dwell >= .12f ? candidate : selected;
+  }
+};
+
+// Single source of truth for all 40 settings rows (0..39) across 7 sections,
 // including row 28 ("Play startup animation") in Appearance.
 // - Zone 0 (sidebar): 7 categories + Reset Defaults (index 7)
 // - Zone 1 (rows): scrollable row list with automatic viewport tracking
-inline constexpr int k_settings_total_rows = 39;
+inline constexpr int k_title_background_row = 39;
+inline constexpr int k_settings_total_rows = k_title_background_row + 1;
 inline constexpr int k_settings_section_count = 7;
 inline constexpr int k_settings_reset_sidebar_idx = k_settings_section_count;  // 7
 inline constexpr int k_settings_sidebar_item_count = k_settings_section_count + 1;  // 8
@@ -269,9 +298,9 @@ inline constexpr std::array<settings_section_def, k_settings_section_count>
          15,
          {12, 13, 18, 19, 29, 30, 31, 32, 33, 34, 35, 36, 37, 9, 10}},
         {L"Appearance",
-         L"Dashboard theme, background style, startup and motion settings.",
-         6,
-         {26, 22, 23, 24, 25, 28}},
+         L"Choose a theme and how your games appear on Home and Library.",
+         7,
+         {22, 23, 25, k_title_background_row, 24, 26, 28}},
         {L"Audio",
          L"Audio buffer latency and FMOD decoding options.",
          2,
