@@ -452,9 +452,191 @@ void test_mfplat() {
       CHECK(slot<read_samp_fn>(sr, 9)(sr, 0xFFFFFFFDu, 0, &act_stream, &sflags, &ts, &eos_samp) == 0 &&
                 (sflags & 0x2u) != 0 && eos_samp == nullptr,
             "subsequent ReadSample signals MF_SOURCE_READERF_ENDOFSTREAM");
+      // ---- SetCurrentMediaType: validate against the decoded PCM -------
+      {
+        auto p_mt_create =
+            (create1_fn)resolve("mfplat.dll", "MFCreateMediaType");
+        using set_cur_fn = i32(TRT_GUEST_ABI*)(void*, u32, u32*, void*);
+        const u8 k_subtype_guid[16] = {0x9a,0x4c,0xe3,0xf7,0xe8,0x42,0x14,0x47,
+                                       0xb7,0x4b,0xcb,0x29,0xd7,0x2c,0x35,0xe5};
+        const u8 k_pcm_guid[16] = {0x01,0,0,0,0,0,0x10,0,
+                                   0x80,0,0,0xaa,0,0x38,0x9b,0x71};
+        const u8 k_rgb32_guid[16] = {0x16,0,0,0,0,0,0x10,0,
+                                     0x80,0,0,0xaa,0,0x38,0x9b,0x71};
+        const u8 k_channels_guid[16] = {0xf5,0x8b,0xe4,0x37,0x5e,0x64,0x5b,0x4c,
+                                        0x89,0xde,0xad,0xa9,0xe2,0x9b,0x69,0x6a};
+        const u8 k_rate_guid[16] = {0xe7,0xea,0xae,0x5f,0x90,0x02,0x31,0x4c,
+                                    0x9e,0x8a,0xc5,0x34,0xf6,0x8d,0x9d,0xba};
+        const u8 k_audio_major[16] = {0x61,0x75,0x64,0x73,0,0,0x10,0,
+                                      0x80,0,0,0xaa,0,0x38,0x9b,0x71};
+        void* want = nullptr;
+        CHECK(p_mt_create && p_mt_create(&want) == 0 && want != nullptr,
+              "MFCreateMediaType for SetCurrentMediaType checks");
+        if (want) {
+          slot<set_guid_fn>(want, k_set_guid)(want, k_major_guid, k_audio_major);
+          slot<set_guid_fn>(want, k_set_guid)(want, k_subtype_guid, k_pcm_guid);
+          slot<set_u32_fn>(want, 21)(want, k_channels_guid, 2u);
+          slot<set_u32_fn>(want, 21)(want, k_rate_guid, 44100u);
+          CHECK(slot<set_cur_fn>(sr, 7)(sr, 0xFFFFFFFDu, nullptr, want) == 0,
+                "SetCurrentMediaType accepts exact decoded PCM type");
+          void* cur = nullptr;
+          CHECK(slot<get_cur_mt_fn>(sr, 6)(sr, 0xFFFFFFFDu, &cur) == 0 &&
+                    cur == want,
+                "GetCurrentMediaType returns the accepted type");
+          if (cur) slot<release_fn>(cur, k_release)(cur);
+          slot<set_u32_fn>(want, 21)(want, k_rate_guid, 48000u);
+          CHECK(slot<set_cur_fn>(sr, 7)(sr, 0xFFFFFFFDu, nullptr, want) ==
+                    (i32)0xC00D36B4u,
+                "SetCurrentMediaType rejects PCM rate conversion (no resampler)");
+          slot<set_guid_fn>(want, k_set_guid)(want, k_major_guid, k_video_guid);
+          slot<set_guid_fn>(want, k_set_guid)(want, k_subtype_guid, k_rgb32_guid);
+          CHECK(slot<set_cur_fn>(sr, 7)(sr, 0xFFFFFFFDu, nullptr, want) ==
+                    (i32)0xC00D36B4u,
+                "SetCurrentMediaType rejects video type on audio stream");
+          CHECK(slot<set_cur_fn>(sr, 7)(sr, 0xFFFFFFFDu, nullptr, nullptr) ==
+                    (i32)0x80004003u,
+                "SetCurrentMediaType(null type) -> E_POINTER");
+          CHECK(slot<set_cur_fn>(sr, 7)(sr, 0xFFFFFFFCu, nullptr, want) ==
+                    (i32)0xC00D36E7u,
+                "SetCurrentMediaType(FIRST_VIDEO) on audio reader -> INVALIDINDEX");
+          slot<release_fn>(want, k_release)(want);
+        }
+      }
       slot<release_fn>(sr, k_release)(sr);
     }
     remove(wav_path);
+
+    // ---- Honesty: no fake reader, no invented type/duration ------------
+    {
+      auto write_file = [](const char* path, const u8* data, size_t n) {
+        FILE* f = fopen(path, "wb");
+        if (!f) return false;
+        const size_t w = fwrite(data, 1, n, f);
+        fclose(f);
+        return w == n;
+      };
+      auto to_wide = [](const char* path, u16* buf, size_t cap) {
+        size_t i = 0;
+        for (; i + 1 < cap && path[i]; ++i) buf[i] = (u16)(u8)path[i];
+        buf[i] = 0;
+      };
+      using get_native_fn = i32(TRT_GUEST_ABI*)(void*, u32, u32, void**);
+      using set_cur_fn = i32(TRT_GUEST_ABI*)(void*, u32, u32*, void*);
+      using read_samp_fn2 =
+          i32(TRT_GUEST_ABI*)(void*, u32, u32, u32*, u32*, i64*, void**);
+      using get_pa_fn2 = i32(TRT_GUEST_ABI*)(void*, u32, const u8*, void*);
+      u16 wpath[512] = {};
+
+      const char* missing = "/tmp/trt_mf_missing_20261222.mp4";
+      remove(missing);
+      to_wide(missing, wpath, 512);
+      void* bad = (void*)0x1;
+      CHECK(p_sr_url(wpath, nullptr, &bad) == (i32)0x80070002u &&
+                bad == nullptr,
+            "CreateSourceReaderFromURL(missing file) fails, null reader");
+
+      const char* garbage = "/tmp/trt_mf_garbage_20261222.bin";
+      const u8 junk[] = "this is not media at all, just text padding....";
+      CHECK(write_file(garbage, junk, sizeof(junk) - 1),
+            "garbage fixture written");
+      to_wide(garbage, wpath, 512);
+      bad = (void*)0x1;
+      CHECK(p_sr_url(wpath, nullptr, &bad) == (i32)0xC00D36C4u &&
+                bad == nullptr,
+            "CreateSourceReaderFromURL(garbage) -> UNSUPPORTED_BYTESTREAM_TYPE");
+      remove(garbage);
+
+      // Minimal ISO-BMFF: an ftyp box and nothing decodable behind it.
+      const char* mp4 = "/tmp/trt_mf_video_20261222.mp4";
+      const u8 ftyp[] = {0, 0, 0, 24, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm',
+                         0, 0, 2, 0,  'i', 's', 'o', 'm', 'i', 's', 'o', '2',
+                         0, 0, 0, 8,  'f', 'r', 'e', 'e'};
+      CHECK(write_file(mp4, ftyp, sizeof(ftyp)), "MP4 fixture written");
+      to_wide(mp4, wpath, 512);
+      void* vsr = nullptr;
+      CHECK(p_sr_url(wpath, nullptr, &vsr) == 0 && vsr != nullptr,
+            "CreateSourceReaderFromURL(MP4) opens EOS reader (anti-softlock)");
+      if (vsr) {
+        void* vmt = nullptr;
+        CHECK(slot<get_native_fn>(vsr, 5)(vsr, 0xFFFFFFFCu, 0, &vmt) == 0 &&
+                  vmt != nullptr,
+              "GetNativeMediaType(FIRST_VIDEO) returns a type");
+        if (vmt) {
+          u8 major[16] = {};
+          CHECK(slot<get_major_fn>(vmt, k_mt_get_major)(vmt, major) == 0 &&
+                    memcmp(major, k_video_guid, 16) == 0,
+                "video native type major is MFMediaType_Video");
+          u64 frame_size = 0;
+          CHECK(slot<get_u64_fn>(vmt, k_get_u64)(vmt, k_frame_size_guid,
+                                                 &frame_size) != 0,
+                "no invented 1280x720 frame size on undecodable video");
+          const u8 k_subtype_guid[16] = {0x9a,0x4c,0xe3,0xf7,0xe8,0x42,0x14,0x47,
+                                         0xb7,0x4b,0xcb,0x29,0xd7,0x2c,0x35,0xe5};
+          u8 subtype[16] = {};
+          CHECK(slot<get_guid_fn>(vmt, k_get_guid)(vmt, k_subtype_guid,
+                                                   subtype) != 0,
+                "no invented RGB32 subtype on undecodable video");
+          slot<release_fn>(vmt, k_release)(vmt);
+        }
+        void* amt = (void*)0x1;
+        CHECK(slot<get_native_fn>(vsr, 5)(vsr, 0xFFFFFFFDu, 0, &amt) ==
+                      (i32)0xC00D36E7u &&
+                  amt == nullptr,
+              "no invented audio stream on undecodable video");
+        u8 pv[24] = {};
+        const u8 k_pd_dur[16] = {0x33,0x0d,0x99,0x6c,0x8e,0xbb,0x7a,0x47,
+                                 0x85,0x98,0x0d,0x5d,0x96,0xfc,0xd8,0x8a};
+        CHECK(slot<get_pa_fn2>(vsr, 12)(vsr, 0xFFFFFFFFu, k_pd_dur, pv) ==
+                  (i32)0xC00D36E6u,
+              "no invented 1s duration on undecodable video");
+        // A guest asking for RGB32 output gets an honest rejection.
+        auto p_mt_create =
+            (create1_fn)resolve("mfplat.dll", "MFCreateMediaType");
+        void* want = nullptr;
+        if (p_mt_create && p_mt_create(&want) == 0 && want) {
+          const u8 k_subtype_guid[16] = {0x9a,0x4c,0xe3,0xf7,0xe8,0x42,0x14,0x47,
+                                         0xb7,0x4b,0xcb,0x29,0xd7,0x2c,0x35,0xe5};
+          const u8 k_rgb32_guid[16] = {0x16,0,0,0,0,0,0x10,0,
+                                       0x80,0,0,0xaa,0,0x38,0x9b,0x71};
+          slot<set_guid_fn>(want, k_set_guid)(want, k_major_guid, k_video_guid);
+          slot<set_guid_fn>(want, k_set_guid)(want, k_subtype_guid, k_rgb32_guid);
+          CHECK(slot<set_cur_fn>(vsr, 7)(vsr, 0xFFFFFFFCu, nullptr, want) ==
+                    (i32)0xC00D36B4u,
+                "SetCurrentMediaType(RGB32) on undecodable video rejected");
+          slot<release_fn>(want, k_release)(want);
+        }
+        u32 act = 99, sflags = 0;
+        void* samp = (void*)0x1;
+        CHECK(slot<read_samp_fn2>(vsr, 9)(vsr, 0xFFFFFFFCu, 0, &act, &sflags,
+                                          nullptr, &samp) == 0 &&
+                  (sflags & 0x2u) != 0 && samp == nullptr,
+              "ReadSample(FIRST_VIDEO) on undecodable video -> EOS, no sample");
+        samp = (void*)0x1;
+        CHECK(slot<read_samp_fn2>(vsr, 9)(vsr, 0xFFFFFFFDu, 0, &act, &sflags,
+                                          nullptr, &samp) ==
+                      (i32)0xC00D36E7u &&
+                  samp == nullptr,
+              "ReadSample(FIRST_AUDIO) on video-only reader -> INVALIDINDEX");
+        slot<release_fn>(vsr, k_release)(vsr);
+      }
+      remove(mp4);
+
+      using create_sr_obj_fn = i32(TRT_GUEST_ABI*)(void*, void*, void**);
+      auto p_sr_bs = (create_sr_obj_fn)resolve(
+          "mfreadwrite.dll", "MFCreateSourceReaderFromByteStream");
+      auto p_sr_ms = (create_sr_obj_fn)resolve(
+          "mfreadwrite.dll", "MFCreateSourceReaderFromMediaSource");
+      void* null_out = (void*)0x1;
+      CHECK(p_sr_bs && p_sr_bs(nullptr, nullptr, &null_out) ==
+                           (i32)0x80070057u &&
+                null_out == nullptr,
+            "CreateSourceReaderFromByteStream(null) -> E_INVALIDARG");
+      null_out = (void*)0x1;
+      CHECK(p_sr_ms && p_sr_ms(nullptr, nullptr, &null_out) ==
+                           (i32)0x80070057u &&
+                null_out == nullptr,
+            "CreateSourceReaderFromMediaSource(null) -> E_INVALIDARG");
+    }
   }
 }
 

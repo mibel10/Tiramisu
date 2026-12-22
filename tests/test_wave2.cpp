@@ -416,11 +416,33 @@ void test_wave2b_mf() {
   }
   CHECK(total_len == 128u, "MFCreateMemoryBuffer + IMFSample preserves buffer length");
 
+  // Missing source must fail honestly (no fake EOS reader); a real MP4
+  // container opens as an EOS reader so the cutscene skips cleanly.
+  void* missing_sr = (void*)0x1;
+  const u16 k_missing_url[] = {'Z', ':', '\\', 'i', 'n', 't', 'r', 'o', '.',
+                               'm', 'p', '4', 0};
+  const i32 missing_hr =
+      pSR ? pSR(k_missing_url, nullptr, &missing_sr) : 0;
+  CHECK(missing_hr != 0 && missing_sr == nullptr,
+        "MFCreateSourceReaderFromURL(missing intro.mp4) fails honestly");
+  const char* mp4_path = "/tmp/trt_w2_intro.mp4";
+  {
+    const u8 ftyp[] = {0, 0, 0, 24, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm',
+                       0, 0, 2, 0,  'i', 's', 'o', 'm', 'i', 's', 'o', '2',
+                       0, 0, 0, 8,  'f', 'r', 'e', 'e'};
+    FILE* mf = fopen(mp4_path, "wb");
+    if (mf) {
+      fwrite(ftyp, 1, sizeof(ftyp), mf);
+      fclose(mf);
+    }
+  }
+  u16 k_url[512] = {};
+  for (size_t i = 0; i < 511 && mp4_path[i]; ++i)
+    k_url[i] = (u16)(u8)mp4_path[i];
   void* sr = nullptr;
   void* sr_mt = nullptr;
   u32 act_stream = 99, sflags = 0;
   void* out_samp = (void*)0x1;
-  const u16 k_url[] = {'Z', ':', '\\', 'i', 'n', 't', 'r', 'o', '.', 'm', 'p', '4', 0};
   i32 rs_hr = -1;
   if (pSR && pSR(k_url, nullptr, &sr) == 0 && sr) {
     using GetCurMT_t = i32 (TRT_GUEST_ABI *)(void*, u32, void**);
@@ -430,9 +452,10 @@ void test_wave2b_mf() {
     if (sr_mt) slot<Rel_t>(sr_mt, 2)(sr_mt);
     slot<Rel_t>(sr, 2)(sr);
   }
+  remove(mp4_path);
   CHECK(sr != nullptr && sr_mt != nullptr && rs_hr == 0 && (sflags & 0x2u) != 0 &&
             out_samp == nullptr,
-        "IMFSourceReader GetCurrentMediaType + ReadSample ends stream cleanly (EOS)");
+        "IMFSourceReader(MP4) GetCurrentMediaType + ReadSample ends stream cleanly (EOS)");
   CHECK(pShutdown && pShutdown() == 0, "MFShutdown succeeds");
 }
 
