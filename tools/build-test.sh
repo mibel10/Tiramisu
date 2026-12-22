@@ -1795,6 +1795,13 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_crypt.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_crypt"
 "$out/test_crypt"
+
+# --- rpcrt4 NDR type-format engine: scalar/string/array/pointer/struct/
+#     union/context-handle marshal round-trips, honest-fail opcodes. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_rpc_ndr.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_rpc_ndr"
+"$out/test_rpc_ndr"
 # --- 74. MFC/ATL R15 slice 1: real CStringA/CStringW core over the
 #         documented CStringData layout, named-fail CWnd/CDialog
 #         creation + ATL COM registration, real ATL COM-pointer/
