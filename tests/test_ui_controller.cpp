@@ -2,7 +2,7 @@
 // Automated regression tests for controller-first UI overhaul:
 //   1. Launch Failed modal: default Dismiss focus, B/A dismiss, L/R button focus
 //      cycling, focus trap, and game selection focus restoration.
-//   2. Settings two-zone navigation: 100% reachability of all 39 rows (0..38,
+//   2. Settings two-zone navigation: 100% reachability of all 40 rows (0..39,
 //      including previously orphaned row 28 "Play startup animation"), sidebar
 //      category navigation + Reset Defaults reachability, automatic viewport
 //      scrolling across 15-row Display section, and B back-out semantics.
@@ -66,7 +66,7 @@ static void test_launch_failure_modal() {
 static void test_settings_100pct_reachability_and_scroll() {
   using namespace longan;
 
-  // Verify exact bijection: every row 0..38 appears in exactly one section.
+  // Verify exact bijection: every row 0..39 appears in exactly one section.
   std::array<int, k_settings_total_rows> seen{};
   int total_listed = 0;
   for (int s = 0; s < k_settings_section_count; ++s) {
@@ -74,14 +74,14 @@ static void test_settings_100pct_reachability_and_scroll() {
     CHECK(sec.row_count > 0 && sec.row_count <= 16, "section row count valid");
     for (int r = 0; r < sec.row_count; ++r) {
       const int id = sec.rows[r];
-      CHECK(id >= 0 && id < k_settings_total_rows, "row id in bounds 0..38");
+      CHECK(id >= 0 && id < k_settings_total_rows, "row id in bounds 0..39");
       if (id >= 0 && id < k_settings_total_rows) ++seen[id];
       ++total_listed;
     }
   }
-  CHECK(total_listed == k_settings_total_rows, "all 39 settings listed across sections");
+  CHECK(total_listed == k_settings_total_rows, "all 40 settings listed across sections");
   for (int id = 0; id < k_settings_total_rows; ++id) {
-    CHECK(seen[id] == 1, "each setting row 0..38 appears exactly once (incl. row 28)");
+    CHECK(seen[id] == 1, "each setting row 0..39 appears exactly once (incl. row 28)");
   }
 
   // Walk EVERY single setting AND Reset Defaults using ONLY D-pad + A + B!
@@ -125,7 +125,7 @@ static void test_settings_100pct_reachability_and_scroll() {
   }
 
   CHECK(static_cast<int>(visited_rows.size()) == k_settings_total_rows,
-        "100% of all 39 settings reached via D-pad");
+        "100% of all 40 settings reached via D-pad");
 
   // After the 7th section, Down landed directly on Reset Defaults (index 7)!
   CHECK(nav.on_reset_button(), "D-pad reaches Reset Defaults button in sidebar");
@@ -197,7 +197,33 @@ static void test_dpad_and_stick_repeater() {
         "D-pad strictly overrides left stick");
 }
 
+static void test_tool_grid() {
+  using longan::tool_neighbor;
+  for (int i = 0; i < 8; ++i) {
+    CHECK(tool_neighbor(i, 8, true, -1, 0) == i - i % 2, "left stays on row");
+    CHECK(tool_neighbor(i, 8, true, 1, 0) == i - i % 2 + 1, "right stays on row");
+    CHECK(tool_neighbor(i, 8, true, 0, 1) == (i < 6 ? i + 2 : i), "down stays in column");
+    CHECK(tool_neighbor(i, 8, true, 0, -1) == (i >= 2 ? i - 2 : i), "up stays in column");
+    CHECK(tool_neighbor(i, 8, false, 1, 0) == i, "mods ignore horizontal input");
+    CHECK(tool_neighbor(i, 8, false, 0, 1) == std::min(i + 1, 7), "mods advance one row");
+  }
+}
+
+static void test_title_preview() {
+  longan::title_preview preview;
+  for (int fps : {30, 60, 120}) {
+    CHECK(preview.update(2, 5, .5f) == 2, "first hover cannot flash a new title");
+    for (int i = 0; i < fps / 5; ++i) preview.update(2, 5, 1.f / fps);
+    CHECK(preview.update(2, 5, 0) == 5, "settled pointer previews the hovered game");
+    CHECK(preview.update(2, 6, .01f) == 2, "switching tiles clears stale artwork");
+    CHECK(preview.update(2, -1, .01f) == 2, "leaving tiles restores the selected game");
+    CHECK(preview.update(4, -1, .01f) == 4, "controller selection appears immediately");
+  }
+}
+
 int main() {
+  test_title_preview();
+  test_tool_grid();
   test_launch_failure_modal();
   test_settings_100pct_reachability_and_scroll();
   test_dpad_and_stick_repeater();

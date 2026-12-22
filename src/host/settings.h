@@ -104,9 +104,10 @@ struct host_settings {
   bool mods_enabled = true;            // master toggle for mod overlays
 
   // ---- theme & background ----
-  int theme_preset = 8;                // 0..8, index into the theme table
-  int bg_style = 2;                    // 0=Waves, 1=Gradient, 2=Solid, 3=Aurora, 4=Starfield, 5=Particles, 6=Plasma, 7=Neon Grid
+  int theme_preset = 0;                // 0..8, index into the theme table
+  int bg_style = 0;                    // 0=Waves, 1=Gradient, 2=Solid, 3=Aurora, 4=Starfield, 5=Particles, 6=Plasma, 7=Neon Grid
   int bg_brightness = 100;             // 50..100 percent
+  int title_background = 2;            // 0=theme only, 1=short banner, 2=full screen
   bool bg_motion = true;               // animate background shader
   bool startup_animation = false;     // enter the dashboard directly by default
 
@@ -227,6 +228,7 @@ int trt_settings_theme_preset();
 int trt_settings_bg_style();
 int trt_settings_bg_brightness();
 bool trt_settings_bg_motion();
+int trt_settings_title_background();
 // Directory for the persistent SPIR-V->HLSL cache (<LocalState>\cache\shaders).
 // C linkage so the bridge can take it as a weak symbol.
 extern "C" const char* trt_settings_shader_cache_dir();
