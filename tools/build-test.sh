@@ -18,6 +18,15 @@ LLVM_DLLTOOL="$LLVM_BIN/llvm-dlltool"
 [[ -x "$CLANG" ]] || { echo "ERROR: clang 19 not found" >&2; exit 1; }
 "$CLANG" --version | head -1
 
+# --- 0a. TFX frame-gen precompiled DXBC: fingerprint + blob structure ------
+# The console cannot runtime-compile tfx_fg.hlsl, so the embedded DXBC is
+# the primary path; fail fast if HLSL inputs changed without regenerating
+# (tools/gen_tfx_fg_dxbc.py) or a blob is not a sound cs_5_0 container.
+python3 tools/gen_tfx_fg_dxbc.py --check
+python3 tools/gen_tfx_fg_embedded.py --check
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -no-pie   tests/test_tfx_fg_dxbc.cpp -o "/test_tfx_fg_dxbc"
+"/test_tfx_fg_dxbc"
+
 # --- 0. Precompile src/trt/*.cpp + miniz_tinfl.c in parallel into libtrt.a ---
 objdir="$out/trt_objs"
 mkdir -p "$objdir"

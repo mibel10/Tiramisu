@@ -7,9 +7,12 @@ Inputs (under src/trt/fsr3_fg/):
   - opticalflow/*.h                     (AMD FidelityFX SDK v1.1.4 opticalflow, MIT)
   - frameinterpolation/*.h              (AMD FidelityFX SDK v1.1.4 frameinterpolation, MIT)
 
-The UWP host compiles tfx_fg.hlsl at runtime via D3DCompile with the in-memory
-ID3DInclude resolver (tfx_shader_include in swapchain.cpp) so no external
-.hlsl/.h files need to be staged inside the MSIX package.
+The host creates the FG compute shaders from precompiled DXBC first
+(tools/gen_tfx_fg_dxbc.py -> tfx_fg_dxbc_embedded.h); this embedded HLSL
+source is the runtime D3DCompile fallback (in-memory ID3DInclude resolver,
+tfx_shader_include in swapchain.cpp) so no external .hlsl/.h files need to
+be staged inside the MSIX package. After editing any input below, regenerate
+BOTH headers or the DXBC fingerprint check in the gate will fail.
 
 Usage:
   python3 tools/gen_tfx_fg_embedded.py          # regenerate header
