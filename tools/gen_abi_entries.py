@@ -429,6 +429,26 @@ PINNED: dict[str, tuple[str, int, int, str]] = {
 
 # Module-scoped ordinal pins (ordinals are per-DLL, never global).
 PINNED_MOD: dict[tuple[str, str], tuple[str, int, int, str]] = {
+    # D3DX8 subset symbols absent from Wine's d3dx9_36 spec (arity from
+    # d3dx8 headers; identical in d3dx9).
+    **{
+        (m, sym): ("stdcall", n, 0, "d3dx8 headers (shared d3dx9 subset)")
+        for m in ("d3dx8_92", "d3dx8_81")
+        for sym, n in (
+            ("D3DXCreateMatrixStack", 2),
+            ("D3DXCreateTextureFromFileExA", 14),
+            ("D3DXGetShaderVersion", 1),
+            ("D3DXMatrixOrthoOffCenterRH", 7),
+            ("D3DXMatrixPerspectiveOffCenterRH", 7),
+            ("D3DXMatrixPerspectiveRH", 5),
+            ("D3DXPlaneNormalize", 2),
+            ("D3DXPlaneTransform", 3),
+            ("D3DXSaveTextureToFileInMemory", 4),
+            ("D3DXSaveTextureToFileW", 4),
+            ("D3DXVec3TransformCoord", 3),
+            ("D3DXVec4Normalize", 2),
+        )
+    },
     ("kernel32", "ClearCommBreak"): (
         "stdcall", 1, 0, "winbase.h ClearCommBreak(HANDLE)"),
     ("kernel32", "SetCommBreak"): (

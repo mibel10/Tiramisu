@@ -928,6 +928,8 @@ static int lookup_generated_abi(const char* module, const char* symbol,
     mod[n] = 0;
     for (size_t i = 0; i <= n; ++i)
         if (mod[i] >= 'A' && mod[i] <= 'Z') mod[i] = (char)(mod[i] - 'A' + 'a');
+    char orig_mod[64];
+    memcpy(orig_mod, mod, sizeof(orig_mod));
     const char* canon = abi_module_alias(mod);
     if (canon != mod) {
         n = strlen(canon);
@@ -940,19 +942,26 @@ static int lookup_generated_abi(const char* module, const char* symbol,
         n = strlen(apit);
         memcpy(mod, apit, n + 1);
     }
-    int lo = 0, hi = (int)(sizeof(k_gen_abi) / sizeof(k_gen_abi[0])) - 1;
-    while (lo <= hi) {
-        int mid = lo + (hi - lo) / 2;
-        int c = strcasecmp(k_gen_abi[mid].mod, mod);
-        if (c == 0) c = strcmp(k_gen_abi[mid].sym, symbol);
-        if (c == 0) {
-            if (cdecl_out) *cdecl_out = (int)k_gen_abi[mid].is_cdecl;
-            if (wide_out) *wide_out = k_gen_abi[mid].wide;
-            return k_gen_abi[mid].n;
+    auto search = [&](const char* m) -> int {
+        int lo = 0, hi = (int)(sizeof(k_gen_abi) / sizeof(k_gen_abi[0])) - 1;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            int c = strcasecmp(k_gen_abi[mid].mod, m);
+            if (c == 0) c = strcmp(k_gen_abi[mid].sym, symbol);
+            if (c == 0) {
+                if (cdecl_out) *cdecl_out = (int)k_gen_abi[mid].is_cdecl;
+                if (wide_out) *wide_out = k_gen_abi[mid].wide;
+                return k_gen_abi[mid].n;
+            }
+            if (c < 0) lo = mid + 1; else hi = mid - 1;
         }
-        if (c < 0) lo = mid + 1; else hi = mid - 1;
-    }
-    return -1;
+        return -1;
+    };
+    int hit = search(mod);
+    // Aliased modules may also carry their own pinned entries (d3dx8_92
+    // symbols absent from the d3dx9_36 spec it aliases to).
+    if (hit < 0 && strcmp(orig_mod, mod) != 0) hit = search(orig_mod);
+    return hit;
 }
 
 // Module and symbol strings can originate in transient guest buffers.
