@@ -535,6 +535,24 @@ static const char* pe_sym_display(const char* sym_name, u16 ordinal,
   return buf;
 }
 
+// e127log: a static-import bind miss (resolver returned NULL; the slot is
+// about to get a synthesized honest-fail thunk, a PE32 guarded marker, or
+// the load hard-fails) was visible only in missing_imports/log, never in
+// the exit ring -- so a guest that bound stubs at load and exited 127
+// internally showed an empty ring. Record "import:<leaf>!<sym>" (leaf
+// only: import names can carry paths; entry under the 96-char ingest cap).
+static void record_import_miss(const char* mod_name, const char* sym_name,
+                               u16 ordinal) {
+  const char* leaf = mod_name ? mod_name : "?";
+  for (const char* q = leaf; *q; ++q)
+    if (*q == '/' || *q == '\\') leaf = q + 1;
+  char symbuf[16];
+  char entry[128];
+  snprintf(entry, sizeof(entry), "import:%.48s!%.40s", leaf,
+           pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)));
+  trt_failed_gpa_record(entry);
+}
+
 static bool pe_cstr_in_image(const u8* base, u64 rva, u64 image_size,
                              size_t max_len) {
   if (rva >= image_size) return false;
@@ -1959,6 +1977,7 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
           return ieq_ci(base, "unityplayer.dll") || ieq_ci(base, "unityplayer");
         };
         void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
+        if (!fn) record_import_miss(mod_name, sym_name, ordinal);
         if (!fn && !strict && !trt_runtime_depot_has_source(mod_name) &&
             !is_non_synthesizable_engine_mod(mod_name)) {
           // R1: bind an honest-fail thunk (named failure at call time)
@@ -2545,6 +2564,7 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
         }
         void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
         if (!fn && !ordinal) fn = trt_pe32_crt_intrinsic(mod_name, sym_name);
+        if (!fn) record_import_miss(mod_name, sym_name, ordinal);
         if (!fn) {
           // Keep unused gaps mappable. Stop in the interpreter if reached.
           char line[256];

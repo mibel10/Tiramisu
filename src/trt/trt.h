@@ -516,10 +516,19 @@ void trt_sync_reset_launch_stats(void);
 void trt_sync_get_launch_stats(trt_sync_launch_stats* stats);
 u32 gap_trace_launch_tail(trt_launch_api_entry* entries, u32 capacity, u64* calls);
 void gap_trace_record(const char* name);
-// e127log: ring of the last 32 failed dynamic resolutions, deduplicated:
-// "mod!sym" (failed GetProcAddress), "load:<leaf>:err=<n>" (failed
-// LoadLibrary/Ex), "delay:<mod>!<sym>" (called unresolved delay-load
-// thunk). trt_telemetry_failed_gpa_tail dumps the ring oldest-first
+// e127log: ring of the last 32 resolution events nearest the exit,
+// deduplicated: "mod!sym" (failed GetProcAddress), "load:<leaf>:err=<n>"
+// (failed LoadLibrary/Ex), "delay:<mod>!<sym>" (called unresolved
+// delay-load thunk), "import:<mod>!<sym>" (static-import bind miss,
+// synthesized or hard-failed), "stub:<mod>!<sym>" (GetProcAddress handed
+// out a recorded/named-silent bridge fn), "synth-load:<mod>" (LoadLibrary
+// succeeded with a synthesized system-module handle) and the final
+// "exit:via=<api>". The success entries exist because the exit-127
+// cluster exits with an EMPTY failure ring: the guest got stubs and
+// synthesized modules and died internally (Unity/Mono init), so the
+// successes preceding the exit are the evidence. Leaf module names only,
+// entries capped under the ingest server 96-char exit_gpa slice.
+// trt_telemetry_failed_gpa_tail dumps the ring oldest-first
 // (newline-separated) for the exit-time diagnostic and telemetry.
 void trt_failed_gpa_record(const char* entry);
 extern "C" int trt_telemetry_failed_gpa_tail(char* buf, int cap);
@@ -528,6 +537,13 @@ extern "C" int trt_telemetry_api_tail(char* buf, int cap);
 extern "C" u32 trt_telemetry_exit_last_error(void);
 void trt_ExitProcess_with_caller(u32 code, u64 exit_caller);
 int trt_TerminateProcess_with_caller(void* proc, u32 code, u64 exit_caller);
+// e127log: same, plus the API the guest actually called ("ExitProcess",
+// "TerminateProcess", "crt_exit", "_exit", "abort", "RtlExitUserProcess",
+// ...) recorded as the ring final "exit:via=<api>" entry. via is a static
+// literal at every call site, never guest-controlled text.
+void trt_ExitProcess_with_caller_via(u32 code, u64 exit_caller, const char* via);
+int trt_TerminateProcess_with_caller_via(void* proc, u32 code, u64 exit_caller,
+                                         const char* via);
 // e127log: pure/testable helpers, unit-tested from test_telemetry_fixes.cpp.
 size_t trt_mono_sanitize_utf16(const u16* chars, size_t len, char* buf, size_t cap);
 void trt_exit_diag_format(char* out, size_t cap, u32 code, u64 caller,

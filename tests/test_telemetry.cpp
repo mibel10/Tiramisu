@@ -1257,6 +1257,14 @@ int main() {
               std::string(ring_buf) == "delay:d3dcompiler_47.dll!D3DCompileNoSuch",
           "instrumentation: called delay-load thunk recorded");
 
+    // Success-evidence prefixes (stub:/synth-load:/import:/exit:via=)
+    // survive host sanitize and serialize inside exit_gpa unchanged:
+    // printable ASCII, no new top-level key, under the 96-char ingest cap.
+    trt_failed_gpa_record("synth-load:bink2w64.dll");
+    trt_failed_gpa_record("stub:bink2w64.dll!BinkGetError");
+    trt_failed_gpa_record("import:no_such_import_xyz.dll!MissingStaticSym");
+    trt_failed_gpa_record("exit:via=crt_exit");
+
     // Launch record: fault_access/fault_regs + exit_gpa carries load/delay.
     longan::telemetry_begin_session("BalatroLike", "balatro.exe");
     longan::telemetry_note_event("fault:acc=w:0x10@lua51.dll+0x55ec0");
@@ -1281,6 +1289,12 @@ int main() {
               fjson.find("\"delay:d3dcompiler_47.dll!D3DCompileNoSuch\"") !=
                   std::string::npos,
           "instrumentation: launch JSON carries access, regs, acc event, delay entry");
+    CHECK(fjson.find("synth-load:bink2w64.dll") != std::string::npos &&
+              fjson.find("stub:bink2w64.dll!BinkGetError") != std::string::npos &&
+              fjson.find("import:no_such_import_xyz.dll!MissingStaticSym") !=
+                  std::string::npos &&
+              fjson.find("exit:via=crt_exit") != std::string::npos,
+          "instrumentation: launch JSON exit_gpa carries stub/synth-load/import/exit:via");
   }
 
 

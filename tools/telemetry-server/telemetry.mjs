@@ -241,8 +241,11 @@ function cleanRecord(obj) {
       .slice(0, 16);
   }
   if (Array.isArray(obj.exit_gpa)) {
-    // Cap 32 (was 8): the guest failed-resolution ring holds 32 entries
-    // since 6d40ccc; at 8 the oldest 24 were silently dropped at ingest.
+    // Cap 32 (was 8): the guest resolution ring holds 32 entries since
+    // 6d40ccc; at 8 the oldest 24 were silently dropped at ingest. Entry
+    // prefixes (mod!sym, load:, delay:, import:, stub:, synth-load:,
+    // exit:via=) are guest-side metadata; ingest keeps strings verbatim
+    // under the 96-char slice, so new prefixes need no allowlist change.
     out.exit_gpa = obj.exit_gpa
       .filter((s) => typeof s === "string")
       .map((s) => s.slice(0, 96))

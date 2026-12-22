@@ -46,6 +46,17 @@ test('maximal guest record survives ingest intact', () => {
   assert.ok(out.recv_ts);
 });
 
+test("exit_gpa success-evidence prefixes survive ingest", () => {
+  const entries = [
+    "synth-load:bink2w64.dll",
+    "stub:bink2w64.dll!BinkGetError",
+    "import:no_such_import_xyz.dll!MissingStaticSym",
+    "exit:via=crt_exit",
+  ];
+  const out = cleanRecord({ kind: "launch", game: "Example", exit_gpa: entries });
+  assert.deepEqual(out.exit_gpa, entries);
+});
+
 test('old-schema record (pre-presents/launch_id) still accepted', () => {
   const out = cleanRecord({ v: 1, kind: 'crash', game: 'Old', code: 1 });
   assert.ok(out);
