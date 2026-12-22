@@ -6,7 +6,7 @@
 // chain verbs fail honestly, the *Free* verbs succeed (freeing nothing is
 // not a lie). UnityPlayer probes the cert surface at boot; an honest FALSE
 // sends it down its no-cert path instead of dying at load.
-// bcrypt.dll provides BCryptGenRandom and MD5/SHA-1/SHA-256 hashing backed
+// bcrypt.dll provides BCryptGenRandom and MD5/SHA-1/SHA-256/384/512 hashing backed
 // by OS CSPRNG (/dev/urandom on Linux, rand_s on UWP) + pure-C digest impls.
 #ifndef TIRAMISU_BRIDGE_CRYPT32_H
 #define TIRAMISU_BRIDGE_CRYPT32_H
@@ -31,13 +31,16 @@ enum trt_hash_alg {
   TRT_HASH_MD5 = 1,
   TRT_HASH_SHA1 = 2,
   TRT_HASH_SHA256 = 3,
+  TRT_HASH_SHA384 = 4,
+  TRT_HASH_SHA512 = 5,
 };
 
 struct trt_hash_ctx {
   u32 alg;
   u64 total_bytes;
-  u32 state[8];
-  u8  buf[64];
+  u32 state[8];    // MD5 / SHA-1 / SHA-256
+  u64 state64[8];  // SHA-384 / SHA-512
+  u8  buf[128];    // 128-byte blocks for SHA-384/512, 64 otherwise
   u32 buf_len;
 };
 

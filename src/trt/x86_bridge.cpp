@@ -3434,6 +3434,18 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     // Helper macro for entries
     #define ARGENTRY(mod, sym, n) if (strcasecmp(module, mod) == 0 && strcmp(symbol, sym) == 0) return n;
 
+    // R12 crypt slice 1: bcrypt asymmetric + ncrypt notify (hand entries
+    // until gen_abi regen).
+    ARGENTRY("bcrypt", "BCryptImportKeyPair", 7)
+    ARGENTRY("bcrypt", "BCryptVerifySignature", 7)
+    ARGENTRY("bcrypt", "BCryptSignHash", 8)
+    ARGENTRY("bcrypt", "BCryptGenerateKeyPair", 4)
+    ARGENTRY("bcrypt", "BCryptFinalizeKeyPair", 2)
+    ARGENTRY("bcrypt", "BCryptSecretAgreement", 4)
+    ARGENTRY("bcrypt", "BCryptDeriveKey", 7)
+    ARGENTRY("bcrypt", "BCryptKeyDerivation", 6)
+    ARGENTRY("ncrypt", "NCryptNotifyChangeKey", 3)
+
     // DirectShow slice 1 (bridge_directshow, R5): stdcall pops for the
     // quartz/devenum/qcap/qedit/amstream/msdmo COM-server surface.
     ARGENTRY("quartz", "DllCanUnloadNow", 0)

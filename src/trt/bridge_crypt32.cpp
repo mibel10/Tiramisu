@@ -146,22 +146,85 @@ void sha256_block(u32 s[8], const u8 blk[64]) {
   s[0]+=a; s[1]+=b; s[2]+=c; s[3]+=d; s[4]+=e; s[5]+=f; s[6]+=g; s[7]+=h;
 }
 
-void hash_block(trt_hash_ctx* ctx, const u8 blk[64]) {
+static inline u64 rotr64(u64 x, u32 n) { return (x >> n) | (x << (64 - n)); }
+static inline u64 load_be64(const u8* p) {
+  return ((u64)load_be32(p) << 32) | load_be32(p + 4);
+}
+static inline void store_be64(u8* p, u64 v) {
+  store_be32(p, (u32)(v >> 32)); store_be32(p + 4, (u32)v);
+}
+
+// SHA-512 compression (FIPS 180-4); SHA-384 is the same core with its own
+// IV and a truncated output.
+void sha512_block(u64 s[8], const u8 blk[128]) {
+  static const u64 k[80] = {
+    0x428a2f98d728ae22ull,0x7137449123ef65cdull,0xb5c0fbcfec4d3b2full,0xe9b5dba58189dbbcull,
+    0x3956c25bf348b538ull,0x59f111f1b605d019ull,0x923f82a4af194f9bull,0xab1c5ed5da6d8118ull,
+    0xd807aa98a3030242ull,0x12835b0145706fbeull,0x243185be4ee4b28cull,0x550c7dc3d5ffb4e2ull,
+    0x72be5d74f27b896full,0x80deb1fe3b1696b1ull,0x9bdc06a725c71235ull,0xc19bf174cf692694ull,
+    0xe49b69c19ef14ad2ull,0xefbe4786384f25e3ull,0x0fc19dc68b8cd5b5ull,0x240ca1cc77ac9c65ull,
+    0x2de92c6f592b0275ull,0x4a7484aa6ea6e483ull,0x5cb0a9dcbd41fbd4ull,0x76f988da831153b5ull,
+    0x983e5152ee66dfabull,0xa831c66d2db43210ull,0xb00327c898fb213full,0xbf597fc7beef0ee4ull,
+    0xc6e00bf33da88fc2ull,0xd5a79147930aa725ull,0x06ca6351e003826full,0x142929670a0e6e70ull,
+    0x27b70a8546d22ffcull,0x2e1b21385c26c926ull,0x4d2c6dfc5ac42aedull,0x53380d139d95b3dfull,
+    0x650a73548baf63deull,0x766a0abb3c77b2a8ull,0x81c2c92e47edaee6ull,0x92722c851482353bull,
+    0xa2bfe8a14cf10364ull,0xa81a664bbc423001ull,0xc24b8b70d0f89791ull,0xc76c51a30654be30ull,
+    0xd192e819d6ef5218ull,0xd69906245565a910ull,0xf40e35855771202aull,0x106aa07032bbd1b8ull,
+    0x19a4c116b8d2d0c8ull,0x1e376c085141ab53ull,0x2748774cdf8eeb99ull,0x34b0bcb5e19b48a8ull,
+    0x391c0cb3c5c95a63ull,0x4ed8aa4ae3418acbull,0x5b9cca4f7763e373ull,0x682e6ff3d6b2b8a3ull,
+    0x748f82ee5defb2fcull,0x78a5636f43172f60ull,0x84c87814a1f0ab72ull,0x8cc702081a6439ecull,
+    0x90befffa23631e28ull,0xa4506cebde82bde9ull,0xbef9a3f7b2c67915ull,0xc67178f2e372532bull,
+    0xca273eceea26619cull,0xd186b8c721c0c207ull,0xeada7dd6cde0eb1eull,0xf57d4f7fee6ed178ull,
+    0x06f067aa72176fbaull,0x0a637dc5a2c898a6ull,0x113f9804bef90daeull,0x1b710b35131c471bull,
+    0x28db77f523047d84ull,0x32caab7b40c72493ull,0x3c9ebe0a15c9bebcull,0x431d67c49c100d4cull,
+    0x4cc5d4becb3e42b6ull,0x597f299cfc657e2aull,0x5fcb6fab3ad6faecull,0x6c44198c4a475817ull
+  };
+  u64 w[80];
+  for (int i = 0; i < 16; ++i) w[i] = load_be64(blk + i * 8);
+  for (int i = 16; i < 80; ++i) {
+    const u64 s0 = rotr64(w[i-15], 1) ^ rotr64(w[i-15], 8) ^ (w[i-15] >> 7);
+    const u64 s1 = rotr64(w[i-2], 19) ^ rotr64(w[i-2], 61) ^ (w[i-2] >> 6);
+    w[i] = w[i-16] + s0 + w[i-7] + s1;
+  }
+  u64 a=s[0], b=s[1], c=s[2], d=s[3], e=s[4], f=s[5], g=s[6], h=s[7];
+  for (int i = 0; i < 80; ++i) {
+    const u64 S1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+    const u64 ch = (e & f) ^ ((~e) & g);
+    const u64 t1 = h + S1 + ch + k[i] + w[i];
+    const u64 S0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+    const u64 maj = (a & b) ^ (a & c) ^ (b & c);
+    const u64 t2 = S0 + maj;
+    h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+  }
+  s[0]+=a; s[1]+=b; s[2]+=c; s[3]+=d; s[4]+=e; s[5]+=f; s[6]+=g; s[7]+=h;
+}
+
+u32 hash_block_len(u32 alg) {
+  return (alg == TRT_HASH_SHA384 || alg == TRT_HASH_SHA512) ? 128 : 64;
+}
+
+void hash_block(trt_hash_ctx* ctx, const u8* blk) {
   if (ctx->alg == TRT_HASH_MD5) md5_block(ctx->state, blk);
   else if (ctx->alg == TRT_HASH_SHA1) sha1_block(ctx->state, blk);
   else if (ctx->alg == TRT_HASH_SHA256) sha256_block(ctx->state, blk);
+  else if (ctx->alg == TRT_HASH_SHA384 || ctx->alg == TRT_HASH_SHA512)
+    sha512_block(ctx->state64, blk);
 }
 
 constexpr u32 BCRYPT_ALG_RNG = 0xBC010001u;
 constexpr u32 BCRYPT_ALG_SHA256 = 0xBC010002u;
 constexpr u32 BCRYPT_ALG_SHA1 = 0xBC010003u;
 constexpr u32 BCRYPT_ALG_MD5 = 0xBC010004u;
+constexpr u32 BCRYPT_ALG_SHA384 = 0xBC010005u;
+constexpr u32 BCRYPT_ALG_SHA512 = 0xBC010006u;
 
 u32 alg_handle_to_hash(u32 h) {
   switch (h) {
     case BCRYPT_ALG_SHA256: return TRT_HASH_SHA256;
     case BCRYPT_ALG_SHA1:   return TRT_HASH_SHA1;
     case BCRYPT_ALG_MD5:    return TRT_HASH_MD5;
+    case BCRYPT_ALG_SHA384: return TRT_HASH_SHA384;
+    case BCRYPT_ALG_SHA512: return TRT_HASH_SHA512;
     default:                return TRT_HASH_NONE;
   }
 }
@@ -183,7 +246,7 @@ struct bcrypt_hash_slot {
   bool used;
   trt_hash_ctx ctx;
   bool hmac = false;
-  u8 opad[64] = {};
+  u8 opad[128] = {};  // HMAC block: 128 for SHA-384/512, 64 otherwise
 };
 bcrypt_hash_slot g_bcrypt_hashes[64];
 
@@ -491,13 +554,14 @@ void aes_decrypt_block(const aes_key& k, const u8 in[16], u8 out[16]) {
   memcpy(out, s, 16);
 }
 
-// HMAC over the shared hash engine (all supported hashes use 64-byte blocks).
+// HMAC over the shared hash engine (block 128 for SHA-384/512, else 64).
 bool hmac_hash(u32 alg, const u8* key, u32 key_len, const u8* data,
                u32 data_len, u8* out) {
   const u32 hlen = trt_hash_digest_len(alg);
   if (!hlen || !out || (!key && key_len) || (!data && data_len)) return false;
-  u8 k[64] = {};
-  if (key_len > 64) {
+  const u32 blen = hash_block_len(alg);
+  u8 k[128] = {};
+  if (key_len > blen) {
     trt_hash_ctx c;
     trt_hash_init(&c, alg);
     trt_hash_update(&c, key, key_len);
@@ -505,17 +569,17 @@ bool hmac_hash(u32 alg, const u8* key, u32 key_len, const u8* data,
   } else if (key_len) {
     memcpy(k, key, key_len);
   }
-  u8 pad[64];
+  u8 pad[128];
   trt_hash_ctx c;
-  for (int i = 0; i < 64; ++i) pad[i] = (u8)(k[i] ^ 0x36);
+  for (u32 i = 0; i < blen; ++i) pad[i] = (u8)(k[i] ^ 0x36);
   trt_hash_init(&c, alg);
-  trt_hash_update(&c, pad, 64);
+  trt_hash_update(&c, pad, blen);
   if (data_len) trt_hash_update(&c, data, data_len);
-  u8 inner[32];
+  u8 inner[64];
   trt_hash_final(&c, inner);
-  for (int i = 0; i < 64; ++i) pad[i] = (u8)(k[i] ^ 0x5C);
+  for (u32 i = 0; i < blen; ++i) pad[i] = (u8)(k[i] ^ 0x5C);
   trt_hash_init(&c, alg);
-  trt_hash_update(&c, pad, 64);
+  trt_hash_update(&c, pad, blen);
   trt_hash_update(&c, inner, hlen);
   trt_hash_final(&c, out);
   return true;
@@ -532,8 +596,16 @@ struct bcrypt_alg_obj {
 };
 struct bcrypt_key_obj {
   u32 magic = k_bcrypt_key_magic;
-  std::vector<u8> key;
+  std::vector<u8> key;  // AES secret (empty for asymmetric public keys)
   std::string mode = "ChainingModeCBC";
+  // Asymmetric public keys only (R12): no private key material is ever
+  // held, so SignHash / RSA Decrypt / secret agreement are named
+  // STATUS_NOT_SUPPORTED rather than fake-succeeded.
+  std::string alg_name = "AES";  // AES / RSA / ECDSA_P256 / _P384 / _P521
+  std::vector<u8> modulus;       // RSA, big-endian
+  std::vector<u8> exponent;      // RSA, big-endian
+  std::vector<u8> ec_x, ec_y;    // ECDSA point, big-endian, cbKey each
+  u32 key_bits = 0;
 };
 bcrypt_alg_obj* bcrypt_alg_from(void* p) {
   if (!p || (uintptr_t)p < 0x10000u ||
@@ -542,6 +614,9 @@ bcrypt_alg_obj* bcrypt_alg_from(void* p) {
   auto* a = (bcrypt_alg_obj*)p;
   return a->magic == k_bcrypt_alg_magic ? a : nullptr;
 }
+// Defined after the bignum section; key is a bcrypt_key_obj*.
+u32 bcrypt_rsa_encrypt(void* key, const u8* in, u32 cb_in, void* padding,
+                       u8* out, u32 cb_out, u32* cb_res, u32 flags);
 bcrypt_key_obj* bcrypt_key_from(void* p) {
   if (!p || (uintptr_t)p < 0x10000u) return nullptr;
   auto* k = (bcrypt_key_obj*)p;
@@ -821,6 +896,8 @@ u32 trt_hash_digest_len(u32 alg) {
     case TRT_HASH_MD5:    return 16;
     case TRT_HASH_SHA1:   return 20;
     case TRT_HASH_SHA256: return 32;
+    case TRT_HASH_SHA384: return 48;
+    case TRT_HASH_SHA512: return 64;
     default:              return 0;
   }
 }
@@ -841,27 +918,38 @@ void trt_hash_init(trt_hash_ctx* ctx, u32 alg) {
     ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
     ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
     ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
+  } else if (alg == TRT_HASH_SHA512) {
+    ctx->state64[0] = 0x6a09e667f3bcc908ull; ctx->state64[1] = 0xbb67ae8584caa73bull;
+    ctx->state64[2] = 0x3c6ef372fe94f82bull; ctx->state64[3] = 0xa54ff53a5f1d36f1ull;
+    ctx->state64[4] = 0x510e527fade682d1ull; ctx->state64[5] = 0x9b05688c2b3e6c1full;
+    ctx->state64[6] = 0x1f83d9abfb41bd6bull; ctx->state64[7] = 0x5be0cd19137e2179ull;
+  } else if (alg == TRT_HASH_SHA384) {
+    ctx->state64[0] = 0xcbbb9d5dc1059ed8ull; ctx->state64[1] = 0x629a292a367cd507ull;
+    ctx->state64[2] = 0x9159015a3070dd17ull; ctx->state64[3] = 0x152fecd8f70e5939ull;
+    ctx->state64[4] = 0x67332667ffc00b31ull; ctx->state64[5] = 0x8eb44a8768581511ull;
+    ctx->state64[6] = 0xdb0c2e0d64f98fa7ull; ctx->state64[7] = 0x47b5481dbefa4fa4ull;
   }
 }
 
 void trt_hash_update(trt_hash_ctx* ctx, const u8* data, u32 len) {
   if (!ctx || !data || !len) return;
+  const u32 blen = hash_block_len(ctx->alg);
   ctx->total_bytes += len;
   u32 pos = 0;
   if (ctx->buf_len > 0) {
-    const u32 room = 64 - ctx->buf_len;
+    const u32 room = blen - ctx->buf_len;
     const u32 take = len < room ? len : room;
     memcpy(ctx->buf + ctx->buf_len, data, take);
     ctx->buf_len += take;
     pos += take;
-    if (ctx->buf_len == 64) {
+    if (ctx->buf_len == blen) {
       hash_block(ctx, ctx->buf);
       ctx->buf_len = 0;
     }
   }
-  while (pos + 64 <= len) {
+  while (pos + blen <= len) {
     hash_block(ctx, data + pos);
-    pos += 64;
+    pos += blen;
   }
   if (pos < len) {
     memcpy(ctx->buf, data + pos, len - pos);
@@ -872,27 +960,39 @@ void trt_hash_update(trt_hash_ctx* ctx, const u8* data, u32 len) {
 void trt_hash_final(trt_hash_ctx* ctx, u8* out) {
   if (!ctx || !out) return;
   const u64 bits = ctx->total_bytes * 8ull;
-  u8 pad[72];
+  const bool wide = ctx->alg == TRT_HASH_SHA384 || ctx->alg == TRT_HASH_SHA512;
+  u8 pad[136];
   memset(pad, 0, sizeof(pad));
   pad[0] = 0x80;
   const u32 rem = ctx->buf_len;
-  const u32 pad_len = (rem < 56) ? (56 - rem) : (120 - rem);
+  // Length field: 16 bytes (SHA-384/512) or 8; pad to blen - lenfield.
+  const u32 target = wide ? 112 : 56;
+  const u32 blen = wide ? 128 : 64;
+  const u32 pad_len = (rem < target) ? (target - rem) : (blen + target - rem);
   trt_hash_update(ctx, pad, pad_len);
-  u8 len_blk[8];
+  u8 len_blk[16] = {};
   if (ctx->alg == TRT_HASH_MD5) {
     store_le32(len_blk, (u32)(bits & 0xFFFFFFFFu));
     store_le32(len_blk + 4, (u32)(bits >> 32));
+    trt_hash_update(ctx, len_blk, 8);
+  } else if (wide) {
+    store_be64(len_blk + 8, bits);  // high 64 bits zero at our sizes
+    trt_hash_update(ctx, len_blk, 16);
   } else {
     store_be32(len_blk, (u32)(bits >> 32));
     store_be32(len_blk + 4, (u32)(bits & 0xFFFFFFFFu));
+    trt_hash_update(ctx, len_blk, 8);
   }
-  trt_hash_update(ctx, len_blk, 8);
   if (ctx->alg == TRT_HASH_MD5) {
     for (int i = 0; i < 4; ++i) store_le32(out + i * 4, ctx->state[i]);
   } else if (ctx->alg == TRT_HASH_SHA1) {
     for (int i = 0; i < 5; ++i) store_be32(out + i * 4, ctx->state[i]);
   } else if (ctx->alg == TRT_HASH_SHA256) {
     for (int i = 0; i < 8; ++i) store_be32(out + i * 4, ctx->state[i]);
+  } else if (ctx->alg == TRT_HASH_SHA512) {
+    for (int i = 0; i < 8; ++i) store_be64(out + i * 8, ctx->state64[i]);
+  } else if (ctx->alg == TRT_HASH_SHA384) {
+    for (int i = 0; i < 6; ++i) store_be64(out + i * 8, ctx->state64[i]);
   }
 }
 
@@ -906,12 +1006,20 @@ u32 TRT_GUEST_ABI trt_BCryptOpenAlgorithmProvider(void** out_alg,
   trt_utf16_to_utf8(alg_id, name, sizeof(name));
   u32 hash = 0;
   if (utf16_ieq_ascii(alg_id, "SHA256")) hash = TRT_HASH_SHA256;
+  else if (utf16_ieq_ascii(alg_id, "SHA384")) hash = TRT_HASH_SHA384;
+  else if (utf16_ieq_ascii(alg_id, "SHA512")) hash = TRT_HASH_SHA512;
   else if (utf16_ieq_ascii(alg_id, "SHA1")) hash = TRT_HASH_SHA1;
   else if (utf16_ieq_ascii(alg_id, "MD5")) hash = TRT_HASH_MD5;
-  // AES (mutable chaining mode) and HMAC hashes are heap objects.
-  if (utf16_ieq_ascii(alg_id, "AES") || (hash && (flags & 8u))) {
+  // AES, RSA, ECDSA (mutable / key-carrying) and HMAC hashes are heap
+  // objects. RSA/ECDSA are public-key verify + RSA encrypt only: no
+  // private key is generated or stored (SignHash named-fails).
+  const bool asym = utf16_ieq_ascii(alg_id, "RSA") ||
+                    utf16_ieq_ascii(alg_id, "ECDSA_P256") ||
+                    utf16_ieq_ascii(alg_id, "ECDSA_P384") ||
+                    utf16_ieq_ascii(alg_id, "ECDSA_P521");
+  if (utf16_ieq_ascii(alg_id, "AES") || asym || (hash && (flags & 8u))) {
     auto* a = new bcrypt_alg_obj();
-    a->name = utf16_ieq_ascii(alg_id, "AES") ? "AES" : name;
+    a->name = name;
     a->hash_alg = hash;
     a->hmac = (flags & 8u) != 0;  // BCRYPT_ALG_HANDLE_HMAC_FLAG
     *out_alg = a;
@@ -922,6 +1030,8 @@ u32 TRT_GUEST_ABI trt_BCryptOpenAlgorithmProvider(void** out_alg,
   else if (hash == TRT_HASH_SHA256) h = BCRYPT_ALG_SHA256;
   else if (hash == TRT_HASH_SHA1) h = BCRYPT_ALG_SHA1;
   else if (hash == TRT_HASH_MD5) h = BCRYPT_ALG_MD5;
+  else if (hash == TRT_HASH_SHA384) h = BCRYPT_ALG_SHA384;
+  else if (hash == TRT_HASH_SHA512) h = BCRYPT_ALG_SHA512;
   if (!h) {
     char line[128];
     snprintf(line, sizeof(line),
@@ -968,7 +1078,7 @@ u32 TRT_GUEST_ABI trt_BCryptGetProperty(void* obj, const u16* prop, u8* out,
       utf16_ieq_ascii(prop, "AlgorithmName")) {
     std::string v;
     if (utf16_ieq_ascii(prop, "AlgorithmName"))
-      v = aobj ? aobj->name : (kobj ? "AES" : "");
+      v = aobj ? aobj->name : (kobj ? kobj->alg_name : "");
     else
       v = aobj ? aobj->mode : (kobj ? kobj->mode : "");
     if (v.empty()) return 0xC00000BBu;
@@ -987,11 +1097,12 @@ u32 TRT_GUEST_ABI trt_BCryptGetProperty(void* obj, const u16* prop, u8* out,
     val = trt_hash_digest_len(alg);
     if (!val) return 0xC00000BBu;
   } else if (utf16_ieq_ascii(prop, "BlockLength")) {
-    if (!kobj && !(aobj && aobj->name == "AES")) return 0xC00000BBu;
+    if (!((kobj && kobj->alg_name == "AES") || (aobj && aobj->name == "AES")))
+      return 0xC00000BBu;
     val = 16;
   } else if (utf16_ieq_ascii(prop, "KeyLength")) {
     if (!kobj) return 0xC00000BBu;
-    val = (u32)kobj->key.size() * 8;
+    val = kobj->alg_name == "AES" ? (u32)kobj->key.size() * 8 : kobj->key_bits;
   } else if (utf16_ieq_ascii(prop, "ObjectLength")) {
     val = (u32)sizeof(trt_hash_ctx);
   } else {
@@ -1024,8 +1135,9 @@ u32 TRT_GUEST_ABI trt_BCryptCreateHash(void* alg, void** out_hash,
       slot.hmac = hmac;
       trt_hash_init(&slot.ctx, ha);
       if (hmac) {
-        u8 k[64] = {};
-        if (cb_secret > 64) {
+        const u32 blen = hash_block_len(ha);
+        u8 k[128] = {};
+        if (cb_secret > blen) {
           trt_hash_ctx c;
           trt_hash_init(&c, ha);
           trt_hash_update(&c, secret, cb_secret);
@@ -1033,12 +1145,12 @@ u32 TRT_GUEST_ABI trt_BCryptCreateHash(void* alg, void** out_hash,
         } else if (cb_secret) {
           memcpy(k, secret, cb_secret);
         }
-        u8 ipad[64];
-        for (int j = 0; j < 64; ++j) {
+        u8 ipad[128];
+        for (u32 j = 0; j < blen; ++j) {
           ipad[j] = (u8)(k[j] ^ 0x36);
           slot.opad[j] = (u8)(k[j] ^ 0x5C);
         }
-        trt_hash_update(&slot.ctx, ipad, 64);
+        trt_hash_update(&slot.ctx, ipad, blen);
       }
       *out_hash = (void*)(uintptr_t)(0xBC020000u | i);
       return 0;
@@ -1070,11 +1182,11 @@ u32 TRT_GUEST_ABI trt_BCryptFinishHash(void* hash, u8* out, u32 cb_out,
   if (!out || cb_out < need) return 0xC0000023u;
   bcrypt_hash_slot& slot = g_bcrypt_hashes[h & 0xFFFFu];
   if (slot.hmac) {
-    u8 inner[32];
+    u8 inner[64];
     trt_hash_final(ctx, inner);
     trt_hash_ctx c;
     trt_hash_init(&c, ctx->alg);
-    trt_hash_update(&c, slot.opad, 64);
+    trt_hash_update(&c, slot.opad, hash_block_len(ctx->alg));
     trt_hash_update(&c, inner, need);
     trt_hash_final(&c, out);
   } else {
@@ -1118,8 +1230,14 @@ u32 TRT_GUEST_ABI trt_BCryptSetProperty(void* obj, const u16* prop,
   trt_utf16_to_utf8((const u16*)in, mode, sizeof(mode));
   if (strcmp(mode, "ChainingModeECB") && strcmp(mode, "ChainingModeCBC"))
     return 0xC00000BBu;  // CFB/CCM/GCM: honest STATUS_NOT_SUPPORTED
-  if (bcrypt_alg_obj* a = bcrypt_alg_from(obj)) { a->mode = mode; return 0; }
-  if (bcrypt_key_obj* k = bcrypt_key_from(obj)) { k->mode = mode; return 0; }
+  if (bcrypt_alg_obj* a = bcrypt_alg_from(obj)) {
+    if (a->name != "AES") return 0xC00000BBu;
+    a->mode = mode; return 0;
+  }
+  if (bcrypt_key_obj* k = bcrypt_key_from(obj)) {
+    if (k->alg_name != "AES") return 0xC00000BBu;
+    k->mode = mode; return 0;
+  }
   return 0xC0000008u;
 }
 
@@ -1181,7 +1299,39 @@ u32 TRT_GUEST_ABI trt_BCryptExportKey(void* key, void* export_key,
   (void)export_key; (void)flags;
   bcrypt_key_obj* k = bcrypt_key_from(key);
   if (!k || !blob_type || !cb_res) return 0xC000000Du;
-  if (!utf16_ieq_ascii(blob_type, "KeyDataBlob")) return 0xC00000BBu;
+  if (k->alg_name == "RSA" && utf16_ieq_ascii(blob_type, "RSAPUBLICBLOB")) {
+    const u32 need = 24 + (u32)k->exponent.size() + (u32)k->modulus.size();
+    *cb_res = need;
+    if (!out) return 0;
+    if (cb_out < need) return 0xC0000023u;
+    store_le32(out, 0x31415352u);  // BCRYPT_RSAPUBLIC_MAGIC 'RSA1'
+    store_le32(out + 4, k->key_bits);
+    store_le32(out + 8, (u32)k->exponent.size());
+    store_le32(out + 12, (u32)k->modulus.size());
+    store_le32(out + 16, 0);
+    store_le32(out + 20, 0);
+    memcpy(out + 24, k->exponent.data(), k->exponent.size());
+    memcpy(out + 24 + k->exponent.size(), k->modulus.data(), k->modulus.size());
+    return 0;
+  }
+  if (k->alg_name.rfind("ECDSA_", 0) == 0 &&
+      utf16_ieq_ascii(blob_type, "ECCPUBLICBLOB")) {
+    const u32 cb_key = (u32)k->ec_x.size();
+    const u32 need = 8 + 2 * cb_key;
+    *cb_res = need;
+    if (!out) return 0;
+    if (cb_out < need) return 0xC0000023u;
+    const u32 magic = k->alg_name == "ECDSA_P256" ? 0x314B4345u
+                      : k->alg_name == "ECDSA_P384" ? 0x334B4345u
+                                                    : 0x354B4345u;
+    store_le32(out, magic);
+    store_le32(out + 4, cb_key);
+    memcpy(out + 8, k->ec_x.data(), cb_key);
+    memcpy(out + 8 + cb_key, k->ec_y.data(), cb_key);
+    return 0;
+  }
+  if (k->alg_name != "AES" || !utf16_ieq_ascii(blob_type, "KeyDataBlob"))
+    return 0xC00000BBu;
   const u32 need = 12 + (u32)k->key.size();
   *cb_res = need;
   if (!out) return 0;
@@ -1260,6 +1410,11 @@ u32 bcrypt_aes_crypt(void* key, const u8* in, u32 cb_in, u8* iv, u32 cb_iv,
 u32 TRT_GUEST_ABI trt_BCryptEncrypt(void* key, const u8* in, u32 cb_in,
                                     void* padding, u8* iv, u32 cb_iv, u8* out,
                                     u32 cb_out, u32* cb_res, u32 flags) {
+  bcrypt_key_obj* k = bcrypt_key_from(key);
+  if (k && k->alg_name == "RSA")
+    return bcrypt_rsa_encrypt(key, in, cb_in, padding, out, cb_out, cb_res,
+                              flags);
+  if (k && k->alg_name != "AES") return 0xC00000BBu;
   (void)padding;
   return bcrypt_aes_crypt(key, in, cb_in, iv, cb_iv, out, cb_out, cb_res,
                           flags, true);
@@ -1267,6 +1422,14 @@ u32 TRT_GUEST_ABI trt_BCryptEncrypt(void* key, const u8* in, u32 cb_in,
 u32 TRT_GUEST_ABI trt_BCryptDecrypt(void* key, const u8* in, u32 cb_in,
                                     void* padding, u8* iv, u32 cb_iv, u8* out,
                                     u32 cb_out, u32* cb_res, u32 flags) {
+  bcrypt_key_obj* k = bcrypt_key_from(key);
+  if (k && k->alg_name != "AES") {
+    // Public keys only: RSA/ECDSA decryption needs a private key we do
+    // not hold. Named, never fake-decrypted.
+    log_line("bcrypt: BCryptDecrypt(asymmetric public key) -> "
+             "STATUS_NOT_SUPPORTED (no private key held)");
+    return 0xC00000BBu;
+  }
   (void)padding;
   return bcrypt_aes_crypt(key, in, cb_in, iv, cb_iv, out, cb_out, cb_res,
                           flags, false);
@@ -1308,7 +1471,7 @@ u32 TRT_GUEST_ABI trt_BCryptDeriveKeyPBKDF2(void* alg, const u8* password,
     u8 be[4];
     store_be32(be, block);
     first.insert(first.end(), be, be + 4);
-    u8 u[32], t[32];
+    u8 u[64], t[64];
     hmac_hash(ha, password, cb_password, first.data(), (u32)first.size(), u);
     memcpy(t, u, hlen);
     for (u64 i = 1; i < iterations; ++i) {
@@ -1333,11 +1496,17 @@ u32 TRT_GUEST_ABI trt_BCryptEnumAlgorithms(u32 alg_ops, u32* alg_count,
   if (!alg_count || !alg_list) return 0xC000000Du;
   struct alg_desc { const char* name; u32 op_bit; u32 cls; };
   static const alg_desc k_algs[] = {
-      {"AES",    0x00000001u, 1u},
-      {"SHA256", 0x00000002u, 2u},
-      {"SHA1",   0x00000002u, 2u},
-      {"MD5",    0x00000002u, 2u},
-      {"RNG",    0x00000020u, 6u},
+      {"AES",        0x00000001u, 1u},
+      {"SHA256",     0x00000002u, 2u},
+      {"SHA384",     0x00000002u, 2u},
+      {"SHA512",     0x00000002u, 2u},
+      {"SHA1",       0x00000002u, 2u},
+      {"MD5",        0x00000002u, 2u},
+      {"RSA",        0x00000014u, 3u},  // asym-enc | signature
+      {"ECDSA_P256", 0x00000010u, 5u},
+      {"ECDSA_P384", 0x00000010u, 5u},
+      {"ECDSA_P521", 0x00000010u, 5u},
+      {"RNG",        0x00000020u, 6u},
   };
   std::vector<const alg_desc*> matched;
   for (const auto& a : k_algs) {
@@ -1395,6 +1564,27 @@ u32 TRT_GUEST_ABI trt_BCryptUnregisterConfigChangeNotify(void* hevent) {
   return 0;
 }
 
+u32 TRT_GUEST_ABI trt_BCryptImportKeyPair(void* alg, void* import_key,
+                                          const u16* blob_type, void** out_key,
+                                          const u8* in, u32 cb_in, u32 flags);
+u32 TRT_GUEST_ABI trt_BCryptVerifySignature(void* key, void* padding,
+                                            const u8* hash, u32 cb_hash,
+                                            const u8* sig, u32 cb_sig,
+                                            u32 flags);
+u32 TRT_GUEST_ABI trt_BCryptSignHash(void* key, void* padding,
+                                     const u8* hash, u32 cb_hash, u8* out,
+                                     u32 cb_out, u32* cb_res, u32 flags);
+u32 TRT_GUEST_ABI trt_BCryptGenerateKeyPair(void* alg, void** out_key,
+                                            u32 key_length, u32 flags);
+u32 TRT_GUEST_ABI trt_BCryptFinalizeKeyPair(void* key, u32 flags);
+u32 TRT_GUEST_ABI trt_BCryptSecretAgreement(void* priv, void* pub,
+                                            void** out_secret, u32 flags);
+u32 TRT_GUEST_ABI trt_BCryptDeriveKey(void* secret, const u16* kdf,
+                                      void* params, u8* out, u32 cb_out,
+                                      u32* cb_res, u32 flags);
+u32 TRT_GUEST_ABI trt_BCryptKeyDerivation(void* key, void* params, u8* out,
+                                          u32 cb_out, u32* cb_res, u32 flags);
+
 int trt_bridge_register_bcrypt(void) {
   static const trt_named_fn k_bcrypt_fns[] = {
       {"BCryptOpenAlgorithmProvider", (void*)&trt_BCryptOpenAlgorithmProvider},
@@ -1423,6 +1613,14 @@ int trt_bridge_register_bcrypt(void) {
        (void*)&trt_BCryptRegisterConfigChangeNotify},
       {"BCryptUnregisterConfigChangeNotify",
        (void*)&trt_BCryptUnregisterConfigChangeNotify},
+      {"BCryptImportKeyPair", (void*)&trt_BCryptImportKeyPair},
+      {"BCryptVerifySignature", (void*)&trt_BCryptVerifySignature},
+      {"BCryptSignHash", (void*)&trt_BCryptSignHash},
+      {"BCryptGenerateKeyPair", (void*)&trt_BCryptGenerateKeyPair},
+      {"BCryptFinalizeKeyPair", (void*)&trt_BCryptFinalizeKeyPair},
+      {"BCryptSecretAgreement", (void*)&trt_BCryptSecretAgreement},
+      {"BCryptDeriveKey", (void*)&trt_BCryptDeriveKey},
+      {"BCryptKeyDerivation", (void*)&trt_BCryptKeyDerivation},
   };
   trt_module_register("bcrypt.dll", TRT_ROUTE_BUILTIN, k_bcrypt_fns,
                       (int)(sizeof(k_bcrypt_fns) / sizeof(k_bcrypt_fns[0])));
@@ -1647,7 +1845,7 @@ bool cert_parse(const u8* der, u32 len, cert_info* out) {
     else if (out->sig_alg_oid == "1.2.840.113549.1.1.11") out->sig_hash_oid = "2.16.840.1.101.3.4.2.1";  // sha256WithRSA
     else if (out->sig_alg_oid == "1.2.840.113549.1.1.12") out->sig_hash_oid = "2.16.840.1.101.3.4.2.2";  // sha384WithRSA
     else if (out->sig_alg_oid == "1.2.840.113549.1.1.13") out->sig_hash_oid = "2.16.840.1.101.3.4.2.3";  // sha512WithRSA
-    else if (out->sig_alg_oid == "1.2.840.113549.1.1.4") out->sig_hash_oid = "1.3.14.3.2.26";   // md5WithRSA
+    else if (out->sig_alg_oid == "1.2.840.113549.1.1.4") out->sig_hash_oid = "1.2.840.113549.2.5";   // md5WithRSA -> MD5
     else if (out->sig_alg_oid == "1.2.840.10045.4.3.2") out->sig_hash_oid = "2.16.840.1.101.3.4.2.1";  // ecdsa-with-SHA256
     else if (out->sig_alg_oid == "1.2.840.10045.4.3.3") out->sig_hash_oid = "2.16.840.1.101.3.4.2.2";  // ecdsa-with-SHA384
     else if (out->sig_alg_oid == "1.2.840.10045.4.3.4") out->sig_hash_oid = "2.16.840.1.101.3.4.2.3";  // ecdsa-with-SHA512
@@ -1939,14 +2137,25 @@ bool rsa_verify_pkcs1(const std::vector<u8>& modulus,
     digest_info_prefix = {0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
                           0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
                           0x00, 0x04, 0x20};
-  } else if (hash_oid == "2.16.840.1.101.3.4.2.2") {  // SHA-384 (no hash impl)
-    return false;
-  } else if (hash_oid == "2.16.840.1.101.3.4.2.3") {  // SHA-512 (no hash impl)
-    return false;
+  } else if (hash_oid == "2.16.840.1.101.3.4.2.2") {  // SHA-384
+    hash_alg = TRT_HASH_SHA384;
+    digest_info_prefix = {0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+                          0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
+                          0x00, 0x04, 0x30};
+  } else if (hash_oid == "2.16.840.1.101.3.4.2.3") {  // SHA-512
+    hash_alg = TRT_HASH_SHA512;
+    digest_info_prefix = {0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+                          0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+                          0x00, 0x04, 0x40};
+  } else if (hash_oid == "1.2.840.113549.2.5") {  // MD5 (legacy certs)
+    hash_alg = TRT_HASH_MD5;
+    digest_info_prefix = {0x30, 0x20, 0x30, 0x0c, 0x06, 0x08, 0x2a, 0x86,
+                          0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05, 0x05, 0x00,
+                          0x04, 0x10};
   } else {
-    return false;  // MD5 / unknown: not verified (never claim success)
+    return false;  // unknown: not verified (never claim success)
   }
-  u8 hash[32];
+  u8 hash[64];
   if (!cert_hash(hash_alg, tbs.data(), (u32)tbs.size(), hash)) return false;
   const u32 hlen = trt_hash_digest_len(hash_alg);
   // Expected encoded message: 0x00 0x01 0xFF... 0x00 DigestInfo.
@@ -1968,6 +2177,396 @@ bool rsa_verify_pkcs1(const std::vector<u8>& modulus,
   const bn_limbs m = bn_modpow(s, e, n);
   const std::vector<u8> got = bn_to_be(m, k);
   return got == expected;
+}
+
+
+// ---- R12: RSA digest verify (PKCS#1 v1.5 + PSS), RSA encrypt
+// (PKCS#1 v1.5 + OAEP), ECDSA verify (P-256/384/521). Public keys only:
+// no private material is imported, generated or stored, so signing and
+// decryption named-fail in the wrappers below. Verification is exact
+// bignum math -- a bad signature returns STATUS_INVALID_SIGNATURE, never
+// a fake success.
+
+bn_limbs bn_add(const bn_limbs& a, const bn_limbs& b) {
+  bn_limbs r(std::max(a.size(), b.size()) + 1, 0);
+  u64 carry = 0;
+  for (size_t i = 0; i < r.size(); ++i) {
+    const u64 cur = carry + (i < a.size() ? a[i] : 0) +
+                    (i < b.size() ? b[i] : 0);
+    r[i] = (u32)cur;
+    carry = cur >> 32;
+  }
+  while (!r.empty() && r.back() == 0) r.pop_back();
+  return r;
+}
+bn_limbs bn_addmod(const bn_limbs& a, const bn_limbs& b, const bn_limbs& p) {
+  bn_limbs r = bn_add(a, b);
+  if (bn_cmp(r, p) >= 0) r = bn_sub(r, p);
+  return r;
+}
+bn_limbs bn_submod(const bn_limbs& a, const bn_limbs& b, const bn_limbs& p) {
+  if (bn_cmp(a, b) >= 0) return bn_sub(a, b);
+  return bn_sub(bn_add(a, p), b);
+}
+bn_limbs bn_mulmod(const bn_limbs& a, const bn_limbs& b, const bn_limbs& p) {
+  if (a.empty() || b.empty()) return {};
+  return bn_mod(bn_mul(a, b), p);
+}
+bn_limbs bn_invmod_prime(const bn_limbs& a, const bn_limbs& p) {
+  // Fermat: a^(p-2) mod p (p prime: curve field and group order).
+  return bn_modpow(a, bn_sub(p, bn_limbs{2}), p);
+}
+bn_limbs bn_from_hex(const char* hex) {
+  std::vector<u8> bytes;
+  int hi = -1;
+  for (const char* c = hex; *c; ++c) {
+    int v;
+    if (*c >= '0' && *c <= '9') v = *c - '0';
+    else if (*c >= 'a' && *c <= 'f') v = *c - 'a' + 10;
+    else if (*c >= 'A' && *c <= 'F') v = *c - 'A' + 10;
+    else continue;
+    if (hi < 0) hi = v;
+    else { bytes.push_back((u8)((hi << 4) | v)); hi = -1; }
+  }
+  return bn_from_be(bytes.data(), (u32)bytes.size());
+}
+bn_limbs bn_shr(const bn_limbs& a, u32 bits) {
+  bn_limbs r;
+  const u32 limbs = bits / 32, rem = bits % 32;
+  for (size_t i = limbs; i < a.size(); ++i) {
+    u32 v = a[i] >> rem;
+    if (rem && i + 1 < a.size()) v |= a[i + 1] << (32 - rem);
+    r.push_back(v);
+  }
+  while (!r.empty() && r.back() == 0) r.pop_back();
+  return r;
+}
+
+struct ec_curve {
+  const char* name;
+  u32 bits;
+  u32 cb_key;
+  bn_limbs p, a, b, gx, gy, n;
+};
+const ec_curve* ec_curve_by_name(const std::string& name) {
+  static const ec_curve* curves[3] = {nullptr, nullptr, nullptr};
+  struct def { const char* name; u32 bits, cb; const char *p,*a,*b,*gx,*gy,*n; };
+  static const def defs[3] = {
+    {"ECDSA_P256", 256, 32,
+     "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+     "ffffffff00000001000000000000000000000000fffffffffffffffffffffffc",
+     "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+     "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+     "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+     "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"},
+    {"ECDSA_P384", 384, 48,
+     "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+     "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffc",
+     "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+     "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+     "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+     "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"},
+    {"ECDSA_P521", 521, 66,
+     "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+     "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc",
+     "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+     "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+     "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+     "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"},
+  };
+  for (int i = 0; i < 3; ++i) {
+    if (name != defs[i].name) continue;
+    if (!curves[i]) {
+      auto* c = new ec_curve();
+      c->name = defs[i].name; c->bits = defs[i].bits; c->cb_key = defs[i].cb;
+      c->p = bn_from_hex(defs[i].p); c->a = bn_from_hex(defs[i].a);
+      c->b = bn_from_hex(defs[i].b); c->gx = bn_from_hex(defs[i].gx);
+      c->gy = bn_from_hex(defs[i].gy); c->n = bn_from_hex(defs[i].n);
+      curves[i] = c;
+    }
+    return curves[i];
+  }
+  return nullptr;
+}
+
+struct ec_jacobian { bn_limbs x, y, z; bool inf = true; };
+
+ec_jacobian ec_double(const ec_curve& c, const ec_jacobian& pt) {
+  if (pt.inf || pt.y.empty()) return ec_jacobian{};
+  const bn_limbs& p = c.p;
+  const bn_limbs y2 = bn_mulmod(pt.y, pt.y, p);
+  const bn_limbs s = bn_mulmod(bn_limbs{4}, bn_mulmod(pt.x, y2, p), p);
+  const bn_limbs z2 = bn_mulmod(pt.z, pt.z, p);
+  const bn_limbs m = bn_addmod(
+      bn_mulmod(bn_limbs{3}, bn_mulmod(pt.x, pt.x, p), p),
+      bn_mulmod(c.a, bn_mulmod(z2, z2, p), p), p);
+  ec_jacobian r;
+  r.inf = false;
+  r.x = bn_submod(bn_mulmod(m, m, p), bn_addmod(s, s, p), p);
+  const bn_limbs y4 = bn_mulmod(y2, y2, p);
+  r.y = bn_submod(bn_mulmod(m, bn_submod(s, r.x, p), p),
+                  bn_mulmod(bn_limbs{8}, y4, p), p);
+  r.z = bn_mulmod(bn_limbs{2}, bn_mulmod(pt.y, pt.z, p), p);
+  return r;
+}
+ec_jacobian ec_add(const ec_curve& c, const ec_jacobian& p1,
+                   const ec_jacobian& p2) {
+  if (p1.inf) return p2;
+  if (p2.inf) return p1;
+  const bn_limbs& p = c.p;
+  const bn_limbs z1z1 = bn_mulmod(p1.z, p1.z, p);
+  const bn_limbs z2z2 = bn_mulmod(p2.z, p2.z, p);
+  const bn_limbs u1 = bn_mulmod(p1.x, z2z2, p);
+  const bn_limbs u2 = bn_mulmod(p2.x, z1z1, p);
+  const bn_limbs s1 = bn_mulmod(p1.y, bn_mulmod(p2.z, z2z2, p), p);
+  const bn_limbs s2 = bn_mulmod(p2.y, bn_mulmod(p1.z, z1z1, p), p);
+  if (bn_cmp(u1, u2) == 0) {
+    if (bn_cmp(s1, s2) != 0) return ec_jacobian{};  // P + (-P)
+    return ec_double(c, p1);
+  }
+  const bn_limbs h = bn_submod(u2, u1, p);
+  const bn_limbs i = bn_mulmod(bn_limbs{4}, bn_mulmod(h, h, p), p);
+  const bn_limbs j = bn_mulmod(h, i, p);
+  const bn_limbs r = bn_mulmod(bn_limbs{2}, bn_submod(s2, s1, p), p);
+  const bn_limbs v = bn_mulmod(u1, i, p);
+  ec_jacobian out;
+  out.inf = false;
+  out.x = bn_submod(bn_submod(bn_mulmod(r, r, p), j, p),
+                    bn_addmod(v, v, p), p);
+  out.y = bn_submod(bn_mulmod(r, bn_submod(v, out.x, p), p),
+                    bn_mulmod(bn_limbs{2}, bn_mulmod(s1, j, p), p), p);
+  out.z = bn_mulmod(bn_submod(bn_submod(bn_mulmod(bn_addmod(p1.z, p2.z, p),
+                                                    bn_addmod(p1.z, p2.z, p), p),
+                                        z1z1, p), z2z2, p), h, p);
+  return out;
+}
+ec_jacobian ec_mul(const ec_curve& c, const bn_limbs& qx, const bn_limbs& qy,
+                   const bn_limbs& scalar) {
+  ec_jacobian result;  // infinity
+  ec_jacobian addend{qx, qy, bn_limbs{1}, false};
+  const u32 bits = bn_bits(scalar);
+  for (u32 i = 0; i < bits; ++i) {
+    if (bn_bit(scalar, i)) result = ec_add(c, result, addend);
+    if (i + 1 < bits) addend = ec_double(c, addend);
+  }
+  return result;
+}
+bool ec_on_curve(const ec_curve& c, const bn_limbs& x, const bn_limbs& y) {
+  if (bn_cmp(x, c.p) >= 0 || bn_cmp(y, c.p) >= 0) return false;
+  const bn_limbs lhs = bn_mulmod(y, y, c.p);
+  const bn_limbs rhs = bn_addmod(
+      bn_addmod(bn_mulmod(bn_mulmod(x, x, c.p), x, c.p),
+                bn_mulmod(c.a, x, c.p), c.p), c.b, c.p);
+  return bn_cmp(lhs, rhs) == 0;
+}
+// Exact ECDSA verification. hash is the message digest; sig is r||s
+// (cb_key bytes each) or explicit r/s byte strings when sig is null.
+bool ecdsa_verify_digest(const ec_curve& c, const u8* qx, const u8* qy,
+                         const u8* hash, u32 cb_hash,
+                         const u8* r_bytes, u32 cb_r,
+                         const u8* s_bytes, u32 cb_s) {
+  if (!qx || !qy || !hash || !cb_hash || !r_bytes || !s_bytes) return false;
+  const bn_limbs qxb = bn_from_be(qx, c.cb_key);
+  const bn_limbs qyb = bn_from_be(qy, c.cb_key);
+  if (!ec_on_curve(c, qxb, qyb)) return false;
+  const bn_limbs r = bn_from_be(r_bytes, cb_r);
+  const bn_limbs s = bn_from_be(s_bytes, cb_s);
+  if (r.empty() || s.empty() || bn_cmp(r, c.n) >= 0 || bn_cmp(s, c.n) >= 0)
+    return false;
+  bn_limbs e = bn_from_be(hash, cb_hash);
+  const u32 ebits = bn_bits(e);
+  if (ebits > c.bits) e = bn_shr(e, ebits - c.bits);
+  const bn_limbs w = bn_invmod_prime(s, c.n);
+  const bn_limbs u1 = bn_mulmod(e, w, c.n);
+  const bn_limbs u2 = bn_mulmod(r, w, c.n);
+  const ec_jacobian pt = ec_add(c, ec_mul(c, c.gx, c.gy, u1),
+                                   ec_mul(c, qxb, qyb, u2));
+  if (pt.inf || pt.z.empty()) return false;
+  const bn_limbs zinv = bn_invmod_prime(pt.z, c.p);
+  const bn_limbs x = bn_mulmod(pt.x, bn_mulmod(zinv, zinv, c.p), c.p);
+  return bn_cmp(bn_mod(x, c.n), r) == 0;
+}
+
+u32 hash_alg_from_name(const u16* name) {
+  if (!name) return 0;
+  if (utf16_ieq_ascii(name, "SHA1")) return TRT_HASH_SHA1;
+  if (utf16_ieq_ascii(name, "SHA256")) return TRT_HASH_SHA256;
+  if (utf16_ieq_ascii(name, "SHA384")) return TRT_HASH_SHA384;
+  if (utf16_ieq_ascii(name, "SHA512")) return TRT_HASH_SHA512;
+  if (utf16_ieq_ascii(name, "MD5")) return TRT_HASH_MD5;
+  return 0;
+}
+u32 hash_alg_from_oid(const std::string& oid) {
+  if (oid == "1.3.14.3.2.26") return TRT_HASH_SHA1;
+  if (oid == "2.16.840.1.101.3.4.2.1") return TRT_HASH_SHA256;
+  if (oid == "2.16.840.1.101.3.4.2.2") return TRT_HASH_SHA384;
+  if (oid == "2.16.840.1.101.3.4.2.3") return TRT_HASH_SHA512;
+  if (oid == "1.2.840.113549.2.5") return TRT_HASH_MD5;
+  return 0;
+}
+bool digest_info_prefix(u32 alg, std::vector<u8>* prefix) {
+  switch (alg) {
+    case TRT_HASH_SHA1:
+      *prefix = {0x30,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,
+                 0x05,0x00,0x04,0x14}; return true;
+    case TRT_HASH_SHA256:
+      *prefix = {0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,
+                 0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20}; return true;
+    case TRT_HASH_SHA384:
+      *prefix = {0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,
+                 0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30}; return true;
+    case TRT_HASH_SHA512:
+      *prefix = {0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,
+                 0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40}; return true;
+    case TRT_HASH_MD5:
+      *prefix = {0x30,0x20,0x30,0x0c,0x06,0x08,0x2a,0x86,0x48,0x86,0xf7,
+                 0x0d,0x02,0x05,0x05,0x00,0x04,0x10}; return true;
+    default: return false;
+  }
+}
+void mgf1(u32 alg, const u8* seed, u32 cb_seed, u8* out, u32 cb_out) {
+  const u32 hlen = trt_hash_digest_len(alg);
+  u32 done = 0;
+  for (u32 counter = 0; done < cb_out; ++counter) {
+    trt_hash_ctx ctx;
+    trt_hash_init(&ctx, alg);
+    if (cb_seed) trt_hash_update(&ctx, seed, cb_seed);
+    u8 be[4]; store_be32(be, counter);
+    trt_hash_update(&ctx, be, 4);
+    u8 digest[64];
+    trt_hash_final(&ctx, digest);
+    const u32 take = cb_out - done < hlen ? cb_out - done : hlen;
+    memcpy(out + done, digest, take);
+    done += take;
+  }
+}
+// RSA public operation: out = in^e mod n as k big-endian bytes.
+bool rsa_public_op(const std::vector<u8>& modulus,
+                   const std::vector<u8>& exponent,
+                   const u8* in, u32 cb_in, std::vector<u8>* out) {
+  const u32 k = (u32)modulus.size();
+  if (!k || exponent.empty() || cb_in != k) return false;
+  const bn_limbs n = bn_from_be(modulus.data(), k);
+  const bn_limbs e = bn_from_be(exponent.data(), (u32)exponent.size());
+  const bn_limbs m = bn_from_be(in, cb_in);
+  if (bn_cmp(m, n) >= 0) return false;
+  *out = bn_to_be(bn_modpow(m, e, n), k);
+  return true;
+}
+// Verify RSA signature over a digest. pad_flags: 2=PKCS1, 8=PSS.
+bool rsa_verify_digest(const std::vector<u8>& modulus,
+                       const std::vector<u8>& exponent, u32 hash_alg,
+                       const u8* hash, u32 cb_hash,
+                       const u8* sig, u32 cb_sig,
+                       u32 pad_flags, u32 salt_len) {
+  const u32 hlen = trt_hash_digest_len(hash_alg);
+  const u32 k = (u32)modulus.size();
+  if (!hlen || cb_hash != hlen || cb_sig != k || !hash || !sig) return false;
+  std::vector<u8> em;
+  if (!rsa_public_op(modulus, exponent, sig, cb_sig, &em)) return false;
+  if (pad_flags == 2) {  // BCRYPT_PAD_PKCS1
+    std::vector<u8> prefix;
+    if (!digest_info_prefix(hash_alg, &prefix)) return false;
+    if (k < prefix.size() + hlen + 11) return false;
+    std::vector<u8> expected(k, 0);
+    expected[1] = 0x01;
+    const u32 pad_len = k - (u32)prefix.size() - hlen - 3;
+    for (u32 i = 0; i < pad_len; ++i) expected[2 + i] = 0xFF;
+    memcpy(expected.data() + 3 + pad_len, prefix.data(), prefix.size());
+    memcpy(expected.data() + 3 + pad_len + prefix.size(), hash, hlen);
+    return em == expected;
+  }
+  if (pad_flags == 8) {  // BCRYPT_PAD_PSS, MGF1 with the same hash
+    if (k < hlen + salt_len + 2 || em[k - 1] != 0xBC) return false;
+    const u32 mod_bits = bn_bits(bn_from_be(modulus.data(), k));
+    const u32 em_bits = mod_bits - 1;
+    const u32 em_len = (em_bits + 7) / 8;
+    if (em_len > k) return false;
+    const u8* em_ptr = em.data() + (k - em_len);
+    const u32 db_len = em_len - hlen - 1;
+    if (db_len < salt_len + 1) return false;
+    const u8 top_mask = (u8)(0xFFu << (8 - (8 * em_len - em_bits)));
+    if (em_ptr[0] & top_mask) return false;
+    std::vector<u8> db(em_ptr, em_ptr + db_len);
+    std::vector<u8> mask(db_len);
+    mgf1(hash_alg, em_ptr + db_len, hlen, mask.data(), db_len);
+    for (u32 i = 0; i < db_len; ++i) db[i] ^= mask[i];
+    db[0] &= (u8)~top_mask;
+    const u32 ps_len = db_len - salt_len - 1;
+    for (u32 i = 0; i < ps_len; ++i) if (db[i] != 0) return false;
+    if (db[ps_len] != 0x01) return false;
+    const u8* salt = db.data() + ps_len + 1;
+    trt_hash_ctx ctx;
+    trt_hash_init(&ctx, hash_alg);
+    const u8 zeros[8] = {};
+    trt_hash_update(&ctx, zeros, 8);
+    trt_hash_update(&ctx, hash, hlen);
+    if (salt_len) trt_hash_update(&ctx, salt, salt_len);
+    u8 h2[64];
+    trt_hash_final(&ctx, h2);
+    return memcmp(h2, em_ptr + db_len, hlen) == 0;
+  }
+  return false;
+}
+
+// BCryptEncrypt on an RSA public key: PKCS#1 v1.5 / OAEP / raw block.
+u32 bcrypt_rsa_encrypt(void* key, const u8* in, u32 cb_in, void* padding,
+                       u8* out, u32 cb_out, u32* cb_res, u32 flags) {
+  bcrypt_key_obj* k = bcrypt_key_from(key);
+  if (!k || !cb_res || (!in && cb_in)) return 0xC000000Du;
+  const u32 mod_len = (u32)k->modulus.size();
+  *cb_res = mod_len;
+  if (!out) return 0;
+  if (cb_out < mod_len) return 0xC0000023u;
+  std::vector<u8> em(mod_len, 0);
+  if (flags == 0) {  // raw: input is the full encoded block
+    if (cb_in != mod_len) return 0xC000000Du;
+    memcpy(em.data(), in, cb_in);
+  } else if (flags == 2) {  // BCRYPT_PAD_PKCS1
+    if (mod_len < 11 || cb_in > mod_len - 11) return 0xC000000Du;
+    em[1] = 0x02;
+    const u32 ps_len = mod_len - cb_in - 3;
+    trt_csprng_fill(em.data() + 2, ps_len);
+    for (u32 i = 0; i < ps_len; ++i)
+      while (em[2 + i] == 0) trt_csprng_fill(&em[2 + i], 1);
+    em[2 + ps_len] = 0;
+    if (cb_in) memcpy(em.data() + 3 + ps_len, in, cb_in);
+  } else if (flags == 4) {  // BCRYPT_PAD_OAEP
+    struct oaep_info { const u16* alg; const u8* label; u32 cb_label; };
+    const oaep_info* info = (const oaep_info*)padding;
+    const u32 alg = info ? hash_alg_from_name(info->alg) : 0;
+    const u32 hlen = trt_hash_digest_len(alg);
+    if (!hlen || mod_len < 2 * hlen + 2 || cb_in > mod_len - 2 * hlen - 2)
+      return 0xC000000Du;
+    std::vector<u8> db(mod_len - hlen - 1, 0);
+    trt_hash_ctx ctx;
+    trt_hash_init(&ctx, alg);
+    if (info->cb_label) {
+      if (!info->label) return 0xC000000Du;
+      trt_hash_update(&ctx, info->label, info->cb_label);
+    }
+    trt_hash_final(&ctx, db.data());  // lHash
+    const u32 msg_off = (u32)db.size() - cb_in;
+    db[msg_off - 1] = 0x01;
+    if (cb_in) memcpy(db.data() + msg_off, in, cb_in);
+    u8 seed[64];
+    trt_csprng_fill(seed, hlen);
+    std::vector<u8> mask(db.size());
+    mgf1(alg, seed, hlen, mask.data(), (u32)mask.size());
+    for (size_t i = 0; i < db.size(); ++i) db[i] ^= mask[i];
+    u8 seed_mask[64];
+    mgf1(alg, db.data(), (u32)db.size(), seed_mask, hlen);
+    em[0] = 0;
+    for (u32 i = 0; i < hlen; ++i) em[1 + i] = (u8)(seed[i] ^ seed_mask[i]);
+    memcpy(em.data() + 1 + hlen, db.data(), db.size());
+  } else {
+    return 0xC00000BBu;  // PSS is signature padding, not encryption
+  }
+  std::vector<u8> cipher;
+  if (!rsa_public_op(k->modulus, k->exponent, em.data(), mod_len, &cipher))
+    return 0xC000000Du;
+  memcpy(out, cipher.data(), mod_len);
+  return 0;
 }
 
 // ---- In-memory cert stores + contexts (real) ----
@@ -2353,11 +2952,46 @@ struct cert_chain_engine {
 
 bool cert_signature_ok(const cert_context* subject,
                        const cert_context* issuer) {
-  return issuer->info.pubkey_alg_oid == "1.2.840.113549.1.1.1" &&
-         rsa_verify_pkcs1(issuer->info.pubkey_modulus,
-                          issuer->info.pubkey_exponent,
-                          subject->info.signature, subject->info.tbs,
-                          subject->info.sig_hash_oid);
+  if (issuer->info.pubkey_alg_oid == "1.2.840.113549.1.1.1")
+    return rsa_verify_pkcs1(issuer->info.pubkey_modulus,
+                            issuer->info.pubkey_exponent,
+                            subject->info.signature, subject->info.tbs,
+                            subject->info.sig_hash_oid);
+  if (issuer->info.pubkey_alg_oid == "1.2.840.10045.2.1") {
+    // ECDSA issuer: curve OID + uncompressed point, DER r/s signature.
+    const char* curve_name =
+        issuer->info.pubkey_ec_curve_oid == "1.2.840.10045.3.1.7"
+            ? "ECDSA_P256"
+            : issuer->info.pubkey_ec_curve_oid == "1.3.132.0.34"
+                  ? "ECDSA_P384"
+                  : issuer->info.pubkey_ec_curve_oid == "1.3.132.0.35"
+                        ? "ECDSA_P521" : nullptr;
+    const ec_curve* curve = curve_name ? ec_curve_by_name(curve_name)
+                                       : nullptr;
+    const u32 alg = hash_alg_from_oid(subject->info.sig_hash_oid);
+    const auto& point = issuer->info.pubkey_ec_point;
+    if (!curve || !alg || point.size() != 1 + 2 * curve->cb_key ||
+        point[0] != 0x04)
+      return false;
+    const u8* q = subject->info.signature.data();
+    const u8* qend = q + subject->info.signature.size();
+    der_tlv seq, r_tlv, s_tlv;
+    if (!der_read(q, qend, &seq) || seq.tag != 0x30 ||
+        !der_read(seq.value, seq.value + seq.len, &r_tlv) ||
+        r_tlv.tag != 0x02 ||
+        !der_read(r_tlv.next, seq.value + seq.len, &s_tlv) ||
+        s_tlv.tag != 0x02)
+      return false;
+    u8 hash[64];
+    if (!cert_hash(alg, subject->info.tbs.data(),
+                   (u32)subject->info.tbs.size(), hash))
+      return false;
+    return ecdsa_verify_digest(*curve, point.data() + 1,
+                               point.data() + 1 + curve->cb_key, hash,
+                               trt_hash_digest_len(alg), r_tlv.value,
+                               r_tlv.len, s_tlv.value, s_tlv.len);
+  }
+  return false;  // unknown issuer key type: never claim success
 }
 
 u8* crypt_guest_alloc(size_t n) {
@@ -2527,6 +3161,164 @@ int crypt_string_to_binary(const std::string& text, u32 flags, u8* out,
 }  // namespace
 
 extern "C" {
+
+// ---- R12 asymmetric BCrypt surface (public keys only) ----
+u32 TRT_GUEST_ABI trt_BCryptImportKeyPair(void* alg, void* import_key,
+                                          const u16* blob_type, void** out_key,
+                                          const u8* in, u32 cb_in, u32 flags) {
+  (void)flags;
+  if (out_key) *out_key = nullptr;
+  bcrypt_alg_obj* a = bcrypt_alg_from(alg);
+  if (!a || !out_key || !blob_type || !in) return 0xC000000Du;
+  if (import_key) {
+    log_line("bcrypt: BCryptImportKeyPair(wrapped) -> STATUS_NOT_SUPPORTED");
+    return 0xC00000BBu;
+  }
+  if (utf16_ieq_ascii(blob_type, "RSAPRIVATEBLOB") ||
+      utf16_ieq_ascii(blob_type, "RSAFULLPRIVATEBLOB") ||
+      utf16_ieq_ascii(blob_type, "ECCPRIVATEBLOB")) {
+    // No private key material is held (no key storage on console).
+    log_line("bcrypt: BCryptImportKeyPair(private blob) -> "
+             "STATUS_NOT_SUPPORTED (public keys only)");
+    return 0xC00000BBu;
+  }
+  if (a->name == "RSA" && utf16_ieq_ascii(blob_type, "RSAPUBLICBLOB")) {
+    if (cb_in < 24 || load_le32(in) != 0x31415352u) return 0xC000000Du;
+    const u32 bits = load_le32(in + 4);
+    const u32 cb_exp = load_le32(in + 8);
+    const u32 cb_mod = load_le32(in + 12);
+    if (bits < 384 || bits > 16384 || bits % 8 || cb_mod != bits / 8 ||
+        cb_exp < 1 || cb_exp > 8 || cb_in < 24 + cb_exp + cb_mod)
+      return 0xC000000Du;
+    auto* k = new bcrypt_key_obj();
+    k->alg_name = "RSA";
+    k->key_bits = bits;
+    k->exponent.assign(in + 24, in + 24 + cb_exp);
+    k->modulus.assign(in + 24 + cb_exp, in + 24 + cb_exp + cb_mod);
+    const bn_limbs e = bn_from_be(k->exponent.data(), cb_exp);
+    const bn_limbs n = bn_from_be(k->modulus.data(), cb_mod);
+    if (e.empty() || bn_cmp(e, bn_limbs{3}) < 0 || !(e[0] & 1) ||
+        n.empty() || !(n[0] & 1)) {
+      delete k;
+      return 0xC000000Du;
+    }
+    *out_key = k;
+    return 0;
+  }
+  const ec_curve* curve = ec_curve_by_name(a->name);
+  if (curve && utf16_ieq_ascii(blob_type, "ECCPUBLICBLOB")) {
+    const u32 magic = a->name == "ECDSA_P256" ? 0x314B4345u
+                      : a->name == "ECDSA_P384" ? 0x334B4345u : 0x354B4345u;
+    if (cb_in < 8 || load_le32(in) != magic ||
+        load_le32(in + 4) != curve->cb_key ||
+        cb_in < 8 + 2 * curve->cb_key)
+      return 0xC000000Du;
+    auto* k = new bcrypt_key_obj();
+    k->alg_name = a->name;
+    k->key_bits = curve->bits;
+    k->ec_x.assign(in + 8, in + 8 + curve->cb_key);
+    k->ec_y.assign(in + 8 + curve->cb_key, in + 8 + 2 * curve->cb_key);
+    if (!ec_on_curve(*curve, bn_from_be(k->ec_x.data(), curve->cb_key),
+                     bn_from_be(k->ec_y.data(), curve->cb_key))) {
+      delete k;
+      return 0xC000000Du;
+    }
+    *out_key = k;
+    return 0;
+  }
+  return 0xC00000BBu;
+}
+
+u32 TRT_GUEST_ABI trt_BCryptVerifySignature(void* key, void* padding,
+                                            const u8* hash, u32 cb_hash,
+                                            const u8* sig, u32 cb_sig,
+                                            u32 flags) {
+  bcrypt_key_obj* k = bcrypt_key_from(key);
+  if (!k) return 0xC0000008u;
+  if (!hash || !sig) return 0xC000000Du;
+  bool ok = false;
+  if (k->alg_name == "RSA") {
+    if (flags == 2) {  // BCRYPT_PAD_PKCS1, padding = BCRYPT_PKCS1_PADDING_INFO
+      const u16* alg_name = padding ? *(const u16* const*)padding : nullptr;
+      const u32 alg = hash_alg_from_name(alg_name);
+      if (!alg) return 0xC000000Du;
+      ok = rsa_verify_digest(k->modulus, k->exponent, alg, hash, cb_hash,
+                             sig, cb_sig, 2, 0);
+    } else if (flags == 8) {  // BCRYPT_PAD_PSS, BCRYPT_PSS_PADDING_INFO
+      struct pss_info { const u16* alg; u32 cb_salt; };
+      const pss_info* info = (const pss_info*)padding;
+      const u32 alg = info ? hash_alg_from_name(info->alg) : 0;
+      if (!alg) return 0xC000000Du;
+      ok = rsa_verify_digest(k->modulus, k->exponent, alg, hash, cb_hash,
+                             sig, cb_sig, 8, info->cb_salt);
+    } else {
+      return 0xC000000Du;
+    }
+  } else if (const ec_curve* curve = ec_curve_by_name(k->alg_name)) {
+    if (flags != 0 || cb_sig != 2 * curve->cb_key) return 0xC000000Du;
+    ok = ecdsa_verify_digest(*curve, k->ec_x.data(), k->ec_y.data(),
+                             hash, cb_hash, sig, curve->cb_key,
+                             sig + curve->cb_key, curve->cb_key);
+  } else {
+    return 0xC00000BBu;
+  }
+  // STATUS_INVALID_SIGNATURE on any mismatch: never fake success.
+  return ok ? 0 : 0xC000A000u;
+}
+
+u32 TRT_GUEST_ABI trt_BCryptSignHash(void* key, void* padding,
+                                     const u8* hash, u32 cb_hash, u8* out,
+                                     u32 cb_out, u32* cb_res, u32 flags) {
+  (void)padding; (void)hash; (void)cb_hash; (void)out; (void)cb_out;
+  (void)flags;
+  if (cb_res) *cb_res = 0;
+  if (!bcrypt_key_from(key)) return 0xC0000008u;
+  log_line("bcrypt: BCryptSignHash -> STATUS_NOT_SUPPORTED "
+           "(no private key held)");
+  return 0xC00000BBu;
+}
+u32 TRT_GUEST_ABI trt_BCryptGenerateKeyPair(void* alg, void** out_key,
+                                            u32 key_length, u32 flags) {
+  (void)key_length; (void)flags;
+  if (out_key) *out_key = nullptr;
+  bcrypt_alg_obj* a = bcrypt_alg_from(alg);
+  if (!a || !out_key) return 0xC000000Du;
+  log_line("bcrypt: BCryptGenerateKeyPair -> STATUS_NOT_SUPPORTED "
+           "(no key generation/storage)");
+  return 0xC00000BBu;
+}
+u32 TRT_GUEST_ABI trt_BCryptFinalizeKeyPair(void* key, u32 flags) {
+  (void)flags;
+  if (!bcrypt_key_from(key)) return 0xC0000008u;
+  log_line("bcrypt: BCryptFinalizeKeyPair -> STATUS_NOT_SUPPORTED "
+           "(no private key held)");
+  return 0xC00000BBu;
+}
+u32 TRT_GUEST_ABI trt_BCryptSecretAgreement(void* priv, void* pub,
+                                            void** out_secret, u32 flags) {
+  (void)priv; (void)pub; (void)flags;
+  if (out_secret) *out_secret = nullptr;
+  log_line("bcrypt: BCryptSecretAgreement -> STATUS_NOT_SUPPORTED "
+           "(no private key held)");
+  return 0xC00000BBu;
+}
+u32 TRT_GUEST_ABI trt_BCryptDeriveKey(void* secret, const u16* kdf,
+                                      void* params, u8* out, u32 cb_out,
+                                      u32* cb_res, u32 flags) {
+  (void)secret; (void)kdf; (void)params; (void)out; (void)cb_out;
+  (void)flags;
+  if (cb_res) *cb_res = 0;
+  log_line("bcrypt: BCryptDeriveKey -> STATUS_NOT_SUPPORTED");
+  return 0xC00000BBu;
+}
+u32 TRT_GUEST_ABI trt_BCryptKeyDerivation(void* key, void* params, u8* out,
+                                          u32 cb_out, u32* cb_res, u32 flags) {
+  (void)params; (void)out; (void)cb_out; (void)flags;
+  if (cb_res) *cb_res = 0;
+  if (!bcrypt_key_from(key)) return 0xC0000008u;
+  log_line("bcrypt: BCryptKeyDerivation -> STATUS_NOT_SUPPORTED");
+  return 0xC00000BBu;
+}
 
 void* TRT_GUEST_ABI crypt_CertOpenSystemStoreW(void* /*hprov*/, const u16* name) {
   // A system store is an in-memory store with a name (MY / ROOT / CA ...).
@@ -4122,6 +4914,8 @@ int TRT_GUEST_ABI crypt_CryptHashCertificate(void* hprov, u32 alg_id, u32 flags,
   if (alg_id == 0x8003u) alg = TRT_HASH_MD5;
   else if (alg_id == 0x8004u || alg_id == 0) alg = TRT_HASH_SHA1;
   else if (alg_id == 0x800Cu) alg = TRT_HASH_SHA256;
+  else if (alg_id == 0x800Du) alg = TRT_HASH_SHA384;  // CALG_SHA_384
+  else if (alg_id == 0x800Eu) alg = TRT_HASH_SHA512;  // CALG_SHA_512
   else { trt_SetLastError(0x80090008u); return 0; }
   const u32 dlen = trt_hash_digest_len(alg);
   if (!hash_out) {

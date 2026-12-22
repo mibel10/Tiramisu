@@ -5548,6 +5548,7 @@ int trt_bridge_register_sys_extras(void) {
       {"NCryptSecretAgreement", (void*)&nc_NotSupported},
       {"NCryptDeriveKey", (void*)&nc_NotSupported},
       {"NCryptKeyDerivation", (void*)&nc_NotSupported},
+      {"NCryptNotifyChangeKey", (void*)&nc_NotSupported},
   };
   trt_module_register("ncrypt.dll", TRT_ROUTE_BUILTIN, k_ncrypt,
                       (int)(sizeof(k_ncrypt) / sizeof(k_ncrypt[0])));
