@@ -25,6 +25,14 @@
 //   0x20000 invalid caps: FLIP w/o COMPLEX, backbuffer count 4
 //   0x40000 AddAttachedSurface/DeleteAttachedSurface real + named fails
 //   0x80000 BltFast partial-dst + src-rect clip
+//   0x100000 palette object: CreatePalette 8BIT, GetCaps/GetEntries/
+//           SetEntries partial ranges, Initialize named, QI palette,
+//           4BIT E_NOTIMPL, no-depth DDERR_INVALIDCAPS
+//   0x200000 8bpp palette present: Set/GetPalette round-trip, Unlock
+//           presents palette color, SetEntries alone presents nothing
+//           (next Flip shows new color), primary palette wins over
+//           backbuffer palette, detach -> DDERR_NOPALETTEATTACHED,
+//           GetPixelFormat DDPF_PALETTEINDEXED8
 // Phase 2 (entry arg a==1, host hooks removed): flip chain created,
 // Flip and primary Unlock return DDERR_NODIRECTDRAWSUPPORT and the
 // failed Flip does not rotate. Bits 0x1/0x2/0x4/0x8/0x10.
@@ -58,6 +66,8 @@ static const u8 iid_dd7[16] = {0xC0,0x5E,0xE6,0x15,0x9C,0x3B,0xD2,0x11,
 static const u8 iid_surf7[16] = {0x80,0x5A,0x67,0x06,0x9B,0x3B,0xD2,0x11,
                                  0xB9,0x2F,0x00,0x60,0x97,0x97,0xEA,0x5B};
 static const u8 iid_clipper[16] = {0x85,0xDB,0x14,0x6C,0x33,0xA7,0xCE,0x11,
+                                   0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
+static const u8 iid_palette[16] = {0x84,0xDB,0x14,0x6C,0x33,0xA7,0xCE,0x11,
                                    0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60};
 static const u8 iid_gamma[16] = {0x3E,0x1C,0xC1,0x69,0x4B,0x46,0xD1,0x11,
                                  0xAD,0x7A,0x00,0xC0,0x4F,0xC2,0x9B,0x4E};
@@ -130,6 +140,40 @@ static u32 get_attached(void* surf, u32 caps, void** out) {
   return ((u32 GSTD (*)(void*, void*, void**))vmethod(surf, 12))(surf,
                                                                   capstruct,
                                                                   out);
+}
+
+static void make_desc8(u8* desc, u32 w, u32 h, u32 caps, u32 back_count) {
+  make_desc(desc, w, h, caps, back_count);
+  *(u32*)(desc + 76) = 0x00000020u;  // DDPF_PALETTEINDEXED8
+  *(u32*)(desc + 84) = 8;
+  *(u32*)(desc + 88) = 0;
+  *(u32*)(desc + 92) = 0;
+  *(u32*)(desc + 96) = 0;
+}
+// Lock, fill w*h with a palette index, Unlock; returns Unlock hr.
+static u32 fill8_surf(void* surf, u32 w, u32 h, u8 idx) {
+  u8 sd[120];
+  for (u32 i = 0; i < 120; ++i) sd[i] = 0;
+  *(u32*)(sd + 0) = 120;
+  if (((u32 GSTD (*)(void*, void*, void*, u32, void*))vmethod(surf, 25))(
+          surf, 0, sd, 0, 0) != 0)
+    return 0xFFFFFFFFu;
+  u8* px = *(u8**)(sd + 32);
+  const u32 pitch = *(u32*)(sd + 16);
+  if (!px) return 0xFFFFFFFFu;
+  for (u32 y = 0; y < h; ++y)
+    for (u32 x = 0; x < w; ++x) px[(u64)y * pitch + x] = idx;
+  return ((u32 GSTD (*)(void*, void*))vmethod(surf, 32))(surf, 0);
+}
+static u32 create_pal(void* dd, u32 flags, void* entries, void** out) {
+  return ((u32 GSTD (*)(void*, u32, void*, void**, void*))vmethod(dd, 5))(
+      dd, flags, entries, out, 0);
+}
+static u32 set_pal(void* surf, void* pal) {
+  return ((u32 GSTD (*)(void*, void*))vmethod(surf, 31))(surf, pal);
+}
+static u32 get_pal(void* surf, void** out) {
+  return ((u32 GSTD (*)(void*, void**))vmethod(surf, 20))(surf, out);
 }
 
 // Phase 2: host hooks removed. Present must fail named, chain intact.
@@ -487,6 +531,116 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
     if (ok && read_px(chain, 4, 0, &uhr) != 0xFF00FF00u) ok = 0;
     if (ok) bits |= 0x80000u;
   }
+
+  // 21. Palette object: create/entries/caps/QI/named depths.
+  void* pal = 0;
+  if (dd) {
+    u32 ok = 1;
+    u8 entries[256 * 4];
+    for (u32 i = 0; i < 256 * 4; ++i) entries[i] = 0;
+    entries[1 * 4 + 0] = 255;  // index 1 = red (R,G,B,flags)
+    entries[2 * 4 + 1] = 255;  // index 2 = green
+    // DDPCAPS_8BIT|ALLOW256|INITIALIZE|PRIMARYSURFACE
+    if (create_pal(dd, 0x4u | 0x40u | 0x8u | 0x10u, entries, &pal) != 0 ||
+        !pal)
+      ok = 0;
+    u32 caps = 0;
+    if (ok && ((u32 GSTD (*)(void*, u32*))vmethod(pal, 3))(pal, &caps) != 0)
+      ok = 0;
+    if (ok && !(caps & 0x4u) ) ok = 0;
+    u8 got[4 * 4];
+    for (u32 i = 0; i < 16; ++i) got[i] = 0xEE;
+    if (ok && ((u32 GSTD (*)(void*, u32, u32, u32, void*))vmethod(pal, 4))(
+                  pal, 0, 1, 2, got) != 0)
+      ok = 0;
+    if (ok && (got[0] != 255 || got[1] != 0 || got[4] != 0 || got[5] != 255))
+      ok = 0;
+    // partial SetEntries: index 3 = blue, neighbours untouched
+    u8 blue[4] = {0, 0, 255, 0};
+    if (ok && ((u32 GSTD (*)(void*, u32, u32, u32, const void*))
+               vmethod(pal, 6))(pal, 0, 3, 1, blue) != 0)
+      ok = 0;
+    u8 got3[4] = {0, 0, 0, 0};
+    if (ok && ((u32 GSTD (*)(void*, u32, u32, u32, void*))vmethod(pal, 4))(
+                  pal, 0, 3, 1, got3) != 0)
+      ok = 0;
+    if (ok && (got3[0] != 0 || got3[1] != 0 || got3[2] != 255)) ok = 0;
+    // out-of-range entries named
+    if (ok && ((u32 GSTD (*)(void*, u32, u32, u32, const void*))
+               vmethod(pal, 6))(pal, 0, 255, 2, blue) != 0x80070057u)
+      ok = 0;
+    if (ok && ((u32 GSTD (*)(void*, void*, u32, void*))vmethod(pal, 5))(
+                  pal, dd, 0x4u, entries) != 0x88760005u)
+      ok = 0;  // Initialize again -> DDERR_ALREADYINITIALIZED
+    void* out = 0;
+    if (ok && (qi(pal, iid_palette, &out) != 0 || out != pal)) ok = 0;
+    else if (out) rel(out);
+    out = (void*)0x1;
+    if (ok && (qi(pal, iid_gamma, &out) != 0x80004002u || out)) ok = 0;
+    out = (void*)0x1;
+    if (create_pal(dd, 0x1u, entries, &out) != 0x80004001u || out)
+      ok = 0;  // DDPCAPS_4BIT -> E_NOTIMPL named
+    out = (void*)0x1;
+    if (create_pal(dd, 0x40u, entries, &out) != 0x88760064u || out)
+      ok = 0;  // no depth -> DDERR_INVALIDCAPS
+    if (ok) bits |= 0x100000u;
+  }
+
+  // 22. 8bpp palette present. Present sequence (host-pinned):
+  //     Unlock idx1 -> red; SetEntries idx1=blue (NO present);
+  //     Flip -> blue; chain Flip -> red (primary palette wins).
+  if (dd && pal) {
+    u32 ok = 1;
+    u8 d2[120];
+    void* prim8 = 0;
+    make_desc8(d2, 64, 64, 0x200u, 0);
+    if (create_surf(dd, d2, &prim8) != 0 || !prim8) ok = 0;
+    u32 pfd[8];
+    for (u32 i = 0; i < 8; ++i) pfd[i] = 0;
+    if (ok && (((u32 GSTD (*)(void*, void*))vmethod(prim8, 21))(prim8, pfd) !=
+                   0 ||
+               pfd[1] != 0x20u || pfd[3] != 8 || pfd[4] != 0))
+      ok = 0;  // DDPF_PALETTEINDEXED8, 8bpp, no RGB masks
+    if (ok && set_pal(prim8, pal) != 0) ok = 0;
+    void* got_pal = 0;
+    if (ok && (get_pal(prim8, &got_pal) != 0 || got_pal != pal)) ok = 0;
+    if (got_pal) rel(got_pal);
+    if (ok && fill8_surf(prim8, 64, 64, 1) != 0) ok = 0;  // Unlock: red
+    u8 blue[4] = {0, 0, 255, 0};
+    if (ok && ((u32 GSTD (*)(void*, u32, u32, u32, const void*))
+               vmethod(pal, 6))(pal, 0, 1, 1, blue) != 0)
+      ok = 0;  // recolor index 1; must not present by itself
+    if (ok && flip_surf(prim8, 0) != 0) ok = 0;  // Flip: blue now
+    // detach -> GetPalette named again; reattach for the chain test
+    if (ok && set_pal(prim8, 0) != 0) ok = 0;
+    got_pal = (void*)0x1;
+    if (ok && (get_pal(prim8, &got_pal) != 0x8876023Cu || got_pal)) ok = 0;
+    // restore index 1 = red, then chain: primary pal (red) vs
+    // backbuffer pal (green at index 1); Flip must present red.
+    u8 red[4] = {255, 0, 0, 0};
+    if (ok && ((u32 GSTD (*)(void*, u32, u32, u32, const void*))
+               vmethod(pal, 6))(pal, 0, 1, 1, red) != 0)
+      ok = 0;
+    u8 entries_b[256 * 4];
+    for (u32 i = 0; i < 256 * 4; ++i) entries_b[i] = 0;
+    entries_b[1 * 4 + 1] = 255;  // backbuffer palette: index 1 = green
+    void* pal_b = 0;
+    if (ok && (create_pal(dd, 0x4u | 0x40u, entries_b, &pal_b) != 0 || !pal_b))
+      ok = 0;
+    void* chain8 = 0;
+    void* back8 = 0;
+    make_desc8(d2, 64, 64, 0x200u | 0x10u | 0x8u, 1);
+    if (ok && (create_surf(dd, d2, &chain8) != 0 || !chain8)) ok = 0;
+    if (ok && (get_attached(chain8, 0x4u, &back8) != 0 || !back8)) ok = 0;
+    if (ok && set_pal(chain8, pal) != 0) ok = 0;
+    if (ok && set_pal(back8, pal_b) != 0) ok = 0;
+    if (ok && fill8_surf(back8, 64, 64, 1) != 0) ok = 0;  // no present
+    if (ok && flip_surf(chain8, 0) != 0) ok = 0;  // presents red
+    if (back8) rel(back8);
+    if (pal_b) rel(pal_b);
+    if (ok) bits |= 0x200000u;
+  }
+  if (pal) rel(pal);
 
   if (back) rel(back);
   return bits;
