@@ -214,6 +214,38 @@ constexpr u32 k_present_allow_tearing = 0x200u; // DXGI_PRESENT_ALLOW_TEARING
 constexpr int k_dxgi_invalid_call = static_cast<int>(0x887A0001u);
 constexpr int k_dxgi_unsupported = static_cast<int>(0x887A0004u);
 constexpr int k_dxgi_not_found = static_cast<int>(0x887A0002u);
+constexpr int k_dxgi_was_still_drawing = static_cast<int>(0x887A000Au);
+constexpr u32 k_present_do_not_wait = 0x8u;  // DXGI_PRESENT_DO_NOT_WAIT
+
+// ---- HDR / VRR / 120Hz output honesty (one advertised display truth) -----
+// The console output path this runtime can prove offline is a CoreWindow
+// flip chain presenting SDR at 60Hz: no HDR10/scRGB colorspace, no HDR
+// metadata sink, no tearing/VRR, no 120Hz mode (all parked pending console
+// display proof). Every guest-visible surface must say exactly that --
+// output modes, IDXGIOutput6::GetDesc1, CheckColorSpaceSupport /
+// SetColorSpace1, SetHDRMetaData, CheckFeatureSupport(ALLOW_TEARING),
+// GetContainingOutput / EnumOutputs, ResizeTarget and swapchain descs.
+// Forwarding any of these to the host chain/output would let the host
+// advertise HDR/120Hz caps the rest of the path then silently drops
+// (metadata rejected, modes 60Hz SDR), so none of them forward any more.
+// R10G10B10A2 (24) / R16G16B16A16_FLOAT (10) remain creatable backbuffer
+// formats (describe_guest_backbuffer), but they are NOT display/scanout
+// modes and carry no HDR present claim.
+bool dxgi_display_format_supported(u32 fmt) {
+  return fmt == 28u || fmt == 29u || fmt == 87u || fmt == 91u;
+}
+// DXGI_COLOR_SPACE_TYPE: 0..24 defined (4 reserved), CUSTOM = 0xFFFFFFFF.
+bool dxgi_colorspace_known(u32 cs) {
+  return (cs <= 24u && cs != 4u) || cs == 0xFFFFFFFFu;
+}
+// Advertised refresh is 60/1; 59.94-class rationals (60000/1001) are the
+// same 60Hz mode family. 0 numerator = unspecified (allowed by DXGI).
+bool dxgi_refresh_is_advertised(u32 num, u32 den) {
+  if (num == 0) return true;
+  if (den == 0) return false;
+  const u64 n = num, d = den;
+  return n >= 59u * d && n <= 61u * d;
+}
 
 struct sc_latency_state {
   std::mutex mu;
@@ -314,6 +346,7 @@ void sc_latency_on_create(u32 guest_flags) {
   g_sc_latency.waitable = (guest_flags & k_sc_flag_waitable) != 0;
   g_sc_latency.max_latency = g_sc_latency.waitable ? 1u : 3u;
   g_sc_latency.max_explicit = false;
+  g_sc_colorspace = 0;  // SDR default; the only colorspace ever accepted
   if (g_sc_latency.waitable) {
     sc_latency_ensure_event_locked();
     // Empty queue: the waitable object starts signalled (DXGI semantics).
@@ -386,21 +419,25 @@ void* sc_latency_waitable_object() {
 // DXGI queue-full Present blocking, only when the guest opted into frame
 // latency control (waitable chain or explicit SetMaximumFrameLatency).
 // Other guests keep the host chain's own queue behaviour untouched.
-void sc_latency_gate_present() {
+// Returns false only for DXGI_PRESENT_DO_NOT_WAIT with a full queue: the
+// caller must fail with DXGI_ERROR_WAS_STILL_DRAWING instead of blocking
+// (blocking anyway would silently coerce DO_NOT_WAIT into a wait).
+bool sc_latency_gate_present(bool do_not_wait = false) {
   std::unique_lock<std::mutex> lock(g_sc_latency.mu);
-  if (!g_sc_latency.waitable && !g_sc_latency.max_explicit) return;
+  if (!g_sc_latency.waitable && !g_sc_latency.max_explicit) return true;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
   for (;;) {
     sc_latency_prune_locked(std::chrono::steady_clock::now());
-    if (g_sc_latency.completions.size() < g_sc_latency.max_latency) return;
+    if (g_sc_latency.completions.size() < g_sc_latency.max_latency) return true;
+    if (do_not_wait) return false;
     const auto wake = std::min(g_sc_latency.completions.front(), deadline);
     if (g_sc_latency.cv.wait_until(lock, wake) == std::cv_status::timeout &&
         std::chrono::steady_clock::now() >= deadline) {
       if (!g_latency_gate_cap_logged.exchange(true))
         trt_core_log("dxgi: frame-latency Present gate hit its 250ms safety "
                      "cap; forwarding to host Present (host queue arbitrates)");
-      return;
+      return true;
     }
   }
 }
@@ -1940,9 +1977,14 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
 
 int TRT_GUEST_ABI fake_sc_Present(void* self, u32 sync, u32 flags) {
   (void)self;
+  // DXGI SyncInterval is 0..4 vblanks; anything else is an invalid call,
+  // not a longer vsync we pretend to honour (offline path used to succeed).
+  if (sync > 4u) return k_dxgi_invalid_call;
   const auto start = std::chrono::steady_clock::now();
   const u32 safe_flags = sc_present_flags_sanitized(flags);
-  if (!(safe_flags & 1u /*DXGI_PRESENT_TEST*/)) sc_latency_gate_present();
+  if (!(safe_flags & 1u /*DXGI_PRESENT_TEST*/) &&
+      !sc_latency_gate_present((safe_flags & k_present_do_not_wait) != 0))
+    return k_dxgi_was_still_drawing;
   void* sc = active_sc();
   void* slot = real_sc_slot(8);
   int hr;
@@ -2023,6 +2065,7 @@ int TRT_GUEST_ABI fake_sc_GetDesc(void* self, void* desc) {
     const int hr = ((fn_t)slot)(sc, desc);
     if (hr >= 0) {
       describe_guest_backbuffer(d, &d[4], &d[10], &d[15], &d[7]);
+      d[2] = 60; d[3] = 1;  // advertised refresh, not the host chain's
       d[16] = sc_effective_guest_flags();
       if (!g_sc_is_d3d12 && g_d3d11_hwnd)
         memcpy(d + 12, &g_d3d11_hwnd, sizeof(g_d3d11_hwnd));
@@ -2103,7 +2146,28 @@ int TRT_GUEST_ABI fake_sc_ResizeTarget(void*, const void* mode) {
   int result = invalid_call;
   if (dimensions && width <= INT32_MAX && height <= INT32_MAX) {
     result = unavailable;
-    if (!g_sc_is_d3d12 && g_d3d11_hwnd) {
+    // A mode we do not advertise (120Hz/VRR refresh, HDR scanout format,
+    // interlaced) must fail by name, not succeed while staying 60Hz SDR.
+    const u32 rt_refresh_num = dimensions[2], rt_refresh_den = dimensions[3];
+    const u32 rt_format = dimensions[4], rt_scanline = dimensions[5];
+    const u32 rt_scaling = dimensions[6];
+    if (rt_scanline > 3u || rt_scaling > 2u ||
+        (rt_refresh_num && !rt_refresh_den)) {
+      result = invalid_call;
+    } else if (!dxgi_refresh_is_advertised(rt_refresh_num, rt_refresh_den) ||
+               (rt_format && !dxgi_display_format_supported(rt_format)) ||
+               rt_scanline >= 2u /* interlaced */) {
+      static std::atomic<bool> rt_logged{false};
+      if (!rt_logged.exchange(true)) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "dxgi: ResizeTarget refresh=%u/%u fmt=%u scanline=%u -> "
+                 "DXGI_ERROR_NOT_CURRENTLY_AVAILABLE (60Hz SDR modes only)",
+                 rt_refresh_num, rt_refresh_den, rt_format, rt_scanline);
+        trt_core_log(line);
+      }
+      result = unavailable;
+    } else if (!g_sc_is_d3d12 && g_d3d11_hwnd) {
       // Per DXGI spec, Width==0 or Height==0 in ResizeTarget means "preserve
       // the current client dimension" — NEVER collapse the guest HWND to 0x0
       // (which fires WM_SIZE(0,0) and drops Unity/Cuphead to 320x240 / black).
@@ -2138,13 +2202,9 @@ static void* out_get_offline_output(u32* addref_done);
 
 int TRT_GUEST_ABI fake_sc_GetContainingOutput(void* self, void** out) {
   (void)self;
-  void* sc = active_sc();
-  void* slot = real_sc_slot(15);
-  if (slot && sc) {
-    using fn_t = int (TRT_GUEST_ABI *)(void*, void**);
-    const int hr = ((fn_t)slot)(sc, out);
-    if (hr >= 0 && out && *out) return hr;
-  }
+  // Never forward to the host chain: the real host output can advertise
+  // HDR colorimetry / 120Hz modes this path does not deliver. The guest
+  // always gets the one virtual output whose caps match the present path.
   if (!out) return TRT_E_INVALIDARG;
   u32 dummy = 0;
   *out = out_get_offline_output(&dummy);
@@ -2204,6 +2264,7 @@ int TRT_GUEST_ABI fake_sc_GetFullscreenDesc(void* self, void* fdesc) {
   // DXGI_SWAP_CHAIN_FULLSCREEN_DESC has five DWORD fields.
   auto* desc = static_cast<u32*>(fdesc);
   memset(desc, 0, 5 * sizeof(*desc));
+  desc[0] = 60; desc[1] = 1;  // RefreshRate: the only advertised mode
   desc[4] = 1;  // Windowed = TRUE
   return 0;
 }
@@ -2226,12 +2287,15 @@ int TRT_GUEST_ABI fake_sc_GetCoreWindow(void* self, const void* riid, void** unk
 }
 int TRT_GUEST_ABI fake_sc_Present1(void* self, u32 sync, u32 flags, const void* params) {
   (void)self;
+  if (sync > 4u) return k_dxgi_invalid_call;
   void* sc = active_sc();
   void* slot = real_sc_slot(22);
   if (slot && sc) {
     const auto start = std::chrono::steady_clock::now();
     const u32 safe_flags = sc_present_flags_sanitized(flags);
-    if (!(safe_flags & 1u /*DXGI_PRESENT_TEST*/)) sc_latency_gate_present();
+    if (!(safe_flags & 1u /*DXGI_PRESENT_TEST*/) &&
+        !sc_latency_gate_present((safe_flags & k_present_do_not_wait) != 0))
+      return k_dxgi_was_still_drawing;
     int hr;
     if (!g_sc_is_d3d12 && !(safe_flags & 1u /*DXGI_PRESENT_TEST*/)) {
       hr = present_d3d11_or_tfx(sc, slot, sync, safe_flags, params);
@@ -2326,27 +2390,32 @@ u32 TRT_GUEST_ABI fake_sc_GetCurrentBackBufferIndex(void*) {
   return g_sc_backbuf_idx % (g_sc_buf_count ? g_sc_buf_count : 2u);
 }
 int TRT_GUEST_ABI fake_sc_CheckColorSpaceSupport(void*, u32 cs, u32* flags) {
-  void* sc = active_sc3();
-  void* slot = real_sc_slot(37);
-  if (slot && sc) {
-    using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32*);
-    return ((fn_t)slot)(sc, cs, flags);
-  }
-  // No host chain to ask: only the SDR default (0 = RGB full G22 P709) is
-  // real. HDR colorspaces (e.g. 12 = RGB full G2084 P2020) are parked
-  // pending console display proof and are not advertised.
   if (!flags) return TRT_E_INVALIDARG;
-  *flags = (cs == 0) ? 1u : 0u;
+  *flags = 0;
+  if (!dxgi_colorspace_known(cs)) return TRT_E_INVALIDARG;
+  // Deliberately NOT forwarded to the host chain: the host may claim
+  // HDR10 (12 = RGB full G2084 P2020) / scRGB (1 = G10 P709) present
+  // support, but SetHDRMetaData has no sink and modes are SDR 60Hz, so
+  // claiming it would be a fake HDR advertisement. Only the SDR default
+  // (0 = RGB full G22 P709) is real, for every backbuffer format --
+  // including R10/FP16 backbuffers, which stay SDR-presented.
+  *flags = (cs == 0) ? 1u /* DXGI_COLOR_SPACE_SUPPORT_FLAG_PRESENT */ : 0u;
   return 0;
 }
 int TRT_GUEST_ABI fake_sc_SetColorSpace1(void*, u32 cs) {
-  void* sc = active_sc3();
-  void* slot = real_sc_slot(38);
-  if (slot && sc) {
-    using fn_t = int (TRT_GUEST_ABI *)(void*, u32);
-    return ((fn_t)slot)(sc, cs);
+  if (!dxgi_colorspace_known(cs)) return TRT_E_INVALIDARG;
+  if (cs != 0) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+      char line[192];
+      snprintf(line, sizeof(line),
+               "dxgi: SetColorSpace1(%u) -> DXGI_ERROR_UNSUPPORTED: only "
+               "SDR G22 P709 (0) is presented; HDR/scRGB parked pending "
+               "console display proof", cs);
+      trt_core_log(line);
+    }
+    return k_dxgi_unsupported;
   }
-  if (cs != 0) return k_dxgi_unsupported;  // HDR colorspace parked, see above
   g_sc_colorspace = cs;
   return 0;
 }
@@ -2372,11 +2441,19 @@ int TRT_GUEST_ABI fake_sc_ResizeBuffers1(void* self, u32 count, u32 w, u32 h,
   return fake_sc_ResizeBuffers(self, count, w, h, fmt, flags);
 }
 int TRT_GUEST_ABI fake_sc_SetHDRMetaData(void*, u32 type, u32 size, const void* data) {
-  (void)size; (void)data;
-  // DXGI_HDR_METADATA_TYPE_NONE (0) is the real state. HDR10/HDR10+ output
-  // is parked pending console display proof; accepting metadata we would
-  // silently drop would be a fake HDR claim.
-  if (type == 0) return 0;
+  // Validate shape first (DXGI semantics): NONE takes no payload, HDR10
+  // takes a 28-byte DXGI_HDR_METADATA_HDR10, HDR10PLUS a 72-byte blob.
+  // Malformed calls are E_INVALIDARG; well-formed HDR metadata then fails
+  // DXGI_ERROR_UNSUPPORTED below -- HDR output is parked pending console
+  // display proof and accepting metadata we would drop is a fake claim.
+  if (type == 0) return (size == 0 && !data) ? 0 : TRT_E_INVALIDARG;
+  if (type == 1) {
+    if (size != 28u || !data) return TRT_E_INVALIDARG;
+  } else if (type == 2) {
+    if (size != 72u || !data) return TRT_E_INVALIDARG;
+  } else {
+    return TRT_E_INVALIDARG;  // unknown DXGI_HDR_METADATA_TYPE
+  }
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true))
     trt_core_log("dxgi: SetHDRMetaData(HDR) -> DXGI_ERROR_UNSUPPORTED: HDR "
@@ -2579,12 +2656,23 @@ void out_write_mode(u32* mode, output_resolution resolution, u32 format) {
   mode[2] = 60;
   mode[3] = 1;
   mode[4] = format ? format : 28u;  // R8G8B8A8_UNORM
-  mode[5] = 0;  // Unspecified scanline ordering.
+  mode[5] = 1;  // DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE (the only kind)
   mode[6] = 0;  // Unspecified scaling.
 }
 
-int out_get_mode_list(u32 format, u32* count, void* dest, bool extended) {
+int out_get_mode_list(u32 format, u32 flags, u32* count, void* dest,
+                      bool extended) {
   if (!count) return TRT_E_INVALIDARG;
+  // DXGI_ENUM_MODES_INTERLACED(1)|SCALING(2) only widen the list; we have
+  // no interlaced/scaled modes to add. Unknown flag bits are invalid.
+  if (flags & ~0x3u) return TRT_E_INVALIDARG;
+  // Echoing any requested format back as a display mode advertised HDR
+  // scanout (R10/FP16) and even nonsense formats. Unsupported scanout
+  // formats enumerate zero modes (the pattern HDR probes rely on).
+  if (format && !dxgi_display_format_supported(format)) {
+    *count = 0;
+    return 0;
+  }
   constexpr u32 total = 2;
   output_resolution modes[total]{};
   out_build_modes(modes);
@@ -2602,8 +2690,7 @@ int out_get_mode_list(u32 format, u32* count, void* dest, bool extended) {
 }
 
 int TRT_GUEST_ABI out_get_modes(void*, u32 format, u32 flags, u32* count, void* dest) {
-  (void)flags;
-  return out_get_mode_list(format, count, dest, false);
+  return out_get_mode_list(format, flags, count, dest, false);
 }
 
 int TRT_GUEST_ABI out_find_closest(void*, const void* match, void* closest, void*) {
@@ -2611,6 +2698,16 @@ int TRT_GUEST_ABI out_find_closest(void*, const void* match, void* closest, void
   const auto* request = static_cast<const u32*>(match);
   const u32 width = request[0], height = request[1], format = request[4];
   if ((width == 0) != (height == 0)) return static_cast<int>(0x887A0001u);
+  // No mode exists in an HDR/unsupported scanout format or interlaced:
+  // DXGI_ERROR_NOT_FOUND, never a silently coerced SDR progressive mode
+  // labelled with the requested format. A 120Hz refresh request still
+  // matches the closest real mode and the returned desc says 60/1.
+  if (format && !dxgi_display_format_supported(format))
+    return static_cast<int>(0x887A0002u);
+  if (request[5] > 3u || request[6] > 2u ||
+      (request[2] && !request[3]))
+    return TRT_E_INVALIDARG;
+  if (request[5] >= 2u) return static_cast<int>(0x887A0002u);
 
   output_resolution modes[2]{};
   out_build_modes(modes);
@@ -2632,22 +2729,49 @@ int TRT_GUEST_ABI out_find_closest(void*, const void* match, void* closest, void
 }
 
 int TRT_GUEST_ABI out_get_modes1(void*, u32 format, u32 flags, u32* count, void* dest) {
-  (void)flags;
-  return out_get_mode_list(format, count, dest, true);
+  return out_get_mode_list(format, flags, count, dest, true);
 }
 
 int TRT_GUEST_ABI out_find_closest1(void* self, const void* match, void* closest, void* dev) {
-  if (match && static_cast<const u32*>(match)[7]) return static_cast<int>(0x887A0002u);
+  if (!match || !closest) return TRT_E_INVALIDARG;
+  if (static_cast<const u32*>(match)[7]) return static_cast<int>(0x887A0002u);
   const int hr = out_find_closest(self, match, closest, dev);
   if (hr == 0) static_cast<u32*>(closest)[7] = 0;
   return hr;
 }
 
-int TRT_GUEST_ABI out_ok0(void*) { return 0; }
-int TRT_GUEST_ABI out_take_own(void*, void*, int) { return 0; }
+int TRT_GUEST_ABI out_wait_vblank(void*) {
+  // Block to the next boundary of the advertised 60Hz clock instead of
+  // fake-succeeding instantly (guests pace on this).
+  constexpr auto period = std::chrono::microseconds(1000000 / 60);
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  const auto rem = std::chrono::duration_cast<std::chrono::microseconds>(now) % period;
+  std::this_thread::sleep_for(period - rem);
+  return 0;
+}
+int TRT_GUEST_ABI out_take_own(void*, void*, int) {
+  // Exclusive output ownership has no CoreWindow equivalent (fullscreen
+  // already fails NOT_CURRENTLY_AVAILABLE); do not fake-acquire it.
+  return static_cast<int>(0x887A0022u);
+}
 void TRT_GUEST_ABI out_rel_own(void*) {}
 int TRT_GUEST_ABI out_notimpl_p1(void*, void*) { return TRT_E_NOTIMPL; }
-int TRT_GUEST_ABI out_ok_const(void*, const void*) { return 0; }
+int TRT_GUEST_ABI out_set_gamma(void*, const void* control) {
+  if (!control) return TRT_E_INVALIDARG;
+  // DXGI_GAMMA_CONTROL: Scale[3] Offset[3] GammaCurve[1025][3] floats.
+  // Identity is the real state; anything else would be silently dropped.
+  const float* f = static_cast<const float*>(control);
+  const bool identity = f[0] == 1.0f && f[1] == 1.0f && f[2] == 1.0f &&
+                        f[3] == 0.0f && f[4] == 0.0f && f[5] == 0.0f;
+  if (!identity) return TRT_E_NOTIMPL;
+  for (u32 i = 0; i <= 1024u; ++i) {
+    const float expect = static_cast<float>(i) / 1024.0f;
+    const float* rgb = f + 6 + i * 3;
+    if (rgb[0] != expect || rgb[1] != expect || rgb[2] != expect)
+      return TRT_E_NOTIMPL;
+  }
+  return 0;
+}
 
 int TRT_GUEST_ABI out_get_frame_stats(void*, void* pStats) {
   if (!pStats) return TRT_E_INVALIDARG;
@@ -2688,8 +2812,10 @@ int TRT_GUEST_ABI out_dup_output1(void*, u32, u32, const void*, void** ppDup) {
   return TRT_E_NOTIMPL;
 }
 // GetDesc1 (IDXGIOutput6): DXGI_OUTPUT_DESC1 — the HDR/colorimetry probe
-// modern engines (UE5/DECIMA/REDengine) run at boot. BitsPerColor 10 +
-// sRGB color space, scRGB luminance window: honest RDNA2-class values.
+// modern engines (UE5/DECIMA/REDengine) run at boot. This must describe
+// the SDR path actually presented: 8 bits/color, G22 P709, sRGB reference
+// luminance. The old 10-bit / 1499-nit values advertised an HDR panel the
+// rest of the path (SDR modes, no metadata sink) never delivered.
 int TRT_GUEST_ABI out_get_desc1(void*, void* desc1) {
   if (!desc1) return TRT_E_INVALIDARG;
   // DXGI_OUTPUT_DESC1 x64: DESC prefix is 96 bytes (DeviceName[32] WCHAR +
@@ -2698,7 +2824,7 @@ int TRT_GUEST_ABI out_get_desc1(void*, void* desc1) {
   // MinLuminance MaxLuminance MaxFullFrameLuminance (3 floats) = 148.
   out_get_desc(nullptr, desc1);  // fill the DESC prefix (DeviceName/RECT/...)
   u32* bpc = (u32*)((u8*)desc1 + 96);
-  *bpc = 10;                     // BitsPerColor
+  *bpc = 8;                      // BitsPerColor (SDR scanout)
   *(u32*)((u8*)desc1 + 100) = 0; // DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 (0)
   float* f = (float*)((u8*)desc1 + 104);
   f[0] = 0.640f; f[1] = 0.330f;  // RedPrimary
@@ -2706,8 +2832,8 @@ int TRT_GUEST_ABI out_get_desc1(void*, void* desc1) {
   f[4] = 0.150f; f[5] = 0.060f;  // BluePrimary
   f[6] = 0.3127f; f[7] = 0.3290f;// WhitePoint
   f[8] = 0.0f;                   // MinLuminance
-  f[9] = 1499.0f;                // MaxLuminance
-  f[10] = 799.0f;                // MaxFullFrameLuminance
+  f[9] = 80.0f;                  // MaxLuminance (sRGB reference white)
+  f[10] = 80.0f;                 // MaxFullFrameLuminance
   return 0;
 }
 int TRT_GUEST_ABI out_check_hw_composition(void*, u32* flags) {
@@ -2728,11 +2854,11 @@ const void* g_offline_output_vtbl[29] = {
     (const void*)&out_get_desc,         // 7 GetDesc
     (const void*)&out_get_modes,        // 8 GetDisplayModeList
     (const void*)&out_find_closest,     // 9 FindClosestMatchingMode
-    (const void*)&out_ok0,              // 10 WaitForVBlank
+    (const void*)&out_wait_vblank,      // 10 WaitForVBlank
     (const void*)&out_take_own,         // 11 TakeOwnership
     (const void*)&out_rel_own,          // 12 ReleaseOwnership
     (const void*)&out_notimpl_p1,       // 13 GetGammaControlCapabilities
-    (const void*)&out_ok_const,         // 14 SetGammaControl
+    (const void*)&out_set_gamma,        // 14 SetGammaControl
     (const void*)&out_notimpl_p1,       // 15 GetGammaControl
     (const void*)&out_notimpl_p1,       // 16 SetDisplaySurface
     (const void*)&out_notimpl_p1,       // 17 GetDisplaySurfaceData
@@ -3071,16 +3197,13 @@ int TRT_GUEST_ABI adp_proxy_get_priv(void* self, const void* g, u32* sz, void* d
   return ((fn_t)fn)(p->real_adapter, g, sz, d);
 }
 int TRT_GUEST_ABI adp_proxy_enum_outputs(void* self, u32 idx, void** out) {
+  (void)self;
   if (!out) return TRT_E_INVALIDARG;
   *out = nullptr;
-  auto* p = (real_adapter_proxy*)self;
-  if (void* fn = adp_proxy_slot(p->real_adapter, 7)) {
-    using fn_t = int (TRT_GUEST_ABI *)(void*, u32, void**);
-    const int hr = ((fn_t)fn)(p->real_adapter, idx, out);
-    if (hr == 0 && *out) return 0;
-  }
+  // Always the virtual output, even when the host adapter has a real one:
+  // the real output can advertise HDR colorimetry / 120Hz / VRR modes the
+  // CoreWindow present path does not deliver (see output-honesty note).
   if (idx == 0) {
-    trt_core_log("d3d: real IDXGIAdapter::EnumOutputs(0) empty on UWP -> virtual output");
     u32 dummy = 0;
     *out = out_get_offline_output(&dummy);
     return 0;
@@ -4590,7 +4713,18 @@ int TRT_GUEST_ABI fake_EnumAdapterByLuid(void* self, u64 luid, const void* riid,
   void* slot = g_real_vtbl_slot(26);
   if (slot && g_hooks.factory6) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, u64, const void*, void**);
-    return ((fn_t)slot)(g_hooks.factory6, luid, riid, out);
+    void* raw = nullptr;
+    const int hr = ((fn_t)slot)(g_hooks.factory6, luid, riid, &raw);
+    if (hr == 0 && raw) {
+#if defined(_WIN32)
+      *out = wrap_real_adapter(raw);  // never hand out the raw adapter
+#else
+      *out = raw;
+#endif
+    } else {
+      *out = nullptr;
+    }
+    return hr;
   }
   // Offline adapter reports AdapterLuid {LowPart=0x1337, HighPart=0}
   // (fill_adapter_desc). Any other LUID does not exist here.
@@ -4617,7 +4751,7 @@ int TRT_GUEST_ABI fake_EnumWarpAdapter(void*, const void* riid, void** out) {
   return k_dxgi_not_found;
 }
 int TRT_GUEST_ABI fake_CheckFeatureSupport(void*, u32 feature, void* data, u32 sz) {
-  if (!data || sz < 4) return TRT_E_INVALIDARG;
+  if (!data || sz != 4) return TRT_E_INVALIDARG;
   if (feature == 0) {
     // DXGI_FEATURE_PRESENT_ALLOW_TEARING: FALSE. The CoreWindow flip chain
     // presents vsynced at the advertised 60Hz modes; there is no tearing
@@ -4635,7 +4769,18 @@ int TRT_GUEST_ABI fake_EnumAdapterByGpuPreference(void* self, u32 idx, u32 pref,
   void* slot = g_real_vtbl_slot(29);
   if (slot && g_hooks.factory6) {
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, const void*, void**);
-    return ((fn_t)slot)(g_hooks.factory6, idx, pref, riid, out);
+    void* raw = nullptr;
+    const int hr = ((fn_t)slot)(g_hooks.factory6, idx, pref, riid, &raw);
+    if (hr == 0 && raw) {
+#if defined(_WIN32)
+      *out = wrap_real_adapter(raw);
+#else
+      *out = raw;
+#endif
+    } else {
+      *out = nullptr;
+    }
+    return hr;
   }
   return fake_EnumAdapters1(self, idx, out);
 }
