@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
   CHECK(trt_seal_image(&be, img) == TRT_OK, "image sealed (W^X)");
 
   const u64 ret = win64_call(img->base + img->entry_rva, 0, 0, 0);
-  printf("  guest returned 0x%llx (want 0xfff)\n", (unsigned long long)ret);
+  printf("  guest returned 0x%llx (want 0x1fff)\n", (unsigned long long)ret);
 
   CHECK(ret & 0x001u, "DirectDrawCreateEx -> IDirectDraw7");
   CHECK(ret & 0x002u, "SetCooperativeLevel accepted");
@@ -163,6 +163,7 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x200u, "Flip accepted");
   CHECK(ret & 0x400u, "GetCaps reports blit capability");
   CHECK(ret & 0x800u, "GetDisplayMode round-trips");
+  CHECK(ret & 0x1000u, "clipper SetHWnd/GetHWnd/SetClipList/GetClipList");
 
   // host-side: the frame presentation actually happened
   CHECK(g_present_count >= 2,
