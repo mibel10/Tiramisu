@@ -1334,6 +1334,15 @@ const mod_default k_defaults[] = {
     {"msxml3.dll", TRT_ROUTE_BUILTIN},   // R4: DOMDocument + XML parser
     {"msxml6.dll", TRT_ROUTE_BUILTIN},
     {"msxml.dll", TRT_ROUTE_BUILTIN},
+    {"dmusic.dll", TRT_ROUTE_BUILTIN},  // R6: DirectMusic honest shell
+    {"dmsynth.dll", TRT_ROUTE_BUILTIN},
+    {"dmloader.dll", TRT_ROUTE_BUILTIN},
+    {"dmime.dll", TRT_ROUTE_BUILTIN},
+    {"dmstyle.dll", TRT_ROUTE_BUILTIN},
+    {"dmband.dll", TRT_ROUTE_BUILTIN},
+    {"dmcompos.dll", TRT_ROUTE_BUILTIN},
+    {"dmusic32.dll", TRT_ROUTE_BUILTIN},
+    {"dmscript.dll", TRT_ROUTE_BUILTIN},
     {"dinput8.dll", TRT_ROUTE_STUB},     // console input = XInput
     {"dinput.dll", TRT_ROUTE_STUB},
     {"gameinput.dll", TRT_ROUTE_STUB},   // GDK input
