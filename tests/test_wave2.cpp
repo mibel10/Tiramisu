@@ -1085,9 +1085,19 @@ void test_wave2e_sys_net_d3d9() {
   if (pS2Sid && pS2Sid(w_sid.data(), &sid_ptr) && sid_ptr && pSid2S) {
     pSid2S(sid_ptr, &sid_str);
   }
-  CHECK(pOpenSCM && pOpenSCM(nullptr, nullptr, 1) == nullptr &&
+  // R14_ADVAPI_MARKER: SCM opens truthfully to an empty database;
+  // admin access is denied (non-elevated). No service is ever running.
+  void* scm_h = pOpenSCM ? pOpenSCM(nullptr, nullptr, 1) : nullptr;
+  CHECK(scm_h != nullptr &&
+            pOpenSCM(nullptr, nullptr, 2) == nullptr &&
             sid_str && u16_to_str(sid_str) == "S-1-5-18",
-        "sechost.dll OpenSCManagerW fails named + SID string/binary roundtrips");
+        "sechost.dll OpenSCManagerW empty-db handle + admin denied + SID roundtrips");
+  if (scm_h) {
+    using CloseSvc_t = i32 (TRT_GUEST_ABI *)(void*);
+    auto pCloseSvc = (CloseSvc_t)trt_resolve_module(nullptr, "sechost.dll",
+                                                    "CloseServiceHandle", 0);
+    if (pCloseSvc) pCloseSvc(scm_h);
+  }
   if (sid_ptr && pLFree) pLFree(sid_ptr);
   if (sid_str && pLFree) pLFree(sid_str);
 
