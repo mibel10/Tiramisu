@@ -75,6 +75,9 @@ int TRT_STDCALL trt_SendMessageCallbackW(void*, u32, u64, i64, void*, u64);
 int TRT_STDCALL trt_CallMsgFilterW(const void*, int);
 void* TRT_STDCALL trt_SetWindowsHookExW(int, void*, void*, u32);
 int TRT_STDCALL trt_UnhookWindowsHookEx(void*);
+i64 TRT_STDCALL trt_CallNextHookEx(void*, int, u64, i64);
+int TRT_STDCALL trt_PostMessageW(void*, u32, u64, i64);
+i64 TRT_STDCALL trt_DispatchMessageW(const void*);
 i64 TRT_STDCALL trt_BroadcastSystemMessageW(u32, u32*, u32, u64, i64);
 int TRT_STDCALL trt_ChangeWindowMessageFilterEx(void*, u32, u32, void*);
 i16 TRT_STDCALL trt_VkKeyScanExW(u16, void*);
@@ -173,6 +176,69 @@ i64 TRT_GUEST_ABI msg_filter_hook(int code, u64 wp, i64 lp) {
   (void)code; (void)wp; (void)lp;
   ++g_hook_calls;
   return 1;  // consume
+}
+
+// Hooks depth: WH_KEYBOARD/WH_MOUSE/WH_GETMESSAGE at retrieval,
+// WH_CALLWNDPROC before sent delivery.
+int g_kbd_calls = 0;
+int g_kbd_code = -1;
+u64 g_kbd_wp = 0;
+i64 g_kbd_lp = 0;
+int g_kbd_suppress = 0;
+i64 TRT_GUEST_ABI kbd_hook(int code, u64 wp, i64 lp) {
+  ++g_kbd_calls;
+  g_kbd_code = code;
+  g_kbd_wp = wp;
+  g_kbd_lp = lp;
+  return g_kbd_suppress;
+}
+int g_chain_order[8];
+int g_chain_n = 0;
+i64 TRT_GUEST_ABI kbd_hook_older(int code, u64 wp, i64 lp) {
+  (void)code; (void)wp; (void)lp;
+  if (g_chain_n < 8) g_chain_order[g_chain_n++] = 1;
+  return 0;
+}
+i64 TRT_GUEST_ABI kbd_hook_newer(int code, u64 wp, i64 lp) {
+  if (g_chain_n < 8) g_chain_order[g_chain_n++] = 2;
+  return trt_CallNextHookEx(nullptr, code, wp, lp);
+}
+int g_getmsg_calls = 0;
+u64 g_getmsg_wp = 99;
+i64 TRT_GUEST_ABI getmsg_hook(int code, u64 wp, i64 lp) {
+  (void)code;
+  ++g_getmsg_calls;
+  g_getmsg_wp = wp;
+  guest_msg* m = (guest_msg*)(uintptr_t)lp;
+  if (m && m->message == 0x8003) m->wParam = 0xBEEF;  // modify in place
+  return 0;
+}
+int g_mouse_calls = 0;
+u64 g_mouse_wp = 0;
+u64 g_mouse_hwnd = 0;
+u32 g_mouse_hit = 0;
+i64 TRT_GUEST_ABI mouse_hook(int code, u64 wp, i64 lp) {
+  (void)code;
+  ++g_mouse_calls;
+  g_mouse_wp = wp;
+  struct mouse_hook_struct { i32 pt[2]; u64 hwnd; u32 hit; u32 pad; u64 extra; };
+  const mouse_hook_struct* s = (const mouse_hook_struct*)(uintptr_t)lp;
+  if (s) { g_mouse_hwnd = s->hwnd; g_mouse_hit = s->hit; }
+  return 0;
+}
+int g_cwp_calls = 0;
+u32 g_cwp_msg = 0;
+u64 g_cwp_hwnd = 0;
+u64 g_cwp_wp = 0;
+int g_cwp_custom_before = -1;
+i64 TRT_GUEST_ABI cwp_hook(int code, u64 wp, i64 lp) {
+  (void)code; (void)wp;
+  ++g_cwp_calls;
+  struct cwp_struct { i64 lParam; u64 wParam; u32 message; u32 pad; u64 hwnd; };
+  const cwp_struct* c = (const cwp_struct*)(uintptr_t)lp;
+  if (c) { g_cwp_msg = c->message; g_cwp_hwnd = c->hwnd; g_cwp_wp = c->wParam; }
+  g_cwp_custom_before = g_custom_count;
+  return 0;
 }
 
 int g_prop_count = 0;
@@ -382,6 +448,112 @@ int main() {
                               (void*)&msg_filter_hook, nullptr, 0) == nullptr &&
             trt_GetLastError() == 50,
         "WH_KEYBOARD_LL honest ERROR_NOT_SUPPORTED");
+  // Hooks depth: named honest for global / low-level / other types /
+  // unknown threads; real in-process dispatch for the four types.
+  drain();
+  CHECK(trt_SetWindowsHookExW(14 /*WH_MOUSE_LL*/, (void*)&mouse_hook,
+                              nullptr, tid) == nullptr &&
+            trt_GetLastError() == 50,
+        "WH_MOUSE_LL honest ERROR_NOT_SUPPORTED");
+  CHECK(trt_SetWindowsHookExW(5 /*WH_CBT*/, (void*)&kbd_hook, nullptr,
+                              tid) == nullptr && trt_GetLastError() == 50,
+        "WH_CBT honest ERROR_NOT_SUPPORTED");
+  CHECK(trt_SetWindowsHookExW(2 /*WH_KEYBOARD*/, (void*)&kbd_hook, nullptr,
+                              0) == nullptr && trt_GetLastError() == 50,
+        "global WH_KEYBOARD honest ERROR_NOT_SUPPORTED");
+  CHECK(trt_SetWindowsHookExW(2 /*WH_KEYBOARD*/, (void*)&kbd_hook, nullptr,
+                              tid + 9999) == nullptr &&
+            trt_GetLastError() == 1444,
+        "WH_KEYBOARD unknown thread ERROR_INVALID_THREAD_ID");
+  CHECK(trt_SetWindowsHookExW(2 /*WH_KEYBOARD*/, nullptr, nullptr,
+                              tid) == nullptr && trt_GetLastError() == 87,
+        "WH_KEYBOARD null proc fails");
+  {
+    guest_msg hm{};
+    // WH_KEYBOARD fires at retrieval with vkey + keystroke lParam.
+    void* kbd = trt_SetWindowsHookExW(2, (void*)&kbd_hook, nullptr, tid);
+    CHECK(kbd != nullptr, "WH_KEYBOARD thread hook installed");
+    g_kbd_calls = 0; g_kbd_suppress = 0;
+    trt_PostMessageW(parent, 0x0100 /*WM_KEYDOWN*/, 0x41, 0x1E0001);
+    CHECK(trt_PeekMessageW(&hm, nullptr, 0, 0, 1) == 1 &&
+              hm.message == 0x0100 && g_kbd_calls == 1 &&
+              g_kbd_code == 0 && g_kbd_wp == 0x41 && g_kbd_lp == 0x1E0001,
+          "WH_KEYBOARD fires at retrieval HC_ACTION vkey/lParam");
+    // Suppression: nonzero return drops the removed key message.
+    g_kbd_suppress = 1;
+    trt_PostMessageW(parent, 0x0100, 0x42, 0);
+    trt_PostMessageW(parent, 0x8003, 7, 0);
+    CHECK(trt_PeekMessageW(&hm, nullptr, 0, 0, 1) == 1 &&
+              hm.message == 0x8003,
+          "WH_KEYBOARD nonzero suppresses key message");
+    g_kbd_suppress = 0;
+    // Chain: newest first, CallNextHookEx reaches the older hook.
+    void* older = trt_SetWindowsHookExW(2, (void*)&kbd_hook_older, nullptr, tid);
+    void* newer = trt_SetWindowsHookExW(2, (void*)&kbd_hook_newer, nullptr, tid);
+    CHECK(older && newer && older != newer && newer != kbd,
+          "hook handles distinct");
+    g_chain_n = 0;
+    trt_PostMessageW(parent, 0x0101 /*WM_KEYUP*/, 0x41, 0);
+    trt_PeekMessageW(&hm, nullptr, 0, 0, 1);
+    CHECK(g_chain_n == 2 && g_chain_order[0] == 2 && g_chain_order[1] == 1,
+          "hook chain newest first via CallNextHookEx");
+    CHECK(trt_UnhookWindowsHookEx(newer) == 1 &&
+              trt_UnhookWindowsHookEx(newer) == 0,
+          "UnhookWindowsHookEx real, double-unhook fails");
+    CHECK(trt_UnhookWindowsHookEx((void*)(uintptr_t)0xDEAD) == 0,
+          "UnhookWindowsHookEx bogus handle fails");
+    trt_UnhookWindowsHookEx(older);
+    // Unhooked hook no longer fires.
+    CHECK(trt_UnhookWindowsHookEx(kbd) == 1, "unhook keyboard hook");
+    g_kbd_calls = 0;
+    trt_PostMessageW(parent, 0x0100, 0x43, 0);
+    trt_PeekMessageW(&hm, nullptr, 0, 0, 1);
+    CHECK(g_kbd_calls == 0, "unhooked WH_KEYBOARD stops firing");
+    // WH_GETMESSAGE: PM_REMOVE wParam, may modify the MSG.
+    void* gm = trt_SetWindowsHookExW(3 /*WH_GETMESSAGE*/,
+                                     (void*)&getmsg_hook, nullptr, tid);
+    CHECK(gm != nullptr, "WH_GETMESSAGE thread hook installed");
+    g_getmsg_calls = 0;
+    trt_PostMessageW(parent, 0x8003, 7, 0);
+    CHECK(trt_PeekMessageW(&hm, nullptr, 0, 0, 1) == 1 &&
+              hm.message == 0x8003 && hm.wParam == 0xBEEF &&
+              g_getmsg_calls == 1 && g_getmsg_wp == 1,
+          "WH_GETMESSAGE fires PM_REMOVE and modifies MSG");
+    trt_UnhookWindowsHookEx(gm);
+    // WH_MOUSE: MOUSEHOOKSTRUCT with target hwnd + HTCLIENT.
+    void* mh = trt_SetWindowsHookExW(7 /*WH_MOUSE*/, (void*)&mouse_hook,
+                                     nullptr, tid);
+    CHECK(mh != nullptr, "WH_MOUSE thread hook installed");
+    g_mouse_calls = 0;
+    trt_PostMessageW(parent, 0x0201 /*WM_LBUTTONDOWN*/, 1,
+                     (i64)((20u << 16) | 10u));
+    CHECK(trt_PeekMessageW(&hm, nullptr, 0, 0, 1) == 1 &&
+              hm.message == 0x0201 && g_mouse_calls == 1 &&
+              g_mouse_wp == 0x0201 &&
+              g_mouse_hwnd == (u64)(uintptr_t)parent && g_mouse_hit == 1,
+          "WH_MOUSE fires with MOUSEHOOKSTRUCT");
+    trt_UnhookWindowsHookEx(mh);
+    // WH_CALLWNDPROC: before sent delivery, not for dispatched posts.
+    void* cw = trt_SetWindowsHookExW(4 /*WH_CALLWNDPROC*/,
+                                     (void*)&cwp_hook, nullptr, tid);
+    CHECK(cw != nullptr, "WH_CALLWNDPROC thread hook installed");
+    g_cwp_calls = 0;
+    const int custom_before = g_custom_count;
+    CHECK(trt_SendMessageW(parent, 0x8001, 0x1234, 0) == 42 &&
+              g_cwp_calls == 1 && g_cwp_msg == 0x8001 &&
+              g_cwp_hwnd == (u64)(uintptr_t)parent && g_cwp_wp == 0x1234 &&
+              g_cwp_custom_before == custom_before &&
+              g_custom_count == custom_before + 1,
+          "WH_CALLWNDPROC fires before sent wndproc with CWPSTRUCT");
+    guest_msg dm2{};
+    dm2.hwnd = (u64)(uintptr_t)parent;
+    dm2.message = 0x8001;
+    trt_DispatchMessageW(&dm2);
+    CHECK(g_cwp_calls == 1,
+          "WH_CALLWNDPROC does not fire for dispatched posted message");
+    trt_UnhookWindowsHookEx(cw);
+    drain();
+  }
   g_custom_count = 0;
   u32 recipients = 0x8;
   const i64 delivered =

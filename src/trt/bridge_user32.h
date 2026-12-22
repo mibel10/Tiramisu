@@ -79,6 +79,17 @@ typedef struct trt_dc_text_state {
 int trt_user32_dc_get_text_state(void* hdc, trt_dc_text_state* out);
 int trt_user32_dc_set_text_state(void* hdc, const trt_dc_text_state* in);
 
+// ---- Hooks (bridge_user32_gap.cpp registry) ----
+// WH_GETMESSAGE/WH_KEYBOARD/WH_MOUSE fire at queue retrieval;
+// WH_CALLWNDPROC fires before a sent message reaches its window proc.
+// on_retrieve takes the guest MSG* (48-byte layout; a WH_GETMESSAGE
+// hook may modify it) and returns 1 when a keyboard/mouse hook
+// suppressed the message (caller drops it only when it was removed).
+// on_send takes the destination window's creating thread as hook scope.
+int trt_user32_hooks_on_retrieve(void* msg, int removed);
+void trt_user32_hooks_on_send(u64 hwnd, u32 msg, u64 wp, i64 lp,
+                              u32 window_tid);
+
 // ---- Dialog host (bridge_user32_gap.cpp) ----
 // Real DLGTEMPLATE host: record controls, WM_INITDIALOG, modal loop,
 // truthful IsDialogMessage. Internal helpers for bridge_user32.cpp,
