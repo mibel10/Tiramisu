@@ -493,8 +493,10 @@ int x86_special_mfc_atl(x86_context* ctx, const char* module,
     *out = 0;  // keeping the allocation is always correct
     return 1;
   }
-  if (method_is("Compare") || method_is("CompareNoCase")) {
-    const bool nocase = method_is("CompareNoCase");
+  if (method_is("Compare") || method_is("CompareNoCase") ||
+      method_is("Collate") || method_is("CollateNoCase")) {
+    const bool nocase = method_is("CompareNoCase") ||
+                        method_is("CollateNoCase");
     uint32_t a = m.psz_of(self) ? m.psz_of(self) : m.nil_chars();
     uint32_t b = args[0] ? args[0] : m.nil_chars();
     int r = 0;
@@ -569,6 +571,107 @@ int x86_special_mfc_atl(x86_context* ctx, const char* module,
     if (count > 0)
       m.set_chars(sret, a + (uint32_t)first * (uint32_t)m.cs, count, m.cs);
     *out = sret;
+    return 1;
+  }
+  if (method_is("Tokenize") || method_is("SpanIncluding") ||
+      method_is("SpanExcluding")) {
+    // MFC remainder slice, real on PE32 like Left/Mid/Right: hidden
+    // sret pointer is the first stack argument.
+    uint32_t sret = args[0];
+    uint32_t set_va = args[1];
+    int len = m.length(self);
+    uint32_t a = m.psz_of(self) ? m.psz_of(self) : m.nil_chars();
+    auto char_at = [&](uint32_t va, int i) -> uint32_t {
+      return m.cs == 1 ? ctx->mem.base[va + i]
+                       : x86_mem_read16(ctx, va + (uint32_t)i * 2);
+    };
+    auto in_set = [&](uint32_t c) {
+      if (!set_va) return false;
+      for (int i = 0;; ++i) {
+        uint32_t s = char_at(set_va, i);
+        if (!s) return false;
+        if (s == c) return true;
+      }
+    };
+    m.init_empty(sret);
+    if (method_is("Tokenize")) {
+      int start = args[2] ? (int32_t)x86_mem_read32(ctx, args[2]) : -1;
+      if (start < 0) start = 0;
+      int i = start;
+      while (i < len && in_set(char_at(a, i))) ++i;
+      if (i >= len) {
+        if (args[2]) x86_mem_write32(ctx, args[2], 0xFFFFFFFFu);
+        *out = sret;
+        return 1;
+      }
+      int j = i;
+      while (j < len && !in_set(char_at(a, j))) ++j;
+      m.set_chars(sret, a + (uint32_t)i * (uint32_t)m.cs, j - i, m.cs);
+      if (args[2])
+        x86_mem_write32(ctx, args[2],
+                        j < len ? (uint32_t)(j + 1) : 0xFFFFFFFFu);
+    } else {
+      const bool including = method_is("SpanIncluding");
+      int n = 0;
+      while (n < len && in_set(char_at(a, n)) == including) ++n;
+      if (n > 0) m.set_chars(sret, a, n, m.cs);
+    }
+    *out = sret;
+    return 1;
+  }
+  if (method_is("ReverseFind")) {
+    int len = m.length(self);
+    uint32_t a = m.psz_of(self) ? m.psz_of(self) : m.nil_chars();
+    int found = -1;
+    for (int i = len - 1; i >= 0; --i) {
+      uint32_t c = m.cs == 1 ? ctx->mem.base[a + i]
+                             : x86_mem_read16(ctx, a + (uint32_t)i * 2);
+      if (c == args[0]) {
+        found = i;
+        break;
+      }
+    }
+    *out = (uint32_t)found;
+    return 1;
+  }
+  if (method_is("Trim") || method_is("TrimLeft") ||
+      method_is("TrimRight")) {
+    const bool left = !method_is("TrimRight");
+    const bool right = !method_is("TrimLeft");
+    const bool by_set = sym_ends(symbol, "PBD@Z") ||
+                        sym_ends(symbol, "PB_W@Z");
+    const bool no_arg = sym_ends(symbol, "@XZ");
+    int len = m.length(self);
+    uint32_t a = m.psz_of(self) ? m.psz_of(self) : m.nil_chars();
+    auto char_at = [&](uint32_t va, int i) -> uint32_t {
+      return m.cs == 1 ? ctx->mem.base[va + i]
+                       : x86_mem_read16(ctx, va + (uint32_t)i * 2);
+    };
+    auto hit = [&](uint32_t c) {
+      if (no_arg) return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+      if (!by_set) return c == args[0];
+      if (!args[0]) return false;
+      for (int i = 0;; ++i) {
+        uint32_t s = char_at(args[0], i);
+        if (!s) return false;
+        if (s == c) return true;
+      }
+    };
+    int lo = 0, hi = len;
+    if (left)
+      while (lo < hi && hit(char_at(a, lo))) ++lo;
+    if (right)
+      while (hi > lo && hit(char_at(a, hi - 1))) --hi;
+    if (lo > 0 || hi < len) {
+      uint32_t tmp = x86_guest_alloc(ctx, (uint32_t)(hi - lo + 1) * 2, 1);
+      if (tmp) {
+        memcpy(m.mem(tmp), m.mem(a) + (size_t)lo * (size_t)m.cs,
+               (size_t)(hi - lo) * (size_t)m.cs);
+        m.set_chars(self, tmp, hi - lo, m.cs);
+        x86_guest_free(ctx, tmp);
+      }
+    }
+    *out = 0;
     return 1;
   }
   if (method_is("LoadString")) {
