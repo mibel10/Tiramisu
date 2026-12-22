@@ -972,7 +972,9 @@ u32 TRT_GUEST_ABI nt_RaiseFailFastException(void* exrec, void* ctx,
   trt_core_log("ntdll: RaiseFailFastException -> fail-fast honored (exit)");
   // 0xC0000409 STATUS_STACK_BUFFER_OVERRUN / FAST_FAIL_FATAL_APP_EXIT;
   // trt_ExitProcess masks to the low byte for the host exit code.
-  trt_ExitProcess(0x09);
+  const u64 exit_caller =
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+  trt_ExitProcess_with_caller_via(0x09, exit_caller, "RaiseFailFastException");
   return k_status_ok;  // unreachable when the exit path is honest
 }
 
@@ -987,7 +989,7 @@ void TRT_GUEST_ABI nt_RtlExitUserProcess(u32 code) {
   char line[128];
   snprintf(line, sizeof(line), "ntdll: RtlExitUserProcess(0x%08x) called", code);
   trt_core_log(line);
-  trt_ExitProcess_with_caller(code, exit_caller);
+  trt_ExitProcess_with_caller_via(code, exit_caller, "RtlExitUserProcess");
 }
 u32 TRT_GUEST_ABI nt_NtTerminateProcess(void* proc, u32 code) {
   const u64 exit_caller =
@@ -997,7 +999,8 @@ u32 TRT_GUEST_ABI nt_NtTerminateProcess(void* proc, u32 code) {
   trt_core_log(line);
   // NT permits a null handle for termination of the calling process.
   if (!proc || proc == (void*)-1 || reinterpret_cast<uintptr_t>(proc) == 0xffffffffu) {
-    trt_TerminateProcess_with_caller(reinterpret_cast<void*>(uintptr_t(-1)), code, exit_caller);
+    trt_TerminateProcess_with_caller_via(reinterpret_cast<void*>(uintptr_t(-1)),
+                                         code, exit_caller, "NtTerminateProcess");
     return 0;  // unreachable when the terminate path is honest
   }
   trt_core_log("ntdll: NtTerminateProcess foreign handle -> honest fail (no bridge kill)");

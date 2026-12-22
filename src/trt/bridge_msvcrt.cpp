@@ -443,10 +443,24 @@ void* TRT_GUEST_ABI crt__onexit(void* fn) {
 
 void TRT_GUEST_ABI crt__cexit(void) { run_atexit(); }
 
+// e127log: the CRT exit family used to hop through k32_sym("ExitProcess"),
+// so exit_caller named this bridge instead of the guest and the exit API
+// was lost. Capture the guest return address at entry and route through
+// trt_ExitProcess_with_caller_via with the API the guest called. Internal
+// bridge callers of crt_abort/crt__exit pass their own (bridge) caller,
+// which is truthful: the bridge initiated that exit.
+// Macro, not a helper: __builtin_return_address(0) must expand in the
+// guest-facing frame itself (nonzero frame levels are -Wframe-address).
+#define CRT_GUEST_CALLER()   static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)))
+static void crt_exit_via(i32 code, u64 caller, const char* via) {
+  trt_ExitProcess_with_caller_via((u32)code, caller, via);
+  _exit(code);  // unreachable when the exit path is honest
+}
+
 void TRT_GUEST_ABI crt_exit(i32 code) {
+  const u64 caller = CRT_GUEST_CALLER();
   run_atexit();
-  if (auto fn = (pfn_ExitProcess)k32_sym("ExitProcess")) fn((u32)code);
-  _exit(code);
+  crt_exit_via(code, caller, "crt_exit");
 }
 
 // .212 DIAG: _exit/_Exit/quick_exit were NOT in the msvcrt bridge table, so
@@ -454,48 +468,52 @@ void TRT_GUEST_ABI crt_exit(i32 code) {
 // logging. Log + exit via the logged ExitProcess path (no atexit: _exit
 // semantics). If the .211 silent death is one of these, the log line names it.
 void TRT_GUEST_ABI crt__exit(i32 code) {
+  const u64 caller = CRT_GUEST_CALLER();
   char line[64];
   snprintf(line, sizeof(line), "msvcrt: _exit(%d) called (no atexit)", code);
   trt_core_log(line);
-  if (auto fn = (pfn_ExitProcess)k32_sym("ExitProcess")) fn((u32)code);
-  _exit(code);
+  crt_exit_via(code, caller, "_exit");
 }
 void TRT_GUEST_ABI crt__Exit(i32 code) {
+  const u64 caller = CRT_GUEST_CALLER();
   char line[64];
   snprintf(line, sizeof(line), "msvcrt: _Exit(%d) called (no atexit)", code);
   trt_core_log(line);
-  if (auto fn = (pfn_ExitProcess)k32_sym("ExitProcess")) fn((u32)code);
-  _exit(code);
+  crt_exit_via(code, caller, "_Exit");
 }
 void TRT_GUEST_ABI crt_quick_exit(i32 code) {
+  const u64 caller = CRT_GUEST_CALLER();
   // quick_exit runs at_quick_exit handlers, then _exit. The bridge has no
   // at_quick_exit registry, so this is _exit with a distinct log line.
   char line[64];
   snprintf(line, sizeof(line), "msvcrt: quick_exit(%d) called", code);
   trt_core_log(line);
-  if (auto fn = (pfn_ExitProcess)k32_sym("ExitProcess")) fn((u32)code);
-  _exit(code);
+  crt_exit_via(code, caller, "quick_exit");
 }
 
 void TRT_GUEST_ABI crt_abort(void) {
+  const u64 caller = CRT_GUEST_CALLER();
   trt_core_log("msvcrt: abort() called -> ExitProcess(3)");
-  if (auto fn = (pfn_ExitProcess)k32_sym("ExitProcess")) fn(3);
-  _exit(3);
+  crt_exit_via(3, caller, "abort");
 }
 
 void TRT_GUEST_ABI crt__amsg_exit(i32 rterr) {
+  const u64 caller = CRT_GUEST_CALLER();
   char line[96];
   snprintf(line, sizeof(line), "msvcrt: _amsg_exit(%d)", rterr);
   trt_core_log(line);
-  crt_exit(255);
+  run_atexit();
+  crt_exit_via(255, caller, "_amsg_exit");
 }
 
 void TRT_GUEST_ABI crt__assert(const char* expr, const char* file, u32 line) {
+  const u64 caller = CRT_GUEST_CALLER();
   char buf[256];
   snprintf(buf, sizeof(buf), "msvcrt: assertion failed: %s (%s:%u)",
            expr ? expr : "?", file ? file : "?", line);
   trt_core_log(buf);
-  crt_abort();
+  trt_core_log("msvcrt: abort() called -> ExitProcess(3)");
+  crt_exit_via(3, caller, "abort");
 }
 
 u64 TRT_GUEST_ABI crt__beginthreadex(void* security, u32 stack_size,

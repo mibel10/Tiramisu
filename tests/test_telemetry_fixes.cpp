@@ -45,6 +45,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <mutex>
+#include <setjmp.h>
 #include <string>
 #include <limits>
 #include <sys/mman.h>
@@ -73,7 +74,9 @@ int trt_bridge_register_sys_extras(void);
 int trt_bridge_register_winrt(void);
 void trt_msvcp140_cnd_thread_exit(void);
 u32 TRT_STDCALL trt_GetCurrentThreadId(void);
+u64 trt_telemetry_exit_caller(void);
 }
+extern void (*trt_boot_exit_trap)(int code);
 
 static size_t g_pass = 0;
 static size_t g_fail = 0;
@@ -6534,6 +6537,18 @@ static void test_unknown_handle_proc_and_ldr_logs(const trt_backend* be) {
 // (d) the Mono unreadable path logs on Linux (guarded reads always
 // fail there, so any object pointer is unreadable -- the Win32 success
 // path is verified by inspection, same as the C++ EH type naming).
+static jmp_buf g_e127_exit_back;
+static int g_e127_exit_code = -1;
+static void e127_exit_trap(int code) {
+  g_e127_exit_code = code;
+  longjmp(g_e127_exit_back, 1);
+}
+// Noinline so the exit_caller return address lands inside this helper,
+// proving the CRT exit family reports the guest caller, not the bridge.
+static __attribute__((noinline)) void e127_call_exit_fn(
+    void (TRT_GUEST_ABI* fn)(i32), i32 code) {
+  fn(code);
+}
 static void test_e127_exit_diag_and_mono() {
   auto proc = resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>(
       "kernel32.dll", "GetProcAddress");
@@ -6667,6 +6682,139 @@ static void test_e127_exit_diag_and_mono() {
     check(found,
           "e127log: Mono 0xe0000001 with unreadable object logs the diagnostic line");
     g_capture_logs = nullptr;
+  }
+
+  // ---- (e) exit-127 success evidence: synth-load / stub / import /
+  // exit:via entries (the empty-failure-ring cluster: guest got stubs and
+  // synthesized modules, then exited internally). ----
+  {
+    auto ring_tail = []() {
+      char buf[32 * 128] = {};
+      trt_telemetry_failed_gpa_tail(buf, (int)sizeof(buf));
+      return std::string(buf);
+    };
+    auto load_a = resolve_fn<void*(TRT_GUEST_ABI*)(const char*)>(
+        "kernel32.dll", "LoadLibraryA");
+    check(load_a != nullptr, "e127log: LoadLibraryA resolves for synth-load test");
+    gap_trace_begin_launch();
+    void* hbink = load_a ? load_a("bink2w64.dll") : nullptr;
+    check(hbink && trt_images_is_synthetic(hbink),
+          "e127log: LoadLibraryA(bink2w64.dll) returns synthetic handle");
+    check(ring_tail().find("synth-load:bink2w64.dll") != std::string::npos,
+          "e127log: synthesized LoadLibrary success recorded as synth-load:");
+    check(proc(hbink, "BinkGetError") != nullptr,
+          "e127log: GPA BinkGetError (named-silent) resolves");
+    check(ring_tail().find("stub:bink2w64.dll!BinkGetError") != std::string::npos,
+          "e127log: stub-class GPA success recorded as stub:");
+    check(proc(hbink, "BinkOpen") != nullptr,
+          "e127log: GPA BinkOpen (real impl) resolves");
+    check(ring_tail().find("stub:bink2w64.dll!BinkOpen") == std::string::npos,
+          "e127log: real-impl GPA success is not recorded as stub:");
+    void* hk32b = load_a ? load_a("kernel32.dll") : nullptr;
+    check(hk32b && proc(hk32b, "CreateFileW") != nullptr,
+          "e127log: GPA kernel32 CreateFileW resolves");
+    const std::string tail_e = ring_tail();
+    check(tail_e.find("synth-load:kernel32.dll") != std::string::npos &&
+              tail_e.find("stub:kernel32.dll!CreateFileW") == std::string::npos,
+          "e127log: synth-load kernel32 recorded, real CreateFileW not stub:");
+
+    // Static-import bind miss: minimal PE64 importing a missing module
+    // symbol binds a synthesized honest-fail thunk and maps; the miss must
+    // land in the ring as import:<mod>!<sym>.
+    gap_trace_begin_launch();
+    trt_backend be{};
+    be.alloc = [](size_t bytes, u64) -> void* {
+      void* q = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      return q == MAP_FAILED ? nullptr : q;
+    };
+    be.protect = [](void* base, size_t bytes, unsigned) -> int {
+      return mprotect(base, bytes, PROT_READ | PROT_EXEC);
+    };
+    be.release = [](void* base, size_t bytes) {
+      if (base && bytes) munmap(base, bytes);
+    };
+    be.log = [](const char*) {};
+    std::vector<u8> pe;
+    init_minimal_pe64(pe, 0x2000);
+    auto* nt = reinterpret_cast<trt_nt_headers64*>(pe.data() + 0x80);
+    nt->optional_header.directories[TRT_PE_DIR_IMPORT] = {
+        0x1000, u32(2 * sizeof(trt_import_descriptor))};
+    auto* desc = reinterpret_cast<trt_import_descriptor*>(pe.data() + 0x1000);
+    memcpy(pe.data() + 0x1100, "no_such_import_xyz.dll", 23);
+    memset(pe.data() + 0x1180, 0, 2);
+    memcpy(pe.data() + 0x1182, "MissingStaticSym", 17);
+    desc[0].original_first_thunk = 0x1140;
+    desc[0].name = 0x1100;
+    desc[0].first_thunk = 0x1160;
+    const u64 thunk = 0x1180;
+    memcpy(pe.data() + 0x1140, &thunk, 8);
+    trt_resolver rs{};
+    trt_resolver_default(&rs);
+    trt_image* img = nullptr;
+    check(trt_map_pe(&be, &rs, pe.data(), pe.size(), &img) == TRT_OK && img,
+          "e127log: PE64 with missing static import maps via synthesized thunk");
+    check(ring_tail().find("import:no_such_import_xyz.dll!MissingStaticSym") !=
+              std::string::npos,
+          "e127log: static-import bind miss recorded as import:");
+    if (img) trt_unmap(&be, img);
+
+    // exit:via + guest exit_caller for every exit API family. The boot
+    // exit trap longjmps back, so each call is observable offline.
+    auto run_exit = [&](const char* mod, const char* sym, i32 code,
+                        const char* want_via, int want_code) {
+      auto fn = resolve_fn<void (TRT_GUEST_ABI*)(i32)>(mod, sym);
+      check(fn != nullptr, "e127log: exit API resolves");
+      if (!fn) return;
+      gap_trace_begin_launch();
+      g_e127_exit_code = -1;
+      trt_boot_exit_trap = &e127_exit_trap;
+      if (setjmp(g_e127_exit_back) == 0) e127_call_exit_fn(fn, code);
+      trt_boot_exit_trap = nullptr;
+      const std::string tail = ring_tail();
+      const std::string want = std::string("exit:via=") + want_via;
+      check(g_e127_exit_code == want_code &&
+                tail.size() >= want.size() &&
+                tail.compare(tail.size() - want.size(), want.size(), want) == 0,
+            "e127log: exit:via is the final ring entry naming the exit API");
+      const u64 caller = trt_telemetry_exit_caller();
+      const u64 helper = (u64)(uintptr_t)&e127_call_exit_fn;
+      check(caller >= helper && caller < helper + 512,
+            "e127log: exit_caller is the guest call site, not the bridge");
+    };
+    run_exit("msvcrt.dll", "exit", 127, "crt_exit", 127);
+    run_exit("msvcrt.dll", "_exit", 126, "_exit", 126);
+    run_exit("msvcrt.dll", "_Exit", 125, "_Exit", 125);
+    run_exit("msvcrt.dll", "quick_exit", 124, "quick_exit", 124);
+    run_exit("kernel32.dll", "ExitProcess", 127, "ExitProcess", 127);
+    run_exit("ntdll.dll", "RtlExitUserProcess", 127, "RtlExitUserProcess", 127);
+    // abort takes no code argument; drive it through the same helper
+    // shape with a cast (extra arg ignored by the callee).
+    run_exit("msvcrt.dll", "abort", 0, "abort", 3);
+
+    // TerminateProcess: invalid handle is not an exit (no via entry);
+    // self-terminate records exit:via=TerminateProcess.
+    auto term = resolve_fn<int (TRT_STDCALL*)(void*, u32)>(
+        "kernel32.dll", "TerminateProcess");
+    auto cur = resolve_fn<void* (TRT_STDCALL*)()>(
+        "kernel32.dll", "GetCurrentProcess");
+    check(term && cur, "e127log: TerminateProcess/GetCurrentProcess resolve");
+    if (term && cur) {
+      gap_trace_begin_launch();
+      check(term(reinterpret_cast<void*>(uintptr_t(0x1234)), 127) == 0 &&
+                ring_tail().find("exit:via=") == std::string::npos,
+            "e127log: invalid-handle TerminateProcess records no exit:via");
+      gap_trace_begin_launch();
+      g_e127_exit_code = -1;
+      trt_boot_exit_trap = &e127_exit_trap;
+      if (setjmp(g_e127_exit_back) == 0) term(cur(), 127);
+      trt_boot_exit_trap = nullptr;
+      check(g_e127_exit_code == 127 &&
+                ring_tail().find("exit:via=TerminateProcess") !=
+                    std::string::npos,
+            "e127log: self TerminateProcess records exit:via=TerminateProcess");
+    }
+    gap_trace_begin_launch();
   }
 }
 

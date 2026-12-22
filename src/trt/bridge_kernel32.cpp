@@ -3906,10 +3906,26 @@ static void record_failed_load(const u16* path, u32 err) {
   trt_failed_gpa_record(entry);
 }
 
+// e127log: a LoadLibrary that SUCCEEDED with a synthesized system-module
+// handle is the mirror image of record_failed_load: the guest asked for a
+// DLL, got our bridge surface instead of a file, and may die inside it
+// (empty failure ring, exit 127). Name the module (synthetic name is a
+// leaf by construction; no guest path). Real image loads stay unrecorded:
+// loaded_modules already names those.
+static void record_synth_load(void* h) {
+  if (!h || !trt_images_is_synthetic(h)) return;
+  const char* mod = trt_images_synth_name(h);
+  if (!mod || !mod[0]) return;
+  char entry[96];
+  snprintf(entry, sizeof(entry), "synth-load:%.64s", path_basename(mod));
+  trt_failed_gpa_record(entry);
+}
+
 void* TRT_STDCALL trt_LoadLibraryW(const u16* path) {
   gap_trace_record("LoadLibraryW");
   void* h = load_library_impl(path, 0);
   if (!h) record_failed_load(path, err_for_current_thread());
+  else record_synth_load(h);
   static u32 s_llw_log = 0;
   // Failures always log (a missing DLL after 64 calls is still news);
   // the cap bounds only the success chatter.
@@ -3922,6 +3938,7 @@ void* TRT_STDCALL trt_LoadLibraryExW(const u16* path, void* file, u32 flags) {
   (void)file;
   void* h = load_library_impl(path, flags);
   if (!h) record_failed_load(path, err_for_current_thread());
+  else record_synth_load(h);
   { char st_u8[136]; char st_line[320]; const char* st_n = "(null)"; if (path) { if (trt_utf16_to_utf8(path, st_u8, sizeof(st_u8)) == 0) st_n = st_u8; else st_n = "(unconvertible)"; } if (h) snprintf(st_line, sizeof(st_line), "modtrace: LoadLibraryExW -> \"%s\" flags=0x%x handle=%p", st_n, flags, h); else snprintf(st_line, sizeof(st_line), "modtrace: LoadLibraryExW -> \"%s\" flags=0x%x handle=NULL", st_n, flags); trt_core_log(st_line); }
   return h;
 }
@@ -3996,7 +4013,25 @@ void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name) {
       err_ref_for_current_thread() = 6;  // ERROR_INVALID_HANDLE
       return nullptr;
     }
-    if (void* fn = trt_resolve_export(mod, by_ordinal ? nullptr : name, ordinal)) return fn;
+    if (void* fn = trt_resolve_export(mod, by_ordinal ? nullptr : name, ordinal)) {
+      // e127log: handing out a recorded/named-silent bridge fn is a stub
+      // success -- the guest proceeds on a truthful-empty answer and may
+      // exit 127 internally with no failure to name. Record it (dedup
+      // move-to-newest bounds repeats). REAL impls and STUB-route modules
+      // (fn there is the console system export, not our stub) stay out.
+      int cls = TRT_IMPL_REAL;
+      char ordinal_name[16];
+      if (by_ordinal)
+        snprintf(ordinal_name, sizeof(ordinal_name), "#%u", unsigned(ordinal));
+      const char* sym_disp = by_ordinal ? ordinal_name : name;
+      if (trt_module_route(mod) != TRT_ROUTE_STUB &&
+          trt_symbol_class(mod, sym_disp, &cls) && cls != TRT_IMPL_REAL) {
+        char stub_entry[128];
+        snprintf(stub_entry, sizeof(stub_entry), "stub:%.48s!%.40s", mod, sym_disp);
+        trt_failed_gpa_record(stub_entry);
+      }
+      return fn;
+    }
     char ordinal_name[16];
     if (by_ordinal) snprintf(ordinal_name, sizeof(ordinal_name), "#%u", unsigned(ordinal));
     char line[256];
@@ -5574,10 +5609,24 @@ void trt_telemetry_reset_guest_dbg(void) {
   g_guest_dbg_last[0] = '\0';
 }
 
+// e127log: final ring entry naming the exit API the guest called. via is
+// a static literal at every call site (never guest text), so the entry is
+// launch metadata only. Recorded before log_exit_diag so the diag line
+// and the telemetry exit_gpa tail both end with it.
+static void record_exit_via(const char* via) {
+  if (!via || !via[0]) return;
+  char entry[64];
+  snprintf(entry, sizeof(entry), "exit:via=%.48s", via);
+  trt_failed_gpa_record(entry);
+}
+
 static void log_exit_diag(u32 code, u64 caller) {
   char gpa_buf[32 * 128];
   const int gpa_n = trt_telemetry_failed_gpa_tail(gpa_buf, (int)sizeof(gpa_buf));
-  if (code == 0 && gpa_n == 0) return;
+  // Clean exits stay silent even though the ring now also holds success
+  // entries (synth-load/stub/exit:via): the diag line is failure evidence.
+  if (code == 0) return;
+  (void)gpa_n;
   char line[1280];
   trt_exit_diag_format(line, sizeof(line), code, caller,
                        trt_telemetry_last_api(), gpa_buf);
@@ -5599,6 +5648,11 @@ static void log_exit_diag(u32 code, u64 caller) {
 }
 
 void trt_ExitProcess_with_caller(u32 code, u64 exit_caller) {
+  trt_ExitProcess_with_caller_via(code, exit_caller, "ExitProcess");
+}
+
+void trt_ExitProcess_with_caller_via(u32 code, u64 exit_caller, const char* via) {
+  record_exit_via(via);
   g_exit_caller_addr.store(exit_caller, std::memory_order_relaxed);
   g_exit_last_error.store(err_ref_for_current_thread(), std::memory_order_relaxed);
   log_exit_diag(code, exit_caller);
@@ -5629,10 +5683,16 @@ void TRT_STDCALL trt_FatalExit(u32 code) {
   char line[128];
   snprintf(line, sizeof(line), "kernel32: FatalExit(%u) called -- treated as ExitProcess", code);
   boot_log(line);
-  trt_ExitProcess_with_caller(code, exit_caller);
+  trt_ExitProcess_with_caller_via(code, exit_caller, "FatalExit");
 }
 
 int trt_TerminateProcess_with_caller(void* proc, u32 code, u64 exit_caller) {
+  return trt_TerminateProcess_with_caller_via(proc, code, exit_caller,
+                                              "TerminateProcess");
+}
+
+int trt_TerminateProcess_with_caller_via(void* proc, u32 code, u64 exit_caller,
+                                         const char* via) {
   // Only the guest current-process handle has terminate rights. The zero
   // extension is the 32-bit encoding of the same pseudo handle.
   if (proc != trt_GetCurrentProcess() && reinterpret_cast<uintptr_t>(proc) != 0xffffffffu) {
@@ -5641,6 +5701,7 @@ int trt_TerminateProcess_with_caller(void* proc, u32 code, u64 exit_caller) {
     return 0;
   }
   gap_trace_record("TerminateProcess.current_process");
+  record_exit_via(via);  // only a validated self-terminate is an exit
   // e127log: TerminateProcess self-exits (Pikuniku-style) never stored an
   // exit caller before, so the telemetry record's exit_caller was empty.
   // Capture it here, same as trt_ExitProcess, and emit the exit summary.
@@ -10300,10 +10361,13 @@ u64 g_gap_seq = 0;        // total records (seq of the last entry)
 u64 g_gap_launch_start = 0;
 u64 g_gap_entries = 0;    // non-duplicate entries ever written
 std::mutex g_gap_mu;
-// e127log: last failed dynamic resolutions, same mutex as the gap ring.
-// Entries are "mod!sym" (failed GetProcAddress, or "mod!#ord" /
-// "handle=0x...!sym"), "load:<leaf>:err=<n>" (failed LoadLibrary/Ex) and
-// "delay:<mod>!<sym>" (called delay-load thunk that never resolved).
+// e127log: last resolution events, same mutex as the gap ring. Entries
+// are "mod!sym" (failed GetProcAddress, or "mod!#ord" /
+// "handle=0x...!sym"), "load:<leaf>:err=<n>" (failed LoadLibrary/Ex),
+// "delay:<mod>!<sym>" (called delay-load thunk that never resolved),
+// "import:<mod>!<sym>" (static-import bind miss), "stub:<mod>!<sym>" and
+// "synth-load:<mod>" (stub/synthesized successes preceding an internal
+// exit), and the final "exit:via=<api>".
 // 32 slots, deduplicated with move-to-newest: the exit-127 cluster stayed
 // nameless partly because 8 slots filled with one repeated name
 // (SetSearchPathMode x8) and failed loads/delay-loads were never recorded.
