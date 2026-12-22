@@ -1358,6 +1358,9 @@ const mod_default k_defaults[] = {
     {"dmcompos.dll", TRT_ROUTE_BUILTIN},
     {"dmusic32.dll", TRT_ROUTE_BUILTIN},
     {"dmscript.dll", TRT_ROUTE_BUILTIN},
+    {"mfc140.dll", TRT_ROUTE_BUILTIN},   // R15: MFC/ATL honesty bundle
+    {"mfc140u.dll", TRT_ROUTE_BUILTIN},
+    {"atl140.dll", TRT_ROUTE_BUILTIN},
     {"dinput8.dll", TRT_ROUTE_STUB},     // console input = XInput
     {"dinput.dll", TRT_ROUTE_STUB},
     {"gameinput.dll", TRT_ROUTE_STUB},   // GDK input

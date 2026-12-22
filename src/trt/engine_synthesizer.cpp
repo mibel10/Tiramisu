@@ -64,6 +64,7 @@
 #include "bridge_imm32.h"
 #include "bridge_urlmon.h"
 #include "bridge_dmusic.h"
+#include "bridge_mfc.h"
 #include "bridge_wininet.h"
 #include "bridge_winhttp.h"
 #include "bridge_iphlpapi.h"
@@ -2278,6 +2279,7 @@ int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_pro
   trt_bridge_register_winhttp();
   trt_bridge_register_urlmon();
   trt_bridge_register_dmusic();
+  trt_bridge_register_mfc();
   trt_bridge_register_iphlpapi();
   trt_bridge_register_crypt32();
   trt_bridge_register_prng();
