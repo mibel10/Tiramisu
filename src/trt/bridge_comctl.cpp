@@ -102,21 +102,22 @@ static std::mutex g_comctl_mu;
 extern "C" {
 
 // ICC bits whose classes are fully backed by real state procs below
-// (slices 4a+4b). STANDARD = user32 builtin classes (button/edit/...
-// exist). USEREX/COOL/INTERNET/PAGESCROLLER/NATIVEFNT classes do not
+// (slices 4a+4b+remainder). STANDARD = user32 builtin classes
+// (button/edit/... exist). PAGESCROLLER/NATIVEFNT classes do not
 // exist yet: requesting them returns FALSE and names them, instead of
 // the old accept-everything TRUE that left CreateWindow to fail later
 // on a NULL HWND the caller might not check.
 constexpr u32 k_icc_supported =
     ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES |
     ICC_TAB_CLASSES | ICC_UPDOWN_CLASS | ICC_PROGRESS_CLASS |
-    ICC_HOTCLASS | ICC_DATE_CLASSES | ICC_STANDARD_CLASSES |
+    ICC_HOTCLASS | ICC_DATE_CLASSES | ICC_USEREX_CLASSES |
+    ICC_COOL_CLASSES | ICC_INTERNET_CLASSES | ICC_STANDARD_CLASSES |
     ICC_LINK_CLASS;
 
 void TRT_GUEST_ABI trt_InitCommonControls(void) {
   log_line("comctl32: InitCommonControls (supported classes registered: "
            "listview/treeview/bar/tab/updown/progress/hotkey/date/"
-           "standard/link; userex/cool/internet/pagescroller/nativefont "
+           "userex/cool/internet/standard/link; pagescroller/nativefont "
            "absent)");
 }
 
@@ -957,9 +958,10 @@ u16 TRT_GUEST_ABI trt_GetMUILanguage(void) {
 // TCN_SELCHANGE/UDN_DELTAPOS/etc for TCM_SETCURSEL/UDM_SETPOS either).
 // SysListView32/SysTreeView32 are slice 4b below (real item/column/
 // subitem and node/expand state). ComboBoxEx32/ReBarWindow32/
-// SysIPAddress32/SysPager/NativeFontCtl do NOT exist yet: CreateWindow
-// for them fails ERROR_CLASS_DOES_NOT_EXIST and their ICC bits make
-// InitCommonControlsEx return FALSE (named in the log).
+// SysIPAddress32 are the remainder slice below (real item/band/field
+// state, notifications, paint). SysPager/NativeFontCtl do NOT exist
+// yet: CreateWindow for them fails ERROR_CLASS_DOES_NOT_EXIST and
+// their ICC bits make InitCommonControlsEx return FALSE (named).
 //
 // Dispatch model: bridge_user32 dispatch() routes every window message
 // through trt_comctl_dispatch (weak hook). If the window has a comctl
@@ -979,13 +981,23 @@ extern "C" int TRT_STDCALL trt_GetWindowTextW(u64, u16*, int);
 extern "C" i64 TRT_STDCALL trt_GetWindowLongPtrW(u64, int);
 extern "C" i64 TRT_STDCALL trt_SendMessageW(void*, u32, u64, i64);
 extern "C" int TRT_STDCALL trt_DestroyWindow(void*);
+extern "C" void* TRT_STDCALL trt_BeginPaint(void*, void*);
+extern "C" int TRT_STDCALL trt_EndPaint(void*, const void*);
+extern "C" int TRT_STDCALL trt_FillRect(void*, const void*, void*);
+extern "C" void* TRT_GUEST_ABI trt_CreateSolidBrush(u32);
+extern "C" int TRT_GUEST_ABI trt_DeleteObject(void*);
+extern "C" u32 TRT_GUEST_ABI trt_SetTextColor(void*, u32);
+extern "C" u32 TRT_GUEST_ABI trt_SetBkColor(void*, u32);
+extern "C" int TRT_GUEST_ABI trt_SetBkMode(void*, i32);
+extern "C" int TRT_GUEST_ABI trt_TextOutW(void*, int, int, const u16*, int);
+extern "C" void* TRT_STDCALL trt_SetFocus(void*);
 
 namespace ctl {
 
 enum kind {
   K_NONE = 0, K_PROGRESS, K_TRACKBAR, K_UPDOWN, K_STATUS, K_TAB, K_HEADER,
   K_TOOLTIP, K_SYSLINK, K_TOOLBAR, K_DATETIME, K_MONTHCAL, K_HOTKEY,
-  K_LISTVIEW, K_TREEVIEW
+  K_LISTVIEW, K_TREEVIEW, K_COMBOEX, K_REBAR, K_IPADDR
 };
 
 struct item {
@@ -1074,6 +1086,9 @@ int kind_of(const u16* cls) {
   if (name_eq(cls, "msctls_hotkey32")) return K_HOTKEY;
   if (name_eq(cls, "syslistview32")) return K_LISTVIEW;
   if (name_eq(cls, "systreeview32")) return K_TREEVIEW;
+  if (name_eq(cls, "comboboxex32")) return K_COMBOEX;
+  if (name_eq(cls, "rebarwindow32")) return K_REBAR;
+  if (name_eq(cls, "sysipaddress32")) return K_IPADDR;
   return K_NONE;
 }
 
@@ -1093,6 +1108,9 @@ const char* kind_name(int k) {
     case K_HOTKEY: return "msctls_hotkey32";
     case K_LISTVIEW: return "SysListView32";
     case K_TREEVIEW: return "SysTreeView32";
+    case K_COMBOEX: return "ComboBoxEx32";
+    case K_REBAR: return "ReBarWindow32";
+    case K_IPADDR: return "SysIPAddress32";
     default: return "?";
   }
 }
@@ -1286,16 +1304,21 @@ extern "C++" {  // slice 4b: C++ types inside the extern C ctl namespace
 // ---- R9 slice 4b: SysListView32 + SysTreeView32 real state ---------------
 // Items/columns/subitems and tree nodes are stored per window (dynamic,
 // no fixed item cap below 1M); every message below reads/writes that
-// store. No rendering: WM_PAINT draws nothing, geometry queries
-// (rects/hittest/string width) return honest empty/FALSE/-1 and are
-// logged once, label edit and drag images return NULL (no edit session
-// or image exists), and no WM_NOTIFY is synthesised for programmatic
-// changes (same rule as slice 4a; LVN_/TVN_ notify + owner-data
-// LVN_GETDISPINFO are parked, named in the log where they matter).
+// store. The remainder slice adds real WM_PAINT (report-view header +
+// rows into the window DC), geometry from that same layout (item/sub
+// rects, hittest), LVN_INSERTITEM/DELETEITEM/DELETEALLITEMS/
+// ITEMCHANGED notifications, NM_CUSTOMDRAW + LVS_OWNERDRAWFIXED
+// WM_DRAWITEM, and LVN_GETDISPINFOW for callback/owner-data text at
+// paint time. String width still returns honest 0 (no font metrics in
+// the state model), label edit and drag images return NULL (no edit
+// session or image exists), and LVN_ITEMCHANGING veto is parked.
 // Sort comparators and header-child creation run OUTSIDE g_mu (deferred
 // to the proc epilogue): a guest comparator may SendMessage the control,
 // and creating the SysHeader32 child dispatches WM_CREATE back here.
 
+struct notify_rec {
+  u8 buf[160];  // NMHDR + payload; hwndFrom/idFrom filled at send time
+};
 struct defer {
   int type = 0;        // 1 = LVM_SORTITEMS(EX), 2 = TVM_SORTCHILDRENCB
   void* fn = nullptr;
@@ -1304,6 +1327,16 @@ struct defer {
   bool ex = false;
   bool need_header = false;
   bool sync_header = false;
+  // WM_NOTIFY records queued under g_mu, sent by the epilogue outside
+  // it (a parent proc may SendMessage the control back).
+  std::vector<notify_rec> notifies;
+  u64 notify_target_override = 0;  // RB_SETPARENT
+  bool need_cbx_combo = false;     // CBEM_GETCOMBOCONTROL child creation
+  bool need_cbx_edit = false;      // CBEM_GETEDITCONTROL child creation
+  bool cbx_edit_changed_query = false;
+  u64 cbx_edit_hwnd = 0;
+  std::basic_string<u16> cbx_selected_text;
+  bool ip_set_focus = false;       // IPM_SETFOCUS
 };
 
 using ustr = std::basic_string<u16>;
@@ -1371,6 +1404,30 @@ i64 rdi64(const u8* p, int off) { return *(const i64*)(p + off); }
 void wr32(u8* p, int off, u32 v) { *(u32*)(p + off) = v; }
 void wri32(u8* p, int off, i32 v) { *(i32*)(p + off) = v; }
 void wr64(u8* p, int off, u64 v) { *(u64*)(p + off) = v; }
+
+// Queue a WM_NOTIFY record (code at NMHDR+16); nullptr past the cap so
+// a 1M-item state change cannot flood the parent. Caller holds g_mu.
+u8* queue_notify(defer* d, i32 code) {
+  if (d->notifies.size() >= 1024) return nullptr;
+  d->notifies.push_back(notify_rec{});
+  u8* buf = d->notifies.back().buf;
+  memset(buf, 0, sizeof(notify_rec));
+  wr32(buf, 16, (u32)code);
+  return buf;
+}
+// NMLISTVIEW: hdr@0 iItem@24 iSubItem@28 uNewState@32 uOldState@36
+// uChanged@40 ptAction@48 lParam@56.
+void queue_lv_notify(defer* d, i32 code, i32 item, i32 sub, u32 new_state,
+                     u32 old_state, u32 changed, i64 lparam) {
+  u8* buf = queue_notify(d, code);
+  if (!buf) return;
+  wri32(buf, 24, item);
+  wri32(buf, 28, sub);
+  wr32(buf, 32, new_state);
+  wr32(buf, 36, old_state);
+  wr32(buf, 40, changed);
+  wr64(buf, 56, (u64)lparam);
+}
 
 // ---- ListView state --------------------------------------------------------
 // LVITEMW/A x64: mask@0 iItem@4 iSubItem@8 state@12 stateMask@16
@@ -1550,9 +1607,17 @@ void lv_fix_col_order(lv_state& s) {
       s.cols[(size_t)s.col_order[(size_t)i]].order = i;
 }
 
+constexpr i32 k_lv_header_h = 18;
+constexpr i32 k_lv_row_h = 16;
+
+bool lv_has_header(u32 style, int view, size_t cols) {
+  return view == 1 && cols > 0 && !(style & 0x4000u);  // REPORT, !NOCOLUMNHEADER
+}
+i32 lv_col_paint_cx(const lv_col& c) { return c.cx > 0 ? c.cx : 80; }
+
 // LVM handler. Caller holds g_mu. Returns handled.
-bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
-               defer* d) {
+bool lv_handle(u64 hwnd, u32 style, i32 win_cx, i32 win_cy, u32 msg,
+               u64 wp, i64 lp, i64* result, defer* d) {
   lv_state& s = *get_lv_locked(hwnd, style, true);
   const int count = (int)s.items.size();
   const u8* p = (const u8*)(uintptr_t)lp;
@@ -1588,8 +1653,16 @@ bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
       if (!p) return true;
       const i32 idx = rdi32(p, 4);
       if (idx < 0 || idx >= count) return true;
+      const u32 old_state = s.items[(size_t)idx].state;
       *result = lv_apply_item(s.items[(size_t)idx], p, msg == 0x104C) ? 1 : 0;
-      if (*result) bump();
+      if (*result) {
+        bump();
+        const u32 new_state = s.items[(size_t)idx].state;
+        if ((rd32(p, 0) & 0x0008u) && rdi32(p, 8) == 0 &&
+            new_state != old_state)
+          queue_lv_notify(d, -101, idx, 0, new_state, old_state, 0x0008u,
+                          s.items[(size_t)idx].lparam);  // LVN_ITEMCHANGED
+      }
       return true;
     }
     case 0x1007: case 0x104D: {  // INSERTITEMA/W
@@ -1610,12 +1683,16 @@ bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
       if (s.hot >= idx) ++s.hot;
       if (s.sel_mark >= idx) ++s.sel_mark;
       bump();
+      queue_lv_notify(d, -102, idx, 0, s.items[(size_t)idx].state, 0, 0,
+                      s.items[(size_t)idx].lparam);  // LVN_INSERTITEM
       *result = idx;
       return true;
     }
     case 0x1008: {  // DELETEITEM
       const i32 idx = (i32)wp;
       if (idx < 0 || idx >= count) return true;
+      queue_lv_notify(d, -103, idx, 0, 0, s.items[(size_t)idx].state, 0,
+                      s.items[(size_t)idx].lparam);  // LVN_DELETEITEM
       s.items.erase(s.items.begin() + idx);
       if (s.hot == idx) s.hot = -1;
       else if (s.hot > idx) --s.hot;
@@ -1626,6 +1703,8 @@ bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
       return true;
     }
     case 0x1009:  // DELETEALLITEMS
+      if (count > 0)
+        queue_lv_notify(d, -104, -1, 0, 0, 0, 0, 0);  // LVN_DELETEALLITEMS
       s.items.clear();
       s.hot = -1;
       s.sel_mark = -1;
@@ -1680,10 +1759,50 @@ bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
       }
       return true;
     }
-    case 0x100E: case 0x1038:  // GETITEMRECT/GETSUBITEMRECT: no geometry
-      if (pw) memset(pw, 0, 16);
-      log_unhandled(K_LISTVIEW, msg);
-      return true;  // *result stays 0 = FALSE
+    case 0x100E: case 0x1038: {  // GETITEMRECT/GETSUBITEMRECT
+      // Same layout paint uses: header row, then 16px rows; columns in
+      // display order. rect.left = LVIR_* code; for subitems rect.top
+      // carries the subitem index on entry.
+      const i32 idx = (i32)wp;
+      if (!pw || idx < 0 || idx >= count) {
+        if (pw) memset(pw, 0, 16);
+        return true;  // FALSE
+      }
+      const i32 code = rdi32(p, 0);
+      const i32 sub = msg == 0x1038 ? rdi32(p, 4) : 0;
+      const i32 header_h =
+          lv_has_header(style, s.view, s.cols.size()) ? k_lv_header_h : 0;
+      const i32 y = header_h + idx * k_lv_row_h;
+      i32 x = 0, cx = win_cx;
+      if (s.view == 1 && !s.cols.empty()) {
+        lv_fix_col_order(s);
+        i32 total = 0;
+        for (i32 ci : s.col_order) {
+          if (ci == sub) x = total;
+          total += lv_col_paint_cx(s.cols[(size_t)ci]);
+        }
+        cx = msg == 0x1038
+                 ? (sub >= 0 && sub < (int)s.cols.size()
+                        ? lv_col_paint_cx(s.cols[(size_t)sub])
+                        : 0)
+                 : total;
+        if (msg == 0x100E) x = 0;
+      }
+      if (code == 1) cx = 16;             // LVIR_ICON
+      else if (code == 2 || code == 3) {  // LVIR_LABEL/SELECTBOUNDS
+        if (msg == 0x100E && s.view == 1 && !s.cols.empty()) {
+          x = 16;
+          cx = lv_col_paint_cx(s.cols[0]) - 16;
+          if (cx < 0) cx = 0;
+        }
+      }
+      wri32(pw, 0, x);
+      wri32(pw, 4, y);
+      wri32(pw, 8, x + cx);
+      wri32(pw, 12, y + k_lv_row_h);
+      *result = 1;
+      return true;
+    }
     case 0x100F: {  // SETITEMPOSITION (lp = MAKELPARAM(x,y))
       const i32 idx = (i32)wp;
       if (idx < 0 || idx >= count) return true;
@@ -1716,14 +1835,36 @@ bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
     case 0x1011: case 0x1057:  // GETSTRINGWIDTHA/W: no font metrics
       log_unhandled(K_LISTVIEW, msg);
       return true;
-    case 0x1012: case 0x1039: {  // HITTEST/SUBITEMHITTEST: nothing rendered
-      if (pw) {
-        // LVHITTESTINFO x64: pt@0 flags@8 iItem@12 iSubItem@16
-        wr32(pw, 8, 0x0001u);  // LVHT_NOWHERE
-        wri32(pw, 12, -1);
-        wri32(pw, 16, -1);
-      }
+    case 0x1012: case 0x1039: {  // HITTEST/SUBITEMHITTEST (paint layout)
       *result = -1;
+      if (!pw) return true;
+      const i32 x = rdi32(p, 0), y = rdi32(p, 4);
+      const i32 header_h =
+          lv_has_header(style, s.view, s.cols.size()) ? k_lv_header_h : 0;
+      wr32(pw, 8, 0x0001u);  // LVHT_NOWHERE
+      wri32(pw, 12, -1);
+      wri32(pw, 16, -1);
+      if (x < 0 || y < header_h) return true;
+      const i32 idx = (y - header_h) / k_lv_row_h;
+      if (idx >= count) return true;
+      i32 sub = 0;
+      if (s.view == 1 && !s.cols.empty()) {
+        lv_fix_col_order(s);
+        i32 total = 0;
+        sub = -1;
+        for (i32 ci : s.col_order) {
+          const i32 w = lv_col_paint_cx(s.cols[(size_t)ci]);
+          if (x >= total && x < total + w) { sub = ci; break; }
+          total += w;
+        }
+        if (sub < 0) return true;  // right of the last column
+      } else if (win_cx > 0 && x >= win_cx) {
+        return true;
+      }
+      wr32(pw, 8, 0x0004u);  // LVHT_ONITEMLABEL
+      wri32(pw, 12, idx);
+      wri32(pw, 16, sub);
+      *result = idx;
       return true;
     }
     case 0x1013:  // ENSUREVISIBLE: exists = visible in the state model
@@ -1823,16 +1964,29 @@ bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
       else d->need_header = true;
       return true;
     case 0x1021: return true;  // CREATEDRAGIMAGE: NULL, no image exists
-    case 0x1022:               // GETVIEWRECT: no geometry
-      if (pw) memset(pw, 0, 16);
-      log_unhandled(K_LISTVIEW, msg);
+    case 0x1022: {  // GETVIEWRECT: bounding rect of header + rows
+      if (!pw) return true;
+      const i32 header_h =
+          lv_has_header(style, s.view, s.cols.size()) ? k_lv_header_h : 0;
+      wri32(pw, 0, 0);
+      wri32(pw, 4, 0);
+      wri32(pw, 8, win_cx);
+      wri32(pw, 12, header_h + count * k_lv_row_h);
+      *result = 1;
       return true;
+    }
     case 0x1023: *result = (i64)(i32)s.text_color; return true;
     case 0x1024: s.text_color = (u32)wp; *result = 1; return true;
     case 0x1025: *result = (i64)(i32)s.text_bk; return true;
     case 0x1026: s.text_bk = (u32)wp; *result = 1; return true;
     case 0x1027: *result = 0; return true;        // GETTOPINDEX: never scrolled
-    case 0x1028: *result = count; return true;    // GETCOUNTPERPAGE: all fit
+    case 0x1028: {  // GETCOUNTPERPAGE from the paint layout
+      const i32 header_h =
+          lv_has_header(style, s.view, s.cols.size()) ? k_lv_header_h : 0;
+      *result = win_cy > header_h ? (win_cy - header_h) / k_lv_row_h : count;
+      if (*result < 1 && count > 0) *result = 1;
+      return true;
+    }
     case 0x1029:                                  // GETORIGIN
       if (pw) { wri32(pw, 0, 0); wri32(pw, 4, 0); }
       *result = 1;
@@ -1843,14 +1997,24 @@ bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
       const u32 state = rd32(p, 12);
       const i32 idx = (i32)wp;
       if (idx == -1) {
-        for (auto& it : s.items)
+        for (int i = 0; i < count; ++i) {
+          lv_item& it = s.items[(size_t)i];
+          const u32 old_state = it.state;
           it.state = (it.state & ~smask) | (state & smask);
+          if (it.state != old_state)
+            queue_lv_notify(d, -101, i, 0, it.state, old_state, 0x0008u,
+                            it.lparam);  // LVN_ITEMCHANGED
+        }
         bump();
         *result = 1;
       } else if (idx >= 0 && idx < count) {
         lv_item& it = s.items[(size_t)idx];
+        const u32 old_state = it.state;
         it.state = (it.state & ~smask) | (state & smask);
         bump();
+        if (it.state != old_state)
+          queue_lv_notify(d, -101, idx, 0, it.state, old_state, 0x0008u,
+                          it.lparam);  // LVN_ITEMCHANGED
         *result = 1;
       }
       return true;
@@ -1906,7 +2070,7 @@ bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
       }
       if ((int)s.items.size() > want) s.items.resize((size_t)want);
       log_line("comctl32: SysListView32 LVS_OWNERDATA count set; item text "
-               "is owner-supplied via LVN_GETDISPINFO (notify parked), "
+               "is owner-supplied via LVN_GETDISPINFOW at paint time, "
                "state/selection stored here");
       bump();
       *result = 1;
@@ -2847,8 +3011,1279 @@ i64 tv_sort_cb(u64 hwnd, u64 parent, void* fn, i64 param) {
   return 1;
 }
 
-// Drop LV/TV state for a destroyed window. Called from forget_locked.
+// ---- comctl remainder: ComboBoxEx32 + ReBarWindow32 + SysIPAddress32 ----
+// Real state procs for the three classes slice 4a/4b left absent, plus
+// the ListView notify/custom-draw/owner-draw/paint surface (paint and
+// geometry live with the layout constants below). Every message reads
+// or writes the stored records; unsupported operations return the
+// truthful failure (CB_ERR / FALSE / -1) and are named in the log.
+// Notifications are queued in defer and sent by the proc epilogue
+// outside g_mu, only for events that actually happened (insert /
+// delete / state change / band layout / IP field edit). Programmatic
+// IPM_SETADDRESS sends no IPN_FIELDCHANGED, matching Windows; the
+// notification fires when a typed edit leaves a changed field.
+// Parked, named: ComboBoxEx dropdown list UI (CB_SHOWDROPDOWN ->
+// CB_ERR), ReBar drag/chevron UI (RB_BEGINDRAG/RB_PUSHCHEVRON ->
+// FALSE), LVN_ITEMCHANGING veto (ITEMCHANGED still sent after the
+// change), label edit sessions, SysPager/NativeFontCtl classes.
+
+// ---- ComboBoxEx state ------------------------------------------------------
+// COMBOBOXEXITEMW/A x64: mask@0 iItem@8 pszText@16 cchTextMax@24
+// iImage@28 iSelectedImage@32 iOverlay@36 iIndent@40 lParam@48.
+struct cbx_item {
+  ustr text;
+  bool text_callback = false;
+  i32 image = -1, sel_image = -1, overlay = -1, indent = 0;
+  i64 lparam = 0;
+};
+struct cbx_state {
+  u64 hwnd = 0;
+  std::vector<cbx_item> items;
+  i32 cursel = -1;
+  u64 imagelist = 0;
+  u32 ex_style = 0;
+  ustr edit_text;
+  bool edit_changed = false;
+  u64 combo_child = 0, edit_child = 0;
+  i32 item_height = 16, edit_height = 16;
+  i32 top_index = 0, horz_extent = 0, dropped_width = 0;
+  i32 edit_sel_lo = 0, edit_sel_hi = 0, limit_text = 0;
+  u32 locale = 0;
+  bool extended_ui = false;
+};
+std::vector<cbx_state> g_cbx_states;
+constexpr size_t k_max_cbx_items = 100000;
+
+cbx_state* get_cbx_locked(u64 hwnd, bool create) {
+  for (auto& s : g_cbx_states)
+    if (s.hwnd == hwnd) return &s;
+  if (!create) return nullptr;
+  cbx_state s;
+  s.hwnd = hwnd;
+  g_cbx_states.push_back(std::move(s));
+  return &g_cbx_states.back();
+}
+
+void cbx_apply_item(cbx_item& it, const u8* p, bool wide) {
+  const u32 mask = rd32(p, 0);
+  if (mask & 0x0001u) {  // CBEIF_TEXT
+    bool cb = false;
+    it.text = read_text((const void*)(uintptr_t)rd64(p, 16), wide, &cb);
+    it.text_callback = cb;
+  }
+  if (mask & 0x0002u) it.image = rdi32(p, 28);
+  if (mask & 0x0004u) it.sel_image = rdi32(p, 32);
+  if (mask & 0x0008u) it.overlay = rdi32(p, 36);
+  if (mask & 0x0010u) it.indent = rdi32(p, 40);
+  if (mask & 0x0020u) it.lparam = rdi64(p, 48);
+}
+void cbx_fill_item(const cbx_item& it, i32 idx, u8* p, bool wide) {
+  const u32 mask = rd32(p, 0);
+  wri32(p, 8, idx);
+  if (mask & 0x0001u) {
+    if (it.text_callback) wr64(p, 16, (u64)-1);
+    else if (rd64(p, 16))
+      write_text(it.text, (void*)(uintptr_t)rd64(p, 16), rdi32(p, 24), wide);
+  }
+  if (mask & 0x0002u) wri32(p, 28, it.image);
+  if (mask & 0x0004u) wri32(p, 32, it.sel_image);
+  if (mask & 0x0008u) wri32(p, 36, it.overlay);
+  if (mask & 0x0010u) wri32(p, 40, it.indent);
+  if (mask & 0x0020u) wr64(p, 48, (u64)it.lparam);
+}
+// NMCOMBOBOXEX: hdr@0 ceItem@24. Queue CBEN_INSERTITEM/DELETEITEM.
+void queue_cben(defer* d, i32 code, const cbx_item& it, i32 idx) {
+  u8* buf = queue_notify(d, code);
+  if (!buf) return;
+  wr32(buf, 24, 0x3Fu);  // ceItem.mask = all CBEIF_*
+  cbx_fill_item(it, idx, buf + 24, true);
+}
+
+bool cbx_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, bool unicode,
+                i64* result, defer* d) {
+  cbx_state& s = *get_cbx_locked(hwnd, true);
+  const int count = (int)s.items.size();
+  const u8* p = (const u8*)(uintptr_t)lp;
+  u8* pw = (u8*)(uintptr_t)lp;
+  switch (msg) {
+    case 0x0401: case 0x040B: {  // CBEM_INSERTITEMA/W
+      *result = -1;              // CB_ERR
+      if (!p || s.items.size() >= k_max_cbx_items) return true;
+      i64 idx = rdi64(p, 8);
+      if (idx == -1 || idx > count) idx = count;
+      if (idx < 0) return true;
+      cbx_item it;
+      cbx_apply_item(it, p, msg == 0x040B);
+      s.items.insert(s.items.begin() + (int)idx, std::move(it));
+      if (s.cursel >= idx) ++s.cursel;
+      queue_cben(d, -801, s.items[(size_t)idx], (i32)idx);  // CBEN_INSERTITEM
+      *result = idx;
+      return true;
+    }
+    case 0x0405: case 0x040C: {  // CBEM_SETITEMA/W
+      if (!p) return true;
+      const i64 idx = rdi64(p, 8);
+      if (idx < 0 || idx >= count) return true;
+      cbx_apply_item(s.items[(size_t)idx], p, msg == 0x040C);
+      if (idx == s.cursel && (rd32(p, 0) & 0x0001u)) {
+        s.edit_text = s.items[(size_t)idx].text;
+        s.edit_changed = false;
+      }
+      *result = 1;
+      return true;
+    }
+    case 0x0404: case 0x040D: {  // CBEM_GETITEMA/W
+      if (!p) return true;
+      const i64 idx = rdi64(p, 8);
+      if (idx < 0 || idx >= count) return true;
+      cbx_fill_item(s.items[(size_t)idx], (i32)idx, pw, msg == 0x040D);
+      *result = 1;
+      return true;
+    }
+    case 0x0402: {  // CBEM_SETIMAGELIST, returns previous
+      const u64 prev = s.imagelist;
+      s.imagelist = wp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x0403: *result = (i64)s.imagelist; return true;  // GETIMAGELIST
+    case 0x0406:  // CBEM_GETCOMBOCONTROL: real ComboBox child, deferred
+      if (s.combo_child) *result = (i64)s.combo_child;
+      else d->need_cbx_combo = true;
+      return true;
+    case 0x0407:  // CBEM_GETEDITCONTROL: none for CBS_DROPDOWNLIST
+      if ((style & 0x3u) == 0x3u) {
+        log_line("comctl32: ComboBoxEx32 CBEM_GETEDITCONTROL on "
+                 "CBS_DROPDOWNLIST -> NULL (no edit control exists)");
+        return true;
+      }
+      if (s.edit_child) *result = (i64)s.edit_child;
+      else d->need_cbx_edit = true;
+      return true;
+    case 0x0408: case 0x040E: {  // CBEM_SETEXSTYLE/SETEXTENDEDSTYLE
+      const u32 prev = s.ex_style;
+      const u32 mask = wp ? (u32)wp : 0xFFFFFFFFu;
+      s.ex_style = (s.ex_style & ~mask) | ((u32)lp & mask);
+      *result = prev;
+      return true;
+    }
+    case 0x0409: *result = s.ex_style; return true;  // CBEM_GETEXSTYLE
+    case 0x040A:  // CBEM_HASEDITCHANGED: compare edit child outside lock
+      if (!s.edit_child) { *result = s.edit_changed ? 1 : 0; return true; }
+      d->cbx_edit_changed_query = true;
+      d->cbx_edit_hwnd = s.edit_child;
+      d->cbx_selected_text = s.cursel >= 0 && s.cursel < count
+                                 ? s.items[(size_t)s.cursel].text
+                                 : ustr();
+      return true;  // result set by epilogue
+    // CB_* forwarded surface (the child combo's state lives here)
+    case 0x0146: *result = count; return true;        // CB_GETCOUNT
+    case 0x0147: *result = s.cursel; return true;     // CB_GETCURSEL
+    case 0x014E: {                                    // CB_SETCURSEL
+      const i32 idx = (i32)wp;
+      if (idx == -1) {
+        s.cursel = -1;
+        s.edit_text.clear();
+        s.edit_changed = false;
+        *result = -1;
+      } else if (idx >= 0 && idx < count) {
+        s.cursel = idx;
+        s.edit_text = s.items[(size_t)idx].text;
+        s.edit_changed = false;
+        *result = idx;
+      } else {
+        *result = -1;  // CB_ERR, selection unchanged
+      }
+      return true;
+    }
+    case 0x0143: case 0x014A: {  // CB_ADDSTRING / CB_INSERTSTRING
+      *result = -1;
+      if (!lp || s.items.size() >= k_max_cbx_items) return true;
+      bool cb = false;
+      cbx_item it;
+      it.text = read_text((const void*)(uintptr_t)lp, unicode, &cb);
+      it.text_callback = cb;
+      i32 idx;
+      if (msg == 0x014A) {
+        idx = (i32)wp;
+        if (idx == -1 || idx > count) idx = count;
+        if (idx < 0) return true;
+      } else if (style & 0x0100u) {  // CBS_SORT
+        idx = 0;
+        while (idx < count &&
+               ustr_cmp_ci(s.items[(size_t)idx].text, it.text) < 0)
+          ++idx;
+      } else {
+        idx = count;
+      }
+      s.items.insert(s.items.begin() + idx, std::move(it));
+      if (s.cursel >= idx) ++s.cursel;
+      queue_cben(d, -801, s.items[(size_t)idx], idx);
+      *result = idx;
+      return true;
+    }
+    case 0x0144: {  // CB_DELETESTRING == CBEM_DELETEITEM
+      const i32 idx = (i32)wp;
+      *result = -1;
+      if (idx < 0 || idx >= count) return true;
+      queue_cben(d, -802, s.items[(size_t)idx], idx);  // CBEN_DELETEITEM
+      s.items.erase(s.items.begin() + idx);
+      if (s.cursel == idx) s.cursel = -1;
+      else if (s.cursel > idx) --s.cursel;
+      *result = count - 1;
+      return true;
+    }
+    case 0x014B:  // CB_RESETCONTENT
+      for (int i = 0; i < count; ++i)
+        queue_cben(d, -802, s.items[(size_t)i], i);
+      s.items.clear();
+      s.cursel = -1;
+      s.edit_text.clear();
+      s.edit_changed = false;
+      *result = 0;  // CB_OKAY
+      return true;
+    case 0x0148: {  // CB_GETLBTEXT (wp = index, lp = buffer)
+      const i32 idx = (i32)wp;
+      *result = -1;
+      if (idx < 0 || idx >= count || !lp) return true;
+      const ustr& t = s.items[(size_t)idx].text;
+      write_text(t, (void*)(uintptr_t)lp, (int)t.size() + 1, unicode);
+      *result = (i64)t.size();
+      return true;
+    }
+    case 0x0149: {  // CB_GETLBTEXTLEN
+      const i32 idx = (i32)wp;
+      *result = (idx >= 0 && idx < count)
+                    ? (i64)s.items[(size_t)idx].text.size()
+                    : -1;
+      return true;
+    }
+    case 0x014C: case 0x0158: case 0x014D: {  // FINDSTRING/EXACT/SELECTSTRING
+      *result = -1;
+      if (!lp || count == 0) return true;
+      bool cb = false;
+      const ustr needle = read_text((const void*)(uintptr_t)lp, unicode, &cb);
+      const i32 start = (i32)wp;
+      for (int pass = 0; pass < 2; ++pass) {
+        const int lo = pass == 0 ? start + 1 : 0;
+        const int hi = pass == 0 ? count : start + 1;
+        for (int i = lo; i < hi && i < count; ++i) {
+          if (i < 0) continue;
+          const ustr& t = s.items[(size_t)i].text;
+          const bool ok = msg == 0x0158 ? ustr_cmp_ci(t, needle) == 0
+                                        : ustr_prefix_ci(t, needle);
+          if (!ok) continue;
+          if (msg == 0x014D) {  // SELECTSTRING also selects
+            s.cursel = i;
+            s.edit_text = t;
+            s.edit_changed = false;
+          }
+          *result = i;
+          return true;
+        }
+      }
+      return true;
+    }
+    case 0x0150: {  // CB_GETITEMDATA
+      const i32 idx = (i32)wp;
+      *result = (idx >= 0 && idx < count) ? s.items[(size_t)idx].lparam : -1;
+      return true;
+    }
+    case 0x0151: {  // CB_SETITEMDATA
+      const i32 idx = (i32)wp;
+      *result = -1;
+      if (idx < 0 || idx >= count) return true;
+      s.items[(size_t)idx].lparam = lp;
+      *result = 0;
+      return true;
+    }
+    case 0x0153:  // CB_SETITEMHEIGHT (wp -1 = edit, else item)
+      if ((i32)lp < 0) { *result = -1; return true; }
+      if ((i32)wp == -1) s.edit_height = (i32)lp;
+      else s.item_height = (i32)lp;
+      *result = 0;
+      return true;
+    case 0x0154:  // CB_GETITEMHEIGHT
+      *result = (i32)wp == -1 ? s.edit_height : s.item_height;
+      return true;
+    case 0x0157: *result = 0; return true;  // GETDROPPEDSTATE: never dropped
+    case 0x014F:  // CB_SHOWDROPDOWN: no dropdown UI exists
+      log_line("comctl32: ComboBoxEx32 CB_SHOWDROPDOWN -> CB_ERR "
+               "(dropdown list UI unimplemented, not faked)");
+      *result = -1;
+      return true;
+    case 0x0140:  // CB_GETEDITSEL
+      if (wp) *(i32*)(uintptr_t)wp = s.edit_sel_lo;
+      if (lp) *(i32*)(uintptr_t)lp = s.edit_sel_hi;
+      *result = (i64)(u32)((u16)s.edit_sel_lo |
+                           ((u32)(u16)s.edit_sel_hi << 16));
+      return true;
+    case 0x0142:  // CB_SETEDITSEL
+      s.edit_sel_lo = (i32)(i16)(lp & 0xFFFF);
+      s.edit_sel_hi = (i32)(i16)((lp >> 16) & 0xFFFF);
+      *result = 1;
+      return true;
+    case 0x0141: s.limit_text = (i32)wp; *result = 0; return true;
+    case 0x0155: s.extended_ui = wp != 0; *result = 0; return true;
+    case 0x0156: *result = s.extended_ui ? 1 : 0; return true;
+    case 0x0159: s.locale = (u32)wp; *result = 0; return true;
+    case 0x015A: *result = s.locale; return true;
+    case 0x015B: *result = s.top_index; return true;
+    case 0x015C:
+      *result = -1;
+      if ((i32)wp >= 0 && (i32)wp < count) {
+        s.top_index = (i32)wp;
+        *result = 0;
+      }
+      return true;
+    case 0x015D: *result = s.horz_extent; return true;
+    case 0x015E: s.horz_extent = (i32)wp; return true;
+    case 0x015F: *result = s.dropped_width; return true;
+    case 0x0160:
+      *result = -1;
+      if ((i32)wp >= 0) { s.dropped_width = (i32)wp; *result = 0; }
+      return true;
+    case 0x0161: *result = wp; return true;  // CB_INITSTORAGE: capacity hint
+    case 0x0145: case 0x0163:  // CB_DIR / CB_MULTIPLEADDSTRING
+      log_line("comctl32: ComboBoxEx32 CB_DIR/CB_MULTIPLEADDSTRING -> "
+               "CB_ERR (unimplemented, not faked)");
+      *result = -1;
+      return true;
+    default:
+      return false;
+  }
+}
+
+// ---- ReBar state -----------------------------------------------------------
+// REBARBANDINFOW/A x64: cbSize@0 fMask@4 fStyle@8 clrFore@12 clrBack@16
+// lpText@24 cch@32 iImage@36 hwndChild@40 cxMinChild@48 cyMinChild@52
+// cx@56 hbmBack@64 wID@72 cyChild@76 cyMaxChild@80 cyIntegral@84
+// cxIdeal@88 lParam@96 cxHeader@104 rcChevron@108 uChevronState@124.
+struct rb_band {
+  u32 style = 0, clr_fore = 0, clr_back = 0xFFFFFFFFu;
+  ustr text;
+  i32 image = -1;
+  u64 child = 0;
+  i32 cx_min_child = 0, cy_min_child = 0, cx = 0;
+  u64 hbm_back = 0;
+  u32 id = 0;
+  i32 cy_child = 0, cy_max_child = 0, cy_integral = 0, cx_ideal = 0;
+  i64 lparam = 0;
+  i32 cx_header = 0;
+};
+struct rb_state {
+  u64 hwnd = 0;
+  std::vector<rb_band> bands;
+  u64 imagelist = 0, tooltips = 0, palette = 0, notify_parent = 0;
+  u32 bk = 0xFFFFFFFFu, text_color = 0, ex_style = 0;
+};
+std::vector<rb_state> g_rb_states;
+constexpr size_t k_max_rb_bands = 256;
+
+rb_state* get_rb_locked(u64 hwnd, bool create) {
+  for (auto& s : g_rb_states)
+    if (s.hwnd == hwnd) return &s;
+  if (!create) return nullptr;
+  rb_state s;
+  s.hwnd = hwnd;
+  g_rb_states.push_back(std::move(s));
+  return &g_rb_states.back();
+}
+
+i32 rb_band_width(const rb_band& b) {
+  if (b.cx > 0) return b.cx;
+  if (b.cx_ideal > 0) return b.cx_ideal;
+  const i32 w = b.cx_min_child + b.cx_header;
+  return w > 0 ? w : 100;
+}
+i32 rb_band_height(const rb_band& b) {
+  i32 h = b.cy_min_child > b.cy_child ? b.cy_min_child : b.cy_child;
+  if (h < 22) h = 22;
+  if (b.cy_max_child > 0 && h > b.cy_max_child) h = b.cy_max_child;
+  return h;
+}
+struct rb_rect { i32 x, y, cx, cy, row; };
+// Layout visible bands left-to-right; RBBS_BREAK (0x1) ends a row and
+// a band that would overflow the window width wraps to the next row.
+std::vector<rb_rect> rb_layout(const rb_state& s, i32 win_cx) {
+  std::vector<rb_rect> out(s.bands.size(), {-1, -1, 0, 0, -1});
+  i32 x = 0, y = 0, row = 0, row_h = 0;
+  bool row_started = false;
+  for (size_t i = 0; i < s.bands.size(); ++i) {
+    const rb_band& b = s.bands[i];
+    if (b.style & 0x8u) continue;  // RBBS_HIDDEN: no rect, no row space
+    const i32 w = rb_band_width(b);
+    const i32 h = rb_band_height(b);
+    if (row_started && win_cx > 0 && x + w > win_cx) {
+      y += row_h; x = 0; ++row; row_h = 0; row_started = false;
+    }
+    out[i] = {x, y, w, h, row};
+    x += w;
+    if (h > row_h) row_h = h;
+    row_started = true;
+    if (b.style & 0x1u) {  // RBBS_BREAK
+      y += row_h; x = 0; ++row; row_h = 0; row_started = false;
+    }
+  }
+  return out;
+}
+i32 rb_bar_height(const rb_state& s, i32 win_cx) {
+  const std::vector<rb_rect> r = rb_layout(s, win_cx);
+  i32 bottom = 0;
+  for (const rb_rect& e : r)
+    if (e.y >= 0 && e.y + e.cy > bottom) bottom = e.y + e.cy;
+  return bottom;
+}
+// NMREBAR: hdr@0 dwMask@24 uBand@28 fStyle@32 wID@36 lParam@40.
+void queue_rbn(defer* d, i32 code, const rb_band* b, i32 idx) {
+  u8* buf = queue_notify(d, code);
+  if (!buf) return;
+  wr32(buf, 24, 0x3u);  // RBNM_ID|RBNM_STYLE
+  wri32(buf, 28, idx);
+  if (b) {
+    wr32(buf, 32, b->style);
+    wr32(buf, 36, b->id);
+    wr64(buf, 40, (u64)b->lparam);
+  }
+}
+
+bool rb_apply_band(rb_band& b, const u8* p, bool wide) {
+  const u32 cb = rd32(p, 0);
+  if (cb < 80) {  // pre-Vista REBARBANDINFO is 80 bytes; smaller is invalid
+    log_line("comctl32: ReBarWindow32 REBARBANDINFO cbSize too small -> FALSE");
+    return false;
+  }
+  const u32 mask = rd32(p, 4);
+  if (mask & 0x0001u) b.style = rd32(p, 8);              // RBBIM_STYLE
+  if (mask & 0x0002u) {                                  // RBBIM_COLORS
+    b.clr_fore = rd32(p, 12);
+    b.clr_back = rd32(p, 16);
+  }
+  if (mask & 0x0004u) {                                  // RBBIM_TEXT
+    bool cbk = false;
+    b.text = read_text((const void*)(uintptr_t)rd64(p, 24), wide, &cbk);
+  }
+  if (mask & 0x0008u) b.image = rdi32(p, 36);            // RBBIM_IMAGE
+  if (mask & 0x0010u) b.child = rd64(p, 40);             // RBBIM_CHILD
+  if (mask & 0x0020u) {                                  // RBBIM_CHILDSIZE
+    b.cx_min_child = rdi32(p, 48);
+    b.cy_min_child = rdi32(p, 52);
+    if (cb >= 88) {
+      b.cy_child = rdi32(p, 76);
+      b.cy_max_child = rdi32(p, 80);
+      b.cy_integral = rdi32(p, 84);
+    }
+  }
+  if (mask & 0x0040u) b.cx = rdi32(p, 56);               // RBBIM_SIZE
+  if (mask & 0x0080u) b.hbm_back = rd64(p, 64);          // RBBIM_BACKGROUND
+  if (mask & 0x0100u) b.id = rd32(p, 72);                // RBBIM_ID
+  if ((mask & 0x0200u) && cb >= 92) b.cx_ideal = rdi32(p, 88);
+  if ((mask & 0x0400u) && cb >= 104) b.lparam = rdi64(p, 96);
+  if ((mask & 0x0800u) && cb >= 108) b.cx_header = rdi32(p, 104);
+  return true;
+}
+void rb_fill_band(const rb_band& b, u8* p, bool wide) {
+  const u32 cb = rd32(p, 0);
+  const u32 mask = rd32(p, 4);
+  if (mask & 0x0001u) wr32(p, 8, b.style);
+  if (mask & 0x0002u) { wr32(p, 12, b.clr_fore); wr32(p, 16, b.clr_back); }
+  if ((mask & 0x0004u) && rd64(p, 24))
+    write_text(b.text, (void*)(uintptr_t)rd64(p, 24), (int)rd32(p, 32), wide);
+  if (mask & 0x0008u) wri32(p, 36, b.image);
+  if (mask & 0x0010u) wr64(p, 40, b.child);
+  if (mask & 0x0020u) {
+    wri32(p, 48, b.cx_min_child);
+    wri32(p, 52, b.cy_min_child);
+    if (cb >= 88) {
+      wri32(p, 76, b.cy_child);
+      wri32(p, 80, b.cy_max_child);
+      wri32(p, 84, b.cy_integral);
+    }
+  }
+  if (mask & 0x0040u) wri32(p, 56, b.cx);
+  if (mask & 0x0080u) wr64(p, 64, b.hbm_back);
+  if (mask & 0x0100u) wr32(p, 72, b.id);
+  if ((mask & 0x0200u) && cb >= 92) wri32(p, 88, b.cx_ideal);
+  if ((mask & 0x0400u) && cb >= 104) wr64(p, 96, (u64)b.lparam);
+  if ((mask & 0x0800u) && cb >= 108) wri32(p, 104, b.cx_header);
+  if ((mask & 0x1000u) && cb >= 124) memset(p + 108, 0, 16);  // no chevron
+  if ((mask & 0x2000u) && cb >= 128) wr32(p, 124, 0);
+}
+
+bool rb_handle(u64 hwnd, u32 style, i32 win_cx, u32 msg, u64 wp, i64 lp,
+               i64* result, defer* d) {
+  rb_state& s = *get_rb_locked(hwnd, true);
+  const int count = (int)s.bands.size();
+  const u8* p = (const u8*)(uintptr_t)lp;
+  u8* pw = (u8*)(uintptr_t)lp;
+  const i32 height_before = rb_bar_height(s, win_cx);
+  auto layout_changed = [&](const rb_band* b, i32 idx) {
+    queue_rbn(d, -833, b, idx);  // RBN_LAYOUTCHANGED
+    if (rb_bar_height(s, win_cx) != height_before)
+      queue_rbn(d, -831, b, idx);  // RBN_HEIGHTCHANGE
+  };
+  switch (msg) {
+    case 0x0401: case 0x040A: {  // RB_INSERTBANDA/W (wp = index, -1 = end)
+      if (!p || s.bands.size() >= k_max_rb_bands) return true;
+      i32 idx = (i32)wp;
+      if (idx == -1 || idx > count) idx = count;
+      if (idx < 0) return true;
+      rb_band b;
+      if (!rb_apply_band(b, p, msg == 0x040A)) return true;
+      s.bands.insert(s.bands.begin() + idx, std::move(b));
+      layout_changed(&s.bands[(size_t)idx], idx);
+      *result = 1;
+      return true;
+    }
+    case 0x0402: {  // RB_DELETEBAND
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= count) return true;
+      queue_rbn(d, -837, &s.bands[(size_t)idx], idx);  // RBN_DELETINGBAND
+      const rb_band gone = s.bands[(size_t)idx];
+      s.bands.erase(s.bands.begin() + idx);
+      queue_rbn(d, -838, &gone, idx);  // RBN_DELETEDBAND
+      layout_changed(nullptr, idx);
+      *result = 1;
+      return true;
+    }
+    case 0x0403:  // RB_GETBARINFO (REBARINFO: cbSize@0 fMask@4 himl@8)
+      if (!pw || rd32(p, 0) < 16) return true;
+      if (rd32(p, 4) & 0x1u) wr64(pw, 8, s.imagelist);  // RBIM_IMAGELIST
+      *result = 1;
+      return true;
+    case 0x0404:  // RB_SETBARINFO
+      if (!p || rd32(p, 0) < 16) return true;
+      if (rd32(p, 4) & 0x1u) s.imagelist = rd64(p, 8);
+      *result = 1;
+      return true;
+    case 0x0406: case 0x040B: {  // RB_SETBANDINFOA/W
+      const i32 idx = (i32)wp;
+      if (!p || idx < 0 || idx >= count) return true;
+      if (!rb_apply_band(s.bands[(size_t)idx], p, msg == 0x040B))
+        return true;
+      layout_changed(&s.bands[(size_t)idx], idx);
+      *result = 1;
+      return true;
+    }
+    case 0x041C: case 0x041D: {  // RB_GETBANDINFOW/A
+      const i32 idx = (i32)wp;
+      if (!pw || idx < 0 || idx >= count) return true;
+      rb_fill_band(s.bands[(size_t)idx], pw, msg == 0x041C);
+      *result = 1;
+      return true;
+    }
+    case 0x0407: {  // RB_SETPARENT: notify target override, returns prev
+      const u64 prev = s.notify_parent;
+      s.notify_parent = wp;
+      d->notify_target_override = wp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x0408: {  // RB_HITTEST (RBHITTESTINFO: pt@0 flags@8 iBand@12)
+      *result = -1;
+      if (!pw) return true;
+      const i32 x = rdi32(p, 0), y = rdi32(p, 4);
+      const std::vector<rb_rect> r = rb_layout(s, win_cx);
+      wr32(pw, 8, 0x0001u);  // RBHT_NOWHERE
+      wri32(pw, 12, -1);
+      for (int i = 0; i < count; ++i) {
+        const rb_rect& e = r[(size_t)i];
+        if (e.y < 0 || x < e.x || x >= e.x + e.cx || y < e.y ||
+            y >= e.y + e.cy)
+          continue;
+        const rb_band& b = s.bands[(size_t)i];
+        u32 flags = 0x0003u;  // RBHT_CLIENT
+        if (!(b.style & 0x100u) && x - e.x < 8) flags = 0x0004u;  // GRABBER
+        else if (b.cx_header > 0 && x - e.x < b.cx_header)
+          flags = 0x0002u;  // RBHT_CAPTION
+        wr32(pw, 8, flags);
+        wri32(pw, 12, i);
+        *result = i;
+        return true;
+      }
+      return true;
+    }
+    case 0x0409: {  // RB_GETRECT (wp = band, lp = RECT*)
+      const i32 idx = (i32)wp;
+      if (!pw || idx < 0 || idx >= count) return true;
+      const rb_rect e = rb_layout(s, win_cx)[(size_t)idx];
+      if (e.y < 0) { memset(pw, 0, 16); return true; }  // hidden: empty
+      wri32(pw, 0, e.x); wri32(pw, 4, e.y);
+      wri32(pw, 8, e.x + e.cx); wri32(pw, 12, e.y + e.cy);
+      *result = 1;
+      return true;
+    }
+    case 0x040C: *result = count; return true;  // RB_GETBANDCOUNT
+    case 0x040D: {                              // RB_GETROWCOUNT
+      const std::vector<rb_rect> r = rb_layout(s, win_cx);
+      i32 rows = 0;
+      for (const rb_rect& e : r)
+        if (e.row + 1 > rows) rows = e.row + 1;
+      *result = rows;
+      return true;
+    }
+    case 0x040E: {  // RB_GETROWHEIGHT (wp = row)
+      const std::vector<rb_rect> r = rb_layout(s, win_cx);
+      i32 h = 0;
+      for (const rb_rect& e : r)
+        if (e.row == (i32)wp && e.cy > h) h = e.cy;
+      *result = h;
+      return true;
+    }
+    case 0x0410:  // RB_IDTOINDEX
+      *result = -1;
+      for (int i = 0; i < count; ++i)
+        if (s.bands[(size_t)i].id == (u32)wp) { *result = i; break; }
+      return true;
+    case 0x0411: *result = (i64)s.tooltips; return true;
+    case 0x0412: {  // RB_SETTOOLTIPS, returns previous
+      const u64 prev = s.tooltips;
+      s.tooltips = wp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x0413: {  // RB_SETBKCOLOR
+      const u32 prev = s.bk;
+      s.bk = (u32)wp;
+      *result = (i64)(i32)prev;
+      return true;
+    }
+    case 0x0414: *result = (i64)(i32)s.bk; return true;
+    case 0x0415: {
+      const u32 prev = s.text_color;
+      s.text_color = (u32)wp;
+      *result = (i64)(i32)prev;
+      return true;
+    }
+    case 0x0416: *result = (i64)(i32)s.text_color; return true;
+    case 0x0417: {  // RB_SIZETORECT: fit bands to the rect width
+      if (!p || count == 0) return true;
+      const i32 want = rdi32(p, 8) - rdi32(p, 0);
+      if (want <= 0) return true;
+      i32 total = 0;
+      for (const rb_band& b : s.bands)
+        if (!(b.style & 0x8u)) total += rb_band_width(b);
+      // Absorb the delta in the last visible non-fixed band.
+      for (int i = count - 1; i >= 0; --i) {
+        rb_band& b = s.bands[(size_t)i];
+        if ((b.style & 0x8u) || (b.style & 0x2u)) continue;  // hidden/fixed
+        i32 nw = rb_band_width(b) + (want - total);
+        const i32 floor_w = b.cx_min_child + b.cx_header;
+        if (nw < floor_w) nw = floor_w;
+        if (nw < 1) nw = 1;
+        b.cx = nw;
+        break;
+      }
+      layout_changed(nullptr, -1);
+      *result = 1;
+      return true;
+    }
+    case 0x0418: case 0x0419: case 0x041A:  // BEGINDRAG/ENDDRAG/DRAGMOVE
+      log_line("comctl32: ReBarWindow32 RB_BEGINDRAG/ENDDRAG/DRAGMOVE -> "
+               "FALSE (band drag UI unimplemented, not faked)");
+      return true;
+    case 0x041B: *result = rb_bar_height(s, win_cx); return true;
+    case 0x041E: case 0x041F: {  // RB_MINIMIZEBAND / RB_MAXIMIZEBAND
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= count) return true;
+      rb_band& b = s.bands[(size_t)idx];
+      if (msg == 0x041E) {
+        const i32 w = b.cx_min_child + b.cx_header;
+        b.cx = w > 0 ? w : 1;
+      } else {
+        b.cx = b.cx_ideal > 0 ? b.cx_ideal : rb_band_width(b);
+      }
+      layout_changed(&b, idx);
+      *result = 1;
+      return true;
+    }
+    case 0x0422: {  // RB_GETBANDBORDERS (wp = band, lp = RECT*)
+      const i32 idx = (i32)wp;
+      if (!pw || idx < 0 || idx >= count) return true;
+      const i32 border = (style & 0x400u) ? 2 : 0;  // RBS_BANDBORDERS
+      wri32(pw, 0, border); wri32(pw, 4, border);
+      wri32(pw, 8, border); wri32(pw, 12, border);
+      *result = 1;
+      return true;
+    }
+    case 0x0423: {  // RB_SHOWBAND (wp = band, lp = show)
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= count) return true;
+      rb_band& b = s.bands[(size_t)idx];
+      if (lp) b.style &= ~0x8u;
+      else b.style |= 0x8u;
+      layout_changed(&b, idx);
+      *result = 1;
+      return true;
+    }
+    case 0x0425: {  // RB_SETPALETTE, returns previous
+      const u64 prev = s.palette;
+      s.palette = wp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x0426: *result = (i64)s.palette; return true;
+    case 0x0427: {  // RB_MOVEBAND (wp = from, lp = to)
+      const i32 from = (i32)wp;
+      i32 to = (i32)lp;
+      if (from < 0 || from >= count || to < 0 || to >= count) return true;
+      if (from != to) {
+        rb_band b = std::move(s.bands[(size_t)from]);
+        s.bands.erase(s.bands.begin() + from);
+        s.bands.insert(s.bands.begin() + to, std::move(b));
+        layout_changed(&s.bands[(size_t)to], to);
+      }
+      *result = 1;
+      return true;
+    }
+    case 0x0428:  // RB_GETBANDMARGINS: no theme margins in this model
+      if (pw) memset(pw, 0, 16);
+      *result = 1;
+      return true;
+    case 0x0429: {  // RB_SETEXTENDEDSTYLE (wp = mask, lp = style)
+      const u32 prev = s.ex_style;
+      const u32 mask = wp ? (u32)wp : 0xFFFFFFFFu;
+      s.ex_style = (s.ex_style & ~mask) | ((u32)lp & mask);
+      *result = prev;
+      return true;
+    }
+    case 0x042A: *result = s.ex_style; return true;
+    case 0x042B:  // RB_PUSHCHEVRON: no chevron UI exists
+      log_line("comctl32: ReBarWindow32 RB_PUSHCHEVRON -> FALSE "
+               "(chevron UI unimplemented, not faked)");
+      return true;
+    case 0x042C: {  // RB_SETBANDWIDTH (wp = band, lp = width)
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= count || (i32)lp < 0) return true;
+      s.bands[(size_t)idx].cx = (i32)lp;
+      layout_changed(&s.bands[(size_t)idx], idx);
+      *result = 1;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+// ---- IPAddress state -------------------------------------------------------
+struct ip_state {
+  u64 hwnd = 0;
+  i32 value[4] = {-1, -1, -1, -1};  // -1 = blank field
+  i32 range_lo[4] = {0, 0, 0, 0};
+  i32 range_hi[4] = {255, 255, 255, 255};
+  i32 focus = 0;
+  i32 focus_start = -1;  // value when the field gained focus
+  i32 typed = 0;         // digits typed since focus entry
+};
+std::vector<ip_state> g_ip_states;
+
+ip_state* get_ip_locked(u64 hwnd, bool create) {
+  for (auto& s : g_ip_states)
+    if (s.hwnd == hwnd) return &s;
+  if (!create) return nullptr;
+  ip_state s;
+  s.hwnd = hwnd;
+  s.focus_start = s.value[0];
+  g_ip_states.push_back(s);
+  return &g_ip_states.back();
+}
+// NMIPADDRESS: hdr@0 iField@24 iValue@28.
+void ip_leave_field(ip_state& s, defer* d) {
+  if (s.value[s.focus] != s.focus_start) {
+    u8* buf = queue_notify(d, -860);  // IPN_FIELDCHANGED
+    if (buf) {
+      wri32(buf, 24, s.focus);
+      wri32(buf, 28, s.value[s.focus]);
+    }
+  }
+}
+void ip_move_focus(ip_state& s, i32 field, defer* d) {
+  if (field == s.focus) return;
+  ip_leave_field(s, d);
+  s.focus = field;
+  s.focus_start = s.value[field];
+  s.typed = 0;
+}
+
+bool ip_handle(u64 hwnd, u32 msg, u64 wp, i64 lp, i64* result, defer* d) {
+  ip_state& s = *get_ip_locked(hwnd, true);
+  switch (msg) {
+    case 0x0464:  // IPM_CLEARADDRESS
+      for (int i = 0; i < 4; ++i) s.value[i] = -1;
+      s.focus_start = -1;
+      s.typed = 0;
+      return true;
+    case 0x0465:  // IPM_SETADDRESS (lp = MAKEIPADDRESS packed bytes)
+      for (int i = 0; i < 4; ++i)
+        s.value[i] = (i32)((lp >> (24 - 8 * i)) & 0xFF);
+      s.focus_start = s.value[s.focus];
+      s.typed = 0;
+      *result = 1;
+      return true;  // no IPN_FIELDCHANGED for programmatic set
+    case 0x0466: {  // IPM_GETADDRESS (lp = DWORD*), returns nonblank count
+      if (!lp) return true;
+      u32 packed = 0;
+      int nonblank = 0;
+      for (int i = 0; i < 4; ++i) {
+        if (s.value[i] >= 0) ++nonblank;
+        packed |= (u32)(s.value[i] < 0 ? 0 : s.value[i]) << (24 - 8 * i);
+      }
+      *(u32*)(uintptr_t)lp = packed;
+      *result = nonblank;
+      return true;
+    }
+    case 0x0467: {  // IPM_SETRANGE (wp = field, lp = MAKELPARAM(lo,hi))
+      const i32 field = (i32)wp;
+      const i32 lo = (i32)(lp & 0xFF);
+      const i32 hi = (i32)((lp >> 8) & 0xFF);
+      if (field < 0 || field > 3 || lo > hi) {
+        log_line("comctl32: SysIPAddress32 IPM_SETRANGE invalid -> FALSE");
+        return true;
+      }
+      s.range_lo[field] = lo;
+      s.range_hi[field] = hi;
+      *result = 1;
+      return true;
+    }
+    case 0x0468: {  // IPM_SETFOCUS (wp = field)
+      const i32 field = (i32)wp;
+      if (field < 0 || field > 3) return true;
+      ip_move_focus(s, field, d);
+      d->ip_set_focus = true;
+      *result = 1;
+      return true;
+    }
+    case 0x0469:  // IPM_ISBLANK
+      *result = (s.value[0] < 0 && s.value[1] < 0 && s.value[2] < 0 &&
+                 s.value[3] < 0)
+                    ? 1
+                    : 0;
+      return true;
+    case 0x0007:  // WM_SETFOCUS: begin a field edit session
+      s.focus_start = s.value[s.focus];
+      s.typed = 0;
+      return true;
+    case 0x0008:  // WM_KILLFOCUS: leaving the control ends the edit
+      ip_leave_field(s, d);
+      s.focus_start = s.value[s.focus];
+      s.typed = 0;
+      return true;
+    case 0x0102: {  // WM_CHAR: real field editing
+      const u32 ch = (u32)wp;
+      if (ch >= '0' && ch <= '9') {
+        const i32 digit = (i32)(ch - '0');
+        const i32 next = s.typed == 0 ? digit
+                                      : s.value[s.focus] * 10 + digit;
+        if (next > s.range_hi[s.focus] || next > 255) {
+          log_line("comctl32: SysIPAddress32 digit rejected (field "
+                   "range exceeded, value unchanged)");
+          return true;
+        }
+        s.value[s.focus] = next;
+        ++s.typed;
+        if (s.typed >= 3 && s.focus < 3) ip_move_focus(s, s.focus + 1, d);
+      } else if (ch == '.' || ch == '\t') {
+        if (s.focus < 3) ip_move_focus(s, s.focus + 1, d);
+      } else if (ch == '\b') {
+        if (s.typed > 0) {
+          --s.typed;
+          s.value[s.focus] = s.typed == 0 ? -1 : s.value[s.focus] / 10;
+        } else if (s.focus > 0) {
+          ip_move_focus(s, s.focus - 1, d);
+        }
+      }
+      return true;
+    }
+    case 0x0100:  // WM_KEYDOWN: left/right move between fields
+      if (wp == 0x25 && s.focus > 0) ip_move_focus(s, s.focus - 1, d);
+      else if (wp == 0x27 && s.focus < 3) ip_move_focus(s, s.focus + 1, d);
+      return true;
+    default:
+      return false;
+  }
+}
+
+// WM_SETTEXT/WM_GETTEXT backing for ComboBoxEx (edit text) and
+// IPAddress (dotted quad). Called from the proc outside the generic
+// title path; each takes g_mu itself.
+bool cbx_set_text(u64 hwnd, const u16* text) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  cbx_state& s = *get_cbx_locked(hwnd, true);
+  bool cb = false;
+  s.edit_text = read_text(text, true, &cb);
+  s.edit_changed = true;
+  return true;
+}
+int cbx_get_text(u64 hwnd, u16* dst, int cap) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  cbx_state& s = *get_cbx_locked(hwnd, true);
+  write_text(s.edit_text, dst, cap, true);
+  return (int)s.edit_text.size();
+}
+bool ip_set_text(u64 hwnd, const u16* text) {
+  if (!text) return false;
+  i32 fields[4];
+  int n = 0;
+  const u16* p = text;
+  for (;;) {
+    if (n >= 4 || *p < '0' || *p > '9') return false;
+    i32 v = 0;
+    while (*p >= '0' && *p <= '9') {
+      v = v * 10 + (*p - '0');
+      if (v > 255) return false;
+      ++p;
+    }
+    fields[n++] = v;
+    if (*p == 0) break;
+    if (*p != '.') return false;
+    ++p;
+  }
+  if (n != 4) return false;
+  std::lock_guard<std::mutex> lk(g_mu);
+  ip_state& s = *get_ip_locked(hwnd, true);
+  for (int i = 0; i < 4; ++i) s.value[i] = fields[i];
+  s.focus_start = s.value[s.focus];
+  s.typed = 0;
+  return true;
+}
+int ip_get_text(u64 hwnd, u16* dst, int cap) {
+  i32 v[4];
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    ip_state& s = *get_ip_locked(hwnd, true);
+    for (int i = 0; i < 4; ++i) v[i] = s.value[i];
+  }
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%s.%s.%s.%s",
+           v[0] < 0 ? "" : std::to_string(v[0]).c_str(),
+           v[1] < 0 ? "" : std::to_string(v[1]).c_str(),
+           v[2] < 0 ? "" : std::to_string(v[2]).c_str(),
+           v[3] < 0 ? "" : std::to_string(v[3]).c_str());
+  u16 wide[32];
+  copy_a(wide, 32, buf);
+  return write_u16(wide, dst, cap);
+}
+
+// ---- Painting --------------------------------------------------------------
+// WM_PAINT for ListView/ComboBoxEx/ReBar/IPAddress draws the real stored
+// state into the window DC (BeginPaint/EndPaint). ListView report view
+// draws the header row and item/subitem text at the same layout the
+// geometry messages report; NM_CUSTOMDRAW stages and LVS_OWNERDRAWFIXED
+// WM_DRAWITEM go to the parent, and callback/owner-data text is fetched
+// with LVN_GETDISPINFOW. Snapshot under g_mu, draw outside it: parent
+// callbacks may SendMessage the control.
+i64 send_notify_to(u64 target, u64 hwnd, u8* buf) {
+  if (!target) return 0;
+  const i64 id = trt_GetWindowLongPtrW(hwnd, -12);  // GWL_ID
+  wr64(buf, 0, hwnd);
+  wr64(buf, 8, (u64)id);
+  return trt_SendMessageW((void*)(uintptr_t)target, 0x004Eu, (u64)id,
+                          (i64)(uintptr_t)buf);
+}
+void paint_fill(void* hdc, i32 x, i32 y, i32 cx, i32 cy, u32 color) {
+  if (cx <= 0 || cy <= 0) return;
+  void* brush = trt_CreateSolidBrush(color);
+  const i32 rc[4] = {x, y, x + cx, y + cy};
+  trt_FillRect(hdc, rc, brush);
+  trt_DeleteObject(brush);
+}
+void paint_text(void* hdc, i32 x, i32 y, const ustr& text, u32 color,
+                u32 bk) {
+  if (text.empty()) return;
+  trt_SetTextColor(hdc, color);
+  trt_SetBkColor(hdc, bk);
+  trt_SetBkMode(hdc, 1);  // TRANSPARENT
+  trt_TextOutW(hdc, x, y, text.data(), (int)text.size());
+}
+void paint_border(void* hdc, i32 cx, i32 cy) {
+  paint_fill(hdc, 0, 0, cx, 1, 0x808080u);
+  paint_fill(hdc, 0, cy - 1, cx, 1, 0x808080u);
+  paint_fill(hdc, 0, 0, 1, cy, 0x808080u);
+  paint_fill(hdc, cx - 1, 0, 1, cy, 0x808080u);
+}
+
+void paint_listview(u64 hwnd, u32 style, const trt_window_info& info) {
+  lv_state snap;
+  u64 notify_target = info.parent;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    snap = *get_lv_locked(hwnd, style, true);
+    control* c = get_locked(hwnd, K_LISTVIEW);
+    if (c && c->notify) notify_target = c->notify;
+  }
+  const i32 win_cx = info.cx > 0 ? info.cx : 0;
+  const i32 win_cy = info.cy > 0 ? info.cy : 0;
+  u8 ps[72] = {};
+  void* hdc = trt_BeginPaint((void*)(uintptr_t)hwnd, ps);
+  if (!hdc) return;
+  const u32 bk = snap.bk == 0xFFFFFFFFu ? 0xFFFFFFu : snap.bk;
+  paint_fill(hdc, 0, 0, win_cx, win_cy, bk);
+  const bool header = lv_has_header(style, snap.view, snap.cols.size());
+  const i32 header_h = header ? k_lv_header_h : 0;
+  // Column x offsets in display order.
+  std::vector<i32> col_x(snap.cols.size(), 0);
+  i32 total_cx = 0;
+  if (snap.view == 1) {
+    lv_fix_col_order(snap);
+    for (i32 ci : snap.col_order) {
+      col_x[(size_t)ci] = total_cx;
+      total_cx += lv_col_paint_cx(snap.cols[(size_t)ci]);
+    }
+  }
+  if (header) {
+    paint_fill(hdc, 0, 0, win_cx, header_h, 0xF0F0F0u);
+    for (size_t i = 0; i < snap.cols.size(); ++i)
+      paint_text(hdc, col_x[i] + 4, 2, snap.cols[i].text, 0, 0xF0F0F0u);
+  }
+  // Resolve callback / owner-data text through LVN_GETDISPINFOW.
+  const int rows = win_cy > header_h
+                       ? (win_cy - header_h) / k_lv_row_h + 1
+                       : (int)snap.items.size();
+  const int visible = rows < (int)snap.items.size()
+                          ? rows
+                          : (int)snap.items.size();
+  for (int i = 0; i < visible; ++i) {
+    lv_item& it = snap.items[(size_t)i];
+    const int subs = snap.view == 1 ? (int)snap.cols.size() : 1;
+    for (int sub = 0; sub < subs; ++sub) {
+      const bool callback =
+          sub < (int)it.subs.size() && it.subs[(size_t)sub].text_callback;
+      const bool owner_empty =
+          snap.virtual_mode &&
+          (sub >= (int)it.subs.size() || it.subs[(size_t)sub].text.empty());
+      if (!callback && !owner_empty) continue;
+      if (!notify_target) continue;
+      u16 text_buf[256] = {};
+      u8 nm[24 + 88] = {};
+      wr32(nm, 16, (u32)-177);  // LVN_GETDISPINFOW
+      u8* item = nm + 24;
+      wr32(item, 0, 0x0001u);  // LVIF_TEXT
+      wri32(item, 4, i);
+      wri32(item, 8, sub);
+      wr64(item, 24, (u64)(uintptr_t)text_buf);
+      wri32(item, 32, 256);
+      send_notify_to(notify_target, hwnd, nm);
+      lv_ensure_sub(it, sub);
+      bool cb = false;
+      it.subs[(size_t)sub].text = read_text(text_buf, true, &cb);
+      it.subs[(size_t)sub].text_callback = false;
+    }
+  }
+  // Custom-draw prepaint stage.
+  auto custom_draw = [&](u32 stage, i32 item_idx, i32 sub, i32 x, i32 y,
+                         i32 cx, i32 cy, u32 item_state, i64 lparam,
+                         u32* clr_text, u32* clr_bk) -> i64 {
+    u8 nm[120] = {};
+    wr32(nm, 16, (u32)-12);  // NM_CUSTOMDRAW
+    wr32(nm, 24, stage);     // dwDrawStage
+    wr64(nm, 32, (u64)(uintptr_t)hdc);
+    wri32(nm, 40, x); wri32(nm, 44, y);
+    wri32(nm, 48, x + cx); wri32(nm, 52, y + cy);
+    wr64(nm, 56, (u64)(i64)item_idx);  // dwItemSpec
+    wr32(nm, 64, item_state);          // uItemState
+    wr64(nm, 72, (u64)lparam);         // lItemlParam
+    wr32(nm, 80, *clr_text);           // clrText
+    wr32(nm, 84, *clr_bk);             // clrTextBk
+    wri32(nm, 88, sub);                // iSubItem
+    const i64 rc = send_notify_to(notify_target, hwnd, nm);
+    *clr_text = rd32(nm, 80);
+    *clr_bk = rd32(nm, 84);
+    return rc;
+  };
+  u32 cd_text = snap.text_color;
+  u32 cd_bk = snap.text_bk == 0xFFFFFFFFu ? bk : snap.text_bk;
+  i64 pre = 0;
+  if (notify_target)
+    pre = custom_draw(0x1u, -1, 0, 0, 0, win_cx, win_cy, 0, 0, &cd_text,
+                      &cd_bk);  // CDDS_PREPAINT
+  const bool owner_draw = (style & 0x0400u) != 0;  // LVS_OWNERDRAWFIXED
+  if (!(pre & 0x4u)) {                             // !CDRF_SKIPDEFAULT
+    for (int i = 0; i < visible; ++i) {
+      const lv_item& it = snap.items[(size_t)i];
+      const i32 y = header_h + i * k_lv_row_h;
+      const bool selected = (it.state & 0x2u) != 0;
+      const u32 row_bk = selected ? 0xD77800u : bk;  // highlight-ish blue
+      const i32 row_cx = snap.view == 1 && total_cx > 0 ? total_cx : win_cx;
+      if (selected) {
+        const i32 hl_cx = (snap.ex_style & 0x20u) ? row_cx
+                          : snap.cols.empty()    ? win_cx
+                                                 : lv_col_paint_cx(snap.cols[0]);
+        paint_fill(hdc, 0, y, hl_cx, k_lv_row_h, row_bk);
+      }
+      if (owner_draw && notify_target) {
+        // DRAWITEMSTRUCT: CtlType@0 CtlID@4 itemID@8 itemAction@12
+        // itemState@16 hwndItem@24 hDC@32 rcItem@40 itemData@56.
+        u8 dis[64] = {};
+        wr32(dis, 0, 102);  // ODT_LISTVIEW
+        wr32(dis, 4, (u32)trt_GetWindowLongPtrW(hwnd, -12));
+        wri32(dis, 8, i);
+        wr32(dis, 12, 1);  // ODA_DRAWENTIRE
+        wr32(dis, 16, (selected ? 0x1u : 0u) |
+                          ((it.state & 0x1u) ? 0x10u : 0u));
+        wr64(dis, 24, hwnd);
+        wr64(dis, 32, (u64)(uintptr_t)hdc);
+        wri32(dis, 40, 0); wri32(dis, 44, y);
+        wri32(dis, 48, row_cx); wri32(dis, 52, y + k_lv_row_h);
+        wr64(dis, 56, (u64)it.lparam);
+        trt_SendMessageW((void*)(uintptr_t)notify_target, 0x002Bu,
+                         (u64)trt_GetWindowLongPtrW(hwnd, -12),
+                         (i64)(uintptr_t)dis);  // WM_DRAWITEM
+        continue;
+      }
+      u32 item_text = selected ? 0xFFFFFFu : cd_text;
+      u32 item_bk = row_bk;
+      if (pre & 0x20u) {  // CDRF_NOTIFYITEMDRAW
+        const u32 state = (selected ? 0x1u : 0u) |
+                          ((it.state & 0x1u) ? 0x10u : 0u);
+        const i64 rc = custom_draw(0x10001u, i, 0, 0, y, row_cx,
+                                   k_lv_row_h, state, it.lparam,
+                                   &item_text, &item_bk);
+        if (rc & 0x4u) continue;  // CDRF_SKIPDEFAULT for this item
+      }
+      const int subs = snap.view == 1 ? (int)snap.cols.size() : 1;
+      for (int sub = 0; sub < subs; ++sub) {
+        if (sub >= (int)it.subs.size()) continue;
+        const i32 x = snap.view == 1 ? col_x[(size_t)sub] : 0;
+        u32 sub_text = item_text, sub_bk = item_bk;
+        if ((pre & 0x20u) && sub > 0) {
+          // Subitem stage only when the parent asked via item stage;
+          // reusing NOTIFYSUBITEMDRAW bit from prepaint is the common
+          // pattern, so gate on it here as well.
+          const i32 cx = lv_col_paint_cx(snap.cols[(size_t)sub]);
+          const i64 rc = custom_draw(0x30001u, i, sub, x, y, cx,
+                                     k_lv_row_h, selected ? 0x1u : 0u,
+                                     it.lparam, &sub_text, &sub_bk);
+          if (rc & 0x4u) continue;
+        }
+        paint_text(hdc, x + 4, y + 1, it.subs[(size_t)sub].text, sub_text,
+                   sub_bk);
+      }
+      if (snap.ex_style & 0x1u)  // LVS_EX_GRIDLINES
+        paint_fill(hdc, 0, y + k_lv_row_h - 1, row_cx, 1, 0xD4D0C8u);
+    }
+  }
+  if ((pre & 0x10u) && notify_target)  // CDRF_NOTIFYPOSTPAINT
+    custom_draw(0x2u, -1, 0, 0, 0, win_cx, win_cy, 0, 0, &cd_text, &cd_bk);
+  trt_EndPaint((void*)(uintptr_t)hwnd, ps);
+}
+
+void paint_comboex(u64 hwnd, const trt_window_info& info) {
+  cbx_state snap;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    snap = *get_cbx_locked(hwnd, true);
+  }
+  const i32 win_cx = info.cx > 0 ? info.cx : 0;
+  const i32 win_cy = info.cy > 0 ? info.cy : 0;
+  u8 ps[72] = {};
+  void* hdc = trt_BeginPaint((void*)(uintptr_t)hwnd, ps);
+  if (!hdc) return;
+  paint_fill(hdc, 0, 0, win_cx, win_cy, 0xFFFFFFu);
+  paint_border(hdc, win_cx, win_cy);
+  i32 x = 4;
+  if (snap.cursel >= 0 && snap.cursel < (int)snap.items.size()) {
+    const cbx_item& it = snap.items[(size_t)snap.cursel];
+    x += it.indent * 8;
+    if (snap.imagelist && it.image >= 0 && !(snap.ex_style & 0x1u)) {
+      trt_ImageList_Draw((void*)(uintptr_t)snap.imagelist, it.image, hdc, x,
+                         2, 0);
+      x += 20;
+    }
+  }
+  paint_text(hdc, x, 2, snap.edit_text, 0, 0xFFFFFFu);
+  if (win_cx > 16) {  // dropdown button
+    paint_fill(hdc, win_cx - 16, 1, 15, win_cy - 2, 0xF0F0F0u);
+    ustr arrow;
+    arrow.push_back((u16)'v');
+    paint_text(hdc, win_cx - 12, 2, arrow, 0, 0xF0F0F0u);
+  }
+  trt_EndPaint((void*)(uintptr_t)hwnd, ps);
+}
+
+void paint_rebar(u64 hwnd, const trt_window_info& info) {
+  rb_state snap;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    snap = *get_rb_locked(hwnd, true);
+  }
+  const i32 win_cx = info.cx > 0 ? info.cx : 0;
+  const i32 win_cy = info.cy > 0 ? info.cy : 0;
+  u8 ps[72] = {};
+  void* hdc = trt_BeginPaint((void*)(uintptr_t)hwnd, ps);
+  if (!hdc) return;
+  const u32 bk = snap.bk == 0xFFFFFFFFu ? 0xF0F0F0u : snap.bk;
+  paint_fill(hdc, 0, 0, win_cx, win_cy, bk);
+  const std::vector<rb_rect> rects = rb_layout(snap, win_cx);
+  for (size_t i = 0; i < snap.bands.size(); ++i) {
+    const rb_rect& e = rects[i];
+    if (e.y < 0) continue;
+    const rb_band& b = snap.bands[i];
+    const u32 band_bk = b.clr_back == 0xFFFFFFFFu ? bk : b.clr_back;
+    if (band_bk != bk) paint_fill(hdc, e.x, e.y, e.cx, e.cy, band_bk);
+    if (!(b.style & 0x100u))  // gripper (not RBBS_NOGRIPPER)
+      paint_fill(hdc, e.x + 2, e.y + 3, 3, e.cy - 6, 0xA0A0A0u);
+    if (!(b.style & 0x400u))  // not RBBS_HIDETITLE
+      paint_text(hdc, e.x + 8, e.y + 3, b.text, b.clr_fore, band_bk);
+    // The band child window paints itself; nothing drawn for it here.
+  }
+  trt_EndPaint((void*)(uintptr_t)hwnd, ps);
+}
+
+void paint_ipaddress(u64 hwnd, const trt_window_info& info) {
+  ip_state snap;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    snap = *get_ip_locked(hwnd, true);
+  }
+  const i32 win_cx = info.cx > 0 ? info.cx : 0;
+  const i32 win_cy = info.cy > 0 ? info.cy : 0;
+  u8 ps[72] = {};
+  void* hdc = trt_BeginPaint((void*)(uintptr_t)hwnd, ps);
+  if (!hdc) return;
+  paint_fill(hdc, 0, 0, win_cx, win_cy, 0xFFFFFFu);
+  paint_border(hdc, win_cx, win_cy);
+  const i32 field_cx = win_cx / 4;
+  for (int i = 0; i < 4; ++i) {
+    if (snap.value[i] >= 0) {
+      char buf[8];
+      snprintf(buf, sizeof(buf), "%d", snap.value[i]);
+      ustr text;
+      for (int j = 0; buf[j]; ++j) text.push_back((u16)buf[j]);
+      paint_text(hdc, i * field_cx + 4, 2, text, 0, 0xFFFFFFu);
+    }
+    if (i < 3) {
+      ustr dot;
+      dot.push_back((u16)'.');
+      paint_text(hdc, (i + 1) * field_cx - 4, 2, dot, 0, 0xFFFFFFu);
+    }
+  }
+  trt_EndPaint((void*)(uintptr_t)hwnd, ps);
+}
+
+void paint_control(u64 hwnd, int k, u32 style, const trt_window_info& info) {
+  if (k == K_LISTVIEW) paint_listview(hwnd, style, info);
+  else if (k == K_COMBOEX) paint_comboex(hwnd, info);
+  else if (k == K_REBAR) paint_rebar(hwnd, info);
+  else if (k == K_IPADDR) paint_ipaddress(hwnd, info);
+}
+
+// Drop LV/TV/CBX/RB/IP state for a destroyed window (forget_locked).
 void forget_lv_tv_locked(u64 hwnd) {
+  for (size_t i = 0; i < g_cbx_states.size(); ++i)
+    if (g_cbx_states[i].hwnd == hwnd) {
+      g_cbx_states.erase(g_cbx_states.begin() + (int)i);
+      break;
+    }
+  for (size_t i = 0; i < g_rb_states.size(); ++i)
+    if (g_rb_states[i].hwnd == hwnd) {
+      g_rb_states.erase(g_rb_states.begin() + (int)i);
+      break;
+    }
+  for (size_t i = 0; i < g_ip_states.size(); ++i)
+    if (g_ip_states[i].hwnd == hwnd) {
+      g_ip_states.erase(g_ip_states.begin() + (int)i);
+      break;
+    }
   for (size_t i = 0; i < g_lv_states.size(); ++i)
     if (g_lv_states[i].hwnd == hwnd) {
       g_lv_states.erase(g_lv_states.begin() + (int)i);
@@ -2874,6 +4309,31 @@ i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd_v, u32 msg, u64 wp,
   if (trt_user32_window_info(hwnd, &info)) k = ctl::kind_of(info.class_name);
   if (k == ctl::K_NONE) return trt_DefWindowProcW(hwnd_v, msg, wp, lp);
 
+  // ComboBoxEx/IPAddress window text is the edit text / dotted quad,
+  // backed by their own records (paint reads the same store).
+  if (msg == 0x000Cu && k == ctl::K_COMBOEX) {
+    ctl::cbx_set_text(hwnd, (const u16*)(uintptr_t)lp);
+    trt_SetWindowTextW(hwnd_v, (const u16*)(uintptr_t)lp);
+    return 1;
+  }
+  if (msg == 0x000Cu && k == ctl::K_IPADDR) {
+    if (!ctl::ip_set_text(hwnd, (const u16*)(uintptr_t)lp)) {
+      log_line("comctl32: SysIPAddress32 WM_SETTEXT not a dotted quad "
+               "-> 0, fields unchanged");
+      return 0;
+    }
+    trt_SetWindowTextW(hwnd_v, (const u16*)(uintptr_t)lp);
+    return 1;
+  }
+  if (msg == 0x000Du && k == ctl::K_COMBOEX)
+    return ctl::cbx_get_text(hwnd, (u16*)(uintptr_t)lp, (int)wp);
+  if (msg == 0x000Du && k == ctl::K_IPADDR)
+    return ctl::ip_get_text(hwnd, (u16*)(uintptr_t)lp, (int)wp);
+  if (msg == 0x000Eu && (k == ctl::K_COMBOEX || k == ctl::K_IPADDR)) {
+    u16 tmp[64] = {};
+    return k == ctl::K_COMBOEX ? ctl::cbx_get_text(hwnd, tmp, 64)
+                               : ctl::ip_get_text(hwnd, tmp, 64);
+  }
   // Window-text messages go through the user32 title record (the same
   // store GetWindowTextW reads), never a private copy that could drift.
   if (msg == 0x000Cu) {  // WM_SETTEXT
@@ -2891,7 +4351,17 @@ i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd_v, u32 msg, u64 wp,
   }
   if (msg == 0x0081u) return 1;  // WM_NCCREATE
   if (msg == 0x0001u || msg == 0x0002u) return 0;  // WM_CREATE/DESTROY
-  if (msg == 0x000Fu) return 0;  // WM_PAINT: draw nothing, fake nothing
+  if (msg == 0x000Fu) {  // WM_PAINT
+    // Remainder kinds + ListView draw their real state; the slice-4a
+    // kinds still draw nothing (no fake pixels).
+    if (k == ctl::K_LISTVIEW || k == ctl::K_COMBOEX || k == ctl::K_REBAR ||
+        k == ctl::K_IPADDR) {
+      const u32 paint_style =
+          (u32)trt_GetWindowLongPtrW(hwnd, -16 /*GWL_STYLE*/);
+      ctl::paint_control(hwnd, k, paint_style, info);
+    }
+    return 0;
+  }
   if (msg == 0x0014u) return 0;  // WM_ERASEBKGND: parent may erase
 
   u64 buddy_to_update = 0;
@@ -2902,14 +4372,17 @@ i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd_v, u32 msg, u64 wp,
   // Window style (LVS_OWNERDATA/view) read before g_mu: the gap TU slot
   // table has its own lock and must not be entered under ours.
   const u32 ctl_style =
-      (k == ctl::K_LISTVIEW || k == ctl::K_TREEVIEW)
+      (k == ctl::K_LISTVIEW || k == ctl::K_TREEVIEW || k == ctl::K_COMBOEX ||
+       k == ctl::K_REBAR || k == ctl::K_IPADDR)
           ? (u32)trt_GetWindowLongPtrW(hwnd, -16 /*GWL_STYLE*/)
           : 0;
+  u64 notify_target = info.parent;
   {
     std::lock_guard<std::mutex> lk(ctl::g_mu);
     ctl::control* cp = ctl::get_locked(hwnd, k);
     if (!cp) return 0;
     ctl::control& c = *cp;
+    if (c.notify) notify_target = c.notify;  // CCM_SETNOTIFYWINDOW
     const i32 lo16 = (i32)(i16)(lp & 0xFFFF);
     const i32 hi16 = (i32)(i16)((lp >> 16) & 0xFFFF);
     switch (msg) {
@@ -3449,10 +4922,18 @@ i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd_v, u32 msg, u64 wp,
           default: handled = false; break;
         }
       } else if (k == ctl::K_LISTVIEW) {
-        handled = ctl::lv_handle(hwnd, ctl_style, msg, wp, lp, &result,
-                                 &defer_state);
+        handled = ctl::lv_handle(hwnd, ctl_style, info.cx, info.cy, msg, wp,
+                                 lp, &result, &defer_state);
       } else if (k == ctl::K_TREEVIEW) {
         handled = ctl::tv_handle(hwnd, msg, wp, lp, &result, &defer_state);
+      } else if (k == ctl::K_COMBOEX) {
+        handled = ctl::cbx_handle(hwnd, ctl_style, msg, wp, lp,
+                                  c.unicode_fmt != 0, &result, &defer_state);
+      } else if (k == ctl::K_REBAR) {
+        handled = ctl::rb_handle(hwnd, ctl_style, info.cx, msg, wp, lp,
+                                 &result, &defer_state);
+      } else if (k == ctl::K_IPADDR) {
+        handled = ctl::ip_handle(hwnd, msg, wp, lp, &result, &defer_state);
       }
     }
   }
@@ -3467,6 +4948,41 @@ i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd_v, u32 msg, u64 wp,
   else if (defer_state.type == 2)
     result = ctl::tv_sort_cb(hwnd, defer_state.node, defer_state.fn,
                              defer_state.param);
+  // Queued WM_NOTIFY records go out now, outside g_mu.
+  {
+    const u64 target = defer_state.notify_target_override
+                           ? defer_state.notify_target_override
+                           : notify_target;
+    for (auto& rec : defer_state.notifies)
+      ctl::send_notify_to(target, hwnd, rec.buf);
+  }
+  if (defer_state.need_cbx_combo || defer_state.need_cbx_edit) {
+    const bool edit = defer_state.need_cbx_edit;
+    u16 wcls[16] = {};
+    ctl::copy_a(wcls, 16, edit ? "Edit" : "ComboBox");
+    void* child = trt_CreateWindowExW(
+        0, wcls, nullptr, 0x40000000u | 0x10000000u, 0, 0,
+        info.cx > 0 ? info.cx : 100, info.cy > 0 ? info.cy : 20,
+        hwnd_v, (void*)(uintptr_t)(edit ? 1001 : 1000), nullptr, nullptr);
+    if (child) {
+      std::lock_guard<std::mutex> lk(ctl::g_mu);
+      ctl::cbx_state& cs = *ctl::get_cbx_locked(hwnd, true);
+      if (edit) cs.edit_child = (u64)(uintptr_t)child;
+      else cs.combo_child = (u64)(uintptr_t)child;
+    } else {
+      log_line("comctl32: ComboBoxEx32 child control creation failed "
+               "-> NULL");
+    }
+    result = (i64)(uintptr_t)child;
+  }
+  if (defer_state.cbx_edit_changed_query) {
+    u16 text[256] = {};
+    trt_GetWindowTextW(defer_state.cbx_edit_hwnd, text, 256);
+    bool cb = false;
+    const ctl::ustr edit_text = ctl::read_text(text, true, &cb);
+    result = edit_text != defer_state.cbx_selected_text ? 1 : 0;
+  }
+  if (defer_state.ip_set_focus) trt_SetFocus(hwnd_v);
   if (buddy_to_update) {
     // UDM_SETPOS writes the buddy edit text on Windows; do the same
     // through the title record so GetWindowText on the buddy agrees.

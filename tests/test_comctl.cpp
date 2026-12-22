@@ -115,6 +115,16 @@ u64 win64_call(void* fn, u64 a, u64 b, u64 c) {
 int failures = 0;
 int g_sub_order[8];
 int g_sub_order_n = 0;
+int g_notify_codes[256];
+int g_notify_n = 0;
+int g_cd_pre = 0, g_cd_item = 0, g_cd_post = 0;
+int g_drawitem_n = 0, g_dispinfo_n = 0;
+int count_notify(int code) {
+  int n = 0;
+  for (int i = 0; i < g_notify_n; ++i)
+    if (g_notify_codes[i] == code) ++n;
+  return n;
+}
 u64 g_sub_last_id = 0;
 u64 g_sub_last_ref = 0;
 #define CHECK(cond, msg)                                             \
@@ -334,10 +344,42 @@ int main(int argc, char** argv) {
     };
     // parent window with a recording base proc
     struct parent_helper {
-      static i64 TRT_GUEST_ABI proc(void*, u32 msg, u64, i64) {
+      static i64 TRT_GUEST_ABI proc(void*, u32 msg, u64, i64 lp) {
         if (msg == 0x0400 + 99) {  // WM_USER+99 subclass probe
           if (g_sub_order_n < 8) g_sub_order[g_sub_order_n++] = 1;
           return 100;
+        }
+        if (msg == 0x004E) {  // WM_NOTIFY: record + answer custom draw
+          const i32 code = *(i32*)((u8*)lp + 16);
+          if (g_notify_n < 256) g_notify_codes[g_notify_n++] = code;
+          if (code == -12) {  // NM_CUSTOMDRAW
+            const u32 stage = *(u32*)((u8*)lp + 24);
+            if (stage == 0x1) {  // CDDS_PREPAINT
+              ++g_cd_pre;
+              return 0x20 | 0x10;  // NOTIFYITEMDRAW|NOTIFYPOSTPAINT
+            }
+            if (stage == 0x10001) {  // CDDS_ITEMPREPAINT
+              ++g_cd_item;
+              *(u32*)((u8*)lp + 80) = 0x0000FF;  // clrText red
+              return 0;
+            }
+            if (stage == 0x2) ++g_cd_post;  // CDDS_POSTPAINT
+            return 0;
+          }
+          if (code == -177) {  // LVN_GETDISPINFOW: supply the text
+            ++g_dispinfo_n;
+            u16* text = *(u16**)((u8*)lp + 24 + 24);
+            if (text) {
+              text[0] = 'd'; text[1] = 'i'; text[2] = 's';
+              text[3] = 'p'; text[4] = 0;
+            }
+            return 0;
+          }
+          return 0;
+        }
+        if (msg == 0x002B) {  // WM_DRAWITEM (owner-draw ListView)
+          ++g_drawitem_n;
+          return 1;
         }
         if (msg == 0x0081) return 1;  // WM_NCCREATE
         return 0;
@@ -665,12 +707,13 @@ int main(int argc, char** argv) {
     CHECK(send_w(lv, 0x1037, 0, 0) == 0x1 &&
           send_w(lv, 0x1000, 0, 0) == 0x00112233,
           "LVM extended style + bk color round-trip");
-    // hittest/editlabel honesty: nothing rendered, no edit session
+    // hittest below the last row is nowhere; editlabel has no session
     u8 hit[24] = {};
+    *(i32*)(hit + 0) = 10; *(i32*)(hit + 4) = 1000;
     CHECK(send_w(lv, 0x1012, 0, (i64)(uintptr_t)hit) == -1 &&
           *(i32*)(hit + 12) == -1 &&
           send_w(lv, 0x1076, 0, 0) == 0,
-          "LVM_HITTEST nowhere, LVM_EDITLABELW NULL (not faked)");
+          "LVM_HITTEST below rows nowhere, LVM_EDITLABELW NULL (not faked)");
     send_w(lv, 0x1009, 0, 0);  // DELETEALLITEMS
     CHECK(send_w(lv, 0x1004, 0, 0) == 0, "LVM_DELETEALLITEMS empties");
     // ANSI variants + LPSTR_TEXTCALLBACK round-trip
@@ -834,20 +877,22 @@ int main(int argc, char** argv) {
           tv_text[0] == 'a' && tv_text[4] == '-',
           "TVM_INSERTITEMA text stored, GETITEMW reads it");
 
-    // still-unimplemented classes fail honestly
+    // remainder classes create for real now (state below)
     void* comboex = make("ComboBoxEx32", 118);
-    CHECK(comboex == nullptr, "ComboBoxEx32 CreateWindow fails (not faked)");
+    CHECK(comboex != nullptr, "ComboBoxEx32 creates (remainder slice)");
     typedef int (TRT_GUEST_ABI * fn_iccx)(const void*);
     auto iccx_fn = (fn_iccx)trt_resolve_module(nullptr, "comctl32.dll",
                                                "InitCommonControlsEx", 0);
     struct iccx_s { u32 size; u32 icc; };
     iccx_s good = {8, 0x20 | 0x08 | 0x8000};        // PROGRESS|TAB|LINK
     iccx_s listtree = {8, 0x01 | 0x02};             // LISTVIEW|TREEVIEW
-    iccx_s bad = {8, 0x200};                        // USEREX (ComboBoxEx)
+    iccx_s userex = {8, 0x200 | 0x400 | 0x800};     // USEREX|COOL|INTERNET
+    iccx_s bad = {8, 0x1000};                       // PAGESCROLLER absent
     iccx_s unknown = {8, 0x80000000u};
     CHECK(iccx_fn(&good) == 1 && iccx_fn(&listtree) == 1 &&
-          iccx_fn(&bad) == 0 && iccx_fn(&unknown) == 0,
-          "InitCommonControlsEx truth table (list/tree TRUE, userex/unknown FALSE)");
+          iccx_fn(&userex) == 1 && iccx_fn(&bad) == 0 &&
+          iccx_fn(&unknown) == 0,
+          "InitCommonControlsEx truth table (userex/cool/internet TRUE, pagescroller/unknown FALSE)");
 
     // subclass chain: newest first, DefSubclassProc advances, refdata/id
     typedef int (TRT_GUEST_ABI * fn_setsub2)(void*, void*, u64, u64);
@@ -905,6 +950,248 @@ int main(int argc, char** argv) {
           "DllGetVersion reports 6.0 NT");
     u32 ver_bad[5] = {4, 0, 0, 0, 0};
     CHECK(dver(ver_bad) != 0, "DllGetVersion rejects bad cbSize");
+
+
+    // ---- remainder: ListView notify/paint/custom-draw/geometry ----
+    {
+      void* lv2 = create_w(0, u16str("SysListView32", buf), nullptr,
+                           kChild | 0x1u,  // LVS_REPORT
+                           0, 0, 300, 200, parent, (void*)(uintptr_t)130,
+                           nullptr, nullptr);
+      lvcol c2 = {};
+      c2.mask = 0x1 | 0x2 | 0x4; c2.cx = 120; c2.text = u16str("Name", buf);
+      send_w(lv2, 0x1061, 0, (i64)(uintptr_t)&c2);
+      c2.cx = 80; c2.text = u16str("Size", buf2);
+      send_w(lv2, 0x1061, 1, (i64)(uintptr_t)&c2);
+      g_notify_n = 0;
+      lvitem i2 = {};
+      i2.mask = 0x1 | 0x4;  // TEXT|PARAM
+      const char* names[3] = {"one", "two", "three"};
+      for (int i = 0; i < 3; ++i) {
+        i2.item = i; i2.text = u16str(names[i], buf); i2.lparam = i * 7;
+        send_w(lv2, 0x104D, 0, (i64)(uintptr_t)&i2);
+      }
+      CHECK(count_notify(-102) == 3,
+            "LVN_INSERTITEM notified per insert");
+      lvitem st2 = {};
+      st2.state = 0x2; st2.smask = 0x2;  // LVIS_SELECTED
+      send_w(lv2, 0x102B, 1, (i64)(uintptr_t)&st2);
+      send_w(lv2, 0x102B, 1, (i64)(uintptr_t)&st2);  // no change, no notify
+      CHECK(count_notify(-101) == 1,
+            "LVN_ITEMCHANGED only on real state change");
+      // geometry from the paint layout: header 18, rows 16
+      i32 rc2[4] = {0, 0, 0, 0};  // LVIR_BOUNDS
+      CHECK(send_w(lv2, 0x100E, 1, (i64)(uintptr_t)rc2) == 1 &&
+            rc2[0] == 0 && rc2[1] == 34 && rc2[2] == 200 && rc2[3] == 50,
+            "LVM_GETITEMRECT matches paint layout");
+      u8 hit2[24] = {};
+      *(i32*)(hit2 + 0) = 150; *(i32*)(hit2 + 4) = 40;
+      const i64 hit_rc = send_w(lv2, 0x1039, 0, (i64)(uintptr_t)hit2);
+      CHECK(hit_rc == 1 && *(i32*)(hit2 + 16) == 1,
+            "LVM_SUBITEMHITTEST finds row+column");
+      *(i32*)(hit2 + 0) = 10; *(i32*)(hit2 + 4) = 5;  // header zone
+      CHECK(send_w(lv2, 0x1012, 0, (i64)(uintptr_t)hit2) == -1,
+            "LVM_HITTEST header zone is nowhere");
+      // paint: custom-draw stages to the parent
+      g_cd_pre = g_cd_item = g_cd_post = 0;
+      send_w(lv2, 0x000F, 0, 0);  // WM_PAINT
+      CHECK(g_cd_pre == 1 && g_cd_item == 3 && g_cd_post == 1,
+            "NM_CUSTOMDRAW prepaint/item/postpaint stages");
+      CHECK(send_w(lv2, 0x1008, 0, 0) == 1 && count_notify(-103) == 1,
+            "LVN_DELETEITEM notified");
+      send_w(lv2, 0x1009, 0, 0);
+      CHECK(count_notify(-104) == 1, "LVN_DELETEALLITEMS notified");
+      destroy_w(lv2);
+      // owner-draw + callback text via LVN_GETDISPINFOW
+      void* lv3 = create_w(0, u16str("SysListView32", buf), nullptr,
+                           kChild | 0x1u | 0x400u,  // REPORT|OWNERDRAWFIXED
+                           0, 0, 300, 200, parent, (void*)(uintptr_t)131,
+                           nullptr, nullptr);
+      c2.cx = 120; c2.text = u16str("Name", buf);
+      send_w(lv3, 0x1061, 0, (i64)(uintptr_t)&c2);
+      i2.item = 0; i2.text = u16str("own", buf);
+      send_w(lv3, 0x104D, 0, (i64)(uintptr_t)&i2);
+      i2.item = 1; i2.text = (const u16*)(uintptr_t)-1;  // TEXTCALLBACK
+      send_w(lv3, 0x104D, 0, (i64)(uintptr_t)&i2);
+      g_drawitem_n = 0; g_dispinfo_n = 0;
+      send_w(lv3, 0x000F, 0, 0);
+      CHECK(g_drawitem_n == 2, "LVS_OWNERDRAWFIXED WM_DRAWITEM per item");
+      CHECK(g_dispinfo_n >= 1,
+            "LVN_GETDISPINFOW fetched callback text at paint");
+      destroy_w(lv3);
+    }
+
+    // ---- remainder: ComboBoxEx32 ----
+    {
+      struct cbxitem { u32 mask; i64 item; const u16* text; i32 cch;
+                       i32 image; i32 sel; i32 overlay; i32 indent;
+                       i64 lparam; };
+      void* cbx = make("ComboBoxEx32", 132);
+      CHECK(cbx != nullptr, "ComboBoxEx32 creates");
+      cbxitem ci = {};
+      ci.mask = 0x1 | 0x2 | 0x20;  // TEXT|IMAGE|LPARAM
+      ci.item = -1; ci.text = u16str("beta", buf); ci.image = 3;
+      ci.lparam = 30;
+      const i64 cb0 = send_w(cbx, 0x040B, 0, (i64)(uintptr_t)&ci);
+      ci.text = u16str("gamma", buf2); ci.image = 4; ci.lparam = 40;
+      send_w(cbx, 0x040B, 0, (i64)(uintptr_t)&ci);
+      ci.item = 0; ci.text = u16str("alpha", buf); ci.image = 1;
+      ci.lparam = 10;
+      const i64 cb_first = send_w(cbx, 0x040B, 0, (i64)(uintptr_t)&ci);
+      u16 cb_text[64] = {};
+      cbxitem cg = {};
+      cg.mask = 0x1 | 0x2 | 0x20; cg.item = 1;
+      cg.text = cb_text; cg.cch = 64;
+      CHECK(cb0 == 0 && cb_first == 0 &&
+            send_w(cbx, 0x0146, 0, 0) == 3 &&
+            send_w(cbx, 0x040D, 0, (i64)(uintptr_t)&cg) == 1 &&
+            cb_text[0] == 'b' && cg.image == 3 && cg.lparam == 30,
+            "CBEM_INSERTITEMW/GETITEMW + CB_GETCOUNT round-trip");
+      cg.item = 99;
+      CHECK(send_w(cbx, 0x040D, 0, (i64)(uintptr_t)&cg) == 0,
+            "CBEM_GETITEMW bad index -> FALSE");
+      CHECK(send_w(cbx, 0x0402, 0x1234, 0) == 0 &&
+            send_w(cbx, 0x0403, 0, 0) == 0x1234,
+            "CBEM_SETIMAGELIST/GETIMAGELIST round-trip");
+      CHECK(send_w(cbx, 0x014E, 2, 0) == 2 &&
+            send_w(cbx, 0x0147, 0, 0) == 2 &&
+            send_w(cbx, 0x014E, 99, 0) == -1 &&
+            send_w(cbx, 0x0147, 0, 0) == 2,
+            "CB_SETCURSEL/GETCURSEL, invalid -> CB_ERR unchanged");
+      CHECK(send_w(cbx, 0x014C, -1,
+                   (i64)(uintptr_t)u16str("GAM", buf)) == 2,
+            "CB_FINDSTRING prefix case-insensitive");
+      send_w(cbx, 0x0408, 0x10, 0x10);  // CBEM_SETEXSTYLE CASESENSITIVE
+      CHECK(send_w(cbx, 0x0409, 0, 0) == 0x10,
+            "CBEM_SETEXSTYLE/GETEXSTYLE round-trip");
+      void* combo_child = (void*)(uintptr_t)send_w(cbx, 0x0406, 0, 0);
+      void* edit_child = (void*)(uintptr_t)send_w(cbx, 0x0407, 0, 0);
+      CHECK(combo_child != nullptr && edit_child != nullptr,
+            "CBEM_GETCOMBOCONTROL/GETEDITCONTROL real children");
+      send_w(edit_child, 0x000C, 0,
+             (i64)(uintptr_t)u16str("gamma", buf));  // WM_SETTEXT
+      const i64 unchanged = send_w(cbx, 0x040A, 0, 0);
+      send_w(edit_child, 0x000C, 0,
+             (i64)(uintptr_t)u16str("typed", buf));
+      CHECK(unchanged == 0 && send_w(cbx, 0x040A, 0, 0) == 1,
+            "CBEM_HASEDITCHANGED tracks edit child text");
+      g_notify_n = 0;
+      CHECK(send_w(cbx, 0x0144, 0, 0) == 2 && count_notify(-802) == 1,
+            "CB_DELETESTRING + CBEN_DELETEITEM");
+      CHECK(send_w(cbx, 0x014F, 1, 0) == -1,
+            "CB_SHOWDROPDOWN -> CB_ERR (dropdown UI parked, not faked)");
+      send_w(cbx, 0x000F, 0, 0);  // WM_PAINT draws selection
+      destroy_w(cbx);
+    }
+
+    // ---- remainder: ReBarWindow32 ----
+    {
+      struct rbband { u32 cb; u32 mask; u32 style; u32 fore; u32 back;
+                      const u16* text; u32 cch; i32 image; void* child;
+                      u32 cxmin; u32 cymin; u32 cx; void* hbm; u32 id;
+                      u32 cychild; u32 cymax; u32 cyint; u32 cxideal;
+                      i64 lparam; u32 cxheader; i32 chev[4]; u32 chevst; };
+      void* rb = create_w(0, u16str("ReBarWindow32", buf), nullptr, kChild,
+                          0, 0, 400, 60, parent, (void*)(uintptr_t)133,
+                          nullptr, nullptr);
+      CHECK(rb != nullptr, "ReBarWindow32 creates");
+      rbband band = {};
+      band.cb = sizeof(band);
+      band.mask = 0x1 | 0x4 | 0x20 | 0x40 | 0x100 | 0x200 | 0x400 | 0x800;
+      band.cymin = 24; band.cxheader = 40;
+      g_notify_n = 0;
+      band.text = u16str("File", buf); band.cx = 120; band.id = 501;
+      band.lparam = 51;
+      const i64 rb0 = send_w(rb, 0x040A, -1, (i64)(uintptr_t)&band);
+      band.text = u16str("Edit", buf2); band.cx = 100; band.id = 502;
+      band.style = 0x1;  // RBBS_BREAK
+      send_w(rb, 0x040A, -1, (i64)(uintptr_t)&band);
+      band.text = u16str("View", buf); band.cx = 80; band.id = 503;
+      band.style = 0;
+      send_w(rb, 0x040A, -1, (i64)(uintptr_t)&band);
+      CHECK(rb0 == 1 && send_w(rb, 0x040C, 0, 0) == 3 &&
+            send_w(rb, 0x040D, 0, 0) == 2 &&
+            send_w(rb, 0x041B, 0, 0) == 48 &&
+            count_notify(-833) >= 1,
+            "RB_INSERTBANDW count/rows/bar height + RBN_LAYOUTCHANGED");
+      u16 band_text[64] = {};
+      rbband bg = {};
+      bg.cb = sizeof(bg);
+      bg.mask = 0x4 | 0x40 | 0x100 | 0x400;
+      bg.text = band_text; bg.cch = 64;
+      CHECK(send_w(rb, 0x041C, 0, (i64)(uintptr_t)&bg) == 1 &&
+            band_text[0] == 'F' && bg.cx == 120 && bg.id == 501 &&
+            bg.lparam == 51 && send_w(rb, 0x0410, 502, 0) == 1,
+            "RB_GETBANDINFOW + RB_IDTOINDEX round-trip");
+      i32 brc[4] = {};
+      CHECK(send_w(rb, 0x0409, 2, (i64)(uintptr_t)brc) == 1 &&
+            brc[0] == 0 && brc[1] == 24 && brc[2] == 80 && brc[3] == 48,
+            "RB_GETRECT second row after RBBS_BREAK");
+      u8 rbhit[16] = {};
+      *(i32*)(rbhit + 0) = 60; *(i32*)(rbhit + 4) = 10;
+      CHECK(send_w(rb, 0x0408, 0, (i64)(uintptr_t)rbhit) == 0,
+            "RB_HITTEST finds band");
+      CHECK(send_w(rb, 0x0427, 2, 0) == 1 &&
+            send_w(rb, 0x0410, 503, 0) == 0,
+            "RB_MOVEBAND reorders");
+      CHECK(send_w(rb, 0x0423, 2, 0) == 1 &&  // hide band id 502 (break)
+            send_w(rb, 0x040D, 0, 0) == 1 &&
+            send_w(rb, 0x041B, 0, 0) == 24,
+            "RB_SHOWBAND hide collapses row/height");
+      g_notify_n = 0;
+      CHECK(send_w(rb, 0x0402, 99, 0) == 0 &&
+            send_w(rb, 0x0402, 0, 0) == 1 &&
+            count_notify(-838) == 1,
+            "RB_DELETEBAND bad index FALSE, real delete + RBN_DELETEDBAND");
+      CHECK(send_w(rb, 0x0418, 0, 0) == 0,
+            "RB_BEGINDRAG -> FALSE (drag UI parked, not faked)");
+      send_w(rb, 0x000F, 0, 0);  // WM_PAINT draws bands
+      destroy_w(rb);
+    }
+
+    // ---- remainder: SysIPAddress32 ----
+    {
+      void* ip = make("SysIPAddress32", 134);
+      CHECK(ip != nullptr, "SysIPAddress32 creates");
+      CHECK(send_w(ip, 0x0469, 0, 0) == 1, "IPM_ISBLANK fresh control");
+      const u32 packed = (192u << 24) | (168u << 16) | (1u << 8) | 10u;
+      u32 got = 0;
+      CHECK(send_w(ip, 0x0465, 0, packed) == 1 &&
+            send_w(ip, 0x0466, 0, (i64)(uintptr_t)&got) == 4 &&
+            got == packed && send_w(ip, 0x0469, 0, 0) == 0,
+            "IPM_SETADDRESS/GETADDRESS round-trip");
+      send_w(ip, 0x0464, 0, 0);  // IPM_CLEARADDRESS
+      CHECK(send_w(ip, 0x0469, 0, 0) == 1, "IPM_CLEARADDRESS blanks");
+      CHECK(send_w(ip, 0x0467, 0, 10 | (20 << 8)) == 1 &&
+            send_w(ip, 0x0467, 9, 0 | (20 << 8)) == 0 &&
+            send_w(ip, 0x0467, 1, 30 | (20 << 8)) == 0,
+            "IPM_SETRANGE validates field and lo<=hi");
+      g_notify_n = 0;
+      send_w(ip, 0x0468, 0, 0);              // IPM_SETFOCUS field 0
+      send_w(ip, 0x0102, '2', 0);            // WM_CHAR
+      send_w(ip, 0x0102, '5', 0);            // 25 > range hi 20: rejected
+      send_w(ip, 0x0102, '.', 0);            // advance -> IPN_FIELDCHANGED
+      send_w(ip, 0x0102, '1', 0);
+      send_w(ip, 0x0102, '0', 0);
+      send_w(ip, 0x0102, '0', 0);            // 3 digits: auto-advance
+      got = 0;
+      send_w(ip, 0x0466, 0, (i64)(uintptr_t)&got);
+      CHECK(got == ((2u << 24) | (100u << 16)) &&
+            count_notify(-860) >= 2,
+            "WM_CHAR field editing, range reject, IPN_FIELDCHANGED");
+      CHECK(send_w(ip, 0x000C, 0,
+                   (i64)(uintptr_t)u16str("10.0.0.7", buf)) == 1,
+            "WM_SETTEXT dotted quad");
+      u16 ip_text[64] = {};
+      send_w(ip, 0x000D, 64, (i64)(uintptr_t)ip_text);
+      CHECK(ip_text[0] == '1' && ip_text[1] == '0' && ip_text[7] == '7',
+            "WM_GETTEXT dotted quad round-trip");
+      CHECK(send_w(ip, 0x000C, 0,
+                   (i64)(uintptr_t)u16str("999.1.1.1", buf)) == 0,
+            "WM_SETTEXT invalid quad -> 0, fields unchanged");
+      send_w(ip, 0x000F, 0, 0);  // WM_PAINT draws fields
+      destroy_w(ip);
+    }
 
     // destroy frees control state; a fresh control starts at defaults
     destroy_w(prog);

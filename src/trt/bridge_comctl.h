@@ -1,11 +1,12 @@
 // tiramisu/src/trt/bridge_comctl.h
 // COMCTL32 for the guest (bridge_comctl.cpp).
 //
-// Common controls: state-only window classes (progress/trackbar/updown/
+// Common controls: state window classes (progress/trackbar/updown/
 // status/tab/header/tooltip/link/toolbar/datetime/monthcal/hotkey/
-// listview/treeview) with real message state and no rendering, plus real
-// SetWindowSubclass chain dispatch. InitCommonControlsEx returns TRUE
-// only for ICC bits backed by those classes; userex/cool/internet/
+// listview/treeview/comboboxex/rebar/ipaddress) with real message
+// state; listview/comboboxex/rebar/ipaddress also paint and notify.
+// Plus real SetWindowSubclass chain dispatch. InitCommonControlsEx
+// returns TRUE only for ICC bits backed by those classes;
 // pagescroller/nativefont return FALSE.
 //
 // OrTMM imports COMCTL32 BY ORDINAL: #380 = InitCommonControlsEx on x64.
