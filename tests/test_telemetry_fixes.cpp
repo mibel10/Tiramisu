@@ -9495,16 +9495,16 @@ static void test_run53_spiderman_imports() {
               cm_map(0x77, 99) == 99,
           "run53 CM_MapCrToWin32Err maps CR codes and returns the default for unknown codes");
   }
-  if (cm_prop) check(cm_prop(0, 0, nullptr, nullptr, nullptr, 0) == 0x0D,
-                     "run53 CM_Get_DevNode_PropertyW returns CR_NO_SUCH_DEVNODE");
+  if (cm_prop) check(cm_prop(0, 0, nullptr, nullptr, nullptr, 0) == 0x03,
+                     "R10 CM_Get_DevNode_PropertyW null key = CR_INVALID_POINTER");
   {  // cfgmgr32 alias: Locate/Parent/Get_Device_IDA resolve from cfgmgr32.dll too
     auto cm_locate = resolve_fn<i32(TRT_GUEST_ABI*)(u32*, const char*, u32)>("cfgmgr32.dll", "CM_Locate_DevNodeA");
     auto cm_parent = resolve_fn<i32(TRT_GUEST_ABI*)(u32*, u32, u32)>("cfgmgr32.dll", "CM_Get_Parent");
     auto cm_id = resolve_fn<i32(TRT_GUEST_ABI*)(u32, char*, u32, u32)>("cfgmgr32.dll", "CM_Get_Device_IDA");
     u32 devinst = 0, parent = 1; char idbuf[128] = {};
     check(cm_locate && cm_parent && cm_id &&
-              cm_locate(&devinst, "HID\\VID_045E", 0) == 0 && devinst != 0 &&
-              cm_parent(&parent, devinst, 0) == 0x0D && parent == 0 &&
+              cm_locate(&devinst, "HID\\VID_045E&PID_0752\\6&0&0&0000", 0) == 0 && devinst != 0 &&
+              cm_parent(&parent, devinst, 0) == 0 && parent != 0 &&
               cm_id(devinst, idbuf, sizeof(idbuf), 0) == 0 && idbuf[0] != 0,
           "cfgmgr32 CM_Locate_DevNodeA/CM_Get_Parent/CM_Get_Device_IDA resolve and behave");
   }
@@ -13063,11 +13063,13 @@ static void test_queued35_patterns() {
     auto lsz = resolve_fn<ListSzW>("setupapi.dll", "CM_Get_Device_Interface_List_SizeW");
     auto lst = resolve_fn<ListW>("setupapi.dll", "CM_Get_Device_Interface_ListW");
     u32 dev = 0, len = 0;
-    const u16 id[] = {'R','O','O','T',0};
+    const u16 id[] = {'H','T','R','E','E','\\','R','O','O','T','\\','0',0};
+    const u16 bogus[] = {'R','O','O','T',0};
     u16 buf[4] = {1, 1, 1, 1};
-    check(loc && loc(&dev, id, 0) == 0 && dev != 0, "cfgmgr32 CM_Locate_DevNodeW succeeds");
-    check(lsz && lsz(&len, nullptr, nullptr, 0) == 0 && len == 1, "setupapi CM_Get_Device_Interface_List_SizeW -> 1");
-    check(lst && lst(nullptr, nullptr, buf, 4, 0) == 0 && buf[0] == 0, "setupapi CM_Get_Device_Interface_ListW -> empty list");
+    check(loc && loc(&dev, id, 0) == 0 && dev != 0, "cfgmgr32 CM_Locate_DevNodeW locates the root devnode");
+    check(loc && loc(&dev, bogus, 0) == 0x0D, "R10 CM_Locate_DevNodeW refuses an absent device");
+    check(lsz && lsz(&len, nullptr, nullptr, 0) == 0x03, "R10 CM_Get_Device_Interface_List_SizeW null GUID = CR_INVALID_POINTER");
+    check(lst && lst(nullptr, nullptr, buf, 4, 0) == 0x03, "R10 CM_Get_Device_Interface_ListW null GUID = CR_INVALID_POINTER");
   }
 
   // 4. user32_gap (Nebula, Drunken Wrestlers 2)
