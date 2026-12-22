@@ -34,9 +34,10 @@ u32 GSTD steam_boot(u64 a, u64 b, u64 c) {
   // 2. init
   if (SteamAPI_Init()) bits |= 0x2u;
 
-  // 3. a user id in the valid format
+  // 3. signed out, the id is the clearly-local placeholder (invalid
+  // universe/type), never an invented real-looking account id
   const u64 id = SteamAPI_GetSteamID();
-  bits |= ((id >> 52) == 0x011ull) ? 0x4u : 0u;
+  bits |= (id == 0x0000000100000001ull) ? 0x4u : 0u;
 
   // 4. running + presence + callbacks
   bits |= SteamAPI_IsSteamRunning() ? 0x8u : 0u;

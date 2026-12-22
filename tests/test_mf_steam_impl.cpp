@@ -746,9 +746,9 @@ void test_steam() {
   CHECK(user != nullptr, "SteamUser() -> interface object");
   if (user) {
     using id_fn = u64(TRT_GUEST_ABI*)(void*, u64*);
-    const u64 anon = 0x0110000100000001ull;
+    const u64 anon = 0x0000000100000001ull;  // local invalid-universe id
     CHECK(slot<id_fn>(user, 2)(user, nullptr) == anon,
-          "ISteamUser::GetSteamID -> the anonymous local account id");
+          "ISteamUser::GetSteamID -> the local placeholder id (not a real account)");
   }
   void* utils = p_utils ? p_utils() : nullptr;
   CHECK(utils != nullptr, "SteamUtils() -> interface object");
@@ -877,7 +877,7 @@ void test_steam() {
     using send_fn = int(TRT_GUEST_ABI*)(void*, u64, const void*, u32, int, int);
     using avail_fn = int(TRT_GUEST_ABI*)(void*, u32*, int);
     using read_fn = int(TRT_GUEST_ABI*)(void*, void*, u32, u32*, u64*, int);
-    const u64 self_id = 0x0110000100000001ull;
+    const u64 self_id = 0x0000000100000001ull;
     const char msg[] = "PING";
     CHECK(slot<send_fn>(net, 0)(net, self_id, msg, 4, 2, 0) == 1, "ISteamNetworking::SendP2PPacket");
     u32 sz = 0;

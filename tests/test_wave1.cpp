@@ -836,8 +836,8 @@ int main() {
       trt_steam_set_identity("11111111111111111", "Bogus");
       CHECK(trt_steam_current_id() == 0,
             "a malformed SteamID is refused, not adopted");
-      CHECK(pGetId && pGetId() == 0x0110000100000001ull,
-            "GetSteamID falls back to the anonymous user");
+      CHECK(pGetId && pGetId() == 0x0000000100000001ull,
+            "GetSteamID falls back to the local placeholder id");
     }
 
     // ISteamRemoteStorage VFS cloud-save persistence + traversal guard

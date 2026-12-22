@@ -2166,12 +2166,17 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     trt_vfs_mkdir_p((drive_c + "\\Users\\Player\\Documents\\My Games\\" + safe_name).c_str());
   }
   if (_stricmp(name.c_str(), "raccoin") == 0) {
-    // The game's offline Steam profile is the default guest account.
-    const auto save = drive_c +
-        "\\Users\\Player\\AppData\\LocalLow\\DoraccoonGames\\RACCOIN\\SaveData"
-        "\\76561197960265729";
-    if (trt_vfs_mkdir_p(save.c_str()) != 0)
-      longan::log_line("profile: RACCOIN save directory could not be created");
+    // The game's offline Steam profile is keyed by GetSteamID: the
+    // local placeholder id (4294967297) signed out. Also keep creating
+    // the legacy guest-account directory so saves written under the old
+    // invented id are not orphaned on disk (they are not migrated).
+    for (const char* profile_id : {"4294967297", "76561197960265729"}) {
+      const auto save = drive_c +
+          "\\Users\\Player\\AppData\\LocalLow\\DoraccoonGames\\RACCOIN\\SaveData\\" +
+          profile_id;
+      if (trt_vfs_mkdir_p(save.c_str()) != 0)
+        longan::log_line("profile: RACCOIN save directory could not be created");
+    }
   }
   trt_vfs_mount("c:", drive_c.c_str());
   static const u16 k_def_hive_path[] = {'c', ':', '\\', 'r', 'e', 'g', 'i', 's', 't', 'r', 'y', '.', 'h', 'i', 'v', 'e', 0};

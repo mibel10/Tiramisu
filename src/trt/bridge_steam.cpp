@@ -7,7 +7,18 @@
 // Steam client. Tiramisu cannot and will not emulate the client, so:
 //
 //   - steam_api64.dll exposes the REAL Steamworks surface with the REAL
-//     vtable layouts, backed by an anonymous local user ("TiramisuPlayer").
+//     vtable layouts, backed by a local-only identity (below).
+//
+// Local identity model: nobody is signed in until the user proves an
+// account through Steam OpenID (trt_steam_set_identity). Signed out,
+// GetSteamID returns a clearly-local placeholder in the invalid universe
+// with an invalid account type (0x0000000100000001) -- it is NOT a real
+// Steam account and must never be presented as one; it exists only so a
+// title that uses the id as an opaque local save key has a stable value.
+// BLoggedOn / GetPersonaState / GetConnectedUniverse /
+// IsCloudEnabledForAccount all answer signed-out truthfully, and the
+// persona name is the local label "TiramisuPlayer", not a Steam persona.
+// Signed in, GetSteamID/persona are exactly the account OpenID proved.
 //   - Non-DRM'd games (most GOG/itch titles, some Steam builds launched
 //     without the client) boot and their achievements/overlay calls
 //     succeed harmlessly.
@@ -37,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <vector>
 
@@ -61,6 +73,18 @@ int g_initialized = 0;
 u64 g_steamid64 = 0;
 std::string g_persona;
 int g_signed_in = 0;
+// Signed-out placeholder id: universe 0 (invalid), account type 0
+// (invalid), instance 1, account 1. Deliberately NOT a valid SteamID, so
+// it can never be mistaken for (or collide with) a real account.
+constexpr u64 k_local_anon_steamid = 0x0000000100000001ull;
+static u64 steam_self_id(void) {
+  return g_signed_in ? g_steamid64 : k_local_anon_steamid;
+}
+static int steam_is_self_id(u64 id) { return id == steam_self_id(); }
+time_t g_steam_init_time = 0;
+// Last UserStatsReceived EResult (1 = k_EResultOK, 2 = k_EResultFail):
+// whether the local stats file for the current app actually loaded.
+int g_stats_load_result = 1;
 
 // AppIDs the user's own Steam library contains (imported manifests).
 // BIsSubscribedApp answers from this set and nothing else: Tiramisu never
@@ -221,16 +245,19 @@ static int steam_find_call(u64 handle, steam_call_done* out) {
 extern "C" void trt_telemetry_progress(const char* name) __attribute__((weak));
 int TRT_GUEST_ABI trt_SteamAPI_Init(void) {
   g_initialized = 1;
+  if (!g_steam_init_time) g_steam_init_time = time(nullptr);
   if (trt_telemetry_progress) trt_telemetry_progress("steam");
   return 1;  // true: the auth layer is live
 }
 int TRT_GUEST_ABI trt_SteamAPI_InitEx(void* ctx) {
   (void)ctx;
   g_initialized = 1;
+  if (!g_steam_init_time) g_steam_init_time = time(nullptr);
   return 1;
 }
 int TRT_GUEST_ABI trt_SteamAPI_InitFlat(char* out_err_msg) {
   g_initialized = 1;
+  if (!g_steam_init_time) g_steam_init_time = time(nullptr);
   if (out_err_msg) out_err_msg[0] = 0;
   return 0;  // k_ESteamAPIInitResult_OK
 }
@@ -519,7 +546,11 @@ void trt_steam_set_identity(const char* steamid64, const char* persona) {
     // <unistd.h> + WinHTTP); the input is already a numeric steamid64,
     // so parse it directly (no OpenID round-trip needed).
     g_steamid64 = strtoull(steamid64, nullptr, 10);
-    if (g_steamid64 != 0) {
+    // Only a real individual-account SteamID64 (universe 1, type 1,
+    // nonzero account id) counts as signed in; anything else is refused
+    // rather than adopted as an invented identity.
+    if ((g_steamid64 >> 56) == 1 && ((g_steamid64 >> 52) & 0xF) == 1 &&
+        (g_steamid64 & 0xFFFFFFFFull) != 0) {
       g_signed_in = 1;
       if (persona) g_persona = persona;
     }
@@ -636,11 +667,10 @@ int TRT_GUEST_ABI trt_SteamAPI_IsSteamRunning(void) { return g_initialized ? 1 :
 // ---- user ----
 
 // SteamUser()->GetSteamID(): the account that actually signed in through
-// Steam OpenID, or the anonymous local user when nobody did.
-u64 TRT_GUEST_ABI trt_SteamAPI_GetSteamID(void) {
-  if (g_signed_in) return g_steamid64;
-  return 0x0110000100000001ull;  // anonymous local user, valid ID format
-}
+// Steam OpenID, or the clearly-local invalid-universe placeholder when
+// nobody did (see the identity model at the top of this file). Never an
+// invented real-looking account id.
+u64 TRT_GUEST_ABI trt_SteamAPI_GetSteamID(void) { return steam_self_id(); }
 
 // ---- friends / overlay / utils ----
 static std::atomic<int> g_steam_overlay_flag{0};
@@ -771,8 +801,8 @@ void TRT_GUEST_ABI trt_SteamAPI_RunCallbacks(void) {
     alignas(8) unsigned char param[512] = {};
     if (e.id == 1101) {
       *reinterpret_cast<u64*>(param + 0) = (u64)g_app_id;
-      *reinterpret_cast<i32*>(param + 8) = 1;  // k_EResultOK
-      *reinterpret_cast<u64*>(param + 16) = g_steamid64;
+      *reinterpret_cast<i32*>(param + 8) = g_stats_load_result;
+      *reinterpret_cast<u64*>(param + 16) = steam_self_id();
     }
     // UserStatsReceived (1101) keeps the historical per-pump delivery that
     // init-time waiters rely on. Other ids are only invoked for events that
@@ -2100,7 +2130,11 @@ fake_steam_iface g_steam_apps_obj = {g_steam_apps_vtbl};
 
 // ---- ISteamUser ----
 int TRT_GUEST_ABI st_user_GetHSteamUser(void*) { return g_initialized ? 1 : 0; }
-int TRT_GUEST_ABI st_user_BLoggedOn(void*) { return g_initialized ? 1 : 0; }
+// Logged on means a real account proved itself via OpenID; a local-only
+// session is initialised but NOT logged on to Steam.
+int TRT_GUEST_ABI st_user_BLoggedOn(void*) {
+  return (g_initialized && g_signed_in) ? 1 : 0;
+}
 u64 TRT_GUEST_ABI st_user_GetSteamID(void*, u64* hidden_sret) {
   const u64 id = trt_SteamAPI_GetSteamID();
   if (hidden_sret) *hidden_sret = id;
@@ -2239,11 +2273,29 @@ const void* g_steam_gameserver_vtbl[64] = {
 fake_steam_iface g_steam_gameserver_obj = {g_steam_gameserver_vtbl};
 
 // ---- ISteamUtils ----
-u32 TRT_GUEST_ABI st_utils_GetSecondsSinceAppActive(void*) { return 1; }
-u32 TRT_GUEST_ABI st_utils_GetSecondsSinceComputerActive(void*) { return 1; }
-int TRT_GUEST_ABI st_utils_GetConnectedUniverse(void*) { return 1; }
-u32 TRT_GUEST_ABI st_utils_GetServerRealTime(void*) { return 1700000000u; }
-const char* TRT_GUEST_ABI st_utils_GetIPCountry(void*) { { const char* st_v = "US"; char st_line[160]; snprintf(st_line, sizeof(st_line), "strtrace: ISteamUtils.GetIPCountry -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); } return "US"; }
+u32 TRT_GUEST_ABI st_utils_GetSecondsSinceAppActive(void*) {
+  if (!g_steam_init_time) return 0;
+  time_t d = time(nullptr) - g_steam_init_time;
+  return d > 0 ? (u32)d : 0;
+}
+// No separate input-idle source is wired here, so this reports the same
+// real elapsed time since Init rather than a fabricated idle value.
+u32 TRT_GUEST_ABI st_utils_GetSecondsSinceComputerActive(void* self) {
+  return st_utils_GetSecondsSinceAppActive(self);
+}
+// Connected universe: public (1) only with a proved account; signed out
+// there is no Steam connection, so the invalid universe (0).
+int TRT_GUEST_ABI st_utils_GetConnectedUniverse(void*) {
+  return g_signed_in ? 1 : 0;
+}
+// No Steam server is reachable; the honest clock available is the local
+// one. (Previously a fixed 2023 timestamp, which titles could read as a
+// real server time.)
+u32 TRT_GUEST_ABI st_utils_GetServerRealTime(void*) {
+  return (u32)time(nullptr);
+}
+// IP country is unknown offline; empty string, not an invented country.
+const char* TRT_GUEST_ABI st_utils_GetIPCountry(void*) { return ""; }
 unsigned char TRT_GUEST_ABI st_utils_GetCurrentBatteryPower(void*) { return 255; }
 u32 TRT_GUEST_ABI st_utils_GetAppID(void*) { return g_app_id; }
 // ISteamUtils slot 12: const char* GetSteamUILanguage(). Was steam_noop_zero
@@ -2330,7 +2382,8 @@ const char* TRT_GUEST_ABI st_friends_GetPersonaName(void*) {
   return trt_steam_current_persona();
 }
 int TRT_GUEST_ABI st_friends_GetPersonaState(void*) {
-  return g_initialized ? 1 : 0;  // k_EPersonaStateOnline when running
+  // Online only with a proved account; a local-only session is Offline.
+  return (g_initialized && g_signed_in) ? 1 : 0;
 }
 // ISteamFriends (<= 017) slot 1: SteamAPICall_t SetPersonaName(const char*).
 // Applies the name locally and returns a completed call whose
@@ -2563,15 +2616,22 @@ static int stats_file_path(char* host_out, size_t cap, int for_write) {
   return 0;
 }
 
-static void stats_load_locked(void) {
-  if (g_stats_loaded_appid == g_app_id) return;
+// Returns the UserStatsReceived EResult for this load: OK when the file
+// was read (or legitimately does not exist yet), Fail when it exists but
+// cannot be read or contains malformed lines.
+static int stats_load_locked(void) {
+  if (g_stats_loaded_appid == g_app_id) return g_stats_load_result;
   g_stats_loaded_appid = g_app_id;
   g_stats_list.clear();
   g_ach_list.clear();
+  g_stats_load_result = 1;
   char host[512];
-  if (stats_file_path(host, sizeof(host), 0) != 0) return;
+  if (stats_file_path(host, sizeof(host), 0) != 0) {
+    g_stats_load_result = 2;  // k_EResultFail: no VFS to load from
+    return g_stats_load_result;
+  }
   FILE* f = fopen(host, "rb");
-  if (!f) return;
+  if (!f) return g_stats_load_result;  // no stats stored yet: OK, empty
   char line[512];
   while (fgets(line, sizeof(line), f)) {
     size_t n = strlen(line);
@@ -2599,26 +2659,59 @@ static void stats_load_locked(void) {
         snprintf(e.name, sizeof(e.name), "%s", nm);
         e.achieved = (ach != 0); e.unlock_time = ut; e.cur_progress = cp; e.max_progress = mp;
         g_ach_list.push_back(e);
+      } else {
+        g_stats_load_result = 2;
       }
+    } else if (line[0]) {
+      g_stats_load_result = 2;  // malformed line: report Fail, keep the rest
     }
   }
   fclose(f);
+  return g_stats_load_result;
 }
 
-static void stats_save_locked(void) {
+// A stat/achievement name must round-trip through the on-disk format:
+// non-empty, fits the fixed name field, and contains no separator or
+// newline. Longer names were previously truncated, silently aliasing
+// distinct stats onto one entry.
+static int stats_name_valid(const char* name) {
+  if (!name || !name[0]) return 0;
+  size_t n = strlen(name);
+  if (n >= 128) return 0;
+  for (size_t i = 0; i < n; ++i)
+    if (name[i] == '=' || name[i] == '\n' || name[i] == '\r') return 0;
+  return 1;
+}
+
+// Atomic, checked save: write a temp file, verify every write and the
+// close, then rename over the stats file. Returns false on any failure
+// so StoreStats/ResetAllStats never report a store that did not happen
+// (previously a stale pre-existing file made a failed save look OK, and
+// %f silently rounded float stats to 6 decimal places).
+static bool stats_save_locked(void) {
   char host[512];
-  if (stats_file_path(host, sizeof(host), 1) != 0) return;
-  FILE* f = fopen(host, "wb");
-  if (!f) return;
+  if (stats_file_path(host, sizeof(host), 1) != 0) return false;
+  char tmp[544];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", host);
+  FILE* f = fopen(tmp, "wb");
+  if (!f) return false;
+  bool ok = true;
   for (const auto& s : g_stats_list) {
-    if (s.is_float) fprintf(f, "F:%s=%f\n", s.name, s.f_val);
-    else fprintf(f, "I:%s=%d\n", s.name, s.i_val);
+    int rc = s.is_float ? fprintf(f, "F:%s=%.9g\n", s.name, (double)s.f_val)
+                        : fprintf(f, "I:%s=%d\n", s.name, s.i_val);
+    if (rc < 0) ok = false;
   }
   for (const auto& a : g_ach_list) {
-    fprintf(f, "A:%s=%d,%u,%u,%u\n", a.name, a.achieved ? 1 : 0,
-            a.unlock_time, a.cur_progress, a.max_progress);
+    if (fprintf(f, "A:%s=%d,%u,%u,%u\n", a.name, a.achieved ? 1 : 0,
+                a.unlock_time, a.cur_progress, a.max_progress) < 0)
+      ok = false;
   }
-  fclose(f);
+  if (fclose(f) != 0) ok = false;
+  if (!ok || rename(tmp, host) != 0) {
+    remove(tmp);
+    return false;
+  }
+  return true;
 }
 
 extern "C" {
@@ -2643,23 +2736,23 @@ int trt_steam_get_achievement_at(int idx, trt_steam_achievement_info* out) {
 
 // UserStatsReceived_t (1101): uint64 m_nGameID @0; EResult m_eResult @8;
 // CSteamID m_steamIDUser @16.
-static void steam_queue_stats_received(void) {
+static void steam_queue_stats_received(int result, u64 sid) {
   unsigned char ev[24] = {};
   u64 gid = (u64)g_app_id;
   memcpy(ev + 0, &gid, 8);
-  *(i32*)(ev + 8) = 1;  // k_EResultOK: the local stats file was read
-  u64 sid = g_steamid64;
+  *(i32*)(ev + 8) = result;
   memcpy(ev + 16, &sid, 8);
   steam_queue_event(1101, ev, sizeof(ev));
 }
 
 int TRT_GUEST_ABI st_userstats_RequestCurrentStats(void*) {
+  int result;
   {
     std::lock_guard<std::mutex> lk(g_stats_mu);
-    stats_load_locked();
+    result = stats_load_locked();
   }
-  steam_queue_stats_received();
-  return 1;
+  steam_queue_stats_received(result, steam_self_id());
+  return result == 1 ? 1 : 0;
 }
 int TRT_GUEST_ABI st_userstats_GetStatInt32(void*, const char* name, i32* pData) {
   if (!name || !pData) return 0;
@@ -2688,7 +2781,7 @@ int TRT_GUEST_ABI st_userstats_GetStatFloat(void*, const char* name, float* pDat
   return 1;
 }
 int TRT_GUEST_ABI st_userstats_SetStatInt32(void*, const char* name, i32 data) {
-  if (!name || !name[0]) return 0;
+  if (!stats_name_valid(name)) return 0;
   std::lock_guard<std::mutex> lk(g_stats_mu);
   stats_load_locked();
   for (auto& s : g_stats_list) {
@@ -2701,7 +2794,7 @@ int TRT_GUEST_ABI st_userstats_SetStatInt32(void*, const char* name, i32 data) {
   return 1;
 }
 int TRT_GUEST_ABI st_userstats_SetStatFloat(void*, const char* name, float data) {
-  if (!name || !name[0]) return 0;
+  if (!stats_name_valid(name)) return 0;
   std::lock_guard<std::mutex> lk(g_stats_mu);
   stats_load_locked();
   for (auto& s : g_stats_list) {
@@ -2751,7 +2844,7 @@ static void steam_queue_achievement_stored(const char* name, u32 cur, u32 max) {
 }
 
 int TRT_GUEST_ABI st_userstats_SetAchievement(void*, const char* name) {
-  if (!name || !name[0]) return 0;
+  if (!stats_name_valid(name)) return 0;
   bool newly = false;
   u32 cur = 0, max = 0;
   {
@@ -2772,7 +2865,7 @@ int TRT_GUEST_ABI st_userstats_SetAchievement(void*, const char* name) {
   return 1;
 }
 int TRT_GUEST_ABI st_userstats_ClearAchievement(void*, const char* name) {
-  if (!name || !name[0]) return 0;
+  if (!stats_name_valid(name)) return 0;
   std::lock_guard<std::mutex> lk(g_stats_mu);
   auto& a = ach_get_or_add_locked(name);
   a.achieved = false;
@@ -2799,14 +2892,7 @@ int TRT_GUEST_ABI st_userstats_StoreStats(void*) {
   {
     std::lock_guard<std::mutex> lk(g_stats_mu);
     stats_load_locked();
-    char host[512];
-    ok = stats_file_path(host, sizeof(host), 1) == 0;
-    if (ok) {
-      stats_save_locked();
-      FILE* f = fopen(host, "rb");
-      ok = f != nullptr;
-      if (f) fclose(f);
-    }
+    ok = stats_save_locked();
   }
   if (ok)
     steam_honesty_log_once(
@@ -2832,7 +2918,7 @@ const char* TRT_GUEST_ABI st_userstats_GetAchievementDisplayAttribute(void*, con
   return steam_empty_str();
 }
 int TRT_GUEST_ABI st_userstats_IndicateAchievementProgress(void*, const char* name, u32 nCur, u32 nMax) {
-  if (!name || !name[0]) return 0;
+  if (!stats_name_valid(name)) return 0;
   {
     std::lock_guard<std::mutex> lk(g_stats_mu);
     auto& a = ach_get_or_add_locked(name);
@@ -2860,14 +2946,33 @@ const char* TRT_GUEST_ABI st_userstats_GetAchievementName(void*, u32 index) {
   snprintf(s_ach_ret, sizeof(s_ach_ret), "%s", g_ach_list[index].name);
   return s_ach_ret;
 }
-u64 TRT_GUEST_ABI st_userstats_RequestUserStats(void*, u64) { return 1; }
-int TRT_GUEST_ABI st_userstats_GetUserStatInt32(void* self, u64, const char* name, i32* pData) {
+// Another user's stats cannot be fetched offline: the call completes
+// with k_EResultFail instead of returning a constant handle that never
+// completes, and GetUser* never answers with the local user's values
+// dressed up as someone else's.
+u64 TRT_GUEST_ABI st_userstats_RequestUserStats(void*, u64 user) {
+  int result = 2;  // k_EResultFail
+  if (steam_is_self_id(user)) {
+    std::lock_guard<std::mutex> lk(g_stats_mu);
+    result = stats_load_locked();
+  }
+  unsigned char ev[24] = {};
+  u64 gid = (u64)g_app_id;
+  memcpy(ev + 0, &gid, 8);
+  *(i32*)(ev + 8) = result;
+  memcpy(ev + 16, &user, 8);
+  return steam_complete_call(1101, result, ev, sizeof(ev), nullptr, 0, 0);
+}
+int TRT_GUEST_ABI st_userstats_GetUserStatInt32(void* self, u64 user, const char* name, i32* pData) {
+  if (!steam_is_self_id(user)) return 0;
   return st_userstats_GetStatInt32(self, name, pData);
 }
-int TRT_GUEST_ABI st_userstats_GetUserStatFloat(void* self, u64, const char* name, float* pData) {
+int TRT_GUEST_ABI st_userstats_GetUserStatFloat(void* self, u64 user, const char* name, float* pData) {
+  if (!steam_is_self_id(user)) return 0;
   return st_userstats_GetStatFloat(self, name, pData);
 }
-int TRT_GUEST_ABI st_userstats_GetUserAchievement(void* self, u64, const char* name, u8* pbAchieved) {
+int TRT_GUEST_ABI st_userstats_GetUserAchievement(void* self, u64 user, const char* name, u8* pbAchieved) {
+  if (!steam_is_self_id(user)) return 0;
   return st_userstats_GetAchievement(self, name, pbAchieved);
 }
 const char* TRT_GUEST_ABI st_userstats_GetLeaderboardName(void*, u64 leaderboard) {
@@ -2883,10 +2988,13 @@ const char* TRT_GUEST_ABI st_userstats_GetLeaderboardName(void*, u64 leaderboard
 }
 int TRT_GUEST_ABI st_userstats_ResetAllStats(void*, int bAchievementsToo) {
   std::lock_guard<std::mutex> lk(g_stats_mu);
+  // Load first: resetting before the file was ever read used to save an
+  // empty achievement list over the stored one when bAchievementsToo
+  // was false, wiping unlocks the caller asked to keep.
+  stats_load_locked();
   g_stats_list.clear();
   if (bAchievementsToo) g_ach_list.clear();
-  stats_save_locked();
-  return 1;
+  return stats_save_locked() ? 1 : 0;
 }
 u64 TRT_GUEST_ABI st_userstats_FindOrCreateLeaderboard(void*, const char* name, int sort_method, int display_type) {
   if (!name || !name[0]) return 0;
@@ -3391,6 +3499,9 @@ fake_steam_iface g_steam_networking_obj = {g_steam_networking_vtbl};
 // ---- ISteamRemoteStorage (VFS-backed local cloud saves) ----
 constexpr int kSteamCloudMaxFiles = 256;
 constexpr i32 kSteamCloudMaxBytes = 64 * 1024 * 1024;
+// The aggregate local quota GetQuota reports; FileWrite enforces the
+// same number, so the reported quota is the real local limit.
+constexpr u64 kSteamCloudQuotaBytes = 100ULL * 1024ULL * 1024ULL;
 std::mutex g_steam_rs_mu;
 int g_steam_cloud_enabled = 1;
 u32 g_steam_rs_loaded_appid = 0xffffffffu;
@@ -3450,16 +3561,26 @@ static int rs_resolve_host(const char* name, int for_write,
   return rs_resolve_raw(norm, for_write, host_out, host_cap);
 }
 
-static void rs_save_index_locked(void) {
+static bool rs_save_index_locked(void) {
   char idx_host[512];
   if (rs_resolve_raw(".steamcloud_index", 1, idx_host, sizeof(idx_host)) != 0)
-    return;
-  FILE* f = fopen(idx_host, "wb");
-  if (!f) return;
+    return false;
+  char tmp[544];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", idx_host);
+  FILE* f = fopen(tmp, "wb");
+  if (!f) return false;
+  bool ok = true;
   for (int i = 0; i < g_steam_rs_count; ++i) {
-    if (g_steam_rs_names[i][0]) fprintf(f, "%s\n", g_steam_rs_names[i]);
+    if (g_steam_rs_names[i][0] &&
+        fprintf(f, "%s\n", g_steam_rs_names[i]) < 0)
+      ok = false;
   }
-  fclose(f);
+  if (fclose(f) != 0) ok = false;
+  if (!ok || rename(tmp, idx_host) != 0) {
+    remove(tmp);
+    return false;
+  }
+  return true;
 }
 
 static void rs_load_index_locked(void) {
@@ -3488,15 +3609,36 @@ static void rs_load_index_locked(void) {
   fclose(f);
 }
 
-static void rs_index_add_locked(const char* norm) {
+// False when the file cannot be enumerated after a restart (index full
+// or index save failed) -- callers that report success to the guest
+// must not claim a durable cloud file then.
+static bool rs_index_add_locked(const char* norm) {
   rs_load_index_locked();
   for (int i = 0; i < g_steam_rs_count; ++i) {
-    if (strcmp(g_steam_rs_names[i], norm) == 0) return;
+    if (strcmp(g_steam_rs_names[i], norm) == 0) return true;
   }
-  if (g_steam_rs_count < kSteamCloudMaxFiles) {
-    snprintf(g_steam_rs_names[g_steam_rs_count++], 260, "%s", norm);
-    rs_save_index_locked();
+  if (g_steam_rs_count >= kSteamCloudMaxFiles) return false;
+  snprintf(g_steam_rs_names[g_steam_rs_count++], 260, "%s", norm);
+  if (!rs_save_index_locked()) {
+    --g_steam_rs_count;
+    return false;
   }
+  return true;
+}
+
+static u64 rs_used_bytes_locked(void) {
+  rs_load_index_locked();
+  u64 used = 0;
+  for (int i = 0; i < g_steam_rs_count; ++i) {
+    char host[512];
+    int is_dir = 0;
+    u64 sz = 0;
+    if (rs_resolve_host(g_steam_rs_names[i], 0, nullptr, 0, host,
+                        sizeof(host)) == 0 &&
+        trt_vfs_stat(host, &is_dir, &sz) == 0 && !is_dir)
+      used += sz;
+  }
+  return used;
 }
 
 static void rs_index_remove_locked(const char* norm) {
@@ -3521,12 +3663,26 @@ int TRT_GUEST_ABI st_rs_FileWrite(void*, const char* pchFile,
   char norm[260], host[512];
   if (rs_resolve_host(pchFile, 1, norm, sizeof(norm), host, sizeof(host)) != 0)
     return 0;
+  // Enforce the reported quota and file-count limit BEFORE truncating
+  // any existing file, so a refused write leaves the old save intact.
+  rs_load_index_locked();
+  int is_dir = 0;
+  u64 existing = 0;
+  int have_existing =
+      trt_vfs_stat(host, &is_dir, &existing) == 0 && !is_dir;
+  int in_index = 0;
+  for (int i = 0; i < g_steam_rs_count; ++i)
+    if (strcmp(g_steam_rs_names[i], norm) == 0) in_index = 1;
+  if (!in_index && g_steam_rs_count >= kSteamCloudMaxFiles) return 0;
+  u64 used = rs_used_bytes_locked();
+  u64 replaced = (in_index && have_existing) ? existing : 0;
+  if (used - replaced + (u64)cubData > kSteamCloudQuotaBytes) return 0;
   FILE* f = fopen(host, "wb");
   if (!f) return 0;
   size_t wrote = cubData > 0 ? fwrite(pvData, 1, (size_t)cubData, f) : 0;
-  fclose(f);
-  if (wrote != (size_t)cubData) return 0;
-  rs_index_add_locked(norm);
+  int close_rc = fclose(f);
+  if (wrote != (size_t)cubData || close_rc != 0) return 0;
+  if (!rs_index_add_locked(norm)) return 0;
   steam_honesty_log_once(
       &g_logged_cloud_local,
       "trt: steam cloud save stored on this console only; it does not "
@@ -3555,9 +3711,9 @@ int TRT_GUEST_ABI st_rs_FileDelete(void*, const char* pchFile) {
   char norm[260], host[512];
   if (rs_resolve_host(pchFile, 1, norm, sizeof(norm), host, sizeof(host)) != 0)
     return 0;
-  int rc = (remove(host) == 0) ? 1 : 0;
+  if (remove(host) != 0) return 0;  // keep the index entry: file remains
   rs_index_remove_locked(norm);
-  return rc;
+  return 1;
 }
 
 int TRT_GUEST_ABI st_rs_FileExists(void*, const char* pchFile) {
@@ -3585,14 +3741,21 @@ i32 TRT_GUEST_ABI st_rs_GetFileSize(void*, const char* pchFile) {
   int is_dir = 0;
   u64 sz = 0;
   if (trt_vfs_stat(host, &is_dir, &sz) == 0 && !is_dir) {
-    return sz > (u64)kSteamCloudMaxBytes ? kSteamCloudMaxBytes : (i32)sz;
+    return sz > 0x7FFFFFFFull ? 0x7FFFFFFF : (i32)sz;
   }
   return 0;
 }
 
-i64 TRT_GUEST_ABI st_rs_GetFileTimestamp(void* self, const char* pchFile) {
-  if (!st_rs_FileExists(self, pchFile)) return 0;
-  return (i64)time(nullptr);
+i64 TRT_GUEST_ABI st_rs_GetFileTimestamp(void*, const char* pchFile) {
+  std::lock_guard<std::mutex> lk(g_steam_rs_mu);
+  char norm[260], host[512];
+  if (rs_resolve_host(pchFile, 0, norm, sizeof(norm), host, sizeof(host)) != 0)
+    return 0;
+  struct stat st;
+  if (stat(host, &st) != 0) return 0;
+  // The file's real modification time (previously "now", which made
+  // every save look freshly written and broke newest-save selection).
+  return (i64)st.st_mtime;
 }
 
 i32 TRT_GUEST_ABI st_rs_GetFileCount(void*) {
@@ -3617,7 +3780,7 @@ const char* TRT_GUEST_ABI st_rs_GetFileNameAndSize(void*, int iFile,
   if (pnSize) {
     if (rs_resolve_host(s_name_ret, 0, nullptr, 0, host, sizeof(host)) == 0 &&
         trt_vfs_stat(host, &is_dir, &sz) == 0 && !is_dir) {
-      *pnSize = sz > (u64)kSteamCloudMaxBytes ? kSteamCloudMaxBytes : (int)sz;
+      *pnSize = sz > 0x7FFFFFFFull ? 0x7FFFFFFF : (int)sz;
     } else {
       *pnSize = 0;
     }
@@ -3626,22 +3789,14 @@ const char* TRT_GUEST_ABI st_rs_GetFileNameAndSize(void*, int iFile,
 }
 
 int TRT_GUEST_ABI st_rs_GetQuota(void*, u64* total, u64* avail) {
-  const u64 cap = 100ULL * 1024ULL * 1024ULL;
-  u64 used = 0;
+  u64 used;
   {
     std::lock_guard<std::mutex> lk(g_steam_rs_mu);
-    rs_load_index_locked();
-    for (int i = 0; i < g_steam_rs_count; ++i) {
-      char host[512];
-      int is_dir = 0;
-      u64 sz = 0;
-      if (rs_resolve_host(g_steam_rs_names[i], 0, nullptr, 0, host, sizeof(host)) == 0 &&
-          trt_vfs_stat(host, &is_dir, &sz) == 0 && !is_dir)
-        used += sz;
-    }
+    used = rs_used_bytes_locked();
   }
-  if (total) *total = cap;
-  if (avail) *avail = used >= cap ? 0 : cap - used;
+  if (total) *total = kSteamCloudQuotaBytes;
+  if (avail)
+    *avail = used >= kSteamCloudQuotaBytes ? 0 : kSteamCloudQuotaBytes - used;
   return 1;
 }
 
@@ -3796,7 +3951,10 @@ int TRT_GUEST_ABI st_rs_GetSyncPlatforms(void*, const char* pchFile) {
 int TRT_GUEST_ABI st_rs_BeginFileWriteBatch(void*) { return 1; }
 int TRT_GUEST_ABI st_rs_EndFileWriteBatch(void*) { return 1; }
 
-int TRT_GUEST_ABI st_rs_IsCloudEnabledForAccount(void*) { return 1; }
+// No Steam account cloud exists here (even signed in, nothing syncs to
+// Valve), so account cloud is honestly disabled. IsCloudEnabledForApp
+// below is the local cloud-save storage toggle titles gate FileWrite on.
+int TRT_GUEST_ABI st_rs_IsCloudEnabledForAccount(void*) { return 0; }
 int TRT_GUEST_ABI st_rs_IsCloudEnabledForApp(void*) {
   return g_steam_cloud_enabled;
 }
@@ -4456,7 +4614,7 @@ static int TRT_GUEST_ABI steam_apps_is_timed_trial(void*, u32* allowed, u32* pla
   return 2;
 }
 static int TRT_GUEST_ABI steam_user_b_logged_on(void*) {
-  return g_initialized ? 1 : 0;
+  return (g_initialized && g_signed_in) ? 1 : 0;
 }
 static u64 TRT_GUEST_ABI steam_user_get_steam_id(void*) {
   return trt_SteamAPI_GetSteamID();
@@ -4483,13 +4641,19 @@ static const char* TRT_GUEST_ABI steam_available_languages(void) {
   return "english";
 }
 static int TRT_GUEST_ABI steam_friends_get_persona_state(void*) {
-  return g_initialized ? 1 : 0;
+  return (g_initialized && g_signed_in) ? 1 : 0;
 }
 static const char* TRT_GUEST_ABI steam_const_english(void*) { { const char* st_v = "english"; char st_line[192]; snprintf(st_line, sizeof(st_line), "strtrace: SteamAPI_GetSteamUILanguage/GetAvailableGameLanguages(flat) -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); } return "english"; }
-static const char* TRT_GUEST_ABI steam_utils_get_ip_country(void*) { { const char* st_v = "US"; char st_line[192]; snprintf(st_line, sizeof(st_line), "strtrace: SteamAPI_ISteamUtils_GetIPCountry(flat) -> ptr=%p \"%.128s\"", (const void*)st_v, st_v); trt_core_log(st_line); } return "US"; }
+static const char* TRT_GUEST_ABI steam_utils_get_ip_country(void*) {
+  return "";  // unknown offline, not an invented country
+}
 static unsigned char TRT_GUEST_ABI steam_utils_get_battery(void*) { return 255; }
-static u32 TRT_GUEST_ABI steam_utils_get_server_time(void*) { return 1700000000u; }
-static int TRT_GUEST_ABI steam_utils_get_universe(void*) { return 1; }
+static u32 TRT_GUEST_ABI steam_utils_get_server_time(void*) {
+  return (u32)time(nullptr);  // local clock; no Steam server reachable
+}
+static int TRT_GUEST_ABI steam_utils_get_universe(void*) {
+  return g_signed_in ? 1 : 0;
+}
 static u32 TRT_GUEST_ABI steam_apps_get_install_dir(void*, u32 app_id,
                                                     char* pchFolder, u32 cap) {
   return steam_fill_install_dir(app_id, pchFolder, cap, "SteamAPI_ISteamApps_GetAppInstallDir(flat)");
@@ -8996,14 +9160,13 @@ const char* TRT_GUEST_ABI st_rs_GetLocalFileChange(void* self, i32 iFile, void* 
 
 
 int TRT_GUEST_ABI st_userstats_GetUserAchievementAndUnlockTime(void* self, u64 steamIDUser, const char* pchName, void* pbAchieved, void* punUnlockTime) {
-  (void)self;
-  (void)steamIDUser;
-  (void)pchName;
-  (void)pbAchieved;
-  (void)punUnlockTime;
-  if (pbAchieved) *(u8*)pbAchieved = 0;
-  if (punUnlockTime) *(u32*)punUnlockTime = 0;
-  return 0;
+  if (!steam_is_self_id(steamIDUser)) {
+    if (pbAchieved) *(u8*)pbAchieved = 0;
+    if (punUnlockTime) *(u32*)punUnlockTime = 0;
+    return 0;
+  }
+  return st_userstats_GetAchievementAndUnlockTime(
+      self, pchName, (u8*)pbAchieved, (u32*)punUnlockTime);
 }
 
 
