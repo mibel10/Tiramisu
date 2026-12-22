@@ -28,7 +28,7 @@ inline constexpr size_t k_telemetry_max_progress = 16;
 inline constexpr size_t k_telemetry_max_last_events = 10;
 inline constexpr size_t k_telemetry_max_exc_seen = 12;
 inline constexpr size_t k_telemetry_max_loaded_modules = 48;
-inline constexpr size_t k_telemetry_max_exit_gpa = 8;  // e127log: exit-GPA tail
+inline constexpr size_t k_telemetry_max_exit_gpa = 32;  // e127log: failed GPA/load/delay ring tail
 inline constexpr size_t k_telemetry_max_backtrace = 16;
 inline constexpr size_t k_telemetry_max_settings_bytes = 512;
 
@@ -45,6 +45,8 @@ struct telemetry_crash_input {
   std::string fault_module;
   std::string fault_offset;
   std::string fault_addr;  // raw exception address, hex (never dereferenced)
+  std::string fault_access;  // AV access "r|w|x:0xADDR[@mod+0xoff]" (ExceptionInformation[1])
+  std::string fault_regs;    // faulting-thread GPRs "rip=.. rsp=.. ..." hex
   uint32_t thread_id = 0;
   std::string fault_thread;  // "guest" | "worker" | "host"
   std::string engine;
@@ -67,6 +69,8 @@ struct telemetry_launch_input {
   std::string fault_module;
   std::string fault_offset;
   std::string fault_addr;  // raw exception address, hex (never dereferenced)
+  std::string fault_access;  // AV access "r|w|x:0xADDR[@mod+0xoff]" (ExceptionInformation[1])
+  std::string fault_regs;    // faulting-thread GPRs, launch record ("rip=.. rsp=.. ...")
   uint32_t thread_id = 0;
   std::string fault_thread;  // "guest" | "worker" | "host"
   std::string exit_caller;   // for guest_exit: who called ExitProcess, resolved

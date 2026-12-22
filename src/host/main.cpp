@@ -1099,13 +1099,31 @@ static int capture_fault_stack(const CONTEXT* initial, DWORD64* frames, int cap)
 // last_events by the caller before checkpoint_outcome ships the record.
 static DWORD64 g_launch_fault_frames[16] = {};
 static int g_launch_fault_frame_count = 0;
+// POD snapshot of the faulting access + registers (formatted into
+// telemetry after the filter returns; no allocation in the filter).
+static bool g_launch_fault_has_access = false;
+static ULONG_PTR g_launch_fault_access_kind = 0;
+static uintptr_t g_launch_fault_access_addr = 0;
+static CONTEXT g_launch_fault_context{};
+static bool g_launch_fault_has_context = false;
 static int launch_seh_filter(EXCEPTION_POINTERS* ep, u32* code_out, uintptr_t* addr_out) {
   if (ep && ep->ExceptionRecord) {
     if (code_out) *code_out = static_cast<u32>(ep->ExceptionRecord->ExceptionCode);
     if (addr_out) *addr_out = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
     g_launch_fault_frame_count = 0;
+    g_launch_fault_has_access =
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        ep->ExceptionRecord->NumberParameters >= 2;
+    if (g_launch_fault_has_access) {
+      g_launch_fault_access_kind = ep->ExceptionRecord->ExceptionInformation[0];
+      g_launch_fault_access_addr =
+          static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+    }
+    g_launch_fault_has_context = false;
     if (ep->ContextRecord &&
         ep->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) {
+      g_launch_fault_context = *ep->ContextRecord;
+      g_launch_fault_has_context = true;
       g_launch_fault_frame_count =
           capture_fault_stack(ep->ContextRecord, g_launch_fault_frames, 16);
     }
@@ -1188,6 +1206,10 @@ static bool describe_fault_pc_parts(uintptr_t pc, char* mod_out, size_t mod_cap,
                                     bool resolve_guest);
 
 std::string g_exit_caller_pending;
+// Fault access/regs captured at the fault site, consumed by
+// checkpoint_outcome into the launch record (same pattern as above).
+std::string g_fault_access_pending;
+std::string g_fault_regs_pending;
 
 
 // A previous session whose checkpoint never concluded means the host died
@@ -1264,6 +1286,8 @@ void checkpoint_outcome(longan::launch_outcome outcome, uint32_t code, uintptr_t
       }
       tin.thread_id = tid;
       tin.fault_thread = thread_role;
+      tin.fault_access = g_fault_access_pending;
+      tin.fault_regs = g_fault_regs_pending;
       tin.exit_caller = g_exit_caller_pending;
       g_exit_caller_pending.clear();
       if (frames && frame_count > 0) {
@@ -1284,6 +1308,8 @@ void checkpoint_outcome(longan::launch_outcome outcome, uint32_t code, uintptr_t
     } else {
       longan::telemetry_purge_queue(g_local_state);
     }
+    g_fault_access_pending.clear();
+    g_fault_regs_pending.clear();
   }
 }
 std::atomic<bool> g_guest_stop_req{false};
@@ -1507,6 +1533,69 @@ static void note_fault_frames(u32 code, const DWORD64* frames, int count) {
   }
 }
 
+// Balatro-class guest AVs (lua51+0x55ec0, 26 records) shipped with RIP
+// only: no accessed address, no registers, so no offline fix was
+// specifiable. Format both for telemetry: fault_access names the access
+// kind + target (resolved to module+offset when it lands in an image, so
+// null+offset vs wild pointer vs freed-page is visible at a glance) and
+// fault_regs carries the faulting thread's GPRs. The access also rides
+// last_events as a priority fault:acc= event, which the ingest allowlist
+// already accepts, in case the new top-level keys are dropped server-side.
+static std::string format_fault_access(ULONG_PTR kind, uintptr_t addr) {
+  char buf[224];
+  const char* k = kind == 0 ? "r" : kind == 1 ? "w" : kind == 8 ? "x" : "?";
+  char leaf[96] = {};
+  char off[32] = {};
+  if (addr && describe_fault_pc_parts(addr, nullptr, 0, off, sizeof(off),
+                                      nullptr, 0, leaf, sizeof(leaf)) &&
+      leaf[0] && strcmp(leaf, "unknown") != 0) {
+    snprintf(buf, sizeof(buf), "%s:0x%llx@%.64s+%s", k,
+             static_cast<unsigned long long>(addr), leaf, off);
+  } else {
+    snprintf(buf, sizeof(buf), "%s:0x%llx", k,
+             static_cast<unsigned long long>(addr));
+  }
+  return buf;
+}
+
+static std::string format_fault_regs(const CONTEXT& c) {
+  char buf[448];
+  snprintf(buf, sizeof(buf),
+           "rip=%llx rsp=%llx rbp=%llx rax=%llx rbx=%llx rcx=%llx rdx=%llx "
+           "rsi=%llx rdi=%llx r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx "
+           "r13=%llx r14=%llx r15=%llx",
+           (unsigned long long)c.Rip, (unsigned long long)c.Rsp,
+           (unsigned long long)c.Rbp, (unsigned long long)c.Rax,
+           (unsigned long long)c.Rbx, (unsigned long long)c.Rcx,
+           (unsigned long long)c.Rdx, (unsigned long long)c.Rsi,
+           (unsigned long long)c.Rdi, (unsigned long long)c.R8,
+           (unsigned long long)c.R9, (unsigned long long)c.R10,
+           (unsigned long long)c.R11, (unsigned long long)c.R12,
+           (unsigned long long)c.R13, (unsigned long long)c.R14,
+           (unsigned long long)c.R15);
+  return buf;
+}
+
+// Stage access/regs for checkpoint_outcome + note the fault:acc= event.
+// Call BEFORE checkpoint_outcome ships the launch record.
+static void note_fault_access_regs(bool has_access, ULONG_PTR kind,
+                                   uintptr_t addr, const CONTEXT* ctx) {
+  if (has_access) {
+    g_fault_access_pending = format_fault_access(kind, addr);
+    std::string ev = "fault:acc=" + g_fault_access_pending;
+    if (ev.size() > 72) ev.resize(72);
+    longan::telemetry_note_event(ev);
+  }
+  if (ctx) g_fault_regs_pending = format_fault_regs(*ctx);
+}
+
+static void note_launch_fault_access_regs() {
+  note_fault_access_regs(g_launch_fault_has_access, g_launch_fault_access_kind,
+                         g_launch_fault_access_addr,
+                         g_launch_fault_has_context ? &g_launch_fault_context
+                                                     : nullptr);
+}
+
 // Keep unwind faults in this frame, separate from the primary guest filter.
 __declspec(noinline) static int capture_fault_stack(const CONTEXT* initial, DWORD64* frames, int cap) {
   ULONG_PTR stack_low = 0, stack_high = 0;
@@ -1664,6 +1753,13 @@ static void report_guest_fault(const guest_fault_snapshot& fault) {
                    reinterpret_cast<uintptr_t>(record.ExceptionAddress)));
       tci.fault_addr = t_addr;
     }
+    if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        record.NumberParameters >= 2) {
+      tci.fault_access = format_fault_access(
+          record.ExceptionInformation[0],
+          static_cast<uintptr_t>(record.ExceptionInformation[1]));
+    }
+    if (fault.has_context) tci.fault_regs = format_fault_regs(fault.context);
     tci.thread_id = fault.tid;
     tci.fault_thread = "guest";
     for (int i = 0; i < fault.frame_count && tci.backtrace.size() < longan::k_telemetry_max_backtrace; ++i) {
@@ -1705,9 +1801,20 @@ int call_guest_seh(trt_image* img, u64* out_rc, DWORD* out_ex) {
   } __except (guest_seh_filter(GetExceptionInformation(), &fault)) {
     *out_ex = GetExceptionCode();
   }
-  if (fault.has_record)
+  if (fault.has_record) {
     note_fault_frames(static_cast<u32>(fault.record.ExceptionCode),
                       fault.frames, fault.frame_count);
+    note_fault_access_regs(
+        fault.record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+            fault.record.NumberParameters >= 2,
+        fault.record.NumberParameters >= 1
+            ? fault.record.ExceptionInformation[0]
+            : 0,
+        fault.record.NumberParameters >= 2
+            ? static_cast<uintptr_t>(fault.record.ExceptionInformation[1])
+            : 0,
+        fault.has_context ? &fault.context : nullptr);
+  }
   checkpoint_outcome(longan::launch_outcome::guest_fault, *out_ex,
                      fault.has_record
                          ? reinterpret_cast<uintptr_t>(fault.record.ExceptionAddress)
@@ -2638,6 +2745,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       longan::log_line(errline);
       note_fault_frames(map_seh_code, g_launch_fault_frames,
                         g_launch_fault_frame_count);
+      note_launch_fault_access_regs();
       char map_fault_mod[128]{};
       describe_fault_pc_parts(map_seh_addr, map_fault_mod, sizeof(map_fault_mod),
                               nullptr, 0, nullptr, 0);
@@ -2743,6 +2851,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       }
       note_fault_frames(run_seh_code, g_launch_fault_frames,
                         g_launch_fault_frame_count);
+      note_launch_fault_access_regs();
       char run_fault_mod[128]{};
       describe_fault_pc_parts(run_seh_addr, run_fault_mod, sizeof(run_fault_mod),
                               nullptr, 0, nullptr, 0);
@@ -7118,6 +7227,19 @@ static LONG WINAPI host_unhandled_filter(EXCEPTION_POINTERS* ep) {
     note_fault_frames(static_cast<u32>(ep->ExceptionRecord->ExceptionCode),
                       frames, count);
   }
+  note_fault_access_regs(
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+            ep->ExceptionRecord->NumberParameters >= 2,
+        ep->ExceptionRecord->NumberParameters >= 1
+            ? ep->ExceptionRecord->ExceptionInformation[0]
+            : 0,
+        ep->ExceptionRecord->NumberParameters >= 2
+            ? static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1])
+            : 0,
+        ep->ContextRecord &&
+                ep->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW
+            ? ep->ContextRecord
+            : nullptr);
   checkpoint_outcome(longan::launch_outcome::host_fault, ep->ExceptionRecord->ExceptionCode,
                      reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress),
                      static_cast<uint32_t>(GetCurrentThreadId()), "host");

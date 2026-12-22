@@ -367,8 +367,10 @@ struct telemetry_record_fields {
   std::string last_api;
   std::string guard_hit;
   std::string exit_caller;
-  std::vector<std::string> exit_gpa;  // e127log: failed GPA tail at exit
+  std::vector<std::string> exit_gpa;  // e127log: failed GPA/load/delay tail at exit
   std::string fault_addr;
+  std::string fault_access;
+  std::string fault_regs;
   std::string fault_thread;
   uint32_t thread_id = 0;
   std::vector<std::string> loaded_modules;
@@ -429,6 +431,9 @@ std::string sanitize_short_field(std::string_view raw, size_t max_len) {
 // server's field allowlist; the server silently drops keys it does not know.
 // The server now accepts exit_gpa and launch_id. Older reports can lack
 // either field. Coordinate future key changes with the ingest allowlist.
+// fault_access and fault_regs (2026-12-22 instrumentation) still need the
+// allowlist update; until it lands, the access address also rides the
+// allowlisted last_events as a priority "fault:acc=" event (main.cpp).
 std::string serialize_record_raw(const telemetry_record_fields& r) {
   std::string json;
   json.reserve(768 + (r.missing_apis.size() + r.missing_imports.size() +
@@ -455,6 +460,12 @@ std::string serialize_record_raw(const telemetry_record_fields& r) {
   json += ",\"fault_module\":\""; json += json_escape(r.fault_module); json += '"';
   json += ",\"fault_offset\":\""; json += json_escape(r.fault_offset); json += '"';
   json += ",\"fault_addr\":\"";   json += json_escape(r.fault_addr);   json += '"';
+  if (!r.fault_access.empty()) {
+    json += ",\"fault_access\":\""; json += json_escape(r.fault_access); json += '"';
+  }
+  if (!r.fault_regs.empty()) {
+    json += ",\"fault_regs\":\""; json += json_escape(r.fault_regs); json += '"';
+  }
   json += ",\"fault_thread\":\""; json += json_escape(r.fault_thread); json += '"';
   json += ",\"last_api\":\"";     json += json_escape(r.last_api);     json += '"';
   json += ",\"guard_hit\":\"";    json += json_escape(r.guard_hit);    json += '"';
@@ -1117,7 +1128,7 @@ std::string telemetry_session_last_api() {
 // e127log: the bridge's failed-GetProcAddress ring at record time. The
 // record is written inside the exit trap, while bridge state is alive.
 std::vector<std::string> telemetry_session_exit_gpa() {
-  char buf[8 * 128];
+  char buf[32 * 128];
   const int n = trt_telemetry_failed_gpa_tail(buf, static_cast<int>(sizeof(buf)));
   std::vector<std::string> out;
   if (n <= 0) return out;
@@ -1712,6 +1723,8 @@ bool telemetry_record_crash(const std::string& local_state, bool opted_in,
     r.fault_module = in.fault_module;
     r.fault_offset = in.fault_offset;
     r.fault_addr = sanitize_api_name(in.fault_addr);
+    r.fault_access = sanitize_short_field(in.fault_access, 160);
+    r.fault_regs = sanitize_short_field(in.fault_regs, 512);
     r.thread_id = in.thread_id;
     r.fault_thread = sanitize_api_name(in.fault_thread);
     r.phase = telemetry_phase_name(in.phase);
@@ -1812,6 +1825,8 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
       r.fault_offset = sanitize_api_name(in.fault_offset);
     }
     r.fault_addr = sanitize_api_name(in.fault_addr);
+    r.fault_access = sanitize_short_field(in.fault_access, 160);
+    r.fault_regs = sanitize_short_field(in.fault_regs, 512);
     r.thread_id = in.thread_id;
     r.fault_thread = sanitize_api_name(in.fault_thread);
     r.exit_caller = sanitize_api_name(in.exit_caller);

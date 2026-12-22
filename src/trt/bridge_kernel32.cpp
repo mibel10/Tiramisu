@@ -3724,9 +3724,25 @@ static void* load_library_impl(const u16* path, u32 flags) {
   return trt_images_handle(img);
 }
 
+// e127log: a failed LoadLibrary is exit-127 evidence (Unity propagates
+// ERROR_MOD_NOT_FOUND/PROC_NOT_FOUND as its exit code). Record leaf name +
+// the error load_library_impl set, interleaved with failed-GPA entries so
+// the exit tail shows which failure came last. Leaf only: no guest paths
+// in telemetry.
+static void record_failed_load(const u16* path, u32 err) {
+  char utf8[256];
+  const char* leaf = "(null)";
+  if (path && trt_utf16_to_utf8(path, utf8, sizeof(utf8)) == 0 && utf8[0])
+    leaf = path_basename(utf8);
+  char entry[160];
+  snprintf(entry, sizeof(entry), "load:%.96s:err=%u", leaf, err);
+  trt_failed_gpa_record(entry);
+}
+
 void* TRT_STDCALL trt_LoadLibraryW(const u16* path) {
   gap_trace_record("LoadLibraryW");
   void* h = load_library_impl(path, 0);
+  if (!h) record_failed_load(path, err_for_current_thread());
   static u32 s_llw_log = 0;
   // Failures always log (a missing DLL after 64 calls is still news);
   // the cap bounds only the success chatter.
@@ -3738,6 +3754,7 @@ void* TRT_STDCALL trt_LoadLibraryExW(const u16* path, void* file, u32 flags) {
   gap_trace_record("LoadLibraryExW");
   (void)file;
   void* h = load_library_impl(path, flags);
+  if (!h) record_failed_load(path, err_for_current_thread());
   { char st_u8[136]; char st_line[320]; const char* st_n = "(null)"; if (path) { if (trt_utf16_to_utf8(path, st_u8, sizeof(st_u8)) == 0) st_n = st_u8; else st_n = "(unconvertible)"; } if (h) snprintf(st_line, sizeof(st_line), "modtrace: LoadLibraryExW -> \"%s\" flags=0x%x handle=%p", st_n, flags, h); else snprintf(st_line, sizeof(st_line), "modtrace: LoadLibraryExW -> \"%s\" flags=0x%x handle=NULL", st_n, flags); trt_core_log(st_line); }
   return h;
 }
@@ -5283,7 +5300,7 @@ extern "C" const char* trt_telemetry_last_api(void) {
 void trt_exit_diag_format(char* out, size_t cap, u32 code, u64 caller,
                           const char* last_api, const char* gpa_tail) {
   if (!out || cap < 2) return;
-  char joined[384];
+  char joined[1024];
   joined[0] = '\0';
   if (gpa_tail && *gpa_tail) {
     size_t used = 0;
@@ -5351,10 +5368,10 @@ void trt_telemetry_reset_guest_dbg(void) {
 }
 
 static void log_exit_diag(u32 code, u64 caller) {
-  char gpa_buf[8 * 128];
+  char gpa_buf[32 * 128];
   const int gpa_n = trt_telemetry_failed_gpa_tail(gpa_buf, (int)sizeof(gpa_buf));
   if (code == 0 && gpa_n == 0) return;
-  char line[640];
+  char line[1280];
   trt_exit_diag_format(line, sizeof(line), code, caller,
                        trt_telemetry_last_api(), gpa_buf);
   boot_log(line);
@@ -9726,13 +9743,18 @@ u64 g_gap_seq = 0;        // total records (seq of the last entry)
 u64 g_gap_launch_start = 0;
 u64 g_gap_entries = 0;    // non-duplicate entries ever written
 std::mutex g_gap_mu;
-// e127log: last failed GetProcAddress resolutions, same mutex as the gap
-// ring. Entries are "mod!sym" (or "mod!#ord" / "handle=0x...!sym").
-constexpr int k_failed_gpa_n = 8;
+// e127log: last failed dynamic resolutions, same mutex as the gap ring.
+// Entries are "mod!sym" (failed GetProcAddress, or "mod!#ord" /
+// "handle=0x...!sym"), "load:<leaf>:err=<n>" (failed LoadLibrary/Ex) and
+// "delay:<mod>!<sym>" (called delay-load thunk that never resolved).
+// 32 slots, deduplicated with move-to-newest: the exit-127 cluster stayed
+// nameless partly because 8 slots filled with one repeated name
+// (SetSearchPathMode x8) and failed loads/delay-loads were never recorded.
+// Stored oldest-first in [0, g_failed_gpa_count).
+constexpr int k_failed_gpa_n = 32;
 constexpr int k_failed_gpa_entry = 128;
 char g_failed_gpa_ring[k_failed_gpa_n][k_failed_gpa_entry];
-int g_failed_gpa_head = 0;   // next slot to write
-int g_failed_gpa_count = 0;  // entries written, capped at k_failed_gpa_n
+int g_failed_gpa_count = 0;  // live entries, capped at k_failed_gpa_n
 // The thread that presented frame=1 (the main-thread proxy for Ultrapool).
 std::atomic<u32> g_gap_frame1_tid{0};
 // First-sight distinct CVs the frame-1 thread waits on after frame=1.
@@ -9753,7 +9775,6 @@ void gap_trace_begin_launch(void) {
   g_exit_last_error.store(0, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(g_gap_mu);
   g_gap_launch_start = g_gap_seq;
-  g_failed_gpa_head = 0;
   g_failed_gpa_count = 0;
 }
 
@@ -9793,14 +9814,29 @@ void gap_trace_record(const char* name) {
   if (g_gap_entries < (u64)k_gap_ring_n) ++g_gap_entries;
 }
 
-// e127log: record one failed GetProcAddress resolution ("mod!sym").
+// e127log: record one failed dynamic resolution (see ring comment above).
+// move-to-newest dedupe: a repeat refreshes recency instead of eating a
+// slot, so the tail names the distinct failures nearest the exit.
 void trt_failed_gpa_record(const char* entry) {
   if (!entry || !*entry) return;
+  char clean[k_failed_gpa_entry];
+  snprintf(clean, sizeof(clean), "%s", entry);
   std::lock_guard<std::mutex> lk(g_gap_mu);
-  char* slot = g_failed_gpa_ring[g_failed_gpa_head];
-  snprintf(slot, k_failed_gpa_entry, "%s", entry);
-  g_failed_gpa_head = (g_failed_gpa_head + 1) % k_failed_gpa_n;
-  if (g_failed_gpa_count < k_failed_gpa_n) ++g_failed_gpa_count;
+  for (int i = 0; i < g_failed_gpa_count; ++i) {
+    if (strcmp(g_failed_gpa_ring[i], clean) == 0) {
+      memmove(g_failed_gpa_ring[i], g_failed_gpa_ring[i + 1],
+              (size_t)(g_failed_gpa_count - i - 1) * k_failed_gpa_entry);
+      --g_failed_gpa_count;
+      break;
+    }
+  }
+  if (g_failed_gpa_count == k_failed_gpa_n) {
+    memmove(g_failed_gpa_ring[0], g_failed_gpa_ring[1],
+            (size_t)(k_failed_gpa_n - 1) * k_failed_gpa_entry);
+    --g_failed_gpa_count;
+  }
+  snprintf(g_failed_gpa_ring[g_failed_gpa_count++], k_failed_gpa_entry, "%s",
+           clean);
 }
 
 // e127log: dump the failed-GPA ring oldest-first, newline-separated.
@@ -9811,9 +9847,7 @@ extern "C" int trt_telemetry_failed_gpa_tail(char* buf, int cap) {
   int n = 0;
   size_t used = 0;
   for (int i = 0; i < g_failed_gpa_count; ++i) {
-    const int idx = (g_failed_gpa_head - g_failed_gpa_count + i +
-                     2 * k_failed_gpa_n) % k_failed_gpa_n;
-    const char* e = g_failed_gpa_ring[idx];
+    const char* e = g_failed_gpa_ring[i];
     const size_t len = strlen(e);
     if (used + len + 2 > static_cast<size_t>(cap)) break;
     memcpy(buf + used, e, len);
