@@ -8,6 +8,7 @@
 // trt_user32_dc_*); the per-DC "selected object" state lives there.
 #include "bridge_gdi.h"
 #include "bridge_opengl32.h"
+#include "codepage.h"  // fonts-ime-locale stage1
 #include "bridge_user32.h"
 #include "gdi_raster.h"
 #include "input.h"
@@ -106,6 +107,178 @@ int obj_alloc(u32 type) {
     }
   }
   return -1;
+}
+
+// ---- font registry: the actual font set (fonts-ime-locale stage2) ---------------------------------
+// The rasterizer (gdi_raster.cpp) draws ONE embedded face: an 8x16
+// DejaVu Sans Mono-derived coverage font covering U+0020..U+007E and
+// U+00A0..U+00FF (gdi_font8x16.h); anything else draws a hollow box.
+// Enumeration, GetTextFace and tmCharSet must say exactly that, plus any
+// family a game really added with AddFontResource/AddFontMemResourceEx
+// (parsed from the sfnt name table). A requested face that is not in the
+// set falls back to the embedded face and the substitution is NAMED in
+// the log once per face -- the old code enumerated nothing (callbacks
+// never fired, return 1) while GetTextFace echoed the requested name,
+// so a game could neither discover nor verify the font it got.
+struct font_face_entry {
+  std::string family;   // UTF-8
+  std::string style;    // "Regular", "Bold", ...
+  std::string source;   // guest path / "memory:<handle>" / "embedded"
+  u8 charset = 0;       // ANSI_CHARSET
+  u8 pitch_family = 0x31;  // FIXED_PITCH | FF_MODERN
+  u32 font_type = 1;    // RASTER_FONTTYPE; added sfnt = TRUETYPE (4)
+  bool enumerable = true;
+  int refcount = 1;
+};
+std::mutex g_font_mu;
+std::vector<font_face_entry> g_font_faces;
+std::vector<std::string> g_font_fallback_named;
+
+const char* k_embedded_family = "DejaVu Sans Mono";
+
+void font_registry_init_locked() {
+  if (!g_font_faces.empty()) return;
+  font_face_entry e;
+  e.family = k_embedded_family;
+  e.style = "Regular";
+  e.source = "embedded";
+  e.charset = 0;              // ANSI_CHARSET: Latin-1 coverage only
+  e.pitch_family = 0x31;      // FIXED_PITCH | FF_MODERN (monospace cell)
+  e.font_type = 1;            // RASTER_FONTTYPE (bitmap coverage font)
+  e.enumerable = true;
+  e.refcount = 1;
+  g_font_faces.push_back(e);
+}
+
+std::string font_utf16_to_utf8(const u16* w, int max_units) {
+  std::string out;
+  if (!w) return out;
+  for (int i = 0; i < max_units && w[i]; ++i) {
+    u32 c = w[i];
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < max_units &&
+        w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF) {
+      c = 0x10000u + (((c - 0xD800) << 10) | (u32)(w[i + 1] - 0xDC00));
+      ++i;
+    }
+    if (c < 0x80) out.push_back((char)c);
+    else if (c < 0x800) {
+      out.push_back((char)(0xC0 | (c >> 6)));
+      out.push_back((char)(0x80 | (c & 0x3F)));
+    } else if (c < 0x10000) {
+      out.push_back((char)(0xE0 | (c >> 12)));
+      out.push_back((char)(0x80 | ((c >> 6) & 0x3F)));
+      out.push_back((char)(0x80 | (c & 0x3F)));
+    } else {
+      out.push_back((char)(0xF0 | (c >> 18)));
+      out.push_back((char)(0x80 | ((c >> 12) & 0x3F)));
+      out.push_back((char)(0x80 | ((c >> 6) & 0x3F)));
+      out.push_back((char)(0x80 | (c & 0x3F)));
+    }
+  }
+  return out;
+}
+
+bool font_ieq(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    char ca = a[i], cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+// Index into g_font_faces for a requested family (exact, or
+// "Family Style"), or -1. Caller holds g_font_mu.
+int font_find_locked(const std::string& family) {
+  font_registry_init_locked();
+  if (family.empty()) return 0;
+  for (size_t i = 0; i < g_font_faces.size(); ++i) {
+    if (font_ieq(g_font_faces[i].family, family)) return (int)i;
+    const std::string full = g_font_faces[i].family + " " +
+                             g_font_faces[i].style;
+    if (font_ieq(full, family)) return (int)i;
+  }
+  return -1;
+}
+
+// Resolve a requested LOGFONT face to the physical entry that will
+// render it, naming the substitution once per missing face.
+font_face_entry font_resolve_face(const std::string& requested,
+                                  u8 requested_charset) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  font_registry_init_locked();
+  const int idx = font_find_locked(requested);
+  if (idx >= 0) return g_font_faces[(size_t)idx];
+  bool named = false;
+  for (const auto& n : g_font_fallback_named)
+    if (font_ieq(n, requested)) named = true;
+  if (!named) {
+    g_font_fallback_named.push_back(requested);
+    char line[256];
+    snprintf(line, sizeof(line),
+             "gdi32: font fallback: '%s' (charset %u) is not installed -> "
+             "'%s' embedded Latin-1 face renders it (unsupported "
+             "scripts draw boxes)",
+             requested.c_str(), (unsigned)requested_charset,
+             k_embedded_family);
+    log_line(line);
+  }
+  return g_font_faces[0];
+}
+
+std::vector<font_face_entry> font_snapshot() {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  font_registry_init_locked();
+  return g_font_faces;
+}
+
+// Register (or refcount) an added family. Returns fonts registered.
+int font_register_added(const std::string& family, const std::string& style,
+                        const std::string& source, u8 charset,
+                        bool enumerable) {
+  if (family.empty()) return 0;
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  font_registry_init_locked();
+  for (auto& e : g_font_faces) {
+    if (font_ieq(e.family, family) && font_ieq(e.source, source)) {
+      ++e.refcount;
+      return 1;
+    }
+  }
+  font_face_entry e;
+  e.family = family;
+  e.style = style.empty() ? "Regular" : style;
+  e.source = source;
+  e.charset = charset;
+  e.pitch_family = 0x22;  // VARIABLE_PITCH | FF_SWISS claim of a real sfnt;
+                          // cell metrics still come from the LOGFONT cell
+  e.font_type = 4;        // TRUETYPE_FONTTYPE
+  e.enumerable = enumerable;
+  e.refcount = 1;
+  g_font_faces.push_back(e);
+  return 1;
+}
+
+// Drop one reference to every family from `source`. Returns families
+// whose refcount reached zero (removed), or -1 when source is unknown.
+int font_unregister_source(const std::string& source) {
+  std::lock_guard<std::mutex> lk(g_font_mu);
+  font_registry_init_locked();
+  int removed = 0;
+  bool known = false;
+  for (size_t i = 1; i < g_font_faces.size();) {  // [0] is embedded
+    if (!font_ieq(g_font_faces[i].source, source)) { ++i; continue; }
+    known = true;
+    if (--g_font_faces[i].refcount <= 0) {
+      g_font_faces.erase(g_font_faces.begin() + (long)i);
+      ++removed;
+    } else {
+      ++i;
+    }
+  }
+  return known ? removed : -1;
 }
 
 // ---- regions: exact rectilinear algebra ----------------------------------
@@ -1819,6 +1992,11 @@ void* TRT_GUEST_ABI trt_CreateFontIndirectW(const void* logfont) {
   }
   g_objs[slot].size = LF_BYTES;
   memcpy(g_objs[slot].data, lf, LF_BYTES);
+  {
+    const std::string req =
+        font_utf16_to_utf8((const u16*)(lf + 28), 32);
+    if (!req.empty()) (void)font_resolve_face(req, lf[23]);
+  }
   void* h = make_handle(slot);
   char line[128];
   snprintf(line, sizeof(line),
@@ -1834,7 +2012,10 @@ void* TRT_GUEST_ABI trt_CreateFontIndirectA(const void* logfont) {
   memcpy(lfw, logfont, 28);
   const char* face = (const char*)logfont + 28;
   u16* wface = (u16*)(lfw + 28);
-  for (int i = 0; i < 31 && face[i]; ++i) wface[i] = (u16)(u8)face[i];
+  char face_z[33] = {};
+  memcpy(face_z, face, 32);
+  if (trt_cp_mb_to_wide(0 /*CP_ACP*/, 0, face_z, -1, wface, 32) <= 0)
+    for (int i = 0; i < 31 && face[i]; ++i) wface[i] = (u16)(u8)face[i];
   return trt_CreateFontIndirectW(lfw);
 }
 
@@ -1844,15 +2025,27 @@ void* TRT_GUEST_ABI trt_CreateFontW(int cHeight, int cWidth, int cEscapement,
                                     u32 iCharSet, u32 iOutPrecision,
                                     u32 iClipPrecision, u32 iQuality,
                                     u32 iPitchAndFamily, const u16* pszFaceName) {
-  (void)bItalic; (void)bUnderline; (void)bStrikeOut; (void)iCharSet;
-  (void)iOutPrecision; (void)iClipPrecision; (void)iQuality;
-  (void)iPitchAndFamily; (void)pszFaceName;
+  // Every field is stored: the old version dropped face name, italic/
+  // underline/strikeout, charset and pitch, so GetObject/GetTextFace/
+  // metrics all described a different font than the caller asked for.
   u8 lfw[LF_BYTES] = {};
   *(i32*)(lfw + 0) = cHeight;
   *(i32*)(lfw + 4) = cWidth;
   *(i32*)(lfw + 8) = cEscapement;
   *(i32*)(lfw + 12) = cOrientation;
   *(i32*)(lfw + 16) = cWeight;
+  lfw[20] = bItalic ? 1 : 0;
+  lfw[21] = bUnderline ? 1 : 0;
+  lfw[22] = bStrikeOut ? 1 : 0;
+  lfw[23] = (u8)iCharSet;
+  lfw[24] = (u8)iOutPrecision;
+  lfw[25] = (u8)iClipPrecision;
+  lfw[26] = (u8)iQuality;
+  lfw[27] = (u8)iPitchAndFamily;
+  if (pszFaceName) {
+    u16* face = (u16*)(lfw + 28);
+    for (int i = 0; i < 31 && pszFaceName[i]; ++i) face[i] = pszFaceName[i];
+  }
   return trt_CreateFontIndirectW(lfw);
 }
 
@@ -1862,11 +2055,20 @@ void* TRT_GUEST_ABI trt_CreateFontA(int cHeight, int cWidth, int cEscapement,
                                     u32 iCharSet, u32 iOutPrecision,
                                     u32 iClipPrecision, u32 iQuality,
                                     u32 iPitchAndFamily, const char* pszFaceName) {
-  (void)pszFaceName;
+  // Face name decodes through the ANSI codepage (DBCS-safe), not bytes.
+  u16 wface[32] = {};
+  if (pszFaceName && pszFaceName[0]) {
+    const int n = trt_cp_mb_to_wide(0 /*CP_ACP*/, 0, pszFaceName, -1,
+                                    wface, 32);
+    if (n <= 0) {  // overlong/invalid: byte-wise truncation, still named
+      for (int i = 0; i < 31 && pszFaceName[i]; ++i)
+        wface[i] = (u16)(u8)pszFaceName[i];
+    }
+  }
   return trt_CreateFontW(cHeight, cWidth, cEscapement, cOrientation, cWeight,
                          bItalic, bUnderline, bStrikeOut, iCharSet,
                          iOutPrecision, iClipPrecision, iQuality,
-                         iPitchAndFamily, nullptr);
+                         iPitchAndFamily, pszFaceName ? wface : nullptr);
 }
 
 void* TRT_GUEST_ABI trt_CreateSolidBrush(u32 color) {
@@ -2823,11 +3025,14 @@ struct gdi_font_metrics {
   i32 descent;
   i32 ave_w;
   i32 max_w;
-  u32 charset;
+  u32 charset;       // PHYSICAL charset (embedded face: ANSI), not requested
+  i32 weight;
+  u8 pitch_family;   // physical lfPitchAndFamily
   bool italic;
   bool underline;
   bool strikeout;
-};
+  std::string face;  // physical family that renders this DC's text
+};  // fonts-ime-locale stage1b
 
 // The font a DC measures/draws with is the FONT selection, never whatever
 // object was selected most recently (a brush selection must not change text).
@@ -2838,17 +3043,20 @@ void* dc_font(void* hdc) {
 }
 
 static void gdi_metrics(void* hdc, gdi_font_metrics* m) {
-  i32 lf_height = 0, lf_width = 0;
+  i32 lf_height = 0, lf_width = 0, lf_weight = 0;
   u32 charset = 0;
   bool italic = false, underline = false, strikeout = false;
+  std::string requested;
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)dc_font(hdc));
   if (o && o->type == TRT_GDI_OBJ_FONT) {
     memcpy(&lf_height, o->data, 4);
     memcpy(&lf_width, o->data + 4, 4);
+    memcpy(&lf_weight, o->data + 16, 4);
     charset = o->data[23];  // lfCharSet
     italic = o->data[20] != 0;
     underline = o->data[21] != 0;
     strikeout = o->data[22] != 0;
+    requested = font_utf16_to_utf8((const u16*)(o->data + 28), 32);
   }
   i32 h = lf_height < 0 ? -lf_height : lf_height;
   if (h <= 0) h = 16;         // stock SYSTEM_FONT cell
@@ -2857,8 +3065,20 @@ static void gdi_metrics(void* hdc, gdi_font_metrics* m) {
   m->ascent = (h * 13) / 16;
   m->descent = h - m->ascent;
   m->ave_w = lf_width > 0 ? lf_width : (h + 1) / 2;
-  m->max_w = m->ave_w * 2;
-  m->charset = charset;
+  // The rasterizer advances every glyph by exactly ave_w (monospace
+  // cell, gdi_raster::text), so tmMaxCharWidth == tmAveCharWidth. The
+  // old 2*ave_w claim made layout code reserve double-width cells the
+  // painter never used.
+  m->max_w = m->ave_w;
+  // Physical face: requested family if really installed/added, else the
+  // embedded face (named once in the log by font_resolve_face).
+  const font_face_entry phys =
+      requested.empty() ? font_resolve_face(k_embedded_family, 0)
+                        : font_resolve_face(requested, (u8)charset);
+  m->face = phys.family;
+  m->charset = phys.charset;
+  m->pitch_family = phys.pitch_family;
+  m->weight = lf_weight > 0 ? lf_weight : 400;
   m->italic = italic;
   m->underline = underline;
   m->strikeout = strikeout;
@@ -3211,52 +3431,60 @@ int TRT_GUEST_ABI trt_GetObjectA(void* handle, int cap, void* out) {
 
 // Measured from the selected font (see gdi_metrics): a 16 px cell is 8 px per
 // character, a 32 px cell is 16, and a font created with lfWidth uses it.
-static void gdi_size_text(void* hdc, int c, void* psizl) {
+// The rasterizer advances exactly ave_w per character, so extent ==
+// sum(GetCharWidth) == painted pen travel. A NULL string with c > 0 or a
+// negative count is FALSE (the old code measured any c blindly); the A
+// forms count DBCS lead/trail pairs as ONE character under the active
+// codepage, matching how ExtTextOutA decodes them.
+static int gdi_count_chars_a(const char* str, int c) {
+  int chars = 0;
+  for (int i = 0; i < c; ++i) {
+    ++chars;
+    if (trt_cp_lead_byte(0 /*CP_ACP*/, (u8)str[i]) && i + 1 < c) ++i;
+  }
+  return chars;
+}
+static bool gdi_size_text(void* hdc, int chars, void* psizl) {
+  if (!psizl || chars < 0) return false;
   gdi_font_metrics m;
   gdi_metrics(hdc, &m);
   i32* sz = (i32*)psizl;
-  sz[0] = c * m.ave_w;
+  sz[0] = chars * m.ave_w;
   sz[1] = m.height;
+  return true;
 }
 
 int TRT_GUEST_ABI trt_GetTextExtentPoint32W(void* hdc, const u16* lpString,
                                             int c, void* psizl) {
-  (void)lpString;
-  if (!psizl) return 0;
-  gdi_size_text(hdc, c, psizl);
-  return 1;
+  if (c < 0 || (c > 0 && !lpString)) return 0;
+  return gdi_size_text(hdc, c, psizl) ? 1 : 0;
 }
 int TRT_GUEST_ABI trt_GetTextExtentPoint32A(void* hdc, const char* lpString,
                                             int c, void* psizl) {
-  (void)lpString;
-  if (!psizl) return 0;
-  gdi_size_text(hdc, c, psizl);
-  return 1;
+  if (c < 0 || (c > 0 && !lpString)) return 0;
+  return gdi_size_text(hdc, lpString ? gdi_count_chars_a(lpString, c) : 0,
+                       psizl) ? 1 : 0;
 }
 int TRT_GUEST_ABI trt_GetTextExtentPointW(void* hdc, const u16* lpString, int c,
                                           void* psizl) {
-  (void)lpString;
-  if (!psizl) return 0;
-  gdi_size_text(hdc, c, psizl);
-  return 1;
+  return trt_GetTextExtentPoint32W(hdc, lpString, c, psizl);
 }
 int TRT_GUEST_ABI trt_GetTextExtentPointA(void* hdc, const char* lpString, int c,
                                           void* psizl) {
-  (void)lpString;
-  if (!psizl) return 0;
-  gdi_size_text(hdc, c, psizl);
-  return 1;
+  return trt_GetTextExtentPoint32A(hdc, lpString, c, psizl);
 }
 
 // GetTextExtentExPoint*: fills the per-character extent array, the count that
 // fits inside maxExtent, and the FULL string extent in psizl (real GDI leaves
-// psizl unclipped, which is what apps use to size the scroll area).
-static int gdi_extent_ex(void* hdc, int c, i32 max_extent, i32* fit,
+// psizl unclipped, which is what apps use to size the scroll area). dx[i] is
+// the cumulative extent through character i, consistent with GetCharWidth.
+static int gdi_extent_ex(void* hdc, int chars, i32 max_extent, i32* fit,
                          i32* dx, void* psizl) {
+  if (chars < 0) return 0;
   gdi_font_metrics m;
   gdi_metrics(hdc, &m);
   int n_fit = 0;
-  for (int i = 0; i < c; ++i) {
+  for (int i = 0; i < chars; ++i) {
     const i32 upto = (i + 1) * m.ave_w;
     if (dx) dx[i] = upto;
     if (upto <= max_extent) n_fit = i + 1;
@@ -3264,7 +3492,7 @@ static int gdi_extent_ex(void* hdc, int c, i32 max_extent, i32* fit,
   if (fit) *fit = n_fit;
   if (psizl) {
     i32* sz = (i32*)psizl;
-    sz[0] = c * m.ave_w;
+    sz[0] = chars * m.ave_w;
     sz[1] = m.height;
   }
   return 1;
@@ -3273,20 +3501,23 @@ static int gdi_extent_ex(void* hdc, int c, i32 max_extent, i32* fit,
 int TRT_GUEST_ABI trt_GetTextExtentExPointW(void* hdc, const u16* lpString, int c,
                                             i32 max_extent, i32* lpnFit,
                                             i32* lpnDx, void* psizl) {
-  (void)lpString;
+  if (c < 0 || (c > 0 && !lpString)) return 0;
   return gdi_extent_ex(hdc, c, max_extent, lpnFit, lpnDx, psizl);
 }
 int TRT_GUEST_ABI trt_GetTextExtentExPointA(void* hdc, const char* lpString, int c,
                                             i32 max_extent, i32* lpnFit,
                                             i32* lpnDx, void* psizl) {
-  (void)lpString;
-  return gdi_extent_ex(hdc, c, max_extent, lpnFit, lpnDx, psizl);
+  if (c < 0 || (c > 0 && !lpString)) return 0;
+  // dx is per CHARACTER for DBCS too, so count pairs once.
+  return gdi_extent_ex(hdc, lpString ? gdi_count_chars_a(lpString, c) : 0,
+                       max_extent, lpnFit, lpnDx, psizl);
 }
 
 // GetCharWidth*: one advance per character in [first, last].
 static int gdi_char_widths(void* hdc, u32 first, u32 last, i32* buf) {
   if (!buf) return 0;
   if (last < first) return 0;
+  if (last - first > 0xFFFFu) return 0;  // no font has >64K glyph slots
   gdi_font_metrics m;
   gdi_metrics(hdc, &m);
   for (u32 ch = first; ch <= last; ++ch) buf[ch - first] = m.ave_w;
@@ -3330,56 +3561,124 @@ int TRT_GUEST_ABI trt_GetCharABCWidthsFloatA(void* hdc, u32 first, u32 last,
   return gdi_abc_float(hdc, first, last, (float*)out);
 }
 
-// GetTextMetrics*: TEXTMETRICW is 60 bytes, TEXTMETRICA 56. The leading
-// i32 fields are identical; tmCharSet is the last byte.
-static void gdi_fill_text_metrics(void* hdc, void* lptm, size_t bytes,
-                                  size_t charset_off) {
+// GetTextMetrics*: TEXTMETRICW is 60 bytes, TEXTMETRICA 56. Layout:
+// 11 LONGs (height..digitizedAspectY), then tmFirstChar/tmLastChar/
+// tmDefaultChar/tmBreakChar (WCHAR in W, BYTE in A), then tmItalic,
+// tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet. The old code
+// wrote tmCharSet at the LAST byte (padding) and left weight/first/last/
+// default/break/pitch zero -- a caller reading tmCharSet got ANSI by
+// accident and tmMaxCharWidth double the real advance.
+static void gdi_fill_text_metrics(void* hdc, void* lptm, bool wide) {
   gdi_font_metrics m;
   gdi_metrics(hdc, &m);
+  const size_t bytes = wide ? 60 : 56;
   memset(lptm, 0, bytes);
   i32* tm = (i32*)lptm;
   tm[0] = m.height;       // tmHeight
   tm[1] = m.ascent;       // tmAscent
   tm[2] = m.descent;      // tmDescent
-  tm[3] = 0;              // tmInternalLeading
+  tm[3] = 0;              // tmInternalLeading (cell == em box here)
   tm[4] = 0;              // tmExternalLeading
   tm[5] = m.ave_w;        // tmAveCharWidth
-  tm[6] = m.max_w;        // tmMaxCharWidth
-  ((u8*)lptm)[charset_off] = (u8)m.charset;  // tmCharSet
+  tm[6] = m.max_w;        // tmMaxCharWidth (== ave: monospace cell)
+  tm[7] = m.weight;       // tmWeight
+  tm[8] = 0;              // tmOverhang
+  tm[9] = 96;             // tmDigitizedAspectX
+  tm[10] = 96;            // tmDigitizedAspectY
+  u8* b = (u8*)lptm;
+  if (wide) {
+    *(u16*)(b + 44) = 0x0020;  // tmFirstChar (embedded coverage start)
+    *(u16*)(b + 46) = 0x00FF;  // tmLastChar (Latin-1 end)
+    *(u16*)(b + 48) = 0x003F;  // tmDefaultChar '?'
+    *(u16*)(b + 50) = 0x0020;  // tmBreakChar
+    b[52] = m.italic ? 1 : 0;
+    b[53] = m.underline ? 1 : 0;
+    b[54] = m.strikeout ? 1 : 0;
+    // tmPitchAndFamily: TMPF_FIXED_PITCH bit is INVERTED (set means
+    // variable); family is the high nibble of lfPitchAndFamily.
+    b[55] = (u8)((m.pitch_family & 0xF0u) |
+                 ((m.pitch_family & 0x03u) == 2 ? 0x01u : 0x00u));
+    b[56] = (u8)m.charset;     // tmCharSet (physical)
+  } else {
+    b[44] = 0x20;
+    b[45] = 0xFF;
+    b[46] = 0x3F;
+    b[47] = 0x20;
+    b[48] = m.italic ? 1 : 0;
+    b[49] = m.underline ? 1 : 0;
+    b[50] = m.strikeout ? 1 : 0;
+    b[51] = (u8)((m.pitch_family & 0xF0u) |
+                 ((m.pitch_family & 0x03u) == 2 ? 0x01u : 0x00u));
+    b[52] = (u8)m.charset;
+  }
 }
 
 int TRT_GUEST_ABI trt_GetTextMetricsW(void* hdc, void* lptm) {
   if (!lptm) return 0;
-  gdi_fill_text_metrics(hdc, lptm, 60, 59);
+  gdi_fill_text_metrics(hdc, lptm, true);
   return 1;
 }
 int TRT_GUEST_ABI trt_GetTextMetricsA(void* hdc, void* lptm) {
   if (!lptm) return 0;
-  gdi_fill_text_metrics(hdc, lptm, 56, 55);
+  gdi_fill_text_metrics(hdc, lptm, false);
   return 1;
 }
 
 // GetCharacterPlacementW: fills GCP_RESULTSW fields the caller provided.
 // Layout (x64, 64 bytes): lStructSize(4+4 pad), lpOutString, lpOrder, lpDx,
-// lpCaretPos, lpClass, lpGlyphs, nGlyphs(4), nMaxFit(4).
+// lpCaretPos, lpClass, lpGlyphs, nGlyphs(4), nMaxFit(4). The embedded
+// face is LTR Latin-1 with no shaping: order is identity, class is
+// GCPCLASS_LATIN (1) for covered chars and GCPCLASS_LATINNUMBER-free
+// neutral (0) otherwise, glyphs are the embedded glyph slots (0xFFFF
+// for uncovered). Scripts needing shaping (Arabic/Hebrew/Indic/Thai)
+// are NOT shaped -- named in the log, identity order returned.
 int TRT_GUEST_ABI trt_GetCharacterPlacementW(void* hdc, const u16* lpString,
                                              int nCount, int nMaxExtent,
                                              void* lpResults, u32 flags) {
-  (void)lpString; (void)flags;
-  if (!lpResults) return 0;
+  (void)flags;
+  if (!lpResults || nCount < 0 || (nCount > 0 && !lpString)) return 0;
   gdi_font_metrics m;
   gdi_metrics(hdc, &m);
   u8* r = (u8*)lpResults;
-  void* lp_dx = *(void**)(r + 24);
-  void* lp_caret = *(void**)(r + 32);
-  if (lp_dx) {
-    for (int i = 0; i < nCount; ++i) ((i32*)lp_dx)[i] = (i + 1) * m.ave_w;
+  u16* lp_out = *(u16**)(r + 8);
+  u32* lp_order = *(u32**)(r + 16);
+  i32* lp_dx = *(i32**)(r + 24);
+  i32* lp_caret = *(i32**)(r + 32);
+  u8* lp_class = *(u8**)(r + 40);
+  u16* lp_glyphs = *(u16**)(r + 48);
+  bool needs_shaping = false;
+  for (int i = 0; i < nCount; ++i) {
+    const u16 ch = lpString[i];
+    if (lp_out) lp_out[i] = ch;
+    if (lp_order) lp_order[i] = (u32)i;
+    if (lp_dx) lp_dx[i] = (i + 1) * m.ave_w;
+    if (lp_caret) lp_caret[i] = i * m.ave_w;
+    const bool covered = (ch >= 0x20 && ch <= 0x7E) ||
+                         (ch >= 0xA0 && ch <= 0xFF);
+    if (lp_class) lp_class[i] = covered ? 1 : 0;  // GCPCLASS_LATIN / neutral
+    if (lp_glyphs) {
+      // Embedded glyph slot: 0x20..0x7E -> 0..94, 0xA0..0xFF -> 95..190.
+      lp_glyphs[i] = (ch >= 0x20 && ch <= 0x7E) ? (u16)(ch - 0x20)
+                     : (ch >= 0xA0 && ch <= 0xFF) ? (u16)(95 + ch - 0xA0)
+                                                  : (u16)0xFFFF;
+    }
+    if ((ch >= 0x0590 && ch <= 0x08FF) ||  // Hebrew/Arabic
+        (ch >= 0x0900 && ch <= 0x0E7F))    // Indic/Thai
+      needs_shaping = true;
   }
-  if (lp_caret) {
-    for (int i = 0; i < nCount; ++i) ((i32*)lp_caret)[i] = i * m.ave_w;
+  if (needs_shaping) {
+    static bool named = false;
+    if (!named) {
+      named = true;
+      log_line("gdi32: GetCharacterPlacementW: complex-script shaping "
+               "not implemented (identity order, no bidi/reordering)");
+    }
   }
-  int fit = 0;
-  while (fit < nCount && (fit + 1) * m.ave_w <= nMaxExtent) ++fit;
+  int fit = nCount;
+  if (nMaxExtent > 0) {
+    fit = 0;
+    while (fit < nCount && (fit + 1) * m.ave_w <= nMaxExtent) ++fit;
+  }
   *(u32*)(r + 56) = (u32)nCount;  // nGlyphs
   *(i32*)(r + 60) = fit;          // nMaxFit
   return nCount * m.ave_w;
@@ -3644,33 +3943,408 @@ int TRT_GUEST_ABI trt_ExtTextOutA(void* hdc, int x, int y, u32 options,
 int TRT_GUEST_ABI trt_GetOutlineTextMetricsA(void* hdc, u32 cb_size,
                                              void* otm);
 
+// ---- AddFontResource: load a real font file through the VFS -------------
+// The old stubs returned 1 for any non-NULL name, including files that
+// do not exist, and registered nothing -- EnumFontFamilies could never
+// see the font and CreateFont fell back silently. Now the file is
+// resolved through the VFS, parsed as sfnt (TTF/OTF/TTC), and its
+// family name(s) from the 'name' table join the font registry.
+// Glyph rendering still uses the embedded face (no TTF rasterizer in
+// the bridge; named in the log), so metrics stay the LOGFONT cell --
+// but presence, enumeration and fallback are truthful. .fon bitmap
+// fonts and non-sfnt files fail named with 0.
+struct sfnt_face {
+  std::string family;
+  std::string style;
+  u8 charset = 0;
+};
+static u16 sfnt_be16(const u8* b) { return (u16)((b[0] << 8) | b[1]); }
+static u32 sfnt_be32(const u8* b) {
+  return ((u32)b[0] << 24) | ((u32)b[1] << 16) | ((u32)b[2] << 8) | b[3];
+}
+static bool sfnt_parse_one(const u8* d, size_t n, size_t base,
+                           sfnt_face* out) {
+  if (base + 12 > n) return false;
+  const u32 magic = sfnt_be32(d + base);
+  if (magic != 0x00010000u && magic != 0x4F54544Fu /*OTTO*/ &&
+      magic != 0x74727565u /*true*/ && magic != 0x74797031u /*typ1*/)
+    return false;
+  const u16 num_tables = sfnt_be16(d + base + 4);
+  size_t name_off = 0, name_len = 0, os2_off = 0, os2_len = 0;
+  for (u16 i = 0; i < num_tables; ++i) {
+    const size_t rec = base + 12 + (size_t)i * 16;
+    if (rec + 16 > n) return false;
+    const u32 tag = sfnt_be32(d + rec);
+    const u32 off = sfnt_be32(d + rec + 8);
+    const u32 len = sfnt_be32(d + rec + 12);
+    if (tag == 0x6E616D65u /*name*/) { name_off = off; name_len = len; }
+    if (tag == 0x4F532F32u /*OS/2*/) { os2_off = off; os2_len = len; }
+  }
+  if (!name_off || name_off + name_len > n || name_len < 6) return false;
+  const u8* nm = d + name_off;
+  const u16 count = sfnt_be16(nm + 2);
+  const u16 storage = sfnt_be16(nm + 4);
+  std::string family, typo_family, style;
+  int best_family_score = -1, best_typo_score = -1, best_style_score = -1;
+  for (u16 i = 0; i < count; ++i) {
+    const size_t rec = 6 + (size_t)i * 12;
+    if (rec + 12 > name_len) break;
+    const u16 platform = sfnt_be16(nm + rec);
+    const u16 encoding = sfnt_be16(nm + rec + 2);
+    const u16 name_id = sfnt_be16(nm + rec + 6);
+    const u16 len = sfnt_be16(nm + rec + 8);
+    const u16 off = sfnt_be16(nm + rec + 10);
+    if (name_id != 1 && name_id != 2 && name_id != 16) continue;
+    if ((size_t)storage + off + len > name_len) continue;
+    const u8* str = nm + storage + off;
+    std::string val;
+    int score = 0;
+    if ((platform == 3 && (encoding == 1 || encoding == 10)) ||
+        platform == 0) {
+      score = 2;  // UTF-16BE, preferred
+      for (u16 k = 0; k + 1 < len; k += 2) {
+        const u16 c = sfnt_be16(str + k);
+        if (c < 0x80) val.push_back((char)c);
+        else if (c < 0x800) {
+          val.push_back((char)(0xC0 | (c >> 6)));
+          val.push_back((char)(0x80 | (c & 0x3F)));
+        } else {
+          val.push_back((char)(0xE0 | (c >> 12)));
+          val.push_back((char)(0x80 | ((c >> 6) & 0x3F)));
+          val.push_back((char)(0x80 | (c & 0x3F)));
+        }
+      }
+    } else if (platform == 1) {
+      score = 1;  // MacRoman: ASCII subset is exact, high bytes kept raw
+      for (u16 k = 0; k < len; ++k) val.push_back((char)str[k]);
+    } else {
+      continue;
+    }
+    if (val.empty()) continue;
+    if (name_id == 16 && score > best_typo_score) {
+      typo_family = val; best_typo_score = score;
+    } else if (name_id == 1 && score > best_family_score) {
+      family = val; best_family_score = score;
+    } else if (name_id == 2 && score > best_style_score) {
+      style = val; best_style_score = score;
+    }
+  }
+  out->family = !typo_family.empty() ? typo_family : family;
+  out->style = style;
+  if (out->family.empty()) return false;
+  // Charset from OS/2 ulCodePageRange1 (offset 78 in OS/2 v1+).
+  out->charset = 0;
+  if (os2_off && os2_len >= 86 && os2_off + os2_len <= n) {
+    const u32 cpr = sfnt_be32(d + os2_off + 78);
+    struct { int bit; u8 charset; } k_map[] = {
+        {17, 128},  // 932 ShiftJIS
+        {18, 134},  // 936 GB2312
+        {19, 129},  // 949 Hangul
+        {20, 136},  // 950 Big5
+        {2, 204},   // 1251 Russian
+        {1, 238},   // 1250 EastEurope
+        {3, 161},   // 1253 Greek
+        {4, 162},   // 1254 Turkish
+        {5, 177},   // 1255 Hebrew
+        {6, 178},   // 1256 Arabic
+        {7, 186},   // 1257 Baltic
+        {8, 163},   // 1258 Vietnamese
+        {16, 222},  // 874 Thai
+        {0, 0},     // 1252 ANSI
+    };
+    for (auto& e : k_map)
+      if (cpr & (1u << e.bit)) { out->charset = e.charset; break; }
+  }
+  return true;
+}
+static int sfnt_parse_all(const u8* d, size_t n,
+                          std::vector<sfnt_face>* faces) {
+  if (!d || n < 12) return 0;
+  if (sfnt_be32(d) == 0x74746366u /*ttcf*/) {
+    const u32 num = sfnt_be32(d + 8);
+    if (num == 0 || num > 64 || 12 + (size_t)num * 4 > n) return 0;
+    int ok = 0;
+    for (u32 i = 0; i < num; ++i) {
+      sfnt_face f;
+      if (sfnt_parse_one(d, n, sfnt_be32(d + 12 + (size_t)i * 4), &f)) {
+        faces->push_back(f);
+        ++ok;
+      }
+    }
+    return ok;
+  }
+  sfnt_face f;
+  if (!sfnt_parse_one(d, n, 0, &f)) return 0;
+  faces->push_back(f);
+  return 1;
+}
+
+// Resolve + read a guest font file. Relative paths fall back to the
+// host cwd like the metafile path (offline harness).
+static bool font_read_guest_file(const u16* guest, std::vector<u8>* out) {
+  char host[1024];
+  bool resolved =
+      trt_vfs_resolve_utf16_rw(guest, 0, host, sizeof(host)) == 0;
+  if (!resolved) {
+    std::string narrow;
+    for (int i = 0; guest[i]; ++i) {
+      if (guest[i] > 127) return false;
+      narrow.push_back(guest[i] == '\\' ? '/' : (char)guest[i]);
+    }
+    if (narrow.empty() || narrow[0] == '/' ||
+        narrow.find("..") != std::string::npos ||
+        narrow.find(':') != std::string::npos)
+      return false;
+    snprintf(host, sizeof(host), "%s", narrow.c_str());
+  }
+  FILE* f = fopen(host, "rb");
+  if (!f) return false;
+  out->clear();
+  u8 buf[8192];
+  size_t got;
+  while ((got = fread(buf, 1, sizeof(buf), f)) > 0) {
+    out->insert(out->end(), buf, buf + got);
+    if (out->size() > (64u << 20)) { fclose(f); return false; }
+  }
+  fclose(f);
+  return !out->empty();
+}
+
+static int font_add_resource_w(const u16* name, u32 fl) {
+  if (!name || !name[0]) return 0;
+  const std::string guest = font_utf16_to_utf8(name, 512);
+  std::vector<u8> bytes;
+  if (!font_read_guest_file(name, &bytes)) {
+    char line[384];
+    snprintf(line, sizeof(line),
+             "gdi32: AddFontResource('%s') -> 0 (file not found via VFS)",
+             guest.c_str());
+    log_line(line);
+    return 0;
+  }
+  std::vector<sfnt_face> faces;
+  const int n = sfnt_parse_all(bytes.data(), bytes.size(), &faces);
+  if (n == 0) {
+    char line[384];
+    snprintf(line, sizeof(line),
+             "gdi32: AddFontResource('%s') -> 0 (not an sfnt TTF/OTF/TTC "
+             "font; .fon bitmap fonts not implemented)",
+             guest.c_str());
+    log_line(line);
+    return 0;
+  }
+  const bool enumerable = (fl & 0x20u /*FR_NOT_ENUM*/) == 0;
+  int added = 0;
+  for (const auto& f : faces)
+    added += font_register_added(f.family, f.style, guest, f.charset,
+                                 enumerable);
+  char line[512];
+  snprintf(line, sizeof(line),
+           "gdi32: AddFontResource('%s') -> %d font(s), family '%s' "
+           "registered (glyphs render with embedded face; no TTF "
+           "rasterizer)",
+           guest.c_str(), added, faces[0].family.c_str());
+  log_line(line);
+  return added;
+}
+static int font_remove_resource_w(const u16* name) {
+  if (!name || !name[0]) return 0;
+  const std::string guest = font_utf16_to_utf8(name, 512);
+  if (font_unregister_source(guest) < 0) {
+    char line[384];
+    snprintf(line, sizeof(line),
+             "gdi32: RemoveFontResource('%s') -> FALSE (never added)",
+             guest.c_str());
+    log_line(line);
+    return 0;
+  }
+  return 1;
+}
+static bool font_widen_a(const char* name, u16* out, int cap) {
+  if (!name || !name[0]) return false;
+  if (trt_cp_mb_to_wide(0 /*CP_ACP*/, 0, name, -1, out, cap) > 0)
+    return true;
+  int i = 0;
+  for (; name[i] && i + 1 < cap; ++i) out[i] = (u16)(u8)name[i];
+  out[i] = 0;
+  return i > 0;
+}
+
 int TRT_GUEST_ABI trt_AddFontResourceExW(const u16* name, u32 fl, void* res) {
-  (void)name; (void)fl; (void)res;
-  return 1;
+  (void)res;
+  return font_add_resource_w(name, fl);
 }
-int TRT_GUEST_ABI trt_RemoveFontResourceExW(const u16* name, u32 fl, void* pdv) {
-  (void)name; (void)fl; (void)pdv;
-  return 1;
+int TRT_GUEST_ABI trt_RemoveFontResourceExW(const u16* name, u32 fl,
+                                            void* pdv) {
+  (void)fl; (void)pdv;
+  return font_remove_resource_w(name);
 }
-// run108 (Geometry Dash os-fallback): non-Ex font resource forms. Same
-// contract as the ExW pair above: the model font set is fixed, so report
-// one font added/removed; a null name is the only hard failure.
 int TRT_GUEST_ABI trt_AddFontResourceW(const u16* name) {
-  return name ? 1 : 0;
+  return font_add_resource_w(name, 0);
 }
 int TRT_GUEST_ABI trt_RemoveFontResourceW(const u16* name) {
-  return name ? 1 : 0;
+  return font_remove_resource_w(name);
 }
 int TRT_GUEST_ABI trt_AddFontResourceA(const char* name) {
-  return name ? 1 : 0;
+  u16 w[512] = {};
+  return font_widen_a(name, w, 512) ? font_add_resource_w(w, 0) : 0;
 }
 int TRT_GUEST_ABI trt_RemoveFontResourceA(const char* name) {
-  return name ? 1 : 0;
+  u16 w[512] = {};
+  return font_widen_a(name, w, 512) ? font_remove_resource_w(w) : 0;
+}
+
+// ---- EnumFontFamiliesExW: real callbacks over the registry --------------
+// Callback: int CALLBACK(const ENUMLOGFONTEXW*, const NEWTEXTMETRICEXW*,
+// DWORD FontType, LPARAM). Enumeration stops when it returns 0; the
+// API returns the last callback value. Filter: lfFaceName empty = all
+// families; lfCharSet DEFAULT_CHARSET(1) = any charset; pitch/family
+// bits filter when set. FR_NOT_ENUM fonts are skipped.
+static void font_fill_logfont_w(u8* lf, const font_face_entry& e) {
+  memset(lf, 0, LF_BYTES);
+  *(i32*)(lf + 0) = -16;
+  *(i32*)(lf + 16) = 400;
+  lf[23] = e.charset;
+  lf[27] = e.pitch_family;
+  u16* face = (u16*)(lf + 28);
+  // Family is UTF-8; decode for the W struct.
+  int o = 0;
+  for (size_t i = 0; i < e.family.size() && o < 31;) {
+    const u8 c = (u8)e.family[i];
+    u32 cp = c;
+    int len = 1;
+    if ((c & 0xE0) == 0xC0 && i + 1 < e.family.size()) {
+      cp = ((c & 0x1F) << 6) | ((u8)e.family[i + 1] & 0x3F); len = 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < e.family.size()) {
+      cp = ((c & 0x0F) << 12) | (((u8)e.family[i + 1] & 0x3F) << 6) |
+           ((u8)e.family[i + 2] & 0x3F);
+      len = 3;
+    }
+    face[o++] = (u16)(cp <= 0xFFFF ? cp : 0xFFFD);
+    i += (size_t)len;
+  }
+}
+static void font_fill_textmetric_for(u8* tm, bool wide,
+                                     const font_face_entry& e) {
+  // 16px cell metrics, same model as gdi_metrics at lfHeight=-16.
+  memset(tm, 0, wide ? 60 : 56);
+  i32* t = (i32*)tm;
+  t[0] = 16; t[1] = 13; t[2] = 3; t[5] = 8; t[6] = 8; t[7] = 400;
+  t[9] = 96; t[10] = 96;
+  if (wide) {
+    *(u16*)(tm + 44) = 0x20; *(u16*)(tm + 46) = 0xFF;
+    *(u16*)(tm + 48) = 0x3F; *(u16*)(tm + 50) = 0x20;
+    tm[55] = (u8)((e.pitch_family & 0xF0u) |
+                  ((e.pitch_family & 3u) == 2 ? 1u : 0u));
+    tm[56] = e.charset;
+  } else {
+    tm[44] = 0x20; tm[45] = 0xFF; tm[46] = 0x3F; tm[47] = 0x20;
+    tm[51] = (u8)((e.pitch_family & 0xF0u) |
+                  ((e.pitch_family & 3u) == 2 ? 1u : 0u));
+    tm[52] = e.charset;
+  }
+}
+static bool font_enum_match(const font_face_entry& e,
+                            const std::string& want_family, int want_charset,
+                            int want_pitch_family) {
+  if (!e.enumerable) return false;
+  if (!want_family.empty() && !font_ieq(e.family, want_family) &&
+      !font_ieq(e.family + " " + e.style, want_family))
+    return false;
+  if (want_charset >= 0 && want_charset != 1 /*DEFAULT_CHARSET*/ &&
+      e.charset != (u8)want_charset)
+    return false;
+  if (want_pitch_family >= 0) {
+    const int pitch = want_pitch_family & 0x03;
+    if (pitch && (e.pitch_family & 0x03) != pitch) return false;
+    const int fam = want_pitch_family & 0xF0;
+    if (fam && (e.pitch_family & 0xF0) != fam) return false;
+  }
+  return true;
+}
+using font_enum_cb = int (TRT_GUEST_ABI*)(const void*, const void*, u32,
+                                           i64);
+static int font_enum_ex(bool wide, const std::string& want_family,
+                        int want_charset, int want_pitch_family, void* proc,
+                        i64 lparam) {
+  if (!proc) return 0;
+  const std::vector<font_face_entry> faces = font_snapshot();
+  int last = 1;
+  for (const auto& e : faces) {
+    if (!font_enum_match(e, want_family, want_charset, want_pitch_family))
+      continue;
+    // ENUMLOGFONTEXW 348 / A 188; NEWTEXTMETRICEXW 100 / A 96.
+    u8 elf[348] = {};
+    u8 ntm[100] = {};
+    if (wide) {
+      font_fill_logfont_w(elf, e);
+      auto put_w = [](u16* dst, int cap, const std::string& v) {
+        int o = 0;
+        for (size_t i = 0; i < v.size() && o < cap - 1;) {
+          const u8 c = (u8)v[i];
+          u32 cp = c; int len = 1;
+          if ((c & 0xE0) == 0xC0 && i + 1 < v.size()) {
+            cp = ((c & 0x1F) << 6) | ((u8)v[i + 1] & 0x3F); len = 2;
+          } else if ((c & 0xF0) == 0xE0 && i + 2 < v.size()) {
+            cp = ((c & 0x0F) << 12) | (((u8)v[i + 1] & 0x3F) << 6) |
+                 ((u8)v[i + 2] & 0x3F);
+            len = 3;
+          }
+          dst[o++] = (u16)(cp <= 0xFFFF ? cp : 0xFFFD);
+          i += (size_t)len;
+        }
+      };
+      put_w((u16*)(elf + 92), 64, e.family + " " + e.style);  // elfFullName
+      put_w((u16*)(elf + 220), 32, e.style);                  // elfStyle
+      put_w((u16*)(elf + 284), 32,
+            e.charset == 128 ? "Japanese" : "Western");       // elfScript
+      font_fill_textmetric_for(ntm, true, e);
+      *(u32*)(ntm + 60) = 0;      // ntmFlags
+      *(u32*)(ntm + 64) = 2048;   // ntmSizeEM
+      *(u32*)(ntm + 68) = 16;     // ntmCellHeight
+      *(u32*)(ntm + 72) = 8;      // ntmAvgWidth
+      // FONTSIGNATURE at 76: fsUsb[0] bit0 Basic Latin, bit1 Latin-1;
+      // fsCsb[0] bit0 = CP1252.
+      *(u32*)(ntm + 76) = 0x3u;
+      *(u32*)(ntm + 92) = 0x1u;
+    } else {
+      // LOGFONTA 60 + elfFullName[64] + elfStyle[32] + elfScript[32].
+      *(i32*)(elf + 0) = -16;
+      *(i32*)(elf + 16) = 400;
+      elf[23] = e.charset;
+      elf[27] = e.pitch_family;
+      snprintf((char*)elf + 28, 32, "%s", e.family.c_str());
+      snprintf((char*)elf + 60, 64, "%s %s", e.family.c_str(),
+               e.style.c_str());
+      snprintf((char*)elf + 124, 32, "%s", e.style.c_str());
+      snprintf((char*)elf + 156, 32, "%s",
+               e.charset == 128 ? "Japanese" : "Western");
+      font_fill_textmetric_for(ntm, false, e);
+      *(u32*)(ntm + 56) = 0;
+      *(u32*)(ntm + 60) = 2048;
+      *(u32*)(ntm + 64) = 16;
+      *(u32*)(ntm + 68) = 8;
+      *(u32*)(ntm + 72) = 0x3u;
+      *(u32*)(ntm + 88) = 0x1u;
+    }
+    last = ((font_enum_cb)proc)(elf, ntm, e.font_type, lparam);
+    if (last == 0) break;
+  }
+  return last;
 }
 int TRT_GUEST_ABI trt_EnumFontFamiliesExW(void* hdc, void* lpLogfont,
-                                          void* lpProc, i64 lParam, u32 dwFlags) {
-  (void)hdc; (void)lpLogfont; (void)lpProc; (void)lParam; (void)dwFlags;
-  return 1;
+                                          void* lpProc, i64 lParam,
+                                          u32 dwFlags) {
+  (void)hdc; (void)dwFlags;
+  std::string want;
+  int charset = -1, pitch_family = -1;
+  if (lpLogfont) {
+    const u8* lf = (const u8*)lpLogfont;
+    want = font_utf16_to_utf8((const u16*)(lf + 28), 32);
+    charset = lf[23];
+    pitch_family = lf[27];
+  }
+  return font_enum_ex(true, want, charset, pitch_family, lpProc, lParam);
 }
 
 int TRT_GUEST_ABI trt_SelectClipRgn(void* hdc, void* hrgn) {
@@ -7781,38 +8455,118 @@ u32 TRT_GUEST_ABI trt_GetDIBColorTable(void* hdc, u32 start, u32 count,
   return n;
 }
 
-// Glyph indices: the host renders text through its own stack, which indexes by
-// UTF-16 code unit. Returning the input characters is a usable documented
-// identity mapping instead of an invented glyph table.
+// Glyph indices: embedded glyph slots (U+0020..U+007E -> 0..94,
+// U+00A0..U+00FF -> 95..190, matching gdi_font8x16.h). Uncovered code
+// points get the '?' default glyph, or 0xFFFF under
+// GGI_MARK_NONEXISTING_GLYPHS (0x0001). The old identity mapping
+// claimed every code point had a glyph.
 u32 TRT_GUEST_ABI trt_GetGlyphIndicesW(void* hdc, const u16* text, int count,
                                        u16* indices, u32 flags) {
-  (void)hdc; (void)flags;
+  (void)hdc;
   if (!text || !indices || count < 0) return 0xFFFFFFFFu;  // GDI_ERROR
-  for (int i = 0; i < count; ++i) indices[i] = text[i];
+  if (count == 0) {
+    // NULL-terminated form.
+    count = 0;
+    while (text[count]) ++count;
+  }
+  const bool mark = (flags & 0x0001u) != 0;
+  for (int i = 0; i < count; ++i) {
+    const u16 ch = text[i];
+    if (ch >= 0x20 && ch <= 0x7E) indices[i] = (u16)(ch - 0x20);
+    else if (ch >= 0xA0 && ch <= 0xFF) indices[i] = (u16)(95 + ch - 0xA0);
+    else indices[i] = mark ? (u16)0xFFFF : (u16)('?' - 0x20);
+  }
   return (u32)count;
 }
 
-// OUTLINETEXTMETRICW: there is no outline font engine behind the DC, so the
-// structure is zeroed and otmSize is filled as the API requires. A caller that
-// only probes the size (otm == nullptr or cb_size == 0) gets the required size
-// (216 bytes for OUTLINETEXTMETRICW on Win64); one that provides a buffer gets
-// otmSize filled.
-u32 TRT_GUEST_ABI trt_GetOutlineTextMetricsW(void* hdc, u32 cb_size, void* otm) {
-  (void)hdc;
-  constexpr u32 k_otm_size = 216;  // sizeof(OUTLINETEXTMETRICW) on x64
-  if (!otm || cb_size == 0) return k_otm_size;
+// OUTLINETEXTMETRICW/A on x64 is 232 bytes of struct (the old 216 was
+// the x86 size) plus the family/face/style/full name strings the
+// otmp* fields point at BY OFFSET from the struct start. A size query
+// (otm NULL or cb_size 0) returns struct+strings; a buffer that fits
+// the struct but not the strings gets the struct with otmSize set to
+// the bytes written. Metrics come from the same cell model as
+// GetTextMetrics so the two never disagree.
+static u32 gdi_outline_metrics(void* hdc, u32 cb_size, void* otm, bool wide) {
+  constexpr u32 k_struct = 232;
+  gdi_font_metrics m;
+  gdi_metrics(hdc, &m);
+  const std::string style = m.italic ? "Italic" : "Regular";
+  const std::string full = m.face + " " + style;
+  const u32 unit = wide ? 2u : 1u;
+  const u32 str_bytes = (u32)(m.face.size() + 1 + m.face.size() + 1 +
+                              style.size() + 1 + full.size() + 1) * unit;
+  const u32 need = k_struct + str_bytes;
+  if (!otm || cb_size == 0) return need;
   if (cb_size < 4) return 0;
-  const u32 to_write = (cb_size < k_otm_size) ? cb_size : k_otm_size;
+  const u32 to_write = cb_size < need ? cb_size : need;
   memset(otm, 0, to_write);
-  *(u32*)otm = to_write;  // otmSize
+  u8* b = (u8*)otm;
+  *(u32*)b = to_write;  // otmSize
+  if (to_write >= 64) gdi_fill_text_metrics(hdc, b + 4, wide);
+  if (to_write < k_struct) return to_write;
+  // otmfsSelection at 76 (W) / 72 (A): italic 0x01, bold 0x20, regular 0x40.
+  const u32 fs_sel_off = wide ? 76 : 72;
+  *(u32*)(b + fs_sel_off) =
+      (m.italic ? 0x01u : 0u) | (m.weight >= 700 ? 0x20u : 0u) |
+      (!m.italic && m.weight < 700 ? 0x40u : 0u);
+  const u32 base = fs_sel_off + 4;  // otmfsType
+  *(u32*)(b + base) = 0;            // otmfsType (installable embedding)
+  *(i32*)(b + base + 4) = 0;        // otmsCharSlopeRise
+  *(i32*)(b + base + 8) = 1;        // otmsCharSlopeRun
+  *(i32*)(b + base + 12) = m.italic ? -120 : 0;  // otmItalicAngle (tenths)
+  *(u32*)(b + base + 16) = 2048;    // otmEMSquare
+  *(i32*)(b + base + 20) = m.ascent;
+  *(i32*)(b + base + 24) = -m.descent;
+  *(u32*)(b + base + 28) = 0;       // otmLineGap
+  *(u32*)(b + base + 32) = (u32)(m.ascent * 7 / 10);  // otmsCapEmHeight
+  *(u32*)(b + base + 36) = (u32)(m.ascent / 2);       // otmsXHeight
+  i32* box = (i32*)(b + base + 40);  // otmrcFontBox
+  box[0] = 0; box[1] = -m.descent; box[2] = m.ave_w; box[3] = m.ascent;
+  *(i32*)(b + base + 56) = m.ascent;    // otmMacAscent
+  *(i32*)(b + base + 60) = -m.descent;  // otmMacDescent
+  *(u32*)(b + base + 64) = 0;           // otmMacLineGap
+  *(u32*)(b + base + 68) = 8;           // otmusMinimumPPEM
+  // Sub/superscript POINTs at base+72..+104, strikeout/underscore after.
+  i32* pts = (i32*)(b + base + 72);
+  pts[0] = m.ave_w; pts[1] = m.height / 2;   // subscript size
+  pts[2] = 0; pts[3] = -m.descent;           // subscript offset
+  pts[4] = m.ave_w; pts[5] = m.height / 2;   // superscript size
+  pts[6] = 0; pts[7] = m.ascent / 2;         // superscript offset
+  *(u32*)(b + base + 104) = 1;               // otmsStrikeoutSize
+  *(i32*)(b + base + 108) = m.height / 2;    // otmsStrikeoutPosition
+  *(i32*)(b + base + 112) = 1;               // otmsUnderscoreSize
+  *(i32*)(b + base + 116) = -2;              // otmsUnderscorePosition
+  // otmpFamilyName/FaceName/StyleName/FullName at 200/208/216/224:
+  // offsets from struct start, strings appended after the struct.
+  const std::string* strs[4] = {&m.face, &m.face, &style, &full};
+  u32 off = k_struct;
+  for (int i = 0; i < 4; ++i) {
+    *(u64*)(b + 200 + i * 8) = off;
+    if (off < to_write) {
+      const u32 avail = to_write - off;
+      const u32 want = (u32)(strs[i]->size() + 1) * unit;
+      const u32 put = avail < want ? avail : want;
+      if (wide) {
+        for (u32 k = 0; k < put / 2; ++k)
+          *(u16*)(b + off + k * 2) =
+              k < strs[i]->size() ? (u16)(u8)(*strs[i])[k] : (u16)0;
+      } else {
+        memcpy(b + off, strs[i]->c_str(),
+               put < strs[i]->size() + 1 ? put : strs[i]->size() + 1);
+      }
+    }
+    off += (u32)(strs[i]->size() + 1) * unit;
+  }
   return to_write;
 }
-
+u32 TRT_GUEST_ABI trt_GetOutlineTextMetricsW(void* hdc, u32 cb_size,
+                                             void* otm) {
+  return gdi_outline_metrics(hdc, cb_size, otm, true);
+}
 int TRT_GUEST_ABI trt_GetOutlineTextMetricsA(void* hdc, u32 cb_size,
                                              void* otm) {
-  return trt_GetOutlineTextMetricsW(hdc, cb_size, otm);
+  return (int)gdi_outline_metrics(hdc, cb_size, otm, false);
 }
-
 
 // ---- GDI extras & Wine MSIX export completion ----
 struct gdi_xform_state {
@@ -8431,57 +9185,150 @@ static int TRT_GUEST_ABI trt_GetBitmapDimensionEx(void* hbm, void* lpsz) {
 }
 
 // ---- Fonts & Metrics ----
-static void* TRT_GUEST_ABI trt_AddFontMemResourceEx(void* pFileView, u32 cjSize,
-                                                    void* /*pvResrved*/, u32* pNumFonts) {
+static void* TRT_GUEST_ABI trt_AddFontMemResourceEx(void* pFileView,
+                                                    u32 cjSize,
+                                                    void* /*pvResrved*/,
+                                                    u32* pNumFonts) {
+  if (pNumFonts) *pNumFonts = 0;
   if (!pFileView || cjSize == 0) return nullptr;
+  std::vector<sfnt_face> faces;
+  const int n = sfnt_parse_all((const u8*)pFileView, cjSize, &faces);
+  if (n == 0) {
+    log_line("gdi32: AddFontMemResourceEx -> NULL (not an sfnt "
+             "TTF/OTF/TTC font image)");
+    return nullptr;
+  }
   std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
-  u32 h = g_gdi_mem_font_next++;
+  const u32 h = g_gdi_mem_font_next++;
   g_gdi_mem_fonts[h] = cjSize;
-  if (pNumFonts) *pNumFonts = 1u;
+  const std::string source = "memory:" + std::to_string(h);
+  int added = 0;
+  for (const auto& f : faces)
+    added += font_register_added(f.family, f.style, source, f.charset,
+                                 true);
+  if (pNumFonts) *pNumFonts = (u32)added;
+  char line[320];
+  snprintf(line, sizeof(line),
+           "gdi32: AddFontMemResourceEx -> %d font(s), family '%s' "
+           "registered (glyphs render with embedded face)",
+           added, faces[0].family.c_str());
+  log_line(line);
   return (void*)(uintptr_t)h;
 }
 static int TRT_GUEST_ABI trt_RemoveFontMemResourceEx(void* h) {
-  std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
-  return g_gdi_mem_fonts.erase((u32)(uintptr_t)h) > 0 ? 1 : 0;
-}
-static int TRT_GUEST_ABI trt_AddFontResourceExA(const char* name, u32 /*fl*/, void* /*res*/) {
-  return (name && name[0]) ? 1 : 0;
-}
-static int TRT_GUEST_ABI trt_RemoveFontResourceExA(const char* name, u32 /*fl*/, void* /*res*/) {
-  return (name && name[0]) ? 1 : 0;
-}
-static int TRT_GUEST_ABI trt_EnumFontFamiliesA(void* /*hdc*/, const char* /*fam*/,
-                                               void* /*proc*/, i64 /*lparam*/) {
+  {
+    std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
+    if (g_gdi_mem_fonts.erase((u32)(uintptr_t)h) == 0) return 0;
+  }
+  font_unregister_source("memory:" +
+                         std::to_string((u32)(uintptr_t)h));
   return 1;
 }
-static int TRT_GUEST_ABI trt_EnumFontFamiliesW(void* /*hdc*/, const u16* /*fam*/,
-                                               void* /*proc*/, i64 /*lparam*/) {
-  return 1;
+static int TRT_GUEST_ABI trt_AddFontResourceExA(const char* name, u32 fl,
+                                                void* res) {
+  (void)res;
+  u16 w[512] = {};
+  return font_widen_a(name, w, 512) ? font_add_resource_w(w, fl) : 0;
 }
-static int TRT_GUEST_ABI trt_EnumFontFamiliesExA(void* /*hdc*/, void* /*lf*/,
-                                                 void* /*proc*/, i64 /*lparam*/, u32 /*fl*/) {
-  return 1;
+static int TRT_GUEST_ABI trt_RemoveFontResourceExA(const char* name, u32 fl,
+                                                   void* res) {
+  (void)fl; (void)res;
+  u16 w[512] = {};
+  return font_widen_a(name, w, 512) ? font_remove_resource_w(w) : 0;
 }
-static int TRT_GUEST_ABI trt_EnumFontsA(void* /*hdc*/, const char* /*face*/,
-                                        void* /*proc*/, i64 /*lparam*/) {
-  return 1;
+static int TRT_GUEST_ABI trt_EnumFontFamiliesA(void* hdc, const char* fam,
+                                               void* proc, i64 lparam) {
+  (void)hdc;
+  return font_enum_ex(false, fam ? fam : "", -1, -1, proc, lparam);
 }
-static int TRT_GUEST_ABI trt_EnumFontsW(void* /*hdc*/, const u16* /*face*/,
-                                        void* /*proc*/, i64 /*lparam*/) {
-  return 1;
+static int TRT_GUEST_ABI trt_EnumFontFamiliesW(void* hdc, const u16* fam,
+                                               void* proc, i64 lparam) {
+  (void)hdc;
+  return font_enum_ex(true, fam ? font_utf16_to_utf8(fam, 64) : "", -1, -1,
+                      proc, lparam);
+}
+static int TRT_GUEST_ABI trt_EnumFontFamiliesExA(void* hdc, void* lf,
+                                                 void* proc, i64 lparam,
+                                                 u32 fl) {
+  (void)hdc; (void)fl;
+  std::string want;
+  int charset = -1, pitch_family = -1;
+  if (lf) {
+    const u8* b = (const u8*)lf;
+    char face_z[33] = {};
+    memcpy(face_z, b + 28, 32);
+    want = face_z;
+    charset = b[23];
+    pitch_family = b[27];
+  }
+  return font_enum_ex(false, want, charset, pitch_family, proc, lparam);
+}
+// EnumFonts: callback gets LOGFONT + TEXTMETRIC (not the EX structs).
+// NULL face = one entry per family; a named face = its styles.
+static int font_enum_fonts(bool wide, const std::string& want, void* proc,
+                           i64 lparam) {
+  if (!proc) return 0;
+  const std::vector<font_face_entry> faces = font_snapshot();
+  int last = 1;
+  std::vector<std::string> seen_families;
+  for (const auto& e : faces) {
+    if (!font_enum_match(e, want, -1, -1)) continue;
+    if (want.empty()) {
+      bool seen = false;
+      for (const auto& f : seen_families)
+        if (font_ieq(f, e.family)) seen = true;
+      if (seen) continue;
+      seen_families.push_back(e.family);
+    }
+    u8 lf[92] = {};
+    u8 tm[60] = {};
+    if (wide) {
+      font_fill_logfont_w(lf, e);
+      font_fill_textmetric_for(tm, true, e);
+    } else {
+      *(i32*)(lf + 0) = -16;
+      *(i32*)(lf + 16) = 400;
+      lf[23] = e.charset;
+      lf[27] = e.pitch_family;
+      snprintf((char*)lf + 28, 32, "%s", e.family.c_str());
+      font_fill_textmetric_for(tm, false, e);
+    }
+    last = ((font_enum_cb)proc)(lf, tm, e.font_type, lparam);
+    if (last == 0) break;
+  }
+  return last;
+}
+static int TRT_GUEST_ABI trt_EnumFontsA(void* hdc, const char* face,
+                                        void* proc, i64 lparam) {
+  (void)hdc;
+  return font_enum_fonts(false, face ? face : "", proc, lparam);
+}
+static int TRT_GUEST_ABI trt_EnumFontsW(void* hdc, const u16* face,
+                                        void* proc, i64 lparam) {
+  (void)hdc;
+  return font_enum_fonts(true, face ? font_utf16_to_utf8(face, 64) : "",
+                         proc, lparam);
 }
 static u32 TRT_GUEST_ABI trt_GetFontUnicodeRanges(void* hdc, void* lpgs) {
   if (!hdc) return 0;
-  // GLYPHSET: cbThis(4), flAccel(4), cGlyphsSupported(4), cRanges(4), WCRANGE[1](4) = 20 bytes
-  if (!lpgs) return 20u;
+  // GLYPHSET for the embedded face: cbThis, flAccel, cGlyphsSupported,
+  // cRanges, WCRANGE[] {wcLow, cGlyphs}. Coverage is exactly
+  // U+0020..U+007E (95) + U+00A0..U+00FF (96) = 191 glyphs in 2 ranges;
+  // the old answer claimed only Basic Latin. Returns bytes required
+  // when lpgs is NULL or its cbThis is too small.
+  constexpr u32 k_need = 16 + 2 * 4;
+  if (!lpgs) return k_need;
   u8* p = (u8*)lpgs;
-  *(u32*)(p + 0) = 20u;   // cbThis
-  *(u32*)(p + 4) = 0u;    // flAccel
-  *(u32*)(p + 8) = 95u;   // cGlyphsSupported (printable ASCII 0x20..0x7E)
-  *(u32*)(p + 12) = 1u;   // cRanges
-  *(u16*)(p + 16) = 0x20u;// wcLow
-  *(u16*)(p + 18) = 95u;  // cGlyphs
-  return 20u;
+  if (*(u32*)p < k_need && *(u32*)p != 0) return k_need;
+  *(u32*)(p + 0) = k_need;
+  *(u32*)(p + 4) = 0u;     // flAccel (GS_8BIT_INDICES not claimed)
+  *(u32*)(p + 8) = 191u;   // cGlyphsSupported
+  *(u32*)(p + 12) = 2u;    // cRanges
+  *(u16*)(p + 16) = 0x0020u;
+  *(u16*)(p + 18) = 95u;
+  *(u16*)(p + 20) = 0x00A0u;
+  *(u16*)(p + 22) = 96u;
+  return k_need;
 }
 static u32 TRT_GUEST_ABI trt_GetGlyphIndicesA(void* hdc, const char* lpstr, int c,
                                               u16* pgi, u32 fl) {
@@ -8492,37 +9339,41 @@ static u32 TRT_GUEST_ABI trt_GetGlyphIndicesA(void* hdc, const char* lpstr, int 
 }
 static int TRT_GUEST_ABI trt_GetTextFaceW(void* hdc, int c, u16* lpName) {
   if (!hdc) return 0;
-  u16 face[32] = {'S','y','s','t','e','m',0};
-  {
-    std::lock_guard<std::mutex> lk(g_sel_mu);
-    dc_selection* s = dc_sel(hdc, false);
-    if (s && s->font) {
-      gdi_obj* fo = obj_by_handle((u32)(uintptr_t)s->font);
-      if (fo && fo->type == TRT_GDI_OBJ_FONT) {
-        const u16* lf_face = (const u16*)(fo->data + 28);
-        if (lf_face[0] != 0) {
-          memcpy(face, lf_face, 32 * sizeof(u16));
-          face[31] = 0;
-        }
-      }
-    }
-  }
+  // Physical face that renders this DC (fallback named in the log at
+  // CreateFont time). The old code echoed the requested LOGFONT name,
+  // so "Arial" reported Arial while DejaVu glyphs painted.
+  gdi_font_metrics m;
+  gdi_metrics(hdc, &m);
+  u16 face[64] = {};
   int len = 0;
-  while (len < 31 && face[len]) ++len;
-  int needed = len + 1;
+  for (size_t i = 0; i < m.face.size() && len < 63;) {
+    const u8 ch = (u8)m.face[i];
+    u32 cp = ch; int adv = 1;
+    if ((ch & 0xE0) == 0xC0 && i + 1 < m.face.size()) {
+      cp = ((ch & 0x1F) << 6) | ((u8)m.face[i + 1] & 0x3F); adv = 2;
+    } else if ((ch & 0xF0) == 0xE0 && i + 2 < m.face.size()) {
+      cp = ((ch & 0x0F) << 12) | (((u8)m.face[i + 1] & 0x3F) << 6) |
+           ((u8)m.face[i + 2] & 0x3F);
+      adv = 3;
+    }
+    face[len++] = (u16)(cp <= 0xFFFF ? cp : 0xFFFD);
+    i += (size_t)adv;
+  }
+  const int needed = len + 1;
   if (!lpName || c <= 0) return needed;
-  int copy = c < needed ? c : needed;
+  const int copy = c < needed ? c : needed;
   for (int i = 0; i < copy - 1; ++i) lpName[i] = face[i];
   lpName[copy - 1] = 0;
   return copy;
 }
 static int TRT_GUEST_ABI trt_GetTextFaceA(void* hdc, int c, char* lpName) {
-  u16 wbuf[32] = {};
-  int wlen = trt_GetTextFaceW(hdc, 32, wbuf);
+  u16 wbuf[64] = {};
+  const int wlen = trt_GetTextFaceW(hdc, 64, wbuf);
   if (wlen <= 0) return 0;
   if (!lpName || c <= 0) return wlen;
-  int copy = c < wlen ? c : wlen;
-  for (int i = 0; i < copy - 1; ++i) lpName[i] = (char)(wbuf[i] & 0x7Fu);
+  const int copy = c < wlen ? c : wlen;
+  for (int i = 0; i < copy - 1; ++i)
+    lpName[i] = wbuf[i] < 0x80 ? (char)wbuf[i] : '?';
   lpName[copy - 1] = 0;
   return copy;
 }
@@ -8559,14 +9410,10 @@ static u32 TRT_GUEST_ABI trt_GetKerningPairsA(void* /*hdc*/, u32 /*nPairs*/, voi
   return 0u;
 }
 static int TRT_GUEST_ABI trt_GetTextCharset(void* hdc) {
-  if (!hdc) return 0;
-  std::lock_guard<std::mutex> lk(g_sel_mu);
-  dc_selection* s = dc_sel(hdc, false);
-  if (s && s->font) {
-    gdi_obj* fo = obj_by_handle((u32)(uintptr_t)s->font);
-    if (fo && fo->type == TRT_GDI_OBJ_FONT) return (int)fo->data[23];  // lfCharSet
-  }
-  return 0;  // ANSI_CHARSET
+  if (!hdc) return -1;  // DEFAULT_CHARSET on failure
+  gdi_font_metrics m;
+  gdi_metrics(hdc, &m);
+  return (int)m.charset;  // physical (embedded = ANSI_CHARSET)
 }
 static int TRT_GUEST_ABI trt_GetTextCharsetInfo(void* hdc, void* lpSig, u32 /*dwFlags*/) {
   if (!hdc) return -1;
