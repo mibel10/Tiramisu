@@ -7,7 +7,7 @@
 //   - CheckForLauncherAndRestart returns EOS_NoChange (24) so offline titles
 //     continue booting instead of terminating to spawn the Epic launcher.
 //   - NetworkStatus is EOS_NS_Offline (0); online Auth/Connect/Ecom callbacks
-//     complete cleanly with EOS_NoConnection (18) — never fakes ownership.
+//     complete cleanly with EOS_NoConnection (1) — never fakes ownership.
 //   - GetAntiCheatClientInterface returns NULL (anti-cheat is never faked).
 #include "bridge_eos.h"
 #include "thunk.h"
@@ -375,6 +375,160 @@ int TRT_GUEST_ABI eos_ByteArray_ToString(const u8* bytes, u32 len, char* out, u3
   return EOS_Success;
 }
 
+// ---- EOS missing families: honest offline surface ----
+// Lobby/Sessions/P2P/RTC/Stats/Leaderboards/Storage/Presence/Friends/
+// Sanctions/Reports/Mods/CustomInvites/ProgressionSnapshot/KWS plus the
+// Auth/Connect/Ecom/Achievements/UI remainders. There is no Epic backend
+// and no title credentials here, so nothing below fakes online success:
+//   - async ops queue their completion callback (drained on Platform_Tick,
+//     same as Auth/Connect) with EOS_NoConnection in the standard
+//     {ResultCode, ClientData, ...} callback-info layout;
+//   - sync backend ops return EOS_NoConnection; cached-data Copy* returns
+//     EOS_NotFound with *out = NULL; counts are 0; id getters are NULL;
+//   - notify registrations return an id and simply never fire offline;
+//   - local modification/search objects (which the real SDK also creates
+//     without a network) are real magic-checked handles and their setters
+//     accept local configuration, but the terminal async op that would
+//     publish them (Create/Update/Join/Find/SetPresence) still fails with
+//     EOS_NoConnection, so no lobby/session/presence is ever claimed.
+// Anti-cheat is NOT SUPPORTED, plainly: GetAntiCheatClientInterface above
+// returns NULL and no EOS_AntiCheatClient_* exports are registered at all.
+
+void TRT_GUEST_ABI eos_async_fail(void* h, const void* opts, void* client_data,
+                                 void* cb) {
+  (void)h; (void)opts;
+  eos_generic_cb_info info{};
+  info.result_code = EOS_NoConnection;
+  info.client_data = client_data;
+  enqueue_cb(cb, &info, sizeof(info));
+}
+
+u64 TRT_GUEST_ABI eos_notify_add(void* h, const void* opts, void* cd, void* cb) {
+  (void)h; (void)opts; (void)cd; (void)cb;
+  return g_eos_notify_seq.fetch_add(1);
+}
+
+void TRT_GUEST_ABI eos_notify_remove(void* h, u64 id) { (void)h; (void)id; }
+
+u32 TRT_GUEST_ABI eos_count2(void* h, const void* opts) {
+  (void)h; (void)opts;
+  return 0;
+}
+
+void* TRT_GUEST_ABI eos_null2(void* h, const void* opts) {
+  (void)h; (void)opts;
+  return nullptr;
+}
+
+int TRT_GUEST_ABI eos_bool2(void* h, const void* opts) {
+  (void)h; (void)opts;
+  return 0;
+}
+
+int TRT_GUEST_ABI eos_copy_fail3(void* h, const void* opts, void** out) {
+  (void)h; (void)opts;
+  if (!out) return EOS_InvalidParameters;
+  *out = nullptr;
+  return EOS_NotFound;  // nothing is cached while offline
+}
+
+void TRT_GUEST_ABI eos_release_noop1(void* p) {
+  // Info objects are only handed out by a successful Copy*, which never
+  // happens offline; releasing one is a no-op rather than a free of a
+  // pointer we did not allocate.
+  (void)p;
+}
+
+struct eos_local_obj {
+  u32 magic;
+  u32 reserved;
+};
+constexpr u32 k_eos_local_magic = 0x454F534Cu;  // "EOSL"
+
+int TRT_GUEST_ABI eos_create_local3(void* h, const void* opts, void** out) {
+  (void)h; (void)opts;
+  if (!out) return EOS_InvalidParameters;
+  auto* o = static_cast<eos_local_obj*>(calloc(1, sizeof(eos_local_obj)));
+  if (!o) { *out = nullptr; return EOS_NoConnection; }
+  o->magic = k_eos_local_magic;
+  *out = o;
+  return EOS_Success;
+}
+
+void TRT_GUEST_ABI eos_local_release1(void* p) {
+  auto* o = static_cast<eos_local_obj*>(p);
+  if (!o || o->magic != k_eos_local_magic) return;
+  o->magic = 0;
+  free(o);
+}
+
+int TRT_GUEST_ABI eos_sync_fail2(void* h, const void* opts) {
+  (void)h; (void)opts;
+  return EOS_NoConnection;
+}
+
+int TRT_GUEST_ABI eos_local_config2(void* h, const void* opts) {
+  // Local configuration / teardown only (modification setters, relay/port
+  // settings, closing a connection that never opened). Claims no network
+  // state; the op that would use the configuration fails NoConnection.
+  (void)h; (void)opts;
+  return EOS_Success;
+}
+
+int TRT_GUEST_ABI eos_P2P_ReceivePacket(void* h, const void* opts, void* peer,
+                                        void* socket_id, void* channel,
+                                        void* data, u32* len) {
+  (void)h; (void)opts; (void)peer; (void)socket_id; (void)channel; (void)data;
+  if (len) *len = 0;
+  return EOS_NotFound;  // no packet has ever arrived; polling stays honest
+}
+
+int TRT_GUEST_ABI eos_P2P_GetNextReceivedPacketSize(void* h, const void* opts,
+                                                    u32* out_size) {
+  (void)h; (void)opts;
+  if (!out_size) return EOS_InvalidParameters;
+  *out_size = 0;
+  return EOS_NotFound;
+}
+
+int TRT_GUEST_ABI eos_P2P_GetRelayControl(void* h, const void* opts, int* out) {
+  (void)h; (void)opts;
+  if (!out) return EOS_InvalidParameters;
+  *out = 0;  // EOS_RC_NoRelays
+  return EOS_Success;
+}
+
+int TRT_GUEST_ABI eos_P2P_GetPortRange(void* h, const void* opts, u16* port,
+                                       u16* extra) {
+  (void)h; (void)opts;
+  if (port) *port = 0;
+  if (extra) *extra = 0;
+  return EOS_Success;
+}
+
+int TRT_GUEST_ABI eos_P2P_GetNATType(void* h) {
+  (void)h;
+  return 0;  // EOS_NAT_Unknown
+}
+
+int TRT_GUEST_ABI eos_Lobby_GetRTCRoomName(void* h, const void* opts, char* out,
+                                           u32* len) {
+  (void)h; (void)opts;
+  if (out && len && *len > 0) out[0] = '\0';
+  if (len) *len = 0;
+  return EOS_NotFound;  // no lobby, so no RTC room name
+}
+
+void* TRT_GUEST_ABI eos_RTC_GetAudioInterface(void* h) {
+  static eos_iface_handle s_audio{k_eos_magic, EOS_IF_RTC};
+  return h ? static_cast<void*>(&s_audio) : nullptr;
+}
+
+void* TRT_GUEST_ABI eos_RTC_GetDataInterface(void* h) {
+  static eos_iface_handle s_data{k_eos_magic, EOS_IF_RTC};
+  return h ? static_cast<void*>(&s_data) : nullptr;
+}
+
 // ---- GOG Galaxy offline-safe surface (Galaxy64.dll / Galaxy.dll) ----
 void TRT_GUEST_ABI galaxy_Init(const void* opts) {
   (void)opts;
@@ -461,6 +615,345 @@ static const trt_named_fn k_eos_fns[] = {
   {"EOS_EpicAccountId_FromString", (void*)&eos_Id_FromString},
   {"EOS_ProductUserId_FromString", (void*)&eos_Id_FromString},
   {"EOS_ByteArray_ToString", (void*)&eos_ByteArray_ToString},
+  // Auth (remainder) (honest offline)
+  {"EOS_Auth_Logout", (void*)&eos_async_fail},
+  {"EOS_Auth_CopyUserAuthToken", (void*)&eos_copy_fail3},
+  {"EOS_Auth_Token_Release", (void*)&eos_release_noop1},
+  {"EOS_Auth_VerifyUserAuth", (void*)&eos_async_fail},
+  {"EOS_Auth_QueryIdToken", (void*)&eos_async_fail},
+  {"EOS_Auth_CopyIdToken", (void*)&eos_copy_fail3},
+  {"EOS_Auth_IdToken_Release", (void*)&eos_release_noop1},
+  {"EOS_Auth_DeletePersistentAuth", (void*)&eos_async_fail},
+  {"EOS_Auth_LinkAccount", (void*)&eos_async_fail},
+  // Connect (remainder) (honest offline)
+  {"EOS_Connect_CreateUser", (void*)&eos_async_fail},
+  {"EOS_Connect_LinkAccount", (void*)&eos_async_fail},
+  {"EOS_Connect_UnlinkAccount", (void*)&eos_async_fail},
+  {"EOS_Connect_CreateDeviceId", (void*)&eos_async_fail},
+  {"EOS_Connect_DeleteDeviceId", (void*)&eos_async_fail},
+  {"EOS_Connect_QueryExternalAccountMappings", (void*)&eos_async_fail},
+  {"EOS_Connect_GetExternalAccountMappings", (void*)&eos_null2},
+  {"EOS_Connect_QueryProductUserIdMappings", (void*)&eos_async_fail},
+  {"EOS_Connect_GetProductUserExternalAccountCount", (void*)&eos_count2},
+  {"EOS_Connect_CopyProductUserExternalAccountByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Connect_ExternalAccountInfo_Release", (void*)&eos_release_noop1},
+  {"EOS_Connect_CopyProductUserInfo", (void*)&eos_copy_fail3},
+  {"EOS_Connect_ProductUserInfo_Release", (void*)&eos_release_noop1},
+  // Ecom (remainder) (honest offline)
+  {"EOS_Ecom_QueryEntitlements", (void*)&eos_async_fail},
+  {"EOS_Ecom_GetEntitlementsCount", (void*)&eos_count2},
+  {"EOS_Ecom_CopyEntitlementByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Ecom_CopyEntitlementById", (void*)&eos_copy_fail3},
+  {"EOS_Ecom_Entitlement_Release", (void*)&eos_release_noop1},
+  {"EOS_Ecom_QueryEntitlementToken", (void*)&eos_async_fail},
+  {"EOS_Ecom_RedeemEntitlements", (void*)&eos_async_fail},
+  {"EOS_Ecom_QueryOffers", (void*)&eos_async_fail},
+  {"EOS_Ecom_GetOfferCount", (void*)&eos_count2},
+  {"EOS_Ecom_CopyOfferByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Ecom_CopyOfferById", (void*)&eos_copy_fail3},
+  {"EOS_Ecom_CatalogOffer_Release", (void*)&eos_release_noop1},
+  {"EOS_Ecom_GetOfferItemCount", (void*)&eos_count2},
+  {"EOS_Ecom_CopyOfferItemByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Ecom_CatalogItem_Release", (void*)&eos_release_noop1},
+  {"EOS_Ecom_Checkout", (void*)&eos_async_fail},
+  {"EOS_Ecom_CopyTransactionById", (void*)&eos_copy_fail3},
+  {"EOS_Ecom_Transaction_Release", (void*)&eos_release_noop1},
+  {"EOS_Ecom_Transaction_GetEntitlementsCount", (void*)&eos_count2},
+  {"EOS_Ecom_Transaction_CopyEntitlementByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Ecom_QueryOwnershipToken", (void*)&eos_async_fail},
+  // Achievements (remainder) (honest offline)
+  {"EOS_Achievements_QueryPlayerAchievements", (void*)&eos_async_fail},
+  {"EOS_Achievements_UnlockAchievements", (void*)&eos_async_fail},
+  {"EOS_Achievements_CopyAchievementDefinitionV2ByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Achievements_CopyAchievementDefinitionV2ByAchievementId", (void*)&eos_copy_fail3},
+  {"EOS_Achievements_DefinitionV2_Release", (void*)&eos_release_noop1},
+  {"EOS_Achievements_GetPlayerAchievementCount", (void*)&eos_count2},
+  {"EOS_Achievements_CopyPlayerAchievementByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Achievements_PlayerAchievement_Release", (void*)&eos_release_noop1},
+  {"EOS_Achievements_AddNotifyAchievementsUnlockedV2", (void*)&eos_notify_add},
+  {"EOS_Achievements_RemoveNotifyAchievementsUnlockedV2", (void*)&eos_notify_remove},
+  // Stats (honest offline)
+  {"EOS_Stats_IngestStat", (void*)&eos_async_fail},
+  {"EOS_Stats_QueryStats", (void*)&eos_async_fail},
+  {"EOS_Stats_GetStatsCount", (void*)&eos_count2},
+  {"EOS_Stats_CopyStatByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Stats_CopyStatByName", (void*)&eos_copy_fail3},
+  {"EOS_Stats_Stat_Release", (void*)&eos_release_noop1},
+  // Leaderboards (honest offline)
+  {"EOS_Leaderboards_QueryLeaderboardDefinitions", (void*)&eos_async_fail},
+  {"EOS_Leaderboards_GetLeaderboardDefinitionCount", (void*)&eos_count2},
+  {"EOS_Leaderboards_CopyLeaderboardDefinitionByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Leaderboards_Definition_Release", (void*)&eos_release_noop1},
+  {"EOS_Leaderboards_QueryLeaderboardRanks", (void*)&eos_async_fail},
+  {"EOS_Leaderboards_GetLeaderboardRecordCount", (void*)&eos_count2},
+  {"EOS_Leaderboards_CopyLeaderboardRecordByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Leaderboards_CopyLeaderboardRecordByUserId", (void*)&eos_copy_fail3},
+  {"EOS_Leaderboards_LeaderboardRecord_Release", (void*)&eos_release_noop1},
+  {"EOS_Leaderboards_QueryLeaderboardUserScores", (void*)&eos_async_fail},
+  {"EOS_Leaderboards_GetLeaderboardUserScoreCount", (void*)&eos_count2},
+  {"EOS_Leaderboards_CopyLeaderboardUserScoreByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Leaderboards_LeaderboardUserScore_Release", (void*)&eos_release_noop1},
+  // Friends (honest offline)
+  {"EOS_Friends_QueryFriends", (void*)&eos_async_fail},
+  {"EOS_Friends_GetFriendsCount", (void*)&eos_count2},
+  {"EOS_Friends_GetFriendAtIndex", (void*)&eos_null2},
+  {"EOS_Friends_GetStatus", (void*)&eos_bool2},
+  {"EOS_Friends_SendInvite", (void*)&eos_async_fail},
+  {"EOS_Friends_AcceptInvite", (void*)&eos_async_fail},
+  {"EOS_Friends_RejectInvite", (void*)&eos_async_fail},
+  {"EOS_Friends_AddNotifyFriendsUpdate", (void*)&eos_notify_add},
+  {"EOS_Friends_RemoveNotifyFriendsUpdate", (void*)&eos_notify_remove},
+  // UserInfo (honest offline)
+  {"EOS_UserInfo_QueryUserInfo", (void*)&eos_async_fail},
+  {"EOS_UserInfo_CopyUserInfo", (void*)&eos_copy_fail3},
+  {"EOS_UserInfo_Release", (void*)&eos_release_noop1},
+  {"EOS_UserInfo_QueryUserInfoByDisplayName", (void*)&eos_async_fail},
+  {"EOS_UserInfo_GetUserInfoCount", (void*)&eos_count2},
+  {"EOS_UserInfo_CopyUserInfoByIndex", (void*)&eos_copy_fail3},
+  {"EOS_UserInfo_CopyBestDisplayName", (void*)&eos_copy_fail3},
+  {"EOS_UserInfo_BestDisplayName_Release", (void*)&eos_release_noop1},
+  // Presence (honest offline)
+  {"EOS_Presence_QueryPresence", (void*)&eos_async_fail},
+  {"EOS_Presence_HasPresence", (void*)&eos_bool2},
+  {"EOS_Presence_CopyPresence", (void*)&eos_copy_fail3},
+  {"EOS_Presence_Info_Release", (void*)&eos_release_noop1},
+  {"EOS_Presence_CreatePresenceModification", (void*)&eos_create_local3},
+  {"EOS_PresenceModification_SetStatus", (void*)&eos_local_config2},
+  {"EOS_PresenceModification_SetRawRichText", (void*)&eos_local_config2},
+  {"EOS_PresenceModification_SetData", (void*)&eos_local_config2},
+  {"EOS_PresenceModification_DeleteData", (void*)&eos_local_config2},
+  {"EOS_PresenceModification_SetJoinInfo", (void*)&eos_local_config2},
+  {"EOS_PresenceModification_Release", (void*)&eos_local_release1},
+  {"EOS_Presence_SetPresence", (void*)&eos_async_fail},
+  {"EOS_Presence_AddNotifyOnPresenceChanged", (void*)&eos_notify_add},
+  {"EOS_Presence_RemoveNotifyOnPresenceChanged", (void*)&eos_notify_remove},
+  // PlayerDataStorage (honest offline)
+  {"EOS_PlayerDataStorage_QueryFileList", (void*)&eos_async_fail},
+  {"EOS_PlayerDataStorage_GetFileMetadataCount", (void*)&eos_count2},
+  {"EOS_PlayerDataStorage_CopyFileMetadataAtIndex", (void*)&eos_copy_fail3},
+  {"EOS_PlayerDataStorage_CopyFileMetadataByFilename", (void*)&eos_copy_fail3},
+  {"EOS_PlayerDataStorage_FileMetadata_Release", (void*)&eos_release_noop1},
+  {"EOS_PlayerDataStorage_ReadFile", (void*)&eos_async_fail},
+  {"EOS_PlayerDataStorage_WriteFile", (void*)&eos_async_fail},
+  {"EOS_PlayerDataStorage_DuplicateFile", (void*)&eos_async_fail},
+  {"EOS_PlayerDataStorage_DeleteFile", (void*)&eos_async_fail},
+  // TitleStorage (honest offline)
+  {"EOS_TitleStorage_QueryFileList", (void*)&eos_async_fail},
+  {"EOS_TitleStorage_GetFileMetadataCount", (void*)&eos_count2},
+  {"EOS_TitleStorage_CopyFileMetadataAtIndex", (void*)&eos_copy_fail3},
+  {"EOS_TitleStorage_CopyFileMetadataByFilename", (void*)&eos_copy_fail3},
+  {"EOS_TitleStorage_FileMetadata_Release", (void*)&eos_release_noop1},
+  {"EOS_TitleStorage_ReadFile", (void*)&eos_async_fail},
+  {"EOS_TitleStorage_DeleteCache", (void*)&eos_async_fail},
+  // Lobby (honest offline)
+  {"EOS_Lobby_CreateLobby", (void*)&eos_async_fail},
+  {"EOS_Lobby_DestroyLobby", (void*)&eos_async_fail},
+  {"EOS_Lobby_JoinLobby", (void*)&eos_async_fail},
+  {"EOS_Lobby_LeaveLobby", (void*)&eos_async_fail},
+  {"EOS_Lobby_UpdateLobby", (void*)&eos_async_fail},
+  {"EOS_Lobby_PromoteMember", (void*)&eos_async_fail},
+  {"EOS_Lobby_KickMember", (void*)&eos_async_fail},
+  {"EOS_Lobby_HardMuteMember", (void*)&eos_async_fail},
+  {"EOS_Lobby_CreateLobbyModification", (void*)&eos_create_local3},
+  {"EOS_Lobby_CreateLobbySearch", (void*)&eos_create_local3},
+  {"EOS_Lobby_CopyLobbyDetailsHandle", (void*)&eos_copy_fail3},
+  {"EOS_Lobby_IsRTCRoomConnected", (void*)&eos_bool2},
+  {"EOS_LobbyModification_SetBucketId", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_SetMaxMembers", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_SetPermissionLevel", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_SetAllowInvites", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_SetEnableRTCRoom", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_AddAttribute", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_RemoveAttribute", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_AddMemberAttribute", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_RemoveMemberAttribute", (void*)&eos_local_config2},
+  {"EOS_LobbyModification_Release", (void*)&eos_local_release1},
+  {"EOS_LobbySearch_SetLobbyId", (void*)&eos_local_config2},
+  {"EOS_LobbySearch_SetMaxResults", (void*)&eos_local_config2},
+  {"EOS_LobbySearch_SetParameter", (void*)&eos_local_config2},
+  {"EOS_LobbySearch_SetTargetUserId", (void*)&eos_local_config2},
+  {"EOS_LobbySearch_Find", (void*)&eos_async_fail},
+  {"EOS_LobbySearch_GetSearchResultCount", (void*)&eos_count2},
+  {"EOS_LobbySearch_CopySearchResultByIndex", (void*)&eos_copy_fail3},
+  {"EOS_LobbySearch_Release", (void*)&eos_local_release1},
+  {"EOS_LobbyDetails_CopyInfo", (void*)&eos_copy_fail3},
+  {"EOS_LobbyDetails_Info_Release", (void*)&eos_release_noop1},
+  {"EOS_LobbyDetails_GetMemberCount", (void*)&eos_count2},
+  {"EOS_LobbyDetails_GetMemberByIndex", (void*)&eos_null2},
+  {"EOS_LobbyDetails_CopyMemberInfo", (void*)&eos_copy_fail3},
+  {"EOS_LobbyDetails_MemberInfo_Release", (void*)&eos_release_noop1},
+  {"EOS_LobbyDetails_GetLobbyOwner", (void*)&eos_null2},
+  {"EOS_LobbyDetails_GetAttributeCount", (void*)&eos_count2},
+  {"EOS_LobbyDetails_CopyAttributeByIndex", (void*)&eos_copy_fail3},
+  {"EOS_LobbyDetails_CopyAttributeByKey", (void*)&eos_copy_fail3},
+  {"EOS_LobbyDetails_Attribute_Release", (void*)&eos_release_noop1},
+  {"EOS_LobbyDetails_GetMemberAttributeCount", (void*)&eos_count2},
+  {"EOS_LobbyDetails_CopyMemberAttributeByIndex", (void*)&eos_copy_fail3},
+  {"EOS_LobbyDetails_CopyMemberAttributeByKey", (void*)&eos_copy_fail3},
+  {"EOS_LobbyDetails_Release", (void*)&eos_release_noop1},
+  {"EOS_Lobby_AddNotifyLobbyUpdate", (void*)&eos_notify_add},
+  {"EOS_Lobby_RemoveNotifyLobbyUpdate", (void*)&eos_notify_remove},
+  {"EOS_Lobby_AddNotifyLobbyMemberUpdate", (void*)&eos_notify_add},
+  {"EOS_Lobby_RemoveNotifyLobbyMemberUpdate", (void*)&eos_notify_remove},
+  {"EOS_Lobby_AddNotifyLobbyMemberStatusReceived", (void*)&eos_notify_add},
+  {"EOS_Lobby_RemoveNotifyLobbyMemberStatusReceived", (void*)&eos_notify_remove},
+  {"EOS_Lobby_AddNotifyLobbyInviteReceived", (void*)&eos_notify_add},
+  {"EOS_Lobby_RemoveNotifyLobbyInviteReceived", (void*)&eos_notify_remove},
+  {"EOS_Lobby_AddNotifyLobbyInviteAccepted", (void*)&eos_notify_add},
+  {"EOS_Lobby_RemoveNotifyLobbyInviteAccepted", (void*)&eos_notify_remove},
+  {"EOS_Lobby_AddNotifyJoinLobbyAccepted", (void*)&eos_notify_add},
+  {"EOS_Lobby_RemoveNotifyJoinLobbyAccepted", (void*)&eos_notify_remove},
+  {"EOS_Lobby_AddNotifyLeaveLobbyRequested", (void*)&eos_notify_add},
+  {"EOS_Lobby_RemoveNotifyLeaveLobbyRequested", (void*)&eos_notify_remove},
+  // Sessions (honest offline)
+  {"EOS_Sessions_CreateSessionModification", (void*)&eos_create_local3},
+  {"EOS_Sessions_UpdateSession", (void*)&eos_async_fail},
+  {"EOS_Sessions_DestroySession", (void*)&eos_async_fail},
+  {"EOS_Sessions_JoinSession", (void*)&eos_async_fail},
+  {"EOS_Sessions_StartSession", (void*)&eos_async_fail},
+  {"EOS_Sessions_EndSession", (void*)&eos_async_fail},
+  {"EOS_Sessions_RegisterPlayers", (void*)&eos_async_fail},
+  {"EOS_Sessions_UnregisterPlayers", (void*)&eos_async_fail},
+  {"EOS_Sessions_CreateSessionSearch", (void*)&eos_create_local3},
+  {"EOS_Sessions_CopyActiveSessionHandle", (void*)&eos_copy_fail3},
+  {"EOS_Sessions_DumpSessionState", (void*)&eos_sync_fail2},
+  {"EOS_SessionModification_SetSessionId", (void*)&eos_local_config2},
+  {"EOS_SessionModification_SetHostAddress", (void*)&eos_local_config2},
+  {"EOS_SessionModification_SetPermissionLevel", (void*)&eos_local_config2},
+  {"EOS_SessionModification_SetJoinInProgressAllowed", (void*)&eos_local_config2},
+  {"EOS_SessionModification_SetMaxPlayers", (void*)&eos_local_config2},
+  {"EOS_SessionModification_SetSanctionsEnabled", (void*)&eos_local_config2},
+  {"EOS_SessionModification_AddAttribute", (void*)&eos_local_config2},
+  {"EOS_SessionModification_RemoveAttribute", (void*)&eos_local_config2},
+  {"EOS_SessionModification_Release", (void*)&eos_local_release1},
+  {"EOS_SessionSearch_SetSessionId", (void*)&eos_local_config2},
+  {"EOS_SessionSearch_SetMaxResults", (void*)&eos_local_config2},
+  {"EOS_SessionSearch_SetParameter", (void*)&eos_local_config2},
+  {"EOS_SessionSearch_SetTargetUserId", (void*)&eos_local_config2},
+  {"EOS_SessionSearch_Find", (void*)&eos_async_fail},
+  {"EOS_SessionSearch_GetSearchResultCount", (void*)&eos_count2},
+  {"EOS_SessionSearch_CopySearchResultByIndex", (void*)&eos_copy_fail3},
+  {"EOS_SessionSearch_Release", (void*)&eos_local_release1},
+  {"EOS_SessionDetails_CopyInfo", (void*)&eos_copy_fail3},
+  {"EOS_SessionDetails_Info_Release", (void*)&eos_release_noop1},
+  {"EOS_SessionDetails_GetSessionAttributeCount", (void*)&eos_count2},
+  {"EOS_SessionDetails_CopySessionAttributeByIndex", (void*)&eos_copy_fail3},
+  {"EOS_SessionDetails_CopySessionAttributeByKey", (void*)&eos_copy_fail3},
+  {"EOS_SessionDetails_Attribute_Release", (void*)&eos_release_noop1},
+  {"EOS_SessionDetails_Release", (void*)&eos_release_noop1},
+  {"EOS_ActiveSession_CopyInfo", (void*)&eos_copy_fail3},
+  {"EOS_ActiveSession_Info_Release", (void*)&eos_release_noop1},
+  {"EOS_ActiveSession_GetRegisteredPlayerCount", (void*)&eos_count2},
+  {"EOS_ActiveSession_GetRegisteredPlayerByIndex", (void*)&eos_null2},
+  {"EOS_ActiveSession_Release", (void*)&eos_release_noop1},
+  {"EOS_Sessions_AddNotifySessionInviteReceived", (void*)&eos_notify_add},
+  {"EOS_Sessions_RemoveNotifySessionInviteReceived", (void*)&eos_notify_remove},
+  {"EOS_Sessions_AddNotifySessionInviteAccepted", (void*)&eos_notify_add},
+  {"EOS_Sessions_RemoveNotifySessionInviteAccepted", (void*)&eos_notify_remove},
+  {"EOS_Sessions_AddNotifyJoinSessionAccepted", (void*)&eos_notify_add},
+  {"EOS_Sessions_RemoveNotifyJoinSessionAccepted", (void*)&eos_notify_remove},
+  // P2P (honest offline)
+  {"EOS_P2P_SendPacket", (void*)&eos_sync_fail2},
+  {"EOS_P2P_AcceptConnection", (void*)&eos_sync_fail2},
+  {"EOS_P2P_CloseConnection", (void*)&eos_local_config2},
+  {"EOS_P2P_CloseConnections", (void*)&eos_local_config2},
+  {"EOS_P2P_ClearPacketQueue", (void*)&eos_local_config2},
+  {"EOS_P2P_SetRelayControl", (void*)&eos_local_config2},
+  {"EOS_P2P_SetPortRange", (void*)&eos_local_config2},
+  {"EOS_P2P_QueryNATType", (void*)&eos_async_fail},
+  {"EOS_P2P_AddNotifyIncomingPacketQueueFull", (void*)&eos_notify_add},
+  {"EOS_P2P_RemoveNotifyIncomingPacketQueueFull", (void*)&eos_notify_remove},
+  {"EOS_P2P_AddNotifyPeerConnectionRequest", (void*)&eos_notify_add},
+  {"EOS_P2P_RemoveNotifyPeerConnectionRequest", (void*)&eos_notify_remove},
+  {"EOS_P2P_AddNotifyPeerConnectionEstablished", (void*)&eos_notify_add},
+  {"EOS_P2P_RemoveNotifyPeerConnectionEstablished", (void*)&eos_notify_remove},
+  {"EOS_P2P_AddNotifyPeerConnectionInterrupted", (void*)&eos_notify_add},
+  {"EOS_P2P_RemoveNotifyPeerConnectionInterrupted", (void*)&eos_notify_remove},
+  {"EOS_P2P_AddNotifyPeerConnectionClosed", (void*)&eos_notify_add},
+  {"EOS_P2P_RemoveNotifyPeerConnectionClosed", (void*)&eos_notify_remove},
+  // RTC (honest offline)
+  {"EOS_RTC_JoinRoom", (void*)&eos_async_fail},
+  {"EOS_RTC_LeaveRoom", (void*)&eos_async_fail},
+  {"EOS_RTC_BlockParticipant", (void*)&eos_async_fail},
+  {"EOS_RTC_SetSetting", (void*)&eos_local_config2},
+  {"EOS_RTC_AddNotifyDisconnected", (void*)&eos_notify_add},
+  {"EOS_RTC_RemoveNotifyDisconnected", (void*)&eos_notify_remove},
+  {"EOS_RTC_AddNotifyParticipantStatusChanged", (void*)&eos_notify_add},
+  {"EOS_RTC_RemoveNotifyParticipantStatusChanged", (void*)&eos_notify_remove},
+  {"EOS_RTC_AddNotifyRoomStatisticsUpdated", (void*)&eos_notify_add},
+  {"EOS_RTC_RemoveNotifyRoomStatisticsUpdated", (void*)&eos_notify_remove},
+  {"EOS_RTCAudio_AddNotifyAudioBeforeRender", (void*)&eos_notify_add},
+  {"EOS_RTCAudio_RemoveNotifyAudioBeforeRender", (void*)&eos_notify_remove},
+  {"EOS_RTCAudio_AddNotifyAudioBeforeSend", (void*)&eos_notify_add},
+  {"EOS_RTCAudio_RemoveNotifyAudioBeforeSend", (void*)&eos_notify_remove},
+  {"EOS_RTCAudio_AddNotifyAudioDevicesChanged", (void*)&eos_notify_add},
+  {"EOS_RTCAudio_RemoveNotifyAudioDevicesChanged", (void*)&eos_notify_remove},
+  {"EOS_RTCAudio_UpdateReceiving", (void*)&eos_async_fail},
+  {"EOS_RTCAudio_UpdateSending", (void*)&eos_async_fail},
+  {"EOS_RTCAudio_QueryInputDevicesInfo", (void*)&eos_async_fail},
+  {"EOS_RTCAudio_GetInputDevicesCount", (void*)&eos_count2},
+  {"EOS_RTCAudio_CopyInputDeviceInformationByIndex", (void*)&eos_copy_fail3},
+  {"EOS_RTCAudio_InputDeviceInformation_Release", (void*)&eos_release_noop1},
+  {"EOS_RTCAudio_QueryOutputDevicesInfo", (void*)&eos_async_fail},
+  {"EOS_RTCAudio_GetOutputDevicesCount", (void*)&eos_count2},
+  {"EOS_RTCAudio_CopyOutputDeviceInformationByIndex", (void*)&eos_copy_fail3},
+  {"EOS_RTCAudio_OutputDeviceInformation_Release", (void*)&eos_release_noop1},
+  {"EOS_RTCData_AddNotifyDataReceived", (void*)&eos_notify_add},
+  {"EOS_RTCData_RemoveNotifyDataReceived", (void*)&eos_notify_remove},
+  {"EOS_RTCData_SendData", (void*)&eos_async_fail},
+  // Sanctions (honest offline)
+  {"EOS_Sanctions_QueryActivePlayerSanctions", (void*)&eos_async_fail},
+  {"EOS_Sanctions_GetPlayerSanctionCount", (void*)&eos_count2},
+  {"EOS_Sanctions_CopyPlayerSanctionByIndex", (void*)&eos_copy_fail3},
+  {"EOS_Sanctions_PlayerSanction_Release", (void*)&eos_release_noop1},
+  {"EOS_Sanctions_CreatePlayerSanctionAppeal", (void*)&eos_async_fail},
+  // Reports (honest offline)
+  {"EOS_Reports_SendPlayerBehaviorReport", (void*)&eos_async_fail},
+  // Mods (honest offline)
+  {"EOS_Mods_EnumerateMods", (void*)&eos_async_fail},
+  {"EOS_Mods_CopyModInfo", (void*)&eos_copy_fail3},
+  {"EOS_Mods_ModInfo_Release", (void*)&eos_release_noop1},
+  {"EOS_Mods_InstallMod", (void*)&eos_async_fail},
+  {"EOS_Mods_UninstallMod", (void*)&eos_async_fail},
+  {"EOS_Mods_UpdateMod", (void*)&eos_async_fail},
+  // CustomInvites (honest offline)
+  {"EOS_CustomInvites_SendCustomInvite", (void*)&eos_async_fail},
+  {"EOS_CustomInvites_SetCustomInvite", (void*)&eos_local_config2},
+  {"EOS_CustomInvites_FinalizeInvite", (void*)&eos_sync_fail2},
+  {"EOS_CustomInvites_RejectInvite", (void*)&eos_sync_fail2},
+  {"EOS_CustomInvites_AddNotifyCustomInviteReceived", (void*)&eos_notify_add},
+  {"EOS_CustomInvites_RemoveNotifyCustomInviteReceived", (void*)&eos_notify_remove},
+  {"EOS_CustomInvites_AddNotifyCustomInviteAccepted", (void*)&eos_notify_add},
+  {"EOS_CustomInvites_RemoveNotifyCustomInviteAccepted", (void*)&eos_notify_remove},
+  {"EOS_CustomInvites_AddNotifyRequestToJoinReceived", (void*)&eos_notify_add},
+  {"EOS_CustomInvites_RemoveNotifyRequestToJoinReceived", (void*)&eos_notify_remove},
+  // ProgressionSnapshot (honest offline)
+  {"EOS_ProgressionSnapshot_BeginSnapshot", (void*)&eos_async_fail},
+  {"EOS_ProgressionSnapshot_AddProgression", (void*)&eos_sync_fail2},
+  {"EOS_ProgressionSnapshot_SubmitSnapshot", (void*)&eos_async_fail},
+  {"EOS_ProgressionSnapshot_DeleteSnapshot", (void*)&eos_async_fail},
+  // KWS (honest offline)
+  {"EOS_KWS_QueryAgeGate", (void*)&eos_async_fail},
+  {"EOS_KWS_RequestPermissions", (void*)&eos_async_fail},
+  {"EOS_KWS_GetPermissionsCount", (void*)&eos_count2},
+  {"EOS_KWS_CopyPermissionByKey", (void*)&eos_copy_fail3},
+  {"EOS_KWS_PermissionStatus_Release", (void*)&eos_release_noop1},
+  {"EOS_KWS_CreateUser", (void*)&eos_async_fail},
+  {"EOS_KWS_UpdateParentEmail", (void*)&eos_async_fail},
+  // UI (remainder) (honest offline)
+  {"EOS_UI_ShowFriends", (void*)&eos_async_fail},
+  {"EOS_UI_HideFriends", (void*)&eos_async_fail},
+  {"EOS_UI_IsFriendsVisible", (void*)&eos_bool2},
+  // Special signatures (honest offline)
+  {"EOS_P2P_ReceivePacket", (void*)&eos_P2P_ReceivePacket},
+  {"EOS_P2P_GetNextReceivedPacketSize", (void*)&eos_P2P_GetNextReceivedPacketSize},
+  {"EOS_P2P_GetRelayControl", (void*)&eos_P2P_GetRelayControl},
+  {"EOS_P2P_GetPortRange", (void*)&eos_P2P_GetPortRange},
+  {"EOS_P2P_GetNATType", (void*)&eos_P2P_GetNATType},
+  {"EOS_Lobby_GetRTCRoomName", (void*)&eos_Lobby_GetRTCRoomName},
+  {"EOS_RTC_GetAudioInterface", (void*)&eos_RTC_GetAudioInterface},
+  {"EOS_RTC_GetDataInterface", (void*)&eos_RTC_GetDataInterface},
+  {"EOS_ContinuanceToken_IsValid", (void*)&eos_EpicAccountId_IsValid},
 };
 
 static const trt_named_fn k_galaxy_fns[] = {
