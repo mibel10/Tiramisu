@@ -568,7 +568,8 @@ u32 trt_http_available(struct trt_http_conn* c) {
   return buffered;
 }
 
-int trt_http_read(struct trt_http_conn* c, char* buf, u32 len, u32* got) {
+static int http_read_impl(struct trt_http_conn* c, char* buf, u32 len,
+                          u32* got, int short_read) {
   if (!c || !buf || !got) return 0;
   *got = 0;
   if (c->eof) return 1;
@@ -588,6 +589,7 @@ int trt_http_read(struct trt_http_conn* c, char* buf, u32 len, u32* got) {
       memcpy(buf + out, c->buf + c->buf_pos, take);
       c->buf_pos += take;
       out += take;
+      if (short_read) break;
     }
     c->body_remaining -= out;
     *got = out;
@@ -639,6 +641,7 @@ int trt_http_read(struct trt_http_conn* c, char* buf, u32 len, u32* got) {
           ++c->buf_pos;
         }
       }
+      if (short_read && out > 0) break;
     }
     *got = out;
     return 1;
@@ -659,9 +662,18 @@ int trt_http_read(struct trt_http_conn* c, char* buf, u32 len, u32* got) {
     memcpy(buf + out, c->buf + c->buf_pos, take);
     c->buf_pos += take;
     out += take;
+    if (short_read) break;
   }
   *got = out;
   return 1;
+}
+
+int trt_http_read(struct trt_http_conn* c, char* buf, u32 len, u32* got) {
+  return http_read_impl(c, buf, len, got, 0);
+}
+int trt_http_read_some(struct trt_http_conn* c, char* buf, u32 len,
+                       u32* got) {
+  return http_read_impl(c, buf, len, got, 1);
 }
 
 // Raw socket access (WebSocket upgrade path): buffered-then-live bytes with

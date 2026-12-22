@@ -3153,7 +3153,20 @@ int TRT_GUEST_ABI ole_OleLockRunning(void* /*punk*/, int /*flock*/, int /*flast*
   return S_OK_;
 }
 
-// ---- Minimal COM IBindCtx ----
+// ---- COM IBindCtx (real object-param + bound-object tables) ----
+// RegisterObjectParam/GetObjectParam/EnumObjectParam/RevokeObjectParam
+// keep a real string-keyed table (this is how urlmon's
+// RegisterBindStatusCallback stores the "_BSCB_Holder_" callback holder
+// for IMoniker::BindToStorage to find). RegisterObjectBound keeps the
+// object alive until RevokeObjectBound/ReleaseBoundObjects or the bind
+// context itself is released. GetRunningObjectTable is E_NOTIMPL named:
+// there is no running-object table in Tiramisu, and inventing one that
+// claims objects are running would be fake success.
+struct ole_bc_param {
+  char key[128];
+  void* obj;
+  int used;
+};
 struct ole_bind_ctx {
   void** vtbl;
   u32 refs;
@@ -3161,11 +3174,40 @@ struct ole_bind_ctx {
   u32 grf_flags;
   u32 grf_mode;
   u32 tick_count;
+  ole_bc_param params[16];
+  void* bound[16];
 };
+static void ole_bc_addref_obj(void* punk) {
+  if (!punk) return;
+  void** vtbl = *(void***)punk;
+  if (vtbl && vtbl[1]) ((u32(TRT_GUEST_ABI*)(void*))vtbl[1])(punk);
+}
+static void ole_bc_release_obj(void* punk) {
+  if (!punk) return;
+  void** vtbl = *(void***)punk;
+  if (vtbl && vtbl[2]) ((u32(TRT_GUEST_ABI*)(void*))vtbl[2])(punk);
+}
+static bool ole_bc_key_eq(const char* a, const u16* b) {
+  size_t i = 0;
+  while (a[i] && b[i]) {
+    if ((u8)a[i] != b[i]) return false;
+    ++i;
+  }
+  return a[i] == 0 && b[i] == 0;
+}
+static bool ole_bc_key_copy(const u16* in, char* out, size_t cap) {
+  size_t i = 0;
+  for (; in[i]; ++i) {
+    if (i + 1 >= cap || in[i] > 0x7F) return false;
+    out[i] = (char)in[i];
+  }
+  out[i] = 0;
+  return i > 0;
+}
 static int TRT_GUEST_ABI ole_bc_qi(void* self, const void* riid, void** ppv) {
   static const u8 kIidIBindCtx[16] = {
       0x0E,0x00,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46};
-  if (!ppv) return E_INVALIDARG_;
+  if (!ppv) return E_POINTER_;
   *ppv = nullptr;
   if (riid && (memcmp(riid, kIidIUnknownStm, 16) == 0 || memcmp(riid, kIidIBindCtx, 16) == 0)) {
     ++((ole_bind_ctx*)self)->refs;
@@ -3176,11 +3218,53 @@ static int TRT_GUEST_ABI ole_bc_qi(void* self, const void* riid, void** ppv) {
 }
 static u32 TRT_GUEST_ABI ole_bc_addref(void* self) { return ++((ole_bind_ctx*)self)->refs; }
 static u32 TRT_GUEST_ABI ole_bc_release(void* self) {
-  u32 r = --((ole_bind_ctx*)self)->refs;
-  if (r == 0) free(self);
+  auto* bc = (ole_bind_ctx*)self;
+  u32 r = --bc->refs;
+  if (r == 0) {
+    for (auto& p : bc->params)
+      if (p.used) ole_bc_release_obj(p.obj);
+    for (void* o : bc->bound) ole_bc_release_obj(o);
+    free(bc);
+  }
   return r;
 }
-static int TRT_GUEST_ABI ole_bc_stub_ok(void*) { return S_OK_; }
+static int TRT_GUEST_ABI ole_bc_register_bound(void* self, void* punk) {
+  if (!punk) return E_INVALIDARG_;
+  auto* bc = (ole_bind_ctx*)self;
+  for (void* o : bc->bound)
+    if (o == punk) return S_OK_;  // already bound; one reference held
+  for (void*& slot : bc->bound) {
+    if (!slot) {
+      slot = punk;
+      ole_bc_addref_obj(punk);
+      return S_OK_;
+    }
+  }
+  log_line("ole32: IBindCtx::RegisterObjectBound -> E_OUTOFMEMORY "
+           "(bound-object table full)");
+  return E_OUTOFMEMORY_;
+}
+static int TRT_GUEST_ABI ole_bc_revoke_bound(void* self, void* punk) {
+  auto* bc = (ole_bind_ctx*)self;
+  for (void*& slot : bc->bound) {
+    if (slot && slot == punk) {
+      slot = nullptr;
+      ole_bc_release_obj(punk);
+      return S_OK_;
+    }
+  }
+  return E_INVALIDARG_;  // was never registered bound
+}
+static int TRT_GUEST_ABI ole_bc_release_bound(void* self) {
+  auto* bc = (ole_bind_ctx*)self;
+  for (void*& slot : bc->bound) {
+    if (slot) {
+      ole_bc_release_obj(slot);
+      slot = nullptr;
+    }
+  }
+  return S_OK_;
+}
 static int TRT_GUEST_ABI ole_bc_set_opts(void* self, const void* popts) {
   if (!popts) return E_INVALIDARG_;
   auto* bc = (ole_bind_ctx*)self;
@@ -3202,21 +3286,207 @@ static int TRT_GUEST_ABI ole_bc_get_opts(void* self, void* popts) {
   w[3] = bc->tick_count;
   return S_OK_;
 }
-static int TRT_GUEST_ABI ole_bc_notimpl(void*) { return (int)0x80004001u; }
+static int TRT_GUEST_ABI ole_bc_get_rot(void*, void** pprot) {
+  if (pprot) *pprot = nullptr;
+  log_line("ole32: IBindCtx::GetRunningObjectTable -> E_NOTIMPL "
+           "(no running-object table in Tiramisu)");
+  return E_NOTIMPL_;
+}
+static int TRT_GUEST_ABI ole_bc_register_param(void* self, const u16* key,
+                                               void* punk) {
+  if (!key || !punk) return E_INVALIDARG_;
+  auto* bc = (ole_bind_ctx*)self;
+  for (auto& p : bc->params) {
+    if (p.used && ole_bc_key_eq(p.key, key)) {
+      ole_bc_addref_obj(punk);
+      ole_bc_release_obj(p.obj);
+      p.obj = punk;
+      return S_OK_;
+    }
+  }
+  for (auto& p : bc->params) {
+    if (!p.used) {
+      if (!ole_bc_key_copy(key, p.key, sizeof(p.key)))
+        return E_INVALIDARG_;
+      p.obj = punk;
+      p.used = 1;
+      ole_bc_addref_obj(punk);
+      return S_OK_;
+    }
+  }
+  log_line("ole32: IBindCtx::RegisterObjectParam -> E_OUTOFMEMORY "
+           "(object-param table full)");
+  return E_OUTOFMEMORY_;
+}
+static int TRT_GUEST_ABI ole_bc_get_param(void* self, const u16* key,
+                                          void** ppunk) {
+  if (!ppunk) return E_POINTER_;
+  *ppunk = nullptr;
+  if (!key) return E_INVALIDARG_;
+  auto* bc = (ole_bind_ctx*)self;
+  for (auto& p : bc->params) {
+    if (p.used && ole_bc_key_eq(p.key, key)) {
+      *ppunk = p.obj;
+      ole_bc_addref_obj(p.obj);
+      return S_OK_;
+    }
+  }
+  return (int)0x80004005u;  // E_FAIL: key not in the table
+}
+static int TRT_GUEST_ABI ole_bc_revoke_param(void* self, const u16* key) {
+  if (!key) return E_INVALIDARG_;
+  auto* bc = (ole_bind_ctx*)self;
+  for (auto& p : bc->params) {
+    if (p.used && ole_bc_key_eq(p.key, key)) {
+      ole_bc_release_obj(p.obj);
+      p.obj = nullptr;
+      p.used = 0;
+      p.key[0] = 0;
+      return S_OK_;
+    }
+  }
+  return E_INVALIDARG_;  // key was never registered
+}
+// IEnumString over a snapshot of the param keys (cotask-allocated wide
+// strings, freed by the caller with CoTaskMemFree).
+struct ole_bc_enum {
+  void** vtbl;
+  u32 refs;
+  char keys[16][128];
+  u32 count;
+  u32 pos;
+};
+static void* ole_bc_cotask_alloc(u32 bytes) {
+  return ole_CoTaskMemAlloc(bytes);
+}
+static int TRT_GUEST_ABI ole_bc_enum_qi(void* self, const void* riid,
+                                        void** ppv) {
+  static const u8 kIidIEnumString[16] = {
+      0x01,0x01,0x00,0x00, 0x00,0x00, 0x00,0x00, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46};
+  if (!ppv) return E_POINTER_;
+  *ppv = nullptr;
+  if (riid && (memcmp(riid, kIidIUnknownStm, 16) == 0 ||
+               memcmp(riid, kIidIEnumString, 16) == 0)) {
+    ++((ole_bc_enum*)self)->refs;
+    *ppv = self;
+    return S_OK_;
+  }
+  return E_NOINTERFACE_;
+}
+static u32 TRT_GUEST_ABI ole_bc_enum_addref(void* self) {
+  return ++((ole_bc_enum*)self)->refs;
+}
+static u32 TRT_GUEST_ABI ole_bc_enum_release(void* self) {
+  auto* e = (ole_bc_enum*)self;
+  u32 r = --e->refs;
+  if (r == 0) free(e);
+  return r;
+}
+static int TRT_GUEST_ABI ole_bc_enum_next(void* self, u32 celt, u16** rgelt,
+                                          u32* fetched) {
+  auto* e = (ole_bc_enum*)self;
+  if (!rgelt) return E_POINTER_;
+  u32 done = 0;
+  while (done < celt && e->pos < e->count) {
+    const char* key = e->keys[e->pos];
+    u32 n = (u32)strlen(key) + 1;
+    u16* w = (u16*)ole_bc_cotask_alloc(n * 2);
+    if (!w) break;
+    for (u32 i = 0; i < n; ++i) w[i] = (u16)(u8)key[i];
+    rgelt[done++] = w;
+    ++e->pos;
+  }
+  if (fetched) *fetched = done;
+  return done == celt ? S_OK_ : S_FALSE_;
+}
+static int TRT_GUEST_ABI ole_bc_enum_skip(void* self, u32 celt) {
+  auto* e = (ole_bc_enum*)self;
+  u32 avail = e->count - e->pos;
+  e->pos += celt < avail ? celt : avail;
+  return celt <= avail ? S_OK_ : S_FALSE_;
+}
+static int TRT_GUEST_ABI ole_bc_enum_reset(void* self) {
+  ((ole_bc_enum*)self)->pos = 0;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_bc_enum_clone(void* self, void** ppv);
+static void* g_ole_bc_enum_vtbl[7] = {
+    (void*)&ole_bc_enum_qi,   (void*)&ole_bc_enum_addref,
+    (void*)&ole_bc_enum_release, (void*)&ole_bc_enum_next,
+    (void*)&ole_bc_enum_skip, (void*)&ole_bc_enum_reset,
+    (void*)&ole_bc_enum_clone,
+};
+static int TRT_GUEST_ABI ole_bc_enum_clone(void* self, void** ppv) {
+  if (!ppv) return E_POINTER_;
+  auto* copy = (ole_bc_enum*)malloc(sizeof(ole_bc_enum));
+  if (!copy) return E_OUTOFMEMORY_;
+  *copy = *(ole_bc_enum*)self;
+  copy->refs = 1;
+  *ppv = copy;
+  return S_OK_;
+}
+static int TRT_GUEST_ABI ole_bc_enum_params(void* self, void** ppenum) {
+  if (!ppenum) return E_POINTER_;
+  *ppenum = nullptr;
+  auto* bc = (ole_bind_ctx*)self;
+  auto* e = (ole_bc_enum*)calloc(1, sizeof(ole_bc_enum));
+  if (!e) return E_OUTOFMEMORY_;
+  e->vtbl = g_ole_bc_enum_vtbl;
+  e->refs = 1;
+  for (auto& p : bc->params) {
+    if (p.used && e->count < 16) {
+      snprintf(e->keys[e->count], sizeof(e->keys[0]), "%s", p.key);
+      ++e->count;
+    }
+  }
+  *ppenum = e;
+  return S_OK_;
+}
 static void* g_ole_bc_vtbl[13] = {
     (void*)&ole_bc_qi, (void*)&ole_bc_addref, (void*)&ole_bc_release,
-    (void*)&ole_bc_stub_ok, (void*)&ole_bc_stub_ok, (void*)&ole_bc_stub_ok,
-    (void*)&ole_bc_set_opts, (void*)&ole_bc_get_opts, (void*)&ole_bc_notimpl,
-    (void*)&ole_bc_stub_ok, (void*)&ole_bc_notimpl, (void*)&ole_bc_notimpl,
-    (void*)&ole_bc_stub_ok,
+    (void*)&ole_bc_register_bound, (void*)&ole_bc_revoke_bound,
+    (void*)&ole_bc_release_bound, (void*)&ole_bc_set_opts,
+    (void*)&ole_bc_get_opts, (void*)&ole_bc_get_rot,
+    (void*)&ole_bc_register_param, (void*)&ole_bc_get_param,
+    (void*)&ole_bc_enum_params, (void*)&ole_bc_revoke_param,
 };
-int TRT_GUEST_ABI ole_CreateBindCtx(u32 reserved, void** ppbc) {
-  if (reserved != 0 || !ppbc) return E_INVALIDARG_;
+static ole_bind_ctx* ole_bc_new() {
   auto* bc = (ole_bind_ctx*)calloc(1, sizeof(ole_bind_ctx));
-  if (!bc) return E_OUTOFMEMORY_;
+  if (!bc) return nullptr;
   bc->vtbl = g_ole_bc_vtbl;
   bc->refs = 1;
   bc->cb_struct = 16;
+  return bc;
+}
+int TRT_GUEST_ABI ole_CreateBindCtx(u32 reserved, void** ppbc) {
+  if (reserved != 0 || !ppbc) return E_INVALIDARG_;
+  *ppbc = ole_bc_new();
+  return *ppbc ? S_OK_ : E_OUTOFMEMORY_;
+}
+// CreateAsyncBindCtx: bind context with the callback already registered
+// under the well-known "_BSCB_Holder_" key urlmon's moniker binding
+// looks up (RegisterBindStatusCallback stores a holder object there;
+// a raw callback stored here is accepted by the same lookup).
+// penumfmtetc (formats the caller can accept) is not stored: binding
+// always delivers an IStream, named in the log when supplied.
+int TRT_GUEST_ABI ole_CreateAsyncBindCtx(u32 reserved, void* pbsc,
+                                         void* penumfmtetc, void** ppbc) {
+  if (reserved != 0 || !ppbc) return E_INVALIDARG_;
+  *ppbc = nullptr;
+  ole_bind_ctx* bc = ole_bc_new();
+  if (!bc) return E_OUTOFMEMORY_;
+  if (penumfmtetc)
+    log_line("ole32: CreateAsyncBindCtx IEnumFORMATETC ignored "
+             "(async binding always delivers TYMED_ISTREAM)");
+  if (pbsc) {
+    static const u16 kHolderKey[] = {'_', 'B', 'S', 'C', 'B', '_', 'H',
+                                     'o', 'l', 'd', 'e', 'r', '_', 0};
+    int hr = ole_bc_register_param(bc, kHolderKey, pbsc);
+    if (hr != S_OK_) {
+      ole_bc_release(bc);
+      return hr;
+    }
+  }
   *ppbc = bc;
   return S_OK_;
 }
@@ -3873,6 +4143,7 @@ static const trt_named_fn k_ole_classic[] = {
       {"OleIsCurrentClipboard", (void*)&ole_OleIsCurrentClipboard},
       {"OleLockRunning", (void*)&ole_OleLockRunning},
       {"CreateBindCtx", (void*)&ole_CreateBindCtx},
+      {"CreateAsyncBindCtx", (void*)&ole_CreateAsyncBindCtx},
       {"CreateILockBytesOnHGlobal", (void*)&ole_CreateILockBytesOnHGlobal},
       {"GetHGlobalFromILockBytes", (void*)&ole_GetHGlobalFromILockBytes},
 };

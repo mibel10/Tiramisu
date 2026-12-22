@@ -99,6 +99,11 @@ struct trt_http_conn* trt_http_open_tls(const char* host, u16 port, int use_tls,
 // Read up to len body bytes. Returns 1 on success (*got may be 0 at EOF),
 // 0 on transport error (use trt_http_last_error()).
 int trt_http_read(struct trt_http_conn* c, char* buf, u32 len, u32* got);
+// Short-read variant: returns as soon as some body bytes are available
+// (at most one socket fill), instead of filling the whole request.
+// Async downloaders use this so progress/abort/suspend act at the
+// granularity data actually arrives. Same return convention.
+int trt_http_read_some(struct trt_http_conn* c, char* buf, u32 len, u32* got);
 
 // How many body bytes are already buffered and available without a recv().
 u32 trt_http_available(struct trt_http_conn* c);
