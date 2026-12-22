@@ -416,7 +416,7 @@ u32 GSTD reg_boot(u64 a, u64 b, u64 c) {
 
     // 8e. an unsupported class fails NAMED (ERROR_INVALID_PARAMETER = 87)
     u32 xl = 0;
-    if (GetTokenInformation(tok, 3 /*TokenGroups: unsupported*/, ibuf,
+    if (GetTokenInformation(tok, 999 /*no such class: unsupported*/, ibuf,
                             (u32)sizeof(ibuf), &xl) == 0)
       bits |= 0x800u;
   }

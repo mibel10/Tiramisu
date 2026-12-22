@@ -1022,8 +1022,10 @@ int TRT_GUEST_ABI trt_RegGetValueW(u64 hkey, const u16* subkey, const u16* value
 //   OpenProcessToken: a REAL pseudo token handle (a record here — never a
 //     fake NULL or a fake failure: UWP processes DO have a process token).
 //   GetTokenInformation: TokenUser / TokenIntegrityLevel / TokenStatistics
-//     get minimal real records; anything else fails ERROR_INVALID_PARAMETER
-//     (named).
+//     plus the launcher classes (Elevation/ElevationType/Groups/Privileges/
+//     SessionId/Owner/PrimaryGroup and DWORD siblings) get minimal real
+//     records for a standard NON-elevated user; anything else fails
+//     ERROR_INVALID_PARAMETER (named).
 //   ConvertStringSecurityDescriptorToSecurityDescriptorW: the console has
 //     no SDDL security: fail ERROR_CALL_NOT_IMPLEMENTED, named.
 //   ConvertSidToStringSidW: convert a real SID record if the bytes parse;
@@ -1075,6 +1077,31 @@ constexpr u32 TOKEN_INTEGRITY_LEVEL = 25;
 // console guest is NOT running in an AppContainer, so the record is an 8-byte
 // TOKEN_APPCONTAINER_INFORMATION { PSID TokenAppContainer = NULL }.
 constexpr u32 TOKEN_APPCONTAINER_SID = 31;
+// Further TOKEN_INFORMATION_CLASS values (winnt.h) answered below. The
+// console guest is a standard, NON-elevated interactive user (the same
+// truth IsUserAnAdmin=0 and CheckTokenMembership(Administrators)=0 report),
+// so Elevation=0 / ElevationType=Default(1) / no Administrators group /
+// no SeDebugPrivilege. Launchers that branch on these get an answer they
+// can act on (proceed unprivileged, or ask for elevation we cannot grant)
+// instead of ERROR_INVALID_PARAMETER. Nothing here claims admin rights.
+constexpr u32 TRT_TOKENINFO_GROUPS = 2;
+constexpr u32 TRT_TOKENINFO_PRIVILEGES = 3;
+constexpr u32 TRT_TOKENINFO_OWNER = 4;
+constexpr u32 TRT_TOKENINFO_PRIMARY_GROUP = 5;
+constexpr u32 TRT_TOKENINFO_DEFAULT_DACL = 6;
+constexpr u32 TRT_TOKENINFO_TYPE = 8;
+constexpr u32 TRT_TOKENINFO_RESTRICTED_SIDS = 11;
+constexpr u32 TRT_TOKENINFO_SESSION_ID = 12;
+constexpr u32 TRT_TOKENINFO_ELEVATION_TYPE = 18;
+constexpr u32 TRT_TOKENINFO_ELEVATION = 20;
+constexpr u32 TRT_TOKENINFO_HAS_RESTRICTIONS = 21;
+constexpr u32 TRT_TOKENINFO_VIRTUALIZATION_ALLOWED = 23;
+constexpr u32 TRT_TOKENINFO_VIRTUALIZATION_ENABLED = 24;
+constexpr u32 TRT_TOKENINFO_UI_ACCESS = 26;
+constexpr u32 TRT_TOKENINFO_LOGON_SID = 28;
+constexpr u32 TRT_TOKENINFO_IS_APP_CONTAINER = 29;
+constexpr u32 TRT_TOKENINFO_CAPABILITIES = 30;
+constexpr u32 TRT_TOKENINFO_IS_RESTRICTED = 40;
 
 // the pseudo user SID: S-1-5-88-1-1001 (a domain-less local player).
 // SID layout: Revision u8, SubAuthorityCount u8, IdentifierAuthority
@@ -1095,6 +1122,50 @@ constexpr u32 k_token_user_size = 16 + sizeof(k_sid_bytes);  // PE64 header + 3 
 constexpr u32 k_token_il_size = 40;      // SID_AND_ATTRIBUTES(12) + SID(12) + mask room
 constexpr u32 k_token_stats_size = 72;   // LUIDs + type/level fields
 constexpr u32 k_token_appcontainer_size = 8;  // { PSID } = NULL (no AppContainer)
+
+// Group SIDs of a standard interactive token. Deliberately NO
+// BUILTIN\Administrators (S-1-5-32-544): this token is not elevated and
+// the account is not an admin, matching IsUserAnAdmin/CheckTokenMembership.
+constexpr u8 k_sid_everyone[] = {1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};       // S-1-1-0
+constexpr u8 k_sid_local[] = {1, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0};          // S-1-2-0
+constexpr u8 k_sid_interactive[] = {1, 1, 0, 0, 0, 0, 0, 5, 4, 0, 0, 0};    // S-1-5-4
+constexpr u8 k_sid_authenticated[] = {1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0}; // S-1-5-11
+constexpr u8 k_sid_users[] = {1, 2, 0, 0, 0, 0, 0, 5,
+                              32, 0, 0, 0, 33, 2, 0, 0};                    // S-1-5-32-545
+// Logon SID S-1-5-5-0-42: the 42 is the AuthenticationId LUID the
+// TokenStatistics record reports (0x2A), so the two classes agree.
+constexpr u8 k_sid_logon[] = {1, 3, 0, 0, 0, 0, 0, 5,
+                              5, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0};
+// Primary group S-1-5-88-1-513: RID 513 ("None") under the same invented
+// local authority as the user SID, like a local account's primary group.
+constexpr u8 k_sid_primary_group[] = {1, 3, 0, 0, 0, 0, 0, 5,
+                                      88, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0};
+
+struct token_group_entry { const u8* sid; u32 sid_len; u32 attrs; };
+// SE_GROUP_MANDATORY|ENABLED_BY_DEFAULT|ENABLED = 0x7; the logon SID also
+// carries SE_GROUP_LOGON_ID (0xC0000000).
+constexpr token_group_entry k_token_groups[] = {
+    {k_sid_everyone, sizeof(k_sid_everyone), 0x7u},
+    {k_sid_local, sizeof(k_sid_local), 0x7u},
+    {k_sid_interactive, sizeof(k_sid_interactive), 0x7u},
+    {k_sid_authenticated, sizeof(k_sid_authenticated), 0x7u},
+    {k_sid_users, sizeof(k_sid_users), 0x7u},
+    {k_sid_logon, sizeof(k_sid_logon), 0xC0000007u},
+};
+constexpr u32 k_token_group_count =
+    sizeof(k_token_groups) / sizeof(k_token_groups[0]);
+// TOKEN_GROUPS (PE64): u32 count + pad, SID_AND_ATTRIBUTES[16] each,
+// then the SID bytes the entries point at (into the caller's buffer).
+constexpr u32 token_groups_size(const token_group_entry* groups, u32 n) {
+  u32 size = 8 + n * 16;
+  for (u32 i = 0; i < n; ++i) size += groups[i].sid_len;
+  return size;
+}
+constexpr u32 k_token_groups_size =
+    token_groups_size(k_token_groups, k_token_group_count);
+constexpr u32 k_token_logon_sid_size = 8 + 16 + sizeof(k_sid_logon);
+constexpr u32 k_token_owner_size = 8 + sizeof(k_sid_bytes);
+constexpr u32 k_token_primary_group_size = 8 + sizeof(k_sid_primary_group);
 
 // thread-local last error lives in bridge_kernel32.cpp; use the exported
 // setter so guest GetLastError() sees our named failures
@@ -1152,14 +1223,27 @@ void* TRT_GUEST_ABI trt_OpenProcessToken(void* process, u32 desired,
 int TRT_GUEST_ABI trt_GetTokenInformation(void* token, u32 cls,
                                            void* info, u32 len,
                                            u32* len_out) {
-  if (!token_is_valid((u32)(uintptr_t)token)) {
-    char line[160];
-    snprintf(line, sizeof(line),
-             "advapi32: GetTokenInformation bad token handle 0x%x -> "
-             "ERROR_INVALID_HANDLE", (u32)(uintptr_t)token);
-    trt_core_log(line);
-    token_set_last_error(6);  // ERROR_INVALID_HANDLE
-    return 0;
+  // Validate and snapshot the held privileges under one lock: the
+  // TokenPrivileges record must reflect AdjustTokenPrivileges mutations,
+  // and its size (hence the size-query answer) depends on the live count.
+  const u32 tok_h = (u32)(uintptr_t)token;
+  token_priv priv_snap[k_max_token_privs]{};
+  int priv_n = 0;
+  {
+    std::lock_guard<std::mutex> guard(g_token_mu);
+    const u32 idx = tok_h & 0xFFFFu;
+    if ((tok_h & 0xFFFF0000u) != TOKEN_HANDLE_TAG || idx == 0 || idx > 8 ||
+        !g_token_used[idx - 1]) {
+      char line[160];
+      snprintf(line, sizeof(line),
+               "advapi32: GetTokenInformation bad token handle 0x%x -> "
+               "ERROR_INVALID_HANDLE", tok_h);
+      trt_core_log(line);
+      token_set_last_error(6);  // ERROR_INVALID_HANDLE
+      return 0;
+    }
+    priv_n = g_token_priv_count[idx - 1];
+    memcpy(priv_snap, g_token_privs[idx - 1], sizeof(priv_snap));
   }
   // the classes games and tooling actually ask, with minimal REAL records
   u32 fill = 0;
@@ -1168,6 +1252,27 @@ int TRT_GUEST_ABI trt_GetTokenInformation(void* token, u32 cls,
     case TOKEN_INTEGRITY_LEVEL: fill = k_token_il_size; break;
     case TRT_TOKENINFO_STATISTICS: fill = k_token_stats_size; break;
     case TOKEN_APPCONTAINER_SID: fill = k_token_appcontainer_size; break;
+    case TRT_TOKENINFO_GROUPS: fill = k_token_groups_size; break;
+    case TRT_TOKENINFO_LOGON_SID: fill = k_token_logon_sid_size; break;
+    case TRT_TOKENINFO_PRIVILEGES:
+      fill = 4 + (u32)priv_n * 12;  // count + LUID_AND_ATTRIBUTES[]
+      break;
+    case TRT_TOKENINFO_OWNER: fill = k_token_owner_size; break;
+    case TRT_TOKENINFO_PRIMARY_GROUP: fill = k_token_primary_group_size; break;
+    case TRT_TOKENINFO_DEFAULT_DACL: fill = 8; break;  // { PACL } = NULL
+    case TRT_TOKENINFO_RESTRICTED_SIDS:  // TOKEN_GROUPS with zero groups
+    case TRT_TOKENINFO_CAPABILITIES: fill = 8; break;
+    // DWORD-valued classes (values in the fill switch below)
+    case TRT_TOKENINFO_TYPE:
+    case TRT_TOKENINFO_SESSION_ID:
+    case TRT_TOKENINFO_ELEVATION_TYPE:
+    case TRT_TOKENINFO_ELEVATION:
+    case TRT_TOKENINFO_HAS_RESTRICTIONS:
+    case TRT_TOKENINFO_VIRTUALIZATION_ALLOWED:
+    case TRT_TOKENINFO_VIRTUALIZATION_ENABLED:
+    case TRT_TOKENINFO_UI_ACCESS:
+    case TRT_TOKENINFO_IS_APP_CONTAINER:
+    case TRT_TOKENINFO_IS_RESTRICTED: fill = 4; break;
     default: {
       char line[160];
       snprintf(line, sizeof(line),
@@ -1224,6 +1329,68 @@ int TRT_GUEST_ABI trt_GetTokenInformation(void* token, u32 cls,
     *(u64*)(out + 16) = 0;     // ExpirationTime: never
     *(u32*)(out + 24) = 1;     // TokenType: TokenPrimary
     *(u32*)(out + 28) = 0;     // ImpersonationLevel: Anonymous
+  } else if (cls == TRT_TOKENINFO_GROUPS || cls == TRT_TOKENINFO_LOGON_SID) {
+    // TOKEN_GROUPS: count, SID_AND_ATTRIBUTES entries, SID bytes after.
+    // LogonSid is the same record holding only the logon group.
+    static const token_group_entry k_logon_only[] = {
+        {k_sid_logon, sizeof(k_sid_logon), 0xC0000007u}};
+    const token_group_entry* groups =
+        cls == TRT_TOKENINFO_GROUPS ? k_token_groups : k_logon_only;
+    const u32 n = cls == TRT_TOKENINFO_GROUPS ? k_token_group_count : 1;
+    *(u32*)(out + 0) = n;
+    u8* sid_cursor = out + 8 + n * 16;
+    for (u32 i = 0; i < n; ++i) {
+      memcpy(sid_cursor, groups[i].sid, groups[i].sid_len);
+      u8* entry = out + 8 + i * 16;
+      memcpy(entry, &sid_cursor, sizeof(sid_cursor));
+      *(u32*)(entry + 8) = groups[i].attrs;
+      sid_cursor += groups[i].sid_len;
+    }
+  } else if (cls == TRT_TOKENINFO_PRIVILEGES) {
+    // TOKEN_PRIVILEGES: count + { LUID (low, high=0), attributes }[].
+    // The snapshot, so AdjustTokenPrivileges enable/disable/remove and
+    // the deliberate absence of SeDebugPrivilege are both visible here.
+    *(u32*)(out + 0) = (u32)priv_n;
+    for (int i = 0; i < priv_n; ++i) {
+      u8* entry = out + 4 + i * 12;
+      *(u32*)(entry + 0) = priv_snap[i].luid;
+      *(u32*)(entry + 4) = 0;
+      *(u32*)(entry + 8) = priv_snap[i].attrs;
+    }
+  } else if (cls == TRT_TOKENINFO_OWNER ||
+             cls == TRT_TOKENINFO_PRIMARY_GROUP) {
+    // { PSID }: owner is the user (a non-elevated token's owner; an
+    // elevated one would name Administrators, which this is not).
+    const u8* sid_bytes =
+        cls == TRT_TOKENINFO_OWNER ? k_sid_bytes : k_sid_primary_group;
+    const u32 sid_len = cls == TRT_TOKENINFO_OWNER
+                            ? (u32)sizeof(k_sid_bytes)
+                            : (u32)sizeof(k_sid_primary_group);
+    u8* sid = out + 8;
+    memcpy(sid, sid_bytes, sid_len);
+    memcpy(out, &sid, sizeof(sid));
+  } else if (cls == TRT_TOKENINFO_DEFAULT_DACL) {
+    *(void**)(out + 0) = nullptr;  // NULL DACL, as the SD code reports
+  } else if (cls == TRT_TOKENINFO_RESTRICTED_SIDS ||
+             cls == TRT_TOKENINFO_CAPABILITIES) {
+    *(u32*)(out + 0) = 0;  // no restricted SIDs, no AppContainer caps
+  } else if (cls == TRT_TOKENINFO_ELEVATION) {
+    *(u32*)(out + 0) = 0;  // TokenIsElevated: FALSE, truthfully
+  } else if (cls == TRT_TOKENINFO_ELEVATION_TYPE) {
+    // TokenElevationTypeDefault: not a split (limited/full) admin token,
+    // so there is no linked elevated token for a launcher to chase.
+    *(u32*)(out + 0) = 1;
+  } else if (cls == TRT_TOKENINFO_SESSION_ID) {
+    *(u32*)(out + 0) = 1;  // interactive console session (0 is services)
+  } else if (cls == TRT_TOKENINFO_TYPE) {
+    *(u32*)(out + 0) = 1;  // TokenPrimary
+  } else if (cls == TRT_TOKENINFO_HAS_RESTRICTIONS ||
+             cls == TRT_TOKENINFO_VIRTUALIZATION_ALLOWED ||
+             cls == TRT_TOKENINFO_VIRTUALIZATION_ENABLED ||
+             cls == TRT_TOKENINFO_UI_ACCESS ||
+             cls == TRT_TOKENINFO_IS_APP_CONTAINER ||
+             cls == TRT_TOKENINFO_IS_RESTRICTED) {
+    *(u32*)(out + 0) = 0;  // none of these apply to the console guest
   } else if (cls == TOKEN_APPCONTAINER_SID) {
     // { PSID } = NULL: the console guest is not running in an AppContainer
     *(void**)(out + 0) = nullptr;
@@ -1703,11 +1870,20 @@ int TRT_GUEST_ABI trt_CheckTokenMembership(void* tok, const void* sid,
   (void)tok;
   if (!is_member || !trt_IsValidSid(sid)) { token_set_last_error(87); return 0; }
   const u8* s = (const u8*)sid;
-  u32 rid0 = 0, rid1 = 0;
-  if (s[1] >= 1) memcpy(&rid0, s + 8, 4);
-  if (s[1] >= 2) memcpy(&rid1, s + 12, 4);
-  // Not elevated Administrators (S-1-5-32-544), is a normal Users member (S-1-5-32-545)
-  *is_member = (rid0 == 32u && rid1 == 545u) ? 1 : 0;
+  const u32 sid_len = 8u + (u32)s[1] * 4u;
+  // Membership is exactly the TokenGroups record (plus the user SID):
+  // Users/Everyone/Authenticated/Interactive/Local/logon are in,
+  // Administrators (S-1-5-32-544) is not -- the non-elevated truth, and
+  // the two APIs can no longer disagree.
+  *is_member = 0;
+  if (sid_len == sizeof(k_sid_bytes) &&
+      memcmp(s, k_sid_bytes, sid_len) == 0)
+    *is_member = 1;
+  for (u32 i = 0; i < k_token_group_count; ++i) {
+    if (sid_len == k_token_groups[i].sid_len &&
+        memcmp(s, k_token_groups[i].sid, sid_len) == 0)
+      *is_member = 1;
+  }
   return 1;
 }
 

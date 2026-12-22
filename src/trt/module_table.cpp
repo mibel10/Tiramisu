@@ -160,6 +160,46 @@ int find_module(const char* name) {
   return -1;
 }
 
+// ---- symbol lookup: exact first, case-insensitive fallback ---------------
+// Windows export names are case-SENSITIVE, and well-formed guests import
+// the exact spelling, so the exact pass always wins and nothing changes
+// for them. Packers/obfuscators (and a few hand-written import tables)
+// mangle case, though, and module names here are already case-insensitive;
+// a second ASCII case-insensitive pass binds those instead of failing the
+// load. If two registered names differed only by case, exact still wins;
+// the fallback takes the first case-insensitive match in table order.
+// Ordinal names ("#380") have no case and are unaffected. Used by the
+// resolver, the offline bind query, and the SYSTEM-table fallback so all
+// three agree on what binds; impl-class marking stays exact on purpose.
+const trt_named_fn* find_symbol_ci(const builtin_mod& m, const char* symbol,
+                                   bool* ci_fallback) {
+  if (ci_fallback) *ci_fallback = false;
+  if (!symbol) return nullptr;
+  for (int i = 0; i < m.fn_count; ++i)
+    if (strcmp(m.fns[i].name, symbol) == 0) return &m.fns[i];
+  for (int i = 0; i < m.fn_count; ++i) {
+    if (name_eq(m.fns[i].name, symbol)) {
+      if (ci_fallback) *ci_fallback = true;
+      return &m.fns[i];
+    }
+  }
+  return nullptr;
+}
+
+// Name a case-insensitive bind in the log (rate-limited): a title relying
+// on it is diagnosable, and the log proves the fallback fired.
+void log_symbol_ci(const char* module, const char* symbol,
+                   const char* registered) {
+  static unsigned s_ci_logged = 0;
+  if (s_ci_logged >= 128) return;
+  ++s_ci_logged;
+  char line[256];
+  snprintf(line, sizeof(line),
+           "modtrace: case-insensitive symbol bind %s!%s -> %s", module,
+           symbol, registered);
+  trt_core_log(line);
+}
+
 // ---- generated per-title shims --------------------------------------------
 // titlebuild.py writes <game>/.tiramisu/shims.txt listing the DLLs whose
 // imports could not be resolved for this title. Pre-registering them as STUB
@@ -481,8 +521,11 @@ void* resolve_module_export(const char* module, const char* symbol,
     }
     case TRT_ROUTE_BUILTIN:
       if (symbol) {
-        for (int i = 0; i < m.fn_count; ++i)
-          if (strcmp(m.fns[i].name, symbol) == 0) return (void*)m.fns[i].fn;
+        bool ci = false;
+        if (const trt_named_fn* e = find_symbol_ci(m, symbol, &ci)) {
+          if (ci) log_symbol_ci(target, symbol, e->name);
+          return (void*)e->fn;
+        }
         // Some SDK headers declare their exports inside C++ without
         // extern "C", so the import comes in MSVC-mangled:
         //   __imp_?CreateDXGIFactory2@@YAJAEBU_GUID@@PEAPEAX@Z
@@ -494,8 +537,11 @@ void* resolve_module_export(const char* module, const char* symbol,
             const size_t len = (size_t)(at - symbol - 1);
             memcpy(base, symbol + 1, len);
             base[len] = 0;
-            for (int i = 0; i < m.fn_count; ++i)
-              if (strcmp(m.fns[i].name, base) == 0) return (void*)m.fns[i].fn;
+            bool ci = false;
+            if (const trt_named_fn* e = find_symbol_ci(m, base, &ci)) {
+              if (ci) log_symbol_ci(target, base, e->name);
+              return (void*)e->fn;
+            }
           }
         }
         // A partial CRT must not combine its allocator with a host DLL.
@@ -531,8 +577,11 @@ void* resolve_module_export(const char* module, const char* symbol,
           if (void* fn3 = g_system_load(alias, symbol)) return fn3;
       }
       if (symbol) {
-        for (int i = 0; i < m.fn_count; ++i)
-          if (strcmp(m.fns[i].name, symbol) == 0) return (void*)m.fns[i].fn;
+        bool ci = false;
+        if (const trt_named_fn* e = find_symbol_ci(m, symbol, &ci)) {
+          if (ci) log_symbol_ci(target, symbol, e->name);
+          return (void*)e->fn;
+        }
       }
       return nullptr;
     default:
@@ -966,8 +1015,7 @@ int trt_module_query(const char* module, const char* symbol) {
   const builtin_mod& m = g_modules[mi];
   if (m.route == TRT_ROUTE_STUB || m.route == TRT_ROUTE_SYSTEM) return 1;
   if (m.route != TRT_ROUTE_BUILTIN || !symbol) return 0;
-  for (int i = 0; i < m.fn_count; ++i)
-    if (strcmp(m.fns[i].name, symbol) == 0) return 1;
+  if (find_symbol_ci(m, symbol, nullptr)) return 1;
   // MSVC-mangled imports: match the base name between '?' and '@@'
   // (same fallback resolve_through_table applies)
   if (symbol[0] == '?') {
@@ -977,8 +1025,7 @@ int trt_module_query(const char* module, const char* symbol) {
       char base[128];
       memcpy(base, symbol + 1, len);
       base[len] = 0;
-      for (int i = 0; i < m.fn_count; ++i)
-        if (strcmp(m.fns[i].name, base) == 0) return 1;
+      if (find_symbol_ci(m, base, nullptr)) return 1;
     }
   }
   return 0;
@@ -1012,9 +1059,10 @@ void* trt_module_system_fallback(const char* module, const char* symbol) {
     if (mi < 0) return nullptr;
     const builtin_mod& m = g_modules[mi];
     if (m.route != TRT_ROUTE_SYSTEM) return nullptr;
-    for (int i = 0; i < m.fn_count; ++i)
-      if (strcmp(m.fns[i].name, symbol) == 0) return (void*)m.fns[i].fn;
-    return nullptr;
+    bool ci = false;
+    const trt_named_fn* e = find_symbol_ci(m, symbol, &ci);
+    if (e && ci) log_symbol_ci(mod_name, symbol, e->name);
+    return e ? (void*)e->fn : nullptr;
   };
   if (void* fn = lookup_in(target)) return fn;
   if (const char* alias = dll_alias_lookup(target)) {
