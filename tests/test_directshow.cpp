@@ -10,12 +10,21 @@
 #include "../src/trt/trt.h"
 #include "../src/trt/bridge_ole.h"
 #include "../src/trt/bridge_directshow.h"
+#include "../src/trt/bridge_audio.h"
 #include "../src/trt/engine_synthesizer.h"
 
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -230,9 +239,14 @@ void test_graph_qi_and_state() {
 }
 
 void test_render_skip_semantics() {
-  const char* files[] = {"intro.wmv", "cutscene.mpg", "movie.avi",
-                         "trailer.mp4"};
-  for (const char* file : files) {
+  const struct { const char* file; int hr; } files[] = {
+      {"intro.wmv", kVfwNotFound},
+      {"cutscene.mpg", kVfwNotFound},
+      {"movie.avi", kVfwNotFound},
+      {"trailer.mp4", kVfwNotFound},
+  };
+  for (const auto& entry : files) {
+    const char* file = entry.file;
     void* graph = create_graph(kClsidFilterGraph, kIidGraphBuilder);
     if (!graph) continue;
     void* event = nullptr;
@@ -241,7 +255,7 @@ void test_render_skip_semantics() {
         int TRT_GUEST_ABI (*)(void*, const char16_t*, const char16_t*);
     const std::u16string path = wide(file);
     CHECK_HR(slot<RenderFileFn>(graph, 13)(graph, path.c_str(), nullptr),
-             kVfwCannotRender);
+             entry.hr);
     // WaitForCompletion returns with EC_ERRORABORT -- the documented
     // skip; EC_COMPLETE would be the fake this slice must never emit.
     using WaitFn = int TRT_GUEST_ABI (*)(void*, int, int*);
@@ -256,7 +270,7 @@ void test_render_skip_semantics() {
     intptr_t p1 = 0, p2 = 0;
     CHECK_HR(slot<GetEventFn>(event, 8)(event, &code, &p1, &p2, 0), kSOk);
     CHECK(code == kEcErrorAbort);
-    CHECK(p1 == (intptr_t)kVfwCannotRender);
+    CHECK(p1 == (intptr_t)entry.hr);
     // Queue empty now: both wait paths return, never block, never fake.
     ev_code = -1;
     CHECK_HR(slot<WaitFn>(event, 9)(event, 1000, &ev_code), kEAbort);
@@ -273,7 +287,7 @@ void test_render_skip_semantics() {
     using RenderBstrFn = int TRT_GUEST_ABI (*)(void*, const char16_t*);
     const std::u16string path = wide("intro.wmv");
     CHECK_HR(slot<RenderBstrFn>(control, 11)(control, path.c_str()),
-             kVfwCannotRender);
+             kVfwNotFound);
     void* event = nullptr;
     CHECK_HR(qi(control, kIidMediaEvent, &event), kSOk);
     using WaitFn = int TRT_GUEST_ABI (*)(void*, int, int*);
@@ -293,7 +307,7 @@ void test_render_skip_semantics() {
     void* filter = (void*)1;
     CHECK_HR(slot<AddSourceFn>(graph, 14)(graph, path.c_str(), nullptr,
                                           &filter),
-             kVfwCannotRender);
+             kVfwNotFound);
     CHECK(filter == nullptr);
     using RenderFn = int TRT_GUEST_ABI (*)(void*, void*);
     CHECK_HR(slot<RenderFn>(graph, 12)(graph, nullptr), kVfwCannotRender);
@@ -544,6 +558,521 @@ void test_exports() {
   }
 }
 
+
+// ---- slice 2: real AVI/WAV playback with synthesized fixtures ----
+
+struct capture_state {
+  std::mutex mu;
+  std::vector<int16_t> samples;
+  unsigned rate = 0;
+  unsigned channels = 0;
+  int submits = 0;
+};
+capture_state g_capture;
+int capture_voice(uint64_t, const void* pcm, unsigned bytes, unsigned rate,
+                  unsigned channels, unsigned bps, unsigned, float, void*) {
+  std::lock_guard<std::mutex> lk(g_capture.mu);
+  const int16_t* s = (const int16_t*)pcm;
+  g_capture.samples.insert(g_capture.samples.end(), s,
+                           s + bytes / bps);
+  g_capture.rate = rate;
+  g_capture.channels = channels;
+  g_capture.submits++;
+  return 0;
+}
+size_t captured_frames() {
+  std::lock_guard<std::mutex> lk(g_capture.mu);
+  return g_capture.channels ? g_capture.samples.size() / g_capture.channels
+                            : 0;
+}
+void capture_clear() {
+  std::lock_guard<std::mutex> lk(g_capture.mu);
+  g_capture.samples.clear();
+  g_capture.submits = 0;
+}
+
+std::string g_fixture_dir;
+bool write_fixture(const char* name, const std::vector<unsigned char>& data) {
+  const std::string path = g_fixture_dir + "/" + name;
+  FILE* fp = std::fopen(path.c_str(), "wb");
+  if (!fp) return false;
+  const bool ok = std::fwrite(data.data(), 1, data.size(), fp) == data.size();
+  std::fclose(fp);
+  return ok;
+}
+std::u16string guest_path(const char* name) {
+  return wide((std::string("z:\\") + name).c_str());
+}
+void put16(std::vector<unsigned char>& v, unsigned x) {
+  v.push_back((unsigned char)x);
+  v.push_back((unsigned char)(x >> 8));
+}
+void put32(std::vector<unsigned char>& v, unsigned x) {
+  put16(v, x & 0xFFFF);
+  put16(v, x >> 16);
+}
+void put_tag(std::vector<unsigned char>& v, const char* t) {
+  for (int i = 0; i < 4; ++i) v.push_back((unsigned char)t[i]);
+}
+void put_chunk(std::vector<unsigned char>& v, const char* tag,
+               const std::vector<unsigned char>& body) {
+  put_tag(v, tag);
+  put32(v, (unsigned)body.size());
+  v.insert(v.end(), body.begin(), body.end());
+  if (body.size() & 1) v.push_back(0);
+}
+std::vector<unsigned char> make_wav(unsigned tag, unsigned channels,
+                                    unsigned rate, unsigned bits,
+                                    unsigned block_align,
+                                    const std::vector<unsigned char>& extra,
+                                    const std::vector<unsigned char>& data) {
+  std::vector<unsigned char> fmt;
+  put16(fmt, tag);
+  put16(fmt, channels);
+  put32(fmt, rate);
+  put32(fmt, rate * block_align);
+  put16(fmt, block_align);
+  put16(fmt, bits);
+  if (!extra.empty()) {
+    put16(fmt, (unsigned)extra.size());
+    fmt.insert(fmt.end(), extra.begin(), extra.end());
+  }
+  std::vector<unsigned char> body;
+  put_tag(body, "WAVE");
+  put_chunk(body, "fmt ", fmt);
+  put_chunk(body, "data", data);
+  std::vector<unsigned char> out;
+  put_tag(out, "RIFF");
+  put32(out, (unsigned)body.size());
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+using SimpleFn2 = int TRT_GUEST_ABI (*)(void*);
+int run_and_wait_complete(void* graph) {
+  void* control = nullptr;
+  void* event = nullptr;
+  CHECK_HR(qi(graph, kIidMediaControl, &control), kSOk);
+  CHECK_HR(qi(graph, kIidMediaEvent, &event), kSOk);
+  capture_clear();
+  CHECK_HR(slot<SimpleFn2>(control, 7)(control), kSOk);  // Run
+  using WaitFn = int TRT_GUEST_ABI (*)(void*, int, int*);
+  int ev = 0;
+  const int hr = slot<WaitFn>(event, 9)(event, 8000, &ev);
+  CHECK_HR(hr, kSOk);
+  CHECK(ev == kEcComplete);
+  using GetEventFn =
+      int TRT_GUEST_ABI (*)(void*, int*, intptr_t*, intptr_t*, int);
+  int code = 0;
+  intptr_t p1 = 0, p2 = 0;
+  CHECK_HR(slot<GetEventFn>(event, 8)(event, &code, &p1, &p2, 0), kSOk);
+  CHECK(code == kEcComplete);
+  release(event);
+  release(control);
+  return ev;
+}
+
+void test_wav_pcm_playback_and_seek() {
+  std::vector<unsigned char> data;
+  for (int i = 0; i < 3200; ++i) put16(data, (unsigned)(i * 10));
+  CHECK(write_fixture("tone.wav",
+                      make_wav(1, 1, 8000, 16, 2, {}, data)));
+  void* graph = create_graph(kClsidFilterGraph, kIidGraphBuilder);
+  if (!graph) return;
+  using RenderFileFn =
+      int TRT_GUEST_ABI (*)(void*, const char16_t*, const char16_t*);
+  const std::u16string path = guest_path("tone.wav");
+  CHECK_HR(slot<RenderFileFn>(graph, 13)(graph, path.c_str(), nullptr),
+           kSOk);
+  void* seeking = nullptr;
+  CHECK_HR(qi(graph, kIidMediaSeeking, &seeking), kSOk);
+  using CapsFn = int TRT_GUEST_ABI (*)(void*, unsigned*);
+  unsigned caps = 0;
+  CHECK_HR(slot<CapsFn>(seeking, 3)(seeking, &caps), kSOk);
+  CHECK(caps == 0x3F);
+  using PosFn = int TRT_GUEST_ABI (*)(void*, int64_t*);
+  int64_t duration = 0;
+  CHECK_HR(slot<PosFn>(seeking, 10)(seeking, &duration), kSOk);
+  CHECK(duration == 4000000);  // 0.4s in 100ns units, from real data
+  // Seek while stopped: absolute, then relative.
+  using SetPosFn =
+      int TRT_GUEST_ABI (*)(void*, int64_t*, unsigned, int64_t*, unsigned);
+  int64_t cur = 1000000;
+  CHECK_HR(slot<SetPosFn>(seeking, 14)(seeking, &cur, 1, nullptr, 0), kSOk);
+  int64_t pos = 0;
+  CHECK_HR(slot<PosFn>(seeking, 12)(seeking, &pos), kSOk);
+  CHECK(pos == 1000000);
+  cur = 500000;
+  CHECK_HR(slot<SetPosFn>(seeking, 14)(seeking, &cur, 2, nullptr, 0), kSOk);
+  CHECK_HR(slot<PosFn>(seeking, 12)(seeking, &pos), kSOk);
+  CHECK(pos == 1500000);
+  cur = 0;
+  CHECK_HR(slot<SetPosFn>(seeking, 14)(seeking, &cur, 1, nullptr, 0), kSOk);
+  release(seeking);
+
+  run_and_wait_complete(graph);
+  CHECK(captured_frames() == 3200);
+  {
+    std::lock_guard<std::mutex> lk(g_capture.mu);
+    CHECK(g_capture.rate == 8000 && g_capture.channels == 1);
+    CHECK(g_capture.samples.size() == 3200);
+    if (g_capture.samples.size() == 3200) {
+      CHECK(g_capture.samples[0] == 0);
+      CHECK(g_capture.samples[100] == 1000);
+      CHECK(g_capture.samples[3199] == (int16_t)(3199 * 10));
+    }
+  }
+  // Position at true end; Stop resets to zero.
+  void* control = nullptr;
+  CHECK_HR(qi(graph, kIidMediaControl, &control), kSOk);
+  using StateFn = int TRT_GUEST_ABI (*)(void*, int, int*);
+  int state = -1;
+  CHECK_HR(slot<StateFn>(control, 10)(control, 0, &state), kSOk);
+  CHECK(state == 2);  // still running at EC_COMPLETE until Stop
+  CHECK_HR(slot<SimpleFn2>(control, 9)(control), kSOk);  // Stop
+  CHECK_HR(slot<StateFn>(control, 10)(control, 0, &state), kSOk);
+  CHECK(state == 0);
+  release(control);
+  // Seek to mid-file and play the remainder only.
+  CHECK_HR(qi(graph, kIidMediaSeeking, &seeking), kSOk);
+  cur = 2000000;
+  CHECK_HR(slot<SetPosFn>(seeking, 14)(seeking, &cur, 1, nullptr, 0), kSOk);
+  release(seeking);
+  run_and_wait_complete(graph);
+  CHECK(captured_frames() == 1600);
+  release(graph);
+}
+
+void test_wav_adpcm_and_honest_fail() {
+  // IMA-ADPCM mono, one 256-byte block = 505 frames.
+  std::vector<unsigned char> extra;
+  put16(extra, 505);
+  std::vector<unsigned char> ima(256, 0x77);
+  ima[0] = 0; ima[1] = 0; ima[2] = 0; ima[3] = 0;
+  CHECK(write_fixture("ima.wav", make_wav(0x11, 1, 8000, 4, 256, extra, ima)));
+  // MS-ADPCM mono, one 256-byte block = 500 frames.
+  std::vector<unsigned char> ms_extra;
+  put16(ms_extra, 500);
+  put16(ms_extra, 7);
+  const int coef[7][2] = {{256,0},{512,-256},{0,0},{192,64},
+                          {240,0},{460,-208},{392,-232}};
+  for (auto& c : coef) { put16(ms_extra, (unsigned)c[0]); put16(ms_extra, (unsigned)c[1]); }
+  std::vector<unsigned char> ms(256, 0x77);
+  ms[0] = 0; ms[1] = 16; ms[2] = 0; ms[3] = 0; ms[4] = 0; ms[5] = 0; ms[6] = 0;
+  CHECK(write_fixture("ms.wav", make_wav(2, 1, 8000, 4, 256, ms_extra, ms)));
+  // AC3 tag: no decoder, must fail named.
+  std::vector<unsigned char> ac3(512, 0);
+  CHECK(write_fixture("ac3.wav", make_wav(0x2000, 2, 48000, 16, 4, {}, ac3)));
+
+  using RenderFileFn =
+      int TRT_GUEST_ABI (*)(void*, const char16_t*, const char16_t*);
+  const struct { const char* file; int64_t duration; size_t frames; } cases[] = {
+      {"ima.wav", 505LL * 10000000 / 8000, 505},
+      {"ms.wav", 500LL * 10000000 / 8000, 500},
+  };
+  for (const auto& c : cases) {
+    void* graph = create_graph(kClsidFilterGraph, kIidGraphBuilder);
+    if (!graph) continue;
+    const std::u16string path = guest_path(c.file);
+    CHECK_HR(slot<RenderFileFn>(graph, 13)(graph, path.c_str(), nullptr),
+             kSOk);
+    void* seeking = nullptr;
+    CHECK_HR(qi(graph, kIidMediaSeeking, &seeking), kSOk);
+    using PosFn = int TRT_GUEST_ABI (*)(void*, int64_t*);
+    int64_t duration = 0;
+    CHECK_HR(slot<PosFn>(seeking, 10)(seeking, &duration), kSOk);
+    CHECK(duration == c.duration);
+    release(seeking);
+    run_and_wait_complete(graph);
+    CHECK(captured_frames() == c.frames);
+    release(graph);
+  }
+  // Existing file, unsupported container: CANNOT_RENDER, not NOT_FOUND.
+  CHECK(write_fixture("intro.wmv", std::vector<unsigned char>(64, 0x30)));
+  void* wmv = create_graph(kClsidFilterGraph, kIidGraphBuilder);
+  if (wmv) {
+    const std::u16string wpath = guest_path("intro.wmv");
+    CHECK_HR(slot<RenderFileFn>(wmv, 13)(wmv, wpath.c_str(), nullptr),
+             kVfwCannotRender);
+    release(wmv);
+  }
+  void* graph = create_graph(kClsidFilterGraph, kIidGraphBuilder);
+  if (graph) {
+    const std::u16string path = guest_path("ac3.wav");
+    CHECK_HR(slot<RenderFileFn>(graph, 13)(graph, path.c_str(), nullptr),
+             kVfwCannotRender);
+    void* event = nullptr;
+    CHECK_HR(qi(graph, kIidMediaEvent, &event), kSOk);
+    using WaitFn = int TRT_GUEST_ABI (*)(void*, int, int*);
+    int ev = 0;
+    CHECK_HR(slot<WaitFn>(event, 9)(event, 0, &ev), kSOk);
+    CHECK(ev == kEcErrorAbort);
+    release(event);
+    release(graph);
+  }
+}
+
+std::vector<unsigned char> make_avi(unsigned video_fourcc) {
+  // 4x2 RGB24 (or a compressed fourcc for the honest-fail case),
+  // 10 fps, 5 frames; PCM mono 8000 Hz, 0.5s. Duration 0.5s.
+  std::vector<unsigned char> avih;
+  put32(avih, 100000); put32(avih, 0); put32(avih, 0); put32(avih, 0);
+  put32(avih, 5); put32(avih, 0); put32(avih, 2); put32(avih, 0);
+  put32(avih, 4); put32(avih, 2);
+  for (int i = 0; i < 4; ++i) put32(avih, 0);
+  auto strh = [](const char* type, unsigned handler, unsigned scale,
+                 unsigned rate, unsigned length, unsigned sample_size) {
+    std::vector<unsigned char> v;
+    put_tag(v, type);
+    put32(v, handler); put32(v, 0); put32(v, 0); put32(v, 0);
+    put32(v, scale); put32(v, rate); put32(v, 0); put32(v, length);
+    put32(v, 0); put32(v, 0xFFFFFFFF); put32(v, sample_size);
+    put16(v, 0); put16(v, 0); put16(v, 4); put16(v, 2);
+    return v;
+  };
+  std::vector<unsigned char> vfmt;
+  put32(vfmt, 40); put32(vfmt, 4); put32(vfmt, 2);
+  put16(vfmt, 1); put16(vfmt, 24);
+  put32(vfmt, video_fourcc); put32(vfmt, 24);
+  put32(vfmt, 0); put32(vfmt, 0); put32(vfmt, 0); put32(vfmt, 0);
+  std::vector<unsigned char> vstrl_body;
+  put_tag(vstrl_body, "strl");
+  put_chunk(vstrl_body, "strh", strh("vids", video_fourcc, 1, 10, 5, 0));
+  put_chunk(vstrl_body, "strf", vfmt);
+  std::vector<unsigned char> afmt;
+  put16(afmt, 1); put16(afmt, 1); put32(afmt, 8000); put32(afmt, 16000);
+  put16(afmt, 2); put16(afmt, 16);
+  std::vector<unsigned char> astrl_body;
+  put_tag(astrl_body, "strl");
+  put_chunk(astrl_body, "strh", strh("auds", 0, 2, 16000, 4000, 2));
+  put_chunk(astrl_body, "strf", afmt);
+  std::vector<unsigned char> hdrl_body;
+  put_tag(hdrl_body, "hdrl");
+  put_chunk(hdrl_body, "avih", avih);
+  put_chunk(hdrl_body, "LIST", vstrl_body);
+  put_chunk(hdrl_body, "LIST", astrl_body);
+  std::vector<unsigned char> movi_body;
+  put_tag(movi_body, "movi");
+  for (int frame = 0; frame < 5; ++frame) {
+    std::vector<unsigned char> img(24, 0);
+    for (int px = 0; px < 8; ++px) {
+      const int row = px / 4, col = px % 4;
+      unsigned char* p = &img[row * 12 + col * 3];
+      p[0] = (unsigned char)(frame * 40);  // B
+      p[1] = 100;                          // G
+      p[2] = 200;                          // R
+    }
+    put_chunk(movi_body, "00dc", img);
+    std::vector<unsigned char> audio;
+    for (int i = 0; i < 800; ++i)
+      put16(audio, (unsigned)((frame * 800 + i) * 4));
+    put_chunk(movi_body, "01wb", audio);
+  }
+  std::vector<unsigned char> body;
+  put_tag(body, "AVI ");
+  put_chunk(body, "LIST", hdrl_body);
+  put_chunk(body, "LIST", movi_body);
+  std::vector<unsigned char> out;
+  put_tag(out, "RIFF");
+  put32(out, (unsigned)body.size());
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+void test_mp3_standalone() {
+  // Ten silent MPEG1 Layer III frames (128kbps/44.1kHz, 417 bytes
+  // each) decode through the in-tree dr_mp3 to 11520 stereo frames.
+  std::vector<unsigned char> mp3;
+  for (int f = 0; f < 10; ++f) {
+    const size_t start = mp3.size();
+    mp3.resize(start + 417, 0);
+    mp3[start] = 0xFF; mp3[start + 1] = 0xFB;
+    mp3[start + 2] = 0x90; mp3[start + 3] = 0x00;
+  }
+  CHECK(write_fixture("song.mp3", mp3));
+  void* graph = create_graph(kClsidFilterGraph, kIidGraphBuilder);
+  if (!graph) return;
+  using RenderFileFn =
+      int TRT_GUEST_ABI (*)(void*, const char16_t*, const char16_t*);
+  const std::u16string path = guest_path("song.mp3");
+  CHECK_HR(slot<RenderFileFn>(graph, 13)(graph, path.c_str(), nullptr),
+           kSOk);
+  void* seeking = nullptr;
+  CHECK_HR(qi(graph, kIidMediaSeeking, &seeking), kSOk);
+  using PosFn = int TRT_GUEST_ABI (*)(void*, int64_t*);
+  int64_t duration = 0;
+  CHECK_HR(slot<PosFn>(seeking, 10)(seeking, &duration), kSOk);
+  CHECK(duration == 11520LL * 10000000 / 44100);
+  release(seeking);
+  run_and_wait_complete(graph);
+  CHECK(captured_frames() == 11520);
+  release(graph);
+}
+
+void test_avi_playback_video_and_filters() {
+  CHECK(write_fixture("clip.avi", make_avi(0)));
+  CHECK(write_fixture("xvid.avi", make_avi(0x44495658)));  // XVID
+  using RenderFileFn =
+      int TRT_GUEST_ABI (*)(void*, const char16_t*, const char16_t*);
+  void* graph = create_graph(kClsidFilterGraph, kIidGraphBuilder);
+  if (!graph) return;
+  const std::u16string path = guest_path("clip.avi");
+  CHECK_HR(slot<RenderFileFn>(graph, 13)(graph, path.c_str(), nullptr),
+           kSOk);
+  void* seeking = nullptr;
+  CHECK_HR(qi(graph, kIidMediaSeeking, &seeking), kSOk);
+  using PosFn = int TRT_GUEST_ABI (*)(void*, int64_t*);
+  int64_t duration = 0;
+  CHECK_HR(slot<PosFn>(seeking, 10)(seeking, &duration), kSOk);
+  CHECK(duration == 5000000);
+  release(seeking);
+  void* video = nullptr;
+  CHECK_HR(qi(graph, kIidBasicVideo, &video), kSOk);
+  using GetLongFn = int TRT_GUEST_ABI (*)(void*, int*);
+  int w = 0, h = 0;
+  CHECK_HR(slot<GetLongFn>(video, 10)(video, &w), kSOk);
+  CHECK_HR(slot<GetLongFn>(video, 11)(video, &h), kSOk);
+  CHECK(w == 4 && h == 2);
+  using AvgFn = int TRT_GUEST_ABI (*)(void*, double*);
+  double avg = 0;
+  CHECK_HR(slot<AvgFn>(video, 7)(video, &avg), kSOk);
+  CHECK(avg > 0.099 && avg < 0.101);
+  using ImageFn = int TRT_GUEST_ABI (*)(void*, int*, void*);
+  int img_size = 0;
+  CHECK_HR(slot<ImageFn>(video, 36)(video, &img_size, nullptr), kSOk);
+  CHECK(img_size == 40 + 12 * 2);
+  std::vector<unsigned char> img((size_t)img_size);
+  CHECK_HR(slot<ImageFn>(video, 36)(video, &img_size, img.data()), kSOk);
+  CHECK(img[40] == 0 && img[41] == 100 && img[42] == 200);  // frame 0 BGR
+  release(video);
+  // EnumFilters: source + audio renderer + video renderer.
+  using EnumFn = int TRT_GUEST_ABI (*)(void*, void**);
+  void* filters = nullptr;
+  CHECK_HR(slot<EnumFn>(graph, 5)(graph, &filters), kSOk);
+  CHECK(filters != nullptr);
+  int filter_count = 0;
+  void* source_filter = nullptr;
+  if (filters) {
+    using NextFn = int TRT_GUEST_ABI (*)(void*, unsigned, void**, unsigned*);
+    for (;;) {
+      void* one = nullptr;
+      unsigned fetched = 0;
+      const int hr = slot<NextFn>(filters, 3)(filters, 1, &one, &fetched);
+      if (hr != kSOk || !one) break;
+      if (!source_filter) source_filter = one;
+      else release(one);
+      filter_count++;
+    }
+    release(filters);
+  }
+  CHECK(filter_count == 3);
+  CHECK(source_filter != nullptr);
+  // FindFilterByName for the video renderer.
+  using FindFn = int TRT_GUEST_ABI (*)(void*, const char16_t*, void**);
+  void* found = nullptr;
+  const std::u16string vr = wide("Video Renderer");
+  CHECK_HR(slot<FindFn>(graph, 6)(graph, vr.c_str(), &found), kSOk);
+  CHECK(found != nullptr);
+  if (found) release(found);
+  // Source pins: two outputs, connected, with media types.
+  if (source_filter) {
+    void* pins = nullptr;
+    CHECK_HR(slot<EnumFn>(source_filter, 10)(source_filter, &pins), kSOk);
+    CHECK(pins != nullptr);
+    int pin_count = 0;
+    if (pins) {
+      using NextFn = int TRT_GUEST_ABI (*)(void*, unsigned, void**, unsigned*);
+      for (;;) {
+        void* pin = nullptr;
+        unsigned fetched = 0;
+        if (slot<NextFn>(pins, 3)(pins, 1, &pin, &fetched) != kSOk || !pin)
+          break;
+        pin_count++;
+        using DirFn = int TRT_GUEST_ABI (*)(void*, int*);
+        int dir = -1;
+        CHECK_HR(slot<DirFn>(pin, 9)(pin, &dir), kSOk);
+        CHECK(dir == 1);  // PINDIR_OUTPUT
+        void* other = nullptr;
+        using ConnFn = int TRT_GUEST_ABI (*)(void*, void**);
+        CHECK_HR(slot<ConnFn>(pin, 6)(pin, &other), kSOk);
+        CHECK(other != nullptr);
+        if (other) release(other);
+        release(pin);
+      }
+      release(pins);
+    }
+    CHECK(pin_count == 2);
+    release(source_filter);
+  }
+  run_and_wait_complete(graph);
+  CHECK(captured_frames() == 4000);
+  release(graph);
+
+  // Compressed video: honest named failure, EC_ERRORABORT, no complete.
+  void* bad = create_graph(kClsidFilterGraph, kIidGraphBuilder);
+  if (bad) {
+    const std::u16string xpath = guest_path("xvid.avi");
+    CHECK_HR(slot<RenderFileFn>(bad, 13)(bad, xpath.c_str(), nullptr),
+             kVfwCannotRender);
+    void* event = nullptr;
+    CHECK_HR(qi(bad, kIidMediaEvent, &event), kSOk);
+    using WaitFn = int TRT_GUEST_ABI (*)(void*, int, int*);
+    int ev = 0;
+    CHECK_HR(slot<WaitFn>(event, 9)(event, 0, &ev), kSOk);
+    CHECK(ev == kEcErrorAbort);
+    release(event);
+    release(bad);
+  }
+}
+
+void test_add_source_filter_then_render_pin() {
+  void* graph = create_graph(kClsidFilterGraph, kIidGraphBuilder);
+  if (!graph) return;
+  using AddSourceFn = int TRT_GUEST_ABI (*)(void*, const char16_t*,
+                                            const char16_t*, void**);
+  const std::u16string path = guest_path("tone.wav");
+  void* filter = nullptr;
+  CHECK_HR(slot<AddSourceFn>(graph, 14)(graph, path.c_str(), nullptr,
+                                        &filter),
+           kSOk);
+  CHECK(filter != nullptr);
+  void* control = nullptr;
+  CHECK_HR(qi(graph, kIidMediaControl, &control), kSOk);
+  // Unrendered source: Run fails named, never fake-running.
+  CHECK_HR(slot<SimpleFn2>(control, 7)(control), kVfwNotConnected);
+  release(control);
+  if (filter) {
+    using EnumFn = int TRT_GUEST_ABI (*)(void*, void**);
+    void* pins = nullptr;
+    CHECK_HR(slot<EnumFn>(filter, 10)(filter, &pins), kSOk);
+    void* pin = nullptr;
+    unsigned fetched = 0;
+    using NextFn = int TRT_GUEST_ABI (*)(void*, unsigned, void**, unsigned*);
+    CHECK_HR(slot<NextFn>(pins, 3)(pins, 1, &pin, &fetched), kSOk);
+    CHECK(pin != nullptr);
+    if (pins) release(pins);
+    if (pin) {
+      using RenderFn = int TRT_GUEST_ABI (*)(void*, void*);
+      CHECK_HR(slot<RenderFn>(graph, 12)(graph, pin), kSOk);
+      release(pin);
+    }
+    release(filter);
+  }
+  run_and_wait_complete(graph);
+  CHECK(captured_frames() == 3200);
+  release(graph);
+}
+
+void test_slice2_setup() {
+  char tmpl[] = "/tmp/dshow2-fixtures-XXXXXX";
+  const char* dir = mkdtemp(tmpl);
+  CHECK(dir != nullptr);
+  if (!dir) return;
+  g_fixture_dir = dir;
+  trt_vfs_mount("z:", g_fixture_dir.c_str());
+  trt_audio_set_voice_hook(&capture_voice, nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -557,6 +1086,12 @@ int main() {
   test_seeking_audio_video_window();
   test_devenum_capture_named_classes();
   test_exports();
+  test_slice2_setup();
+  test_wav_pcm_playback_and_seek();
+  test_wav_adpcm_and_honest_fail();
+  test_mp3_standalone();
+  test_avi_playback_video_and_filters();
+  test_add_source_filter_then_render_pin();
 
   std::printf("test_directshow: %d checks, %d failures\n", g_checks,
               g_failures);
