@@ -839,7 +839,7 @@ int TRT_GUEST_ABI d9_GetDeviceCaps(void*, u32 adapter, u32 devtype,
   p[0x30 / 4] = 0x3FF;       // DestBlendCaps: ZERO..INVDESTCOLOR
   p[0x34 / 4] = 0;           // AlphaCmpCaps: no alpha test in backend
   p[0x38 / 4] = 0x8;         // ShadeCaps: COLORGOURAUDRGB
-  p[0x3C / 4] = 0x1E95;      // TextureCaps: PERSPECTIVE|ALPHA|
+  p[0x3C / 4] = 0x1F95;      // TextureCaps: PERSPECTIVE|ALPHA|
                              //   TEXREPEATNOTSCALEDBYSIZE|PROJECTED|CUBEMAP|
                              //   VOLUMEMAP|MIPMAP|MIPCUBEMAP|MIPVOLUMEMAP
                              //   (NPOT is unrestricted on host D3D11, so no
