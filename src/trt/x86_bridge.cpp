@@ -3974,6 +3974,14 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         gen = lookup_generated_abi(module_in, symbol, nullptr);
     if (gen >= 0) return gen;
 
+    // Classic COM is one implementation registered under ole32, combase and
+    // the core-com/marshal contracts (com-routing unification, 2026-12-22);
+    // arity entries for the classic symbols are keyed ole32, and the apiset
+    // rewrite above already folded the contracts onto combase, so a combase
+    // import that missed above answers with the ole32 entry.
+    if (module && mod_eq(module, "combase"))
+        return lookup_arg_count("ole32", symbol);
+
     // Default: unknown, return -1 to indicate "use default"
     return -1;
     #undef ARGENTRY
