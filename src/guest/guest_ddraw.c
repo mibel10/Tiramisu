@@ -33,6 +33,17 @@
 //           (next Flip shows new color), primary palette wins over
 //           backbuffer palette, detach -> DDERR_NOPALETTEATTACHED,
 //           GetPixelFormat DDPF_PALETTEINDEXED8
+//   0x400000 Blt subrect + nearest stretch + mirror L/R, outside untouched
+//   0x800000 colorkey: Set/GetColorKey round-trip, KEYSRC/KEYDEST,
+//           fx KEYSRCOVERRIDE, BltFast SRCCOLORKEY/DESTCOLORKEY
+//   0x1000000 COLORFILL dst rect (x64 fx +104 and x86 fx +80 fill),
+//           unsupported ROP/alpha/BltFast flags named, no write
+//   0x2000000 format conversion 565/555/24/8pal -> 32 and 32 -> 565/24/8pal,
+//           GetPixelFormat masks round-trip
+//   0x4000000 clipper cliplist intersection (Blt/COLORFILL/BltFast),
+//           GetCaps BLTSTRETCH|CANCLIP|COLORKEY set, GDI clear
+//   0x8000000 BltFast negative dx/dy, Blt dst rect offscreen + src rect
+//           outside source, same-surface overlapping scroll no smear
 // Phase 2 (entry arg a==1, host hooks removed): flip chain created,
 // Flip and primary Unlock return DDERR_NODIRECTDRAWSUPPORT and the
 // failed Flip does not rotate. Bits 0x1/0x2/0x4/0x8/0x10.
@@ -174,6 +185,87 @@ static u32 set_pal(void* surf, void* pal) {
 }
 static u32 get_pal(void* surf, void** out) {
   return ((u32 GSTD (*)(void*, void**))vmethod(surf, 20))(surf, out);
+}
+
+// ---- slice 3 helpers ----
+static void make_desc_fmt(u8* desc, u32 w, u32 h, u32 caps, u32 bits,
+                          u32 rm, u32 gm, u32 bm) {
+  make_desc(desc, w, h, caps, 0);
+  *(u32*)(desc + 76) = bits == 8 ? 0x20u : 0x40u;
+  *(u32*)(desc + 84) = bits;
+  *(u32*)(desc + 88) = rm;
+  *(u32*)(desc + 92) = gm;
+  *(u32*)(desc + 96) = bm;
+}
+static u8* lock_px(void* surf, u32* pitch_out) {
+  u8 sd[120];
+  for (u32 i = 0; i < 120; ++i) sd[i] = 0;
+  *(u32*)(sd + 0) = 120;
+  if (((u32 GSTD (*)(void*, void*, void*, u32, void*))vmethod(surf, 25))(
+          surf, 0, sd, 0, 0) != 0)
+    return 0;
+  *pitch_out = *(u32*)(sd + 16);
+  return *(u8**)(sd + 32);
+}
+static u32 unlock_surf(void* surf) {
+  return ((u32 GSTD (*)(void*, void*))vmethod(surf, 32))(surf, 0);
+}
+static void put_raw(void* surf, u32 x, u32 y, u32 bpp, u32 v) {
+  u32 pitch = 0;
+  u8* px = lock_px(surf, &pitch);
+  if (!px) return;
+  u8* p = px + (u64)y * pitch + (u64)x * bpp;
+  for (u32 i = 0; i < bpp; ++i) p[i] = (u8)(v >> (8 * i));
+  unlock_surf(surf);
+}
+static u32 get_raw(void* surf, u32 x, u32 y, u32 bpp) {
+  u32 pitch = 0;
+  u8* px = lock_px(surf, &pitch);
+  if (!px) return 0xDEADBEEFu;
+  u8* p = px + (u64)y * pitch + (u64)x * bpp;
+  u32 v = 0;
+  for (u32 i = 0; i < bpp; ++i) v |= (u32)p[i] << (8 * i);
+  unlock_surf(surf);
+  return v;
+}
+static void fill_raw(void* surf, u32 w, u32 h, u32 bpp, u32 v) {
+  u32 pitch = 0;
+  u8* px = lock_px(surf, &pitch);
+  if (!px) return;
+  for (u32 y = 0; y < h; ++y)
+    for (u32 x = 0; x < w; ++x) {
+      u8* p = px + (u64)y * pitch + (u64)x * bpp;
+      for (u32 i = 0; i < bpp; ++i) p[i] = (u8)(v >> (8 * i));
+    }
+  unlock_surf(surf);
+}
+static u32 blt(void* dst, i32* dr, void* src, i32* sr, u32 flags, void* fx) {
+  return ((u32 GSTD (*)(void*, void*, void*, void*, u32, void*))
+          vmethod(dst, 5))(dst, dr, src, sr, flags, fx);
+}
+static u32 bltfast(void* dst, i32 dx, i32 dy, void* src, i32* sr, u32 flags) {
+  return ((u32 GSTD (*)(void*, u32, u32, void*, void*, u32))vmethod(dst, 7))(
+      dst, (u32)dx, (u32)dy, src, sr, flags);
+}
+static u32 set_ck(void* surf, u32 flags, u32 lo, u32 hi) {
+  u32 ck[2] = {lo, hi};
+  return ((u32 GSTD (*)(void*, u32, void*))vmethod(surf, 29))(surf, flags, ck);
+}
+static u32 get_ck(void* surf, u32 flags, u32* ck) {
+  return ((u32 GSTD (*)(void*, u32, void*))vmethod(surf, 16))(surf, flags, ck);
+}
+// DDBLTFX x64 layout (dwSize=128): dwDDFX +4, dwROP +8, dwFillColor
+// +104, ddckDestColorkey +112, ddckSrcColorkey +120.
+static void make_fx(u8* fx, u32 ddfx, u32 rop, u32 fill, u32 dck, u32 sck) {
+  for (u32 i = 0; i < 128; ++i) fx[i] = 0;
+  *(u32*)(fx + 0) = 128;
+  *(u32*)(fx + 4) = ddfx;
+  *(u32*)(fx + 8) = rop;
+  *(u32*)(fx + 104) = fill;
+  *(u32*)(fx + 112) = dck;
+  *(u32*)(fx + 116) = dck;
+  *(u32*)(fx + 120) = sck;
+  *(u32*)(fx + 124) = sck;
 }
 
 // Phase 2: host hooks removed. Present must fail named, chain intact.
@@ -641,6 +733,333 @@ u32 GSTD guest_ddraw_main(u64 a, u64 b, u64 c) {
     if (ok) bits |= 0x200000u;
   }
   if (pal) rel(pal);
+
+  // 23. Blt subrect + stretch + mirror (all offscreen, no presents).
+  if (dd) {
+    u8 d2[120];
+    void* src = 0;
+    void* dst = 0;
+    u32 ok = 1;
+    make_desc(d2, 4, 4, 0x800u, 0);
+    if (create_surf(dd, d2, &src) != 0 || !src) ok = 0;
+    make_desc(d2, 8, 8, 0x800u, 0);
+    if (create_surf(dd, d2, &dst) != 0 || !dst) ok = 0;
+    if (ok) {
+      fill_raw(src, 4, 4, 4, 0xFF000000u);
+      put_raw(src, 1, 1, 4, 0xFFFF0000u);  // red
+      put_raw(src, 2, 1, 4, 0xFF00FF00u);  // green
+      put_raw(src, 1, 2, 4, 0xFF0000FFu);  // blue
+      put_raw(src, 2, 2, 4, 0xFFFFFFFFu);  // white
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      i32 dr[4] = {2, 2, 6, 6};
+      i32 sr[4] = {1, 1, 3, 3};
+      if (blt(dst, dr, src, sr, 0, 0) != 0) ok = 0;  // 2x2 -> 4x4 stretch
+      if (get_raw(dst, 2, 2, 4) != 0xFFFF0000u) ok = 0;
+      if (get_raw(dst, 3, 2, 4) != 0xFFFF0000u) ok = 0;  // nearest dup
+      if (get_raw(dst, 4, 2, 4) != 0xFF00FF00u) ok = 0;
+      if (get_raw(dst, 5, 5, 4) != 0xFFFFFFFFu) ok = 0;
+      if (get_raw(dst, 2, 5, 4) != 0xFF0000FFu) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFF111111u) ok = 0;  // outside untouched
+      if (get_raw(dst, 6, 6, 4) != 0xFF111111u) ok = 0;
+      // mirror L/R via DDBLT_DDFX + DDBLTFX_MIRRORLEFTRIGHT
+      u8 fx[128];
+      make_fx(fx, 0x2u, 0, 0, 0, 0);
+      i32 dr2[4] = {0, 0, 4, 1};
+      i32 sr2[4] = {1, 1, 3, 2};
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      if (blt(dst, dr2, src, sr2, 0x800u, fx) != 0) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFF00FF00u) ok = 0;  // green first now
+      if (get_raw(dst, 3, 0, 4) != 0xFFFF0000u) ok = 0;
+      // mirror U/D
+      make_fx(fx, 0x4u, 0, 0, 0, 0);
+      i32 dr3[4] = {0, 0, 1, 4};
+      i32 sr3[4] = {1, 1, 2, 3};
+      if (blt(dst, dr3, src, sr3, 0x800u, fx) != 0) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFF0000FFu) ok = 0;  // blue first now
+      if (get_raw(dst, 0, 3, 4) != 0xFFFF0000u) ok = 0;
+      // invalid rect named
+      i32 bad[4] = {4, 4, 4, 8};
+      if (blt(dst, bad, src, 0, 0, 0) != 0x80070057u) ok = 0;
+    }
+    if (src) rel(src);
+    if (dst) rel(dst);
+    if (ok) bits |= 0x400000u;
+  }
+
+  // 24. Colorkey: stored keys, overrides, BltFast keys.
+  if (dd) {
+    u8 d2[120];
+    void* src = 0;
+    void* dst = 0;
+    u32 ok = 1;
+    make_desc(d2, 4, 4, 0x800u, 0);
+    if (create_surf(dd, d2, &src) != 0 || !src) ok = 0;
+    if (create_surf(dd, d2, &dst) != 0 || !dst) ok = 0;
+    if (ok) {
+      u32 ck[2] = {0, 0};
+      if (get_ck(src, 0x8u, ck) != 0x88760190u) ok = 0;  // not set yet
+      if (set_ck(src, 0x8u, 0xFFFF00FFu, 0xFFFF00FFu) != 0) ok = 0;
+      if (get_ck(src, 0x8u, ck) != 0 || ck[0] != 0xFFFF00FFu ||
+          ck[1] != 0xFFFF00FFu)
+        ok = 0;  // round-trip
+      fill_raw(src, 4, 4, 4, 0xFFFF00FFu);       // magenta = transparent
+      put_raw(src, 1, 1, 4, 0xFF00FF00u);        // green sprite pixel
+      fill_raw(dst, 4, 4, 4, 0xFF0000FFu);       // blue background
+      if (blt(dst, 0, src, 0, 0x8000u, 0) != 0) ok = 0;  // DDBLT_KEYSRC
+      if (get_raw(dst, 0, 0, 4) != 0xFF0000FFu) ok = 0;  // key skipped
+      if (get_raw(dst, 1, 1, 4) != 0xFF00FF00u) ok = 0;
+      // fx override: key on green instead of stored magenta
+      u8 fx[128];
+      make_fx(fx, 0, 0, 0, 0, 0xFF00FF00u);
+      fill_raw(dst, 4, 4, 4, 0xFF0000FFu);
+      if (blt(dst, 0, src, 0, 0x10000u, fx) != 0) ok = 0;  // KEYSRCOVERRIDE
+      if (get_raw(dst, 0, 0, 4) != 0xFFFF00FFu) ok = 0;    // magenta copied
+      if (get_raw(dst, 1, 1, 4) != 0xFF0000FFu) ok = 0;    // green keyed out
+      // KEYDEST: only write where dst == blue
+      if (set_ck(dst, 0x2u, 0xFF0000FFu, 0xFF0000FFu) != 0) ok = 0;
+      fill_raw(src, 4, 4, 4, 0xFFFFFFFFu);
+      if (blt(dst, 0, src, 0, 0x2000u, 0) != 0) ok = 0;  // DDBLT_KEYDEST
+      // (1,1) held blue after override test, so KEYDEST writes white;
+      // (0,0) held magenta, so it must stay magenta.
+      if (get_raw(dst, 1, 1, 4) != 0xFFFFFFFFu) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFFFF00FFu) ok = 0;
+      // BltFast SRCCOLORKEY + DESTCOLORKEY
+      fill_raw(src, 4, 4, 4, 0xFFFF00FFu);
+      put_raw(src, 0, 0, 4, 0xFF00FF00u);
+      fill_raw(dst, 4, 4, 4, 0xFF0000FFu);
+      if (bltfast(dst, 0, 0, src, 0, 0x1u) != 0) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFF00FF00u) ok = 0;
+      if (get_raw(dst, 1, 1, 4) != 0xFF0000FFu) ok = 0;
+      fill_raw(src, 4, 4, 4, 0xFFFFFFFFu);
+      if (bltfast(dst, 0, 0, src, 0, 0x2u) != 0) ok = 0;  // DESTCOLORKEY
+      if (get_raw(dst, 1, 1, 4) != 0xFFFFFFFFu) ok = 0;   // was blue
+      if (get_raw(dst, 0, 0, 4) != 0xFF00FF00u) ok = 0;   // was green, kept
+    }
+    if (src) rel(src);
+    if (dst) rel(dst);
+    if (ok) bits |= 0x800000u;
+  }
+
+  // 25. COLORFILL rect + ABI offsets; unsupported named, no write.
+  if (dd) {
+    u8 d2[120];
+    void* dst = 0;
+    void* src = 0;
+    u32 ok = 1;
+    make_desc(d2, 8, 8, 0x800u, 0);
+    if (create_surf(dd, d2, &dst) != 0 || !dst) ok = 0;
+    if (create_surf(dd, d2, &src) != 0 || !src) ok = 0;
+    if (ok) {
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      u8 fx[128];
+      make_fx(fx, 0, 0, 0xFF00FF00u, 0, 0);
+      i32 dr[4] = {2, 3, 5, 6};
+      if (blt(dst, dr, 0, 0, 0x400u, fx) != 0) ok = 0;  // COLORFILL x64 fx
+      if (get_raw(dst, 2, 3, 4) != 0xFF00FF00u) ok = 0;
+      if (get_raw(dst, 4, 5, 4) != 0xFF00FF00u) ok = 0;
+      if (get_raw(dst, 1, 3, 4) != 0xFF111111u) ok = 0;  // outside rect
+      if (get_raw(dst, 5, 5, 4) != 0xFF111111u) ok = 0;
+      // x86 DDBLTFX (dwSize=100, dwFillColor at +80)
+      u8 fx86[100];
+      for (u32 i = 0; i < 100; ++i) fx86[i] = 0;
+      *(u32*)(fx86 + 0) = 100;
+      *(u32*)(fx86 + 80) = 0xFFFF0000u;
+      i32 dr86[4] = {0, 0, 1, 1};
+      if (blt(dst, dr86, 0, 0, 0x400u, fx86) != 0) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFFFF0000u) ok = 0;
+      // unsupported ROP (PATCOPY) named, dst untouched
+      fill_raw(src, 8, 8, 4, 0xFFFFFFFFu);
+      make_fx(fx, 0, 0x00F00021u, 0, 0, 0);
+      if (blt(dst, 0, src, 0, 0x20000u, fx) != 0x80004025u) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFFFF0000u) ok = 0;
+      // SRCCOPY ROP is real
+      make_fx(fx, 0, 0x00CC0020u, 0, 0, 0);
+      if (blt(dst, 0, src, 0, 0x20000u, fx) != 0) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFFFFFFFFu) ok = 0;
+      // alpha flag named
+      if (blt(dst, 0, src, 0, 0x20u, fx) != 0x80004025u) ok = 0;
+      // BltFast unknown flag named
+      if (bltfast(dst, 0, 0, src, 0, 0x400u) != 0x80004025u) ok = 0;
+    }
+    if (src) rel(src);
+    if (dst) rel(dst);
+    if (ok) bits |= 0x1000000u;
+  }
+
+  // 26. Format conversion both directions.
+  if (dd) {
+    u8 d2[120];
+    void* dst32 = 0;
+    u32 ok = 1;
+    make_desc(d2, 4, 4, 0x800u, 0);
+    if (create_surf(dd, d2, &dst32) != 0 || !dst32) ok = 0;
+    void* s565 = 0;
+    make_desc_fmt(d2, 4, 4, 0x800u, 16, 0xF800, 0x07E0, 0x001F);
+    if (create_surf(dd, d2, &s565) != 0 || !s565) ok = 0;
+    void* s555 = 0;
+    make_desc_fmt(d2, 4, 4, 0x800u, 16, 0x7C00, 0x03E0, 0x001F);
+    if (create_surf(dd, d2, &s555) != 0 || !s555) ok = 0;
+    void* s24 = 0;
+    make_desc_fmt(d2, 4, 4, 0x800u, 24, 0xFF0000, 0xFF00, 0xFF);
+    if (create_surf(dd, d2, &s24) != 0 || !s24) ok = 0;
+    if (ok) {
+      u32 pfd[8];
+      for (u32 i = 0; i < 8; ++i) pfd[i] = 0;
+      if (((u32 GSTD (*)(void*, void*))vmethod(s555, 21))(s555, pfd) != 0 ||
+          pfd[3] != 16 || pfd[4] != 0x7C00 || pfd[5] != 0x03E0)
+        ok = 0;  // 555 masks round-trip, not assumed 565
+      for (u32 i = 0; i < 8; ++i) pfd[i] = 0;
+      if (((u32 GSTD (*)(void*, void*))vmethod(s24, 21))(s24, pfd) != 0 ||
+          pfd[3] != 24)
+        ok = 0;
+      fill_raw(s565, 4, 4, 2, 0xF800u);  // 565 red
+      if (blt(dst32, 0, s565, 0, 0, 0) != 0) ok = 0;
+      if (get_raw(dst32, 0, 0, 4) != 0xFFFF0000u) ok = 0;
+      fill_raw(s555, 4, 4, 2, 0x03E0u);  // 555 green
+      if (blt(dst32, 0, s555, 0, 0, 0) != 0) ok = 0;
+      if (get_raw(dst32, 0, 0, 4) != 0xFF00FF00u) ok = 0;
+      fill_raw(s24, 4, 4, 3, 0x0000FFu);  // 24bpp blue (B,G,R bytes)
+      if (blt(dst32, 0, s24, 0, 0, 0) != 0) ok = 0;
+      if (get_raw(dst32, 0, 0, 4) != 0xFF0000FFu) ok = 0;
+      // 32 -> 565 / 24 encode
+      fill_raw(dst32, 4, 4, 4, 0xFF00FF00u);
+      if (blt(s565, 0, dst32, 0, 0, 0) != 0) ok = 0;
+      if (get_raw(s565, 0, 0, 2) != 0x07E0u) ok = 0;
+      if (blt(s24, 0, dst32, 0, 0, 0) != 0) ok = 0;
+      if (get_raw(s24, 0, 0, 3) != 0x00FF00u) ok = 0;
+      // 8bpp palette -> 32, and 32 -> 8bpp nearest palette entry
+      u8 entries[256 * 4];
+      for (u32 i = 0; i < 256 * 4; ++i) entries[i] = 0;
+      entries[5 * 4 + 0] = 255;  // index 5 = red
+      void* pal5 = 0;
+      if (create_pal(dd, 0x4u | 0x40u, entries, &pal5) != 0 || !pal5) ok = 0;
+      void* s8 = 0;
+      make_desc8(d2, 4, 4, 0x800u, 0);
+      if (create_surf(dd, d2, &s8) != 0 || !s8) ok = 0;
+      if (ok && s8 && pal5) {
+        if (set_pal(s8, pal5) != 0) ok = 0;
+        fill_raw(s8, 4, 4, 1, 5);
+        if (blt(dst32, 0, s8, 0, 0, 0) != 0) ok = 0;
+        if (get_raw(dst32, 0, 0, 4) != 0xFFFF0000u) ok = 0;
+        fill_raw(s8, 4, 4, 1, 0);
+        fill_raw(dst32, 4, 4, 4, 0xFFFF0000u);
+        if (blt(s8, 0, dst32, 0, 0, 0) != 0) ok = 0;
+        if (get_raw(s8, 0, 0, 1) != 5) ok = 0;  // exact palette match
+      }
+      if (s8) rel(s8);
+      if (pal5) rel(pal5);
+    }
+    if (s565) rel(s565);
+    if (s555) rel(s555);
+    if (s24) rel(s24);
+    if (dst32) rel(dst32);
+    if (ok) bits |= 0x2000000u;
+  }
+
+  // 27. Clipper cliplist intersection + truthful caps.
+  if (dd) {
+    u8 d2[120];
+    void* dst = 0;
+    void* src = 0;
+    void* clip = 0;
+    u32 ok = 1;
+    make_desc(d2, 8, 8, 0x800u, 0);
+    if (create_surf(dd, d2, &dst) != 0 || !dst) ok = 0;
+    if (create_surf(dd, d2, &src) != 0 || !src) ok = 0;
+    if (((u32 GSTD (*)(void*, u32, void**, void*))vmethod(dd, 4))(dd, 0,
+            &clip, 0) != 0 || !clip)
+      ok = 0;
+    if (ok) {
+      // RGNDATA: one rect (2,2,6,6)
+      u32 rgn[12] = {32, 1, 1, 16, 2, 2, 6, 6, 2, 2, 6, 6};
+      if (((u32 GSTD (*)(void*, const void*, u32))vmethod(clip, 7))(clip, rgn,
+                                                                    0) != 0)
+        ok = 0;
+      if (((u32 GSTD (*)(void*, void*))vmethod(dst, 28))(dst, clip) != 0)
+        ok = 0;  // SetClipper slot 28
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      fill_raw(src, 8, 8, 4, 0xFFFFFFFFu);
+      if (blt(dst, 0, src, 0, 0, 0) != 0) ok = 0;
+      if (get_raw(dst, 2, 2, 4) != 0xFFFFFFFFu) ok = 0;   // inside clip
+      if (get_raw(dst, 5, 5, 4) != 0xFFFFFFFFu) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFF111111u) ok = 0;   // outside kept
+      if (get_raw(dst, 6, 6, 4) != 0xFF111111u) ok = 0;
+      // COLORFILL clipped too
+      u8 fx[128];
+      make_fx(fx, 0, 0, 0xFFFF0000u, 0, 0);
+      if (blt(dst, 0, 0, 0, 0x400u, fx) != 0) ok = 0;
+      if (get_raw(dst, 3, 3, 4) != 0xFFFF0000u) ok = 0;
+      if (get_raw(dst, 7, 7, 4) != 0xFF111111u) ok = 0;
+      // BltFast clipped too
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      if (bltfast(dst, 0, 0, src, 0, 0) != 0) ok = 0;
+      if (get_raw(dst, 4, 4, 4) != 0xFFFFFFFFu) ok = 0;
+      if (get_raw(dst, 1, 1, 4) != 0xFF111111u) ok = 0;
+      // caps: BLTSTRETCH|CANCLIP|COLORKEY set, GDI clear
+      u32 caps[64];
+      for (u32 i = 0; i < 64; ++i) caps[i] = 0;
+      caps[0] = 256;
+      if (((u32 GSTD (*)(void*, void*, void*))vmethod(dd, 11))(dd, caps, 0) !=
+              0 ||
+          !(caps[1] & 0x200u) || !(caps[1] & 0x10000000u) ||
+          !(caps[1] & 0x400000u) || (caps[1] & 0x400u))
+        ok = 0;
+    }
+    if (clip) rel(clip);
+    if (src) rel(src);
+    if (dst) rel(dst);
+    if (ok) bits |= 0x4000000u;
+  }
+
+  // 28. Negative/partial clipping + same-surface overlap.
+  if (dd) {
+    u8 d2[120];
+    void* dst = 0;
+    void* src = 0;
+    u32 ok = 1;
+    make_desc(d2, 8, 8, 0x800u, 0);
+    if (create_surf(dd, d2, &dst) != 0 || !dst) ok = 0;
+    make_desc(d2, 4, 4, 0x800u, 0);
+    if (create_surf(dd, d2, &src) != 0 || !src) ok = 0;
+    if (ok) {
+      fill_raw(src, 4, 4, 4, 0xFF00FF00u);
+      put_raw(src, 2, 2, 4, 0xFFFF0000u);
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      // BltFast at (-2,-2): only src (2..4,2..4) lands at dst (0..2,0..2)
+      if (bltfast(dst, -2, -2, src, 0, 0) != 0) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFFFF0000u) ok = 0;
+      if (get_raw(dst, 1, 1, 4) != 0xFF00FF00u) ok = 0;
+      if (get_raw(dst, 2, 2, 4) != 0xFF111111u) ok = 0;
+      // Blt dst rect hanging off the left edge, stretch mapping anchored
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      fill_raw(src, 4, 4, 4, 0xFF0000FFu);
+      put_raw(src, 0, 0, 4, 0xFFFF0000u);
+      i32 dr[4] = {-4, 0, 4, 4};   // 8 wide -> src 4 wide, 2x stretch
+      i32 sr[4] = {0, 0, 4, 4};
+      if (blt(dst, dr, src, sr, 0, 0) != 0) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFF0000FFu) ok = 0;  // maps to src x=2
+      // src rect partially outside source: outside samples skipped
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      i32 dr2[4] = {0, 0, 8, 4};
+      i32 sr2[4] = {2, 0, 10, 4};
+      if (blt(dst, dr2, src, sr2, 0, 0) != 0) ok = 0;
+      if (get_raw(dst, 0, 0, 4) != 0xFF0000FFu) ok = 0;  // src x=2 blue
+      if (get_raw(dst, 7, 0, 4) != 0xFF111111u) ok = 0;  // src x=9: skipped
+      // same-surface overlapping scroll right by 1: no smear
+      fill_raw(dst, 8, 8, 4, 0xFF111111u);
+      put_raw(dst, 0, 0, 4, 0xFFFF0000u);
+      put_raw(dst, 1, 0, 4, 0xFF00FF00u);
+      i32 dr3[4] = {1, 0, 8, 1};
+      i32 sr3[4] = {0, 0, 7, 1};
+      if (blt(dst, dr3, dst, sr3, 0, 0) != 0) ok = 0;
+      if (get_raw(dst, 1, 0, 4) != 0xFFFF0000u) ok = 0;
+      if (get_raw(dst, 2, 0, 4) != 0xFF00FF00u) ok = 0;
+      if (get_raw(dst, 3, 0, 4) != 0xFF111111u) ok = 0;  // not smeared green
+    }
+    if (src) rel(src);
+    if (dst) rel(dst);
+    if (ok) bits |= 0x8000000u;
+  }
 
   if (back) rel(back);
   return bits;
