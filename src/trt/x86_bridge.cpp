@@ -3415,6 +3415,46 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     // Helper macro for entries
     #define ARGENTRY(mod, sym, n) if (strcasecmp(module, mod) == 0 && strcmp(symbol, sym) == 0) return n;
 
+    // DirectShow slice 1 (bridge_directshow, R5): stdcall pops for the
+    // quartz/devenum/qcap/qedit/amstream/msdmo COM-server surface.
+    ARGENTRY("quartz", "DllCanUnloadNow", 0)
+    ARGENTRY("quartz", "DllGetClassObject", 3)
+    ARGENTRY("quartz", "DllRegisterServer", 0)
+    ARGENTRY("quartz", "DllUnregisterServer", 0)
+    ARGENTRY("quartz", "DllInstall", 2)
+    ARGENTRY("devenum", "DllCanUnloadNow", 0)
+    ARGENTRY("devenum", "DllGetClassObject", 3)
+    ARGENTRY("devenum", "DllRegisterServer", 0)
+    ARGENTRY("devenum", "DllUnregisterServer", 0)
+    ARGENTRY("devenum", "DllInstall", 2)
+    ARGENTRY("qcap", "DllCanUnloadNow", 0)
+    ARGENTRY("qcap", "DllGetClassObject", 3)
+    ARGENTRY("qcap", "DllRegisterServer", 0)
+    ARGENTRY("qcap", "DllUnregisterServer", 0)
+    ARGENTRY("qcap", "DllInstall", 2)
+    ARGENTRY("qedit", "DllCanUnloadNow", 0)
+    ARGENTRY("qedit", "DllGetClassObject", 3)
+    ARGENTRY("qedit", "DllRegisterServer", 0)
+    ARGENTRY("qedit", "DllUnregisterServer", 0)
+    ARGENTRY("qedit", "DllInstall", 2)
+    ARGENTRY("amstream", "DllCanUnloadNow", 0)
+    ARGENTRY("amstream", "DllGetClassObject", 3)
+    ARGENTRY("amstream", "DllRegisterServer", 0)
+    ARGENTRY("amstream", "DllUnregisterServer", 0)
+    ARGENTRY("amstream", "DllInstall", 2)
+    ARGENTRY("msdmo", "DllCanUnloadNow", 0)
+    ARGENTRY("msdmo", "DllGetClassObject", 3)
+    ARGENTRY("msdmo", "DllRegisterServer", 0)
+    ARGENTRY("msdmo", "DllUnregisterServer", 0)
+    ARGENTRY("msdmo", "DllInstall", 2)
+    ARGENTRY("quartz", "AMGetErrorTextA", 3)
+    ARGENTRY("quartz", "AMGetErrorTextW", 3)
+    ARGENTRY("msdmo", "DMOEnum", 7)
+    ARGENTRY("msdmo", "DMOGetName", 2)
+    ARGENTRY("msdmo", "DMOGetTypes", 7)
+    ARGENTRY("msdmo", "DMORegister", 8)
+    ARGENTRY("msdmo", "DMOUnregister", 2)
+
     // kernel32
     if (strcasecmp(module, "kernel32.dll") == 0 || strcasecmp(module, "kernel32") == 0) {
         if (strcmp(symbol, "GetModuleHandleA") == 0) return 1;

@@ -820,6 +820,21 @@ const impl_override k_impl_classes[] = {
     // printers).
     {"msvfw32.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"winspool.drv", nullptr, TRT_IMPL_NAMED_SILENT},
+    // DirectShow slice 1 (bridge_directshow, R5): named failure /
+    // truthful-empty everywhere except the real graph/enum class
+    // factories and the AMGetErrorText formatters.
+    {"quartz.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"quartz.dll", "DllGetClassObject", TRT_IMPL_REAL},
+    {"quartz.dll", "AMGetErrorTextA", TRT_IMPL_REAL},
+    {"quartz.dll", "AMGetErrorTextW", TRT_IMPL_REAL},
+    {"devenum.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"devenum.dll", "DllGetClassObject", TRT_IMPL_REAL},
+    {"strmiids.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"qcap.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"qcap.dll", "DllGetClassObject", TRT_IMPL_REAL},
+    {"qedit.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"amstream.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"msdmo.dll", nullptr, TRT_IMPL_NAMED_SILENT},
 };
 
 bool g_impl_applied = false;
@@ -1375,6 +1390,15 @@ const mod_default k_defaults[] = {
     {"mfuuid.dll", TRT_ROUTE_BUILTIN},
     {"evr.dll", TRT_ROUTE_BUILTIN},
     {"dxva2.dll", TRT_ROUTE_BUILTIN},
+    // DirectShow slice 1 (bridge_directshow, R5): BUILTIN so imports
+    // bind to the FilterGraph shell and rendering fails named.
+    {"quartz.dll", TRT_ROUTE_BUILTIN},
+    {"devenum.dll", TRT_ROUTE_BUILTIN},
+    {"strmiids.dll", TRT_ROUTE_BUILTIN},
+    {"qcap.dll", TRT_ROUTE_BUILTIN},
+    {"qedit.dll", TRT_ROUTE_BUILTIN},
+    {"amstream.dll", TRT_ROUTE_BUILTIN},
+    {"msdmo.dll", TRT_ROUTE_BUILTIN},
     // Legacy XAudio2/X3DAudio/XAPOFX (overridden BUILTIN by bridge_audio)
     {"xaudio2_7.dll", TRT_ROUTE_BUILTIN},
     {"xaudio2_6.dll", TRT_ROUTE_BUILTIN},
