@@ -471,14 +471,40 @@ struct accel_table {
 int TRT_STDCALL trt_SetDlgItemInt(void* dlg, int id, u32 value, int is_signed) {
   if (!dlg) return 0;
   const i64 v = is_signed ? (i64)(i32)value : (i64)value;
-  std::lock_guard<std::mutex> lk(g_dlg_int_mu);
-  g_dlg_ints[((u64)(uintptr_t)dlg << 32) | (u32)id] = v;
+  {
+    std::lock_guard<std::mutex> lk(g_dlg_int_mu);
+    g_dlg_ints[((u64)(uintptr_t)dlg << 32) | (u32)id] = v;
+  }
+  // A real dialog control shows the number as its text.
+  char num[32];
+  snprintf(num, sizeof(num), is_signed ? "%d" : "%u",
+           is_signed ? (int)(i32)value : value);
+  u16 wide[32];
+  int i = 0;
+  for (; num[i]; ++i) wide[i] = (u8)num[i];
+  wide[i] = 0;
+  trt_dialog_set_item_text(dlg, id, wide);
   return 1;
 }
 u32 TRT_STDCALL trt_GetDlgItemInt(void* dlg, int id, int* translated,
                                   int is_signed) {
   if (translated) *translated = 0;
   if (!dlg) return 0;
+  u16 text[64] = {};
+  const int len = trt_dialog_item_text(dlg, id, text, 64);
+  if (len >= 0) {
+    int i = 0;
+    while (i < len && text[i] == ' ') ++i;
+    bool neg = false;
+    if (i < len && (text[i] == '-' || text[i] == '+')) neg = text[i++] == '-';
+    if (i >= len || text[i] < '0' || text[i] > '9') return 0;
+    u64 v = 0;
+    for (; i < len && text[i] >= '0' && text[i] <= '9'; ++i)
+      v = v * 10 + (u64)(text[i] - '0');
+    if (translated) *translated = 1;
+    if (is_signed) return (u32)(i32)(neg ? -(i64)v : (i64)v);
+    return (u32)v;
+  }
   std::lock_guard<std::mutex> lk(g_dlg_int_mu);
   auto it = g_dlg_ints.find(((u64)(uintptr_t)dlg << 32) | (u32)id);
   if (it == g_dlg_ints.end()) return 0;
@@ -3463,15 +3489,16 @@ static void dlg_align(const u8* base, const u8*& p, const u8* end) {
   p += (size_t)(4 - ((size_t)(p - base) & 3)) & 3;
   if (p > end) p = end;
 }
-static void log_dialog_template(const void* tmpl, const char* api) {
+static void log_dialog_template(const void* tmpl, const char* api,
+                                size_t cap = 64u * 1024u) {
   const u8* base = (const u8*)tmpl;
   if (!base) {
     char line[160];
-    snprintf(line, sizeof(line), "%s -> -1 (null template; no dialog host)", api);
+    snprintf(line, sizeof(line), "%s (null template)", api);
     LOG(line);
     return;
   }
-  const u8* end = base + (64u * 1024u);  // guard against a runaway walk
+  const u8* end = base + (cap < 64u * 1024u ? cap : 64u * 1024u);
   const u32 style = rd32le(base);
   const u32 exstyle = rd32le(base + 4);
   const u16 cdit = rd16le(base + 8);
@@ -3509,10 +3536,793 @@ static void log_dialog_template(const void* tmpl, const char* api) {
   }
   char tail[192];
   snprintf(tail, sizeof(tail),
-           "%s -> -1 (no dialog host: the text above is the game's own "
-           "message, not drawn)",
+           "%s template text above is the game's own message "
+           "(record controls, not rasterised)",
            api);
   LOG(tail);
+}
+
+
+// ---- Dialog host slice (2026-12-22) ----
+// Real DLGTEMPLATE / DLGTEMPLATEEX parsing, record controls with real
+// state (text, check, focus, tab order), WM_INITDIALOG to the guest
+// DLGPROC, a modal loop over the real message queue, and truthful
+// IsDialogMessage keyboard handling (Tab/Enter/Escape/Space/arrows/
+// mnemonics). Named limits, never faked: controls are records, not
+// rasterised (no menu/font/icon rendering, no mouse hit-testing of
+// controls); a template naming an unregistered control class fails
+// creation naming the class, as Windows fails it. DialogBox* returns
+// only what EndDialog / the default IDOK/IDCANCEL handling produced,
+// -1 on creation failure or WM_QUIT -- never an invented IDOK.
+extern "C" int TRT_STDCALL trt_DestroyWindow(void* hwnd);
+extern "C" int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd);
+extern "C" int TRT_STDCALL trt_EnableWindow(void* hwnd, int enable);
+extern "C" void* TRT_STDCALL trt_SetFocus(void* hwnd);
+extern "C" void* TRT_STDCALL trt_GetFocus(void);
+extern "C" int TRT_STDCALL trt_TranslateMessage(const void* msg);
+extern "C" void TRT_STDCALL trt_PostQuitMessage(i32 code);
+extern "C" int TRT_STDCALL trt_IsBadReadPtr(const void* p, u64 len);
+extern "C" i64 TRT_STDCALL trt_SetWindowTextW(void* hwnd, const u16* text);
+extern "C" int TRT_STDCALL trt_IsDialogMessageW(void* dlg, void* msg);
+extern "C" u64 trt_call_guest(void* fn, u64 a, u64 b, u64 c, u64 d);
+
+extern "C++" { namespace {
+
+constexpr u32 k_wm_close = 0x0010, k_wm_command = 0x0111;
+constexpr u32 k_wm_initdialog = 0x0110, k_wm_settext = 0x000C;
+constexpr u32 k_wm_gettext = 0x000D, k_wm_gettextlength = 0x000E;
+constexpr u32 k_bm_getcheck = 0x00F0, k_bm_setcheck = 0x00F1;
+constexpr u32 k_bm_click = 0x00F5, k_bm_getstate = 0x00F2;
+constexpr u32 k_dlg_ws_tabstop = 0x00010000u;
+constexpr u32 k_dlg_ws_group = 0x00020000u, k_dlg_ws_popup = 0x80000000u;
+constexpr u32 k_ds_setfont = 0x40u;  // DS_SHELLFONT includes it
+constexpr u32 k_ds_center = 0x0800u;
+
+struct dlg_msg {
+  u64 hwnd; u32 message; u32 pad; u64 wparam; i64 lparam;
+  u32 time; i32 pt[2];
+};
+static_assert(sizeof(dlg_msg) == 48, "MSG layout drift");
+
+struct dlg_field_value {
+  std::vector<u16> text;  // NUL-terminated when non-empty
+  bool ordinal = false;
+  u16 ord = 0;
+  bool ok = false;
+};
+dlg_field_value dlg_read_field(const u8* base, size_t cap, size_t* off) {
+  dlg_field_value v;
+  if (*off + 2 > cap) return v;
+  const u16 first = rd16le(base + *off);
+  if (first == 0) { *off += 2; v.ok = true; return v; }
+  if (first == 0xFFFF) {
+    if (*off + 4 > cap) return v;
+    v.ordinal = true;
+    v.ord = rd16le(base + *off + 2);
+    *off += 4;
+    v.ok = true;
+    return v;
+  }
+  size_t p = *off;
+  while (p + 2 <= cap) {
+    const u16 c = rd16le(base + p);
+    p += 2;
+    v.text.push_back(c);
+    if (!c) { *off = p; v.ok = true; return v; }
+    if (v.text.size() > 4096) return v;  // runaway string: malformed
+  }
+  return v;
+}
+std::string dlg_ascii(const std::vector<u16>& s) {
+  std::string out;
+  for (u16 c : s) {
+    if (!c) break;
+    out.push_back(c < 0x20 ? ' ' : (c < 0x80 ? (char)c : '?'));
+  }
+  return out;
+}
+
+struct dlg_item_tmpl {
+  u32 style = 0, exstyle = 0;
+  i16 x = 0, y = 0, cx = 0, cy = 0;
+  i32 id = -1;
+  dlg_field_value cls, title;
+};
+struct dlg_tmpl {
+  u32 style = 0, exstyle = 0;
+  i16 x = 0, y = 0, cx = 0, cy = 0;
+  dlg_field_value menu, cls, title;
+  bool has_font = false;
+  std::vector<dlg_item_tmpl> items;
+};
+
+// Bounded parse: every read stays inside [base, base+cap). Returns false
+// with *why naming the malformation; the caller fails creation (-1/NULL)
+// instead of guessing.
+bool parse_dialog_template(const void* tmpl, size_t cap, dlg_tmpl* out,
+                           const char** why) {
+  const u8* base = (const u8*)tmpl;
+  *why = "null or truncated template";
+  if (!base || cap < 18) return false;
+  size_t off = 0;
+  u16 cdit = 0;
+  const bool extended = rd16le(base) == 1 && rd16le(base + 2) == 0xFFFF;
+  if (extended) {
+    if (cap < 26) return false;
+    out->exstyle = rd32le(base + 8);
+    out->style = rd32le(base + 12);
+    cdit = rd16le(base + 16);
+    out->x = (i16)rd16le(base + 18); out->y = (i16)rd16le(base + 20);
+    out->cx = (i16)rd16le(base + 22); out->cy = (i16)rd16le(base + 24);
+    off = 26;
+  } else {
+    out->style = rd32le(base);
+    out->exstyle = rd32le(base + 4);
+    cdit = rd16le(base + 8);
+    out->x = (i16)rd16le(base + 10); out->y = (i16)rd16le(base + 12);
+    out->cx = (i16)rd16le(base + 14); out->cy = (i16)rd16le(base + 16);
+    off = 18;
+  }
+  if (cdit > 512) { *why = "control count over 512"; return false; }
+  if (out->cx < 0 || out->cy < 0) { *why = "negative dialog size"; return false; }
+  out->menu = dlg_read_field(base, cap, &off);
+  out->cls = dlg_read_field(base, cap, &off);
+  out->title = dlg_read_field(base, cap, &off);
+  if (!out->menu.ok || !out->cls.ok || !out->title.ok) {
+    *why = "menu/class/caption field runs past the template";
+    return false;
+  }
+  if (out->style & k_ds_setfont) {
+    out->has_font = true;
+    // pointsize (+ weight/italic/charset in EX), then typeface string.
+    const size_t fixed = extended ? 6 : 2;
+    if (off + fixed > cap) { *why = "font fields truncated"; return false; }
+    off += fixed;
+    dlg_field_value face = dlg_read_field(base, cap, &off);
+    if (!face.ok) { *why = "typeface runs past the template"; return false; }
+  }
+  for (u16 i = 0; i < cdit; ++i) {
+    off = (off + 3) & ~(size_t)3;  // items are DWORD-aligned
+    dlg_item_tmpl item;
+    if (extended) {
+      if (off + 24 > cap) { *why = "control record truncated"; return false; }
+      item.exstyle = rd32le(base + off + 4);
+      item.style = rd32le(base + off + 8);
+      item.x = (i16)rd16le(base + off + 12);
+      item.y = (i16)rd16le(base + off + 14);
+      item.cx = (i16)rd16le(base + off + 16);
+      item.cy = (i16)rd16le(base + off + 18);
+      item.id = (i32)rd32le(base + off + 20);
+      off += 24;
+    } else {
+      if (off + 18 > cap) { *why = "control record truncated"; return false; }
+      item.style = rd32le(base + off);
+      item.exstyle = rd32le(base + off + 4);
+      item.x = (i16)rd16le(base + off + 8);
+      item.y = (i16)rd16le(base + off + 10);
+      item.cx = (i16)rd16le(base + off + 12);
+      item.cy = (i16)rd16le(base + off + 14);
+      item.id = (i16)rd16le(base + off + 16);
+      off += 18;
+    }
+    item.cls = dlg_read_field(base, cap, &off);
+    item.title = dlg_read_field(base, cap, &off);
+    if (!item.cls.ok || !item.title.ok) {
+      *why = "control class/title runs past the template";
+      return false;
+    }
+    if (off + 2 > cap) { *why = "control extra-data count truncated"; return false; }
+    const u16 extra = rd16le(base + off);
+    off += 2;
+    if (off + extra > cap) { *why = "control extra data truncated"; return false; }
+    off += extra;
+    out->items.push_back(item);
+  }
+  return true;
+}
+
+// Predefined control class atoms (DLGITEMTEMPLATE class field).
+const char* dlg_atom_class(u16 ord) {
+  switch (ord) {
+    case 0x0080: return "Button";
+    case 0x0081: return "Edit";
+    case 0x0082: return "Static";
+    case 0x0083: return "ListBox";
+    case 0x0084: return "ScrollBar";
+    case 0x0085: return "ComboBox";
+    default: return nullptr;
+  }
+}
+
+struct dlg_control {
+  u64 hwnd = 0;
+  i32 id = -1;
+  u32 style = 0;
+  u16 cls_atom = 0;                 // 0x0080..0x0085 or 0 for named
+  std::vector<u16> text;            // NUL-terminated
+  u32 check = 0;                    // BST_*
+};
+struct dlg_state {
+  u64 hwnd = 0, parent = 0;
+  void* proc = nullptr;
+  bool modal = false, ended = false;
+  i64 result = 0;
+  i32 default_id = 1;               // IDOK unless DEFPUSHBUTTON says else
+  std::vector<dlg_control> controls;
+};
+std::mutex g_dlg_mu;
+std::vector<dlg_state> g_dialogs;
+
+bool dlg_copy(u64 hwnd, dlg_state* out) {
+  std::lock_guard<std::mutex> lk(g_dlg_mu);
+  for (const dlg_state& d : g_dialogs)
+    if (d.hwnd == hwnd) { *out = d; return true; }
+  return false;
+}
+bool dlg_find_control(u64 dlg, i32 id, dlg_control* out) {
+  std::lock_guard<std::mutex> lk(g_dlg_mu);
+  for (const dlg_state& d : g_dialogs) {
+    if (d.hwnd != dlg) continue;
+    for (const dlg_control& c : d.controls)
+      if (c.id == id) { if (out) *out = c; return true; }
+    return false;
+  }
+  return false;
+}
+bool dlg_control_by_hwnd(u64 hwnd, u64* dlg_out, dlg_control* out) {
+  std::lock_guard<std::mutex> lk(g_dlg_mu);
+  for (const dlg_state& d : g_dialogs)
+    for (const dlg_control& c : d.controls)
+      if (c.hwnd == hwnd) {
+        if (dlg_out) *dlg_out = d.hwnd;
+        if (out) *out = c;
+        return true;
+      }
+  return false;
+}
+void dlg_erase(u64 hwnd) {
+  std::lock_guard<std::mutex> lk(g_dlg_mu);
+  for (size_t i = 0; i < g_dialogs.size(); ++i)
+    if (g_dialogs[i].hwnd == hwnd) {
+      g_dialogs.erase(g_dialogs.begin() + (ptrdiff_t)i);
+      return;
+    }
+}
+
+int dlg_end_dialog(void* dlg, i64 result);  // below
+i64 dlg_def_proc(void* hwnd, u32 msg, u64 wp, i64 lp);
+
+// Call the guest DLGPROC (or the default dialog proc when the guest
+// passed NULL). Never called with g_dlg_mu held: the proc may call
+// GetDlgItem / EndDialog / SetDlgItemText re-entrantly.
+i64 dlg_call_proc(const dlg_state& d, u32 msg, u64 wp, i64 lp) {
+  if (d.proc)
+    return (i64)trt_call_guest(d.proc, d.hwnd, msg, wp, (u64)lp);
+  return dlg_def_proc((void*)(uintptr_t)d.hwnd, msg, wp, lp);
+}
+
+// Default dialog processing for messages the guest proc returned FALSE
+// for (the DefDlgProc contract): WM_CLOSE ends a modal dialog with
+// IDCANCEL and destroys a modeless one; a WM_COMMAND for IDOK/IDCANCEL
+// ends a modal dialog with that id. Nothing else is invented.
+void dlg_after_message(u64 hwnd, u32 msg, u64 wp, i64 proc_rc) {
+  if (proc_rc != 0) return;
+  dlg_state d;
+  if (!dlg_copy(hwnd, &d) || d.ended) return;
+  if (msg == k_wm_close) {
+    if (d.modal) dlg_end_dialog((void*)(uintptr_t)hwnd, 2 /*IDCANCEL*/);
+    else trt_DestroyWindow((void*)(uintptr_t)hwnd);
+  } else if (msg == k_wm_command && d.modal) {
+    const i32 id = (i32)(wp & 0xFFFF);
+    if (id == 1 || id == 2) dlg_end_dialog((void*)(uintptr_t)hwnd, id);
+  }
+}
+
+i64 dlg_def_proc(void* hwnd, u32 msg, u64 wp, i64 lp) {
+  if (msg == k_wm_initdialog) return 1;
+  if (msg == k_wm_close || msg == k_wm_command) {
+    dlg_after_message((u64)(uintptr_t)hwnd, msg, wp, 0);
+    return 0;
+  }
+  return trt_DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int dlg_end_dialog(void* dlg, i64 result) {
+  const u64 hv = (u64)(uintptr_t)dlg;
+  bool modal = false;
+  {
+    std::lock_guard<std::mutex> lk(g_dlg_mu);
+    bool found = false;
+    for (dlg_state& d : g_dialogs) {
+      if (d.hwnd != hv) continue;
+      found = true;
+      modal = d.modal;
+      if (modal && !d.ended) { d.ended = true; d.result = result; }
+      break;
+    }
+    if (!found) {
+      trt_SetLastError(1400);  // ERROR_INVALID_WINDOW_HANDLE: not a dialog
+      return 0;
+    }
+  }
+  if (!modal) {
+    // EndDialog on a modeless dialog is a guest bug (DestroyWindow is
+    // the modeless end); do the destroy it plainly means, named.
+    LOG("user32: EndDialog on a modeless dialog -> DestroyWindow "
+        "(EndDialog is modal-only)");
+    dlg_erase(hv);
+    return trt_DestroyWindow(dlg);
+  }
+  // Wake the modal loop if EndDialog came from another thread/timer.
+  trt_PostMessageW(dlg, 0 /*WM_NULL*/, 0, 0);
+  return 1;
+}
+
+// Send WM_COMMAND to the dialog proc for a control activation, then run
+// default processing if the proc returned FALSE.
+void dlg_send_command(const dlg_state& d, i32 id, u32 notify, u64 ctl) {
+  const u64 wp = (u64)(u32)id | ((u64)notify << 16);
+  const i64 rc = dlg_call_proc(d, k_wm_command, wp, (i64)ctl);
+  dlg_after_message(d.hwnd, k_wm_command, wp, rc);
+}
+
+// Button activation semantics for the record controls: auto check/radio
+// buttons toggle their real check state before WM_COMMAND, push buttons
+// just notify. Returns false when the control is not a button.
+bool dlg_activate_control(const dlg_state& d, const dlg_control& c) {
+  if (c.cls_atom != 0x0080) return false;
+  const u32 type = c.style & 0x0Fu;
+  if (type == 3 || type == 6) {  // BS_AUTOCHECKBOX / BS_AUTO3STATE
+    std::lock_guard<std::mutex> lk(g_dlg_mu);
+    for (dlg_state& s : g_dialogs)
+      if (s.hwnd == d.hwnd)
+        for (dlg_control& k : s.controls)
+          if (k.hwnd == c.hwnd)
+            k.check = (type == 6) ? (k.check + 1) % 3 : (k.check ? 0 : 1);
+  } else if (type == 9) {  // BS_AUTORADIOBUTTON: check self, clear group
+    std::lock_guard<std::mutex> lk(g_dlg_mu);
+    for (dlg_state& s : g_dialogs) {
+      if (s.hwnd != d.hwnd) continue;
+      size_t self = 0;
+      for (size_t i = 0; i < s.controls.size(); ++i)
+        if (s.controls[i].hwnd == c.hwnd) self = i;
+      size_t begin = 0, end = s.controls.size();
+      for (size_t i = self + 1; i-- > 0;)
+        if (s.controls[i].style & k_dlg_ws_group) { begin = i; break; }
+      for (size_t i = self + 1; i < s.controls.size(); ++i)
+        if (s.controls[i].style & k_dlg_ws_group) { end = i; break; }
+      for (size_t i = begin; i < end; ++i)
+        if ((s.controls[i].style & 0x0Fu) == 9)
+          s.controls[i].check = (i == self) ? 1 : 0;
+    }
+  }
+  dlg_send_command(d, c.id, 0 /*BN_CLICKED*/, c.hwnd);
+  return true;
+}
+
+std::vector<u16> dlg_widen(const char* s) {
+  std::vector<u16> out;
+  if (s) for (; *s; ++s) out.push_back((u8)*s);
+  out.push_back(0);
+  return out;
+}
+
+// Create the dialog + controls, register state, deliver WM_INITDIALOG.
+// Returns the hwnd, or nullptr with the failure logged by name.
+void* dlg_create(void* inst, const void* tmpl, size_t cap, void* parent,
+                 void* proc, i64 init, bool modal, const char* api) {
+  dlg_tmpl t;
+  const char* why = "";
+  if (!parse_dialog_template(tmpl, cap, &t, &why)) {
+    char line[256];
+    snprintf(line, sizeof(line), "user32: %s -> %s (malformed DLGTEMPLATE: %s)",
+             api, modal ? "-1" : "NULL", why);
+    LOG(line);
+    trt_SetLastError(87);
+    return nullptr;
+  }
+  log_dialog_template(tmpl, api, cap);
+  // Dialog window: template class or #32770, dialog units -> pixels at
+  // the 8x16 base units GetDialogBaseUnits reports.
+  static const u16 k_dlg_class[] = {'#', '3', '2', '7', '7', '0', 0};
+  const u16* cls = k_dlg_class;
+  std::vector<u16> cls_store;
+  if (!t.cls.ordinal && !t.cls.text.empty()) {
+    cls_store = t.cls.text;
+    cls = cls_store.data();
+  }
+  std::vector<u16> title = t.title.text.empty()
+      ? std::vector<u16>{0} : t.title.text;
+  const int w = t.cx > 0 ? t.cx * 2 : 1;
+  const int h = t.cy > 0 ? t.cy * 2 : 1;
+  int x = t.x * 2, y = t.y * 2;
+  if (t.style & k_ds_center) { x = (1920 - w) / 2; y = (1080 - h) / 2; }
+  u32 style = t.style | k_dlg_ws_popup;
+  if (modal) style |= k_ws_visible;
+  void* hwnd = trt_CreateWindowExW(t.exstyle, cls, title.data(), style,
+                                   x, y, w, h, parent, nullptr, inst,
+                                   nullptr);
+  if (!hwnd) {
+    char line[256];
+    snprintf(line, sizeof(line),
+             "user32: %s -> %s (dialog class '%s' not registered)",
+             api, modal ? "-1" : "NULL",
+             t.cls.ordinal ? "#32770" : dlg_ascii(t.cls.text).c_str());
+    LOG(line);
+    return nullptr;
+  }
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  const i64 proc_v = (i64)(uintptr_t)proc;
+  trt_user32_window_proc(hv, &proc_v);
+  {
+    std::lock_guard<std::mutex> lk(g_dlg_mu);
+    dlg_state d;
+    d.hwnd = hv;
+    d.parent = (u64)(uintptr_t)parent;
+    d.proc = proc;
+    d.modal = modal;
+    g_dialogs.push_back(d);
+  }
+  // Controls, in template (tab) order.
+  for (const dlg_item_tmpl& item : t.items) {
+    const char* atom_name = item.cls.ordinal ? dlg_atom_class(item.cls.ord)
+                                             : nullptr;
+    std::vector<u16> ccls;
+    if (atom_name) ccls = dlg_widen(atom_name);
+    else if (!item.cls.ordinal && !item.cls.text.empty()) ccls = item.cls.text;
+    else {
+      char line[192];
+      snprintf(line, sizeof(line),
+               "user32: %s -> %s (control #%d class atom 0x%04x unsupported)",
+               api, modal ? "-1" : "NULL", item.id, item.cls.ord);
+      LOG(line);
+      dlg_erase(hv);
+      trt_DestroyWindow(hwnd);
+      trt_SetLastError(1407);  // ERROR_CLASS_DOES_NOT_EXIST
+      return nullptr;
+    }
+    std::vector<u16> ctitle = item.title.ordinal || item.title.text.empty()
+        ? std::vector<u16>{0} : item.title.text;
+    void* ctl = trt_CreateWindowExW(
+        item.exstyle, ccls.data(), ctitle.data(),
+        item.style | k_ws_child, item.x * 2, item.y * 2,
+        item.cx > 0 ? item.cx * 2 : 1, item.cy > 0 ? item.cy * 2 : 1,
+        hwnd, (void*)(intptr_t)item.id, inst, nullptr);
+    if (!ctl) {
+      char line[256];
+      snprintf(line, sizeof(line),
+               "user32: %s -> %s (control #%d class '%s' not registered; "
+               "no host for it)", api, modal ? "-1" : "NULL", item.id,
+               dlg_ascii(ccls).c_str());
+      LOG(line);
+      dlg_erase(hv);
+      trt_DestroyWindow(hwnd);
+      return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_dlg_mu);
+    for (dlg_state& d : g_dialogs) {
+      if (d.hwnd != hv) continue;
+      dlg_control c;
+      c.hwnd = (u64)(uintptr_t)ctl;
+      c.id = item.id;
+      c.style = item.style;
+      c.cls_atom = item.cls.ordinal ? item.cls.ord : 0;
+      c.text = ctitle;
+      if (c.cls_atom == 0x0080 && (item.style & 0x0Fu) == 1)
+        d.default_id = item.id;  // BS_DEFPUSHBUTTON
+      d.controls.push_back(c);
+    }
+  }
+  dlg_state d;
+  dlg_copy(hv, &d);
+  // First tabstop (visible+enabled) is the WM_INITDIALOG focus target.
+  u64 focus = hv;
+  for (const dlg_control& c : d.controls)
+    if ((c.style & k_dlg_ws_tabstop) && (c.style & k_ws_visible) &&
+        !(c.style & k_ws_disabled)) { focus = c.hwnd; break; }
+  if (focus == hv)
+    for (const dlg_control& c : d.controls)
+      if ((c.style & k_ws_visible) && !(c.style & k_ws_disabled)) {
+        focus = c.hwnd;
+        break;
+      }
+  {
+    char line[384];
+    snprintf(line, sizeof(line),
+             "user32: %s [%s] %s dialog hwnd=0x%llx controls=%zu "
+             "(record controls with real state; no raster/menu/font "
+             "rendering)", api, dlg_ascii(t.title.text).c_str(),
+             modal ? "modal" : "modeless", (unsigned long long)hv,
+             d.controls.size());
+    LOG(line);
+    if (!t.menu.ordinal && !t.menu.text.empty())
+      LOG("user32: dialog template menu named but not attached "
+          "(no menu host in dialog slice)");
+    if (t.has_font)
+      LOG("user32: dialog template font parsed, not rendered "
+          "(base units stay 8x16)");
+  }
+  const i64 init_rc = dlg_call_proc(d, k_wm_initdialog, focus, init);
+  dlg_state after;
+  if (!dlg_copy(hv, &after)) return nullptr;  // proc destroyed it
+  if (!modal && after.ended) return nullptr;
+  if (init_rc != 0 && focus != hv)
+    trt_SetFocus((void*)(uintptr_t)focus);
+  if (modal || (t.style & k_ws_visible)) trt_ShowWindow(hwnd, 5 /*SW_SHOW*/);
+  return hwnd;
+}
+
+// Resolve an RT_DIALOG resource template; on success *cap is the real
+// resource size bounding the parse.
+const void* dlg_resource_template(void* inst, const u16* name, size_t* cap) {
+  void* found = trt_FindResourceW(inst, name, (const u16*)(uintptr_t)5);
+  if (!found)
+    found = trt_FindResourceExW(inst, (const u16*)(uintptr_t)5, name, 0);
+  if (!found) return nullptr;
+  const u32 size = trt_SizeofResource(inst, found);
+  void* loaded = trt_LoadResource(inst, found);
+  const void* locked = loaded ? trt_LockResource(loaded) : nullptr;
+  if (!locked || !size) return nullptr;
+  *cap = size;
+  return locked;
+}
+
+// Readable prefix of an indirect template, capped at 64K, so a bogus
+// guest pointer fails named instead of faulting the host.
+size_t dlg_indirect_cap(const void* tmpl) {
+  if (!tmpl) return 0;
+  size_t cap = 0;
+  while (cap < 64u * 1024u &&
+         !trt_IsBadReadPtr((const u8*)tmpl + cap, 4096))
+    cap += 4096;
+  if (cap == 0 && !trt_IsBadReadPtr(tmpl, 18)) cap = 18;
+  return cap;
+}
+
+void* dlg_box_indirect(void* inst, const void* tmpl, size_t cap,
+                       void* parent, void* proc, i64 init, const char* api) {
+  void* hwnd = dlg_create(inst, tmpl, cap, parent, proc, init, true, api);
+  if (!hwnd) return (void*)(intptr_t)-1;
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  dlg_state d;
+  dlg_copy(hv, &d);
+  if (d.ended) {  // EndDialog inside WM_INITDIALOG
+    const i64 result = d.result;
+    dlg_erase(hv);
+    trt_DestroyWindow(hwnd);
+    return (void*)(intptr_t)result;
+  }
+  // Modal: disable the owner for the loop, restore it after.
+  int parent_was_disabled = 0;
+  const bool disable_parent = parent && trt_IsWindow(parent);
+  if (disable_parent) parent_was_disabled = trt_EnableWindow(parent, 0);
+  i64 result = -1;
+  bool quit = false;
+  u64 quit_code = 0;
+  for (;;) {
+    dlg_msg m{};
+    const int r = trt_GetMessageW(&m, nullptr, 0, 0);
+    if (r == 0) { quit = true; quit_code = m.wparam; break; }
+    if (r < 0) break;
+    dlg_state cur;
+    if (!dlg_copy(hv, &cur)) break;  // destroyed under us
+    if (cur.ended) { result = cur.result; break; }
+    if (!trt_IsDialogMessageW(hwnd, &m)) {
+      trt_TranslateMessage(&m);
+      trt_DispatchMessageW(&m);
+    }
+    if (dlg_copy(hv, &cur) && cur.ended) { result = cur.result; break; }
+    if (!trt_IsWindow(hwnd)) break;
+  }
+  if (quit) {
+    LOG("user32: DialogBox modal loop interrupted by WM_QUIT -> -1 "
+        "(quit reposted, no result invented)");
+    trt_PostQuitMessage((i32)quit_code);
+    result = -1;
+  }
+  dlg_erase(hv);
+  if (trt_IsWindow(hwnd)) trt_DestroyWindow(hwnd);
+  if (disable_parent && !parent_was_disabled && trt_IsWindow(parent))
+    trt_EnableWindow(parent, 1);
+  return (void*)(intptr_t)result;
+}
+
+void* dlg_box_param(void* inst, const u16* name, void* parent, void* proc,
+                    i64 init, const char* api) {
+  size_t cap = 0;
+  const void* tmpl = dlg_resource_template(inst, name, &cap);
+  if (!tmpl) {
+    char line[192];
+    const uintptr_t v = (uintptr_t)name;
+    snprintf(line, sizeof(line),
+             "user32: %s -> -1 (RT_DIALOG template %s%u not found in module)",
+             api, v <= 0xFFFF ? "#" : "", v <= 0xFFFF ? (unsigned)v : 0u);
+    LOG(line);
+    trt_SetLastError(1813);  // ERROR_RESOURCE_TYPE_NOT_FOUND
+    return (void*)(intptr_t)-1;
+  }
+  return dlg_box_indirect(inst, tmpl, cap, parent, proc, init, api);
+}
+
+void* dlg_create_param(void* inst, const u16* name, void* parent, void* proc,
+                       i64 init, const char* api) {
+  size_t cap = 0;
+  const void* tmpl = dlg_resource_template(inst, name, &cap);
+  if (!tmpl) {
+    char line[192];
+    const uintptr_t v = (uintptr_t)name;
+    snprintf(line, sizeof(line),
+             "user32: %s -> NULL (RT_DIALOG template %s%u not found in module)",
+             api, v <= 0xFFFF ? "#" : "", v <= 0xFFFF ? (unsigned)v : 0u);
+    LOG(line);
+    trt_SetLastError(1813);
+    return nullptr;
+  }
+  return dlg_create(inst, tmpl, cap, parent, proc, init, false, api);
+}
+
+}  // namespace
+}  // extern "C++"
+
+// Internal surface for bridge_user32.cpp / x86 bridge (bridge_user32.h).
+void* trt_dialog_get_item(void* dlg, int id) {
+  dlg_control c;
+  if (!dlg_find_control((u64)(uintptr_t)dlg, id, &c)) {
+    trt_SetLastError(1421);  // ERROR_CONTROL_ID_NOT_FOUND
+    return nullptr;
+  }
+  return (void*)(uintptr_t)c.hwnd;
+}
+int trt_dialog_is_dialog(void* hwnd) {
+  dlg_state d;
+  return dlg_copy((u64)(uintptr_t)hwnd, &d) ? 1 : 0;
+}
+int trt_dialog_end(void* dlg, i64 result) { return dlg_end_dialog(dlg, result); }
+void* trt_dialog_box_param_a(void* inst, const char* tmpl, void* parent,
+                             void* proc, i64 init) {
+  const uintptr_t v = (uintptr_t)tmpl;
+  if (v <= 0xFFFF)
+    return dlg_box_param(inst, (const u16*)v, parent, proc, init,
+                         "DialogBoxParamA");
+  std::vector<u16> name;
+  for (const char* s = tmpl; *s; ++s) name.push_back((u8)*s);
+  name.push_back(0);
+  return dlg_box_param(inst, name.data(), parent, proc, init,
+                       "DialogBoxParamA");
+}
+void* trt_dialog_box_indirect_cap(void* inst, const void* tmpl, u64 cap,
+                                  void* parent, void* proc, i64 init) {
+  return dlg_box_indirect(inst, tmpl, (size_t)cap, parent, proc, init,
+                          "DialogBoxIndirectParamA");
+}
+int trt_dialog_item_text(void* dlg, int id, u16* buf, int cap) {
+  dlg_control c;
+  if (!dlg_find_control((u64)(uintptr_t)dlg, id, &c)) return -1;
+  int len = 0;
+  while (len < (int)c.text.size() && c.text[len]) ++len;
+  if (buf && cap > 0) {
+    const int n = len < cap - 1 ? len : cap - 1;
+    for (int i = 0; i < n; ++i) buf[i] = c.text[i];
+    buf[n] = 0;
+  }
+  return len;
+}
+int trt_dialog_set_item_text(void* dlg, int id, const u16* text) {
+  const u64 hv = (u64)(uintptr_t)dlg;
+  u64 ctl = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_dlg_mu);
+    for (dlg_state& d : g_dialogs) {
+      if (d.hwnd != hv) continue;
+      for (dlg_control& c : d.controls) {
+        if (c.id != id) continue;
+        c.text.clear();
+        if (text) for (int i = 0; text[i] && i < 8192; ++i) c.text.push_back(text[i]);
+        c.text.push_back(0);
+        ctl = c.hwnd;
+      }
+    }
+  }
+  if (!ctl) return 0;
+  static const u16 k_empty[] = {0};
+  trt_SetWindowTextW((void*)(uintptr_t)ctl, text ? text : k_empty);
+  return 1;
+}
+
+// Control message subset shared by SendDlgItemMessage* and a direct
+// SendMessage to a record control. *handled=0 leaves the message to the
+// window proc / DefWindowProc.
+i64 trt_dialog_control_message(void* hwnd, u32 msg, u64 wp, i64 lp,
+                               int* handled) {
+  *handled = 0;
+  u64 dlg = 0;
+  dlg_control c;
+  if (!dlg_control_by_hwnd((u64)(uintptr_t)hwnd, &dlg, &c)) return 0;
+  dlg_state d;
+  if (!dlg_copy(dlg, &d)) return 0;
+  switch (msg) {
+    case k_bm_getcheck:
+      if (c.cls_atom != 0x0080) return 0;
+      *handled = 1;
+      return c.check;
+    case k_bm_getstate:
+      if (c.cls_atom != 0x0080) return 0;
+      *handled = 1;
+      return c.check ? 1 : 0;
+    case k_bm_setcheck: {
+      if (c.cls_atom != 0x0080) return 0;
+      *handled = 1;
+      std::lock_guard<std::mutex> lk(g_dlg_mu);
+      for (dlg_state& s : g_dialogs)
+        if (s.hwnd == dlg)
+          for (dlg_control& k : s.controls)
+            if (k.hwnd == c.hwnd) k.check = wp > 2 ? 1 : (u32)wp;
+      return 0;
+    }
+    case k_bm_click:
+      *handled = 1;
+      dlg_activate_control(d, c);
+      return 0;
+    case k_wm_settext: {
+      *handled = 1;
+      trt_dialog_set_item_text((void*)(uintptr_t)dlg, c.id,
+                               (const u16*)(uintptr_t)lp);
+      return 1;
+    }
+    case k_wm_gettext: {
+      *handled = 1;
+      if (!lp || (i64)wp <= 0) return 0;
+      const int len = trt_dialog_item_text((void*)(uintptr_t)dlg, c.id,
+                                           (u16*)(uintptr_t)lp, (int)wp);
+      if (len < 0) return 0;
+      return len < (int)wp ? len : (i64)wp - 1;
+    }
+    case k_wm_gettextlength: {
+      *handled = 1;
+      const int len = trt_dialog_item_text((void*)(uintptr_t)dlg, c.id,
+                                           nullptr, 0);
+      return len < 0 ? 0 : len;
+    }
+    default:
+      return 0;
+  }
+}
+void trt_dialog_after_message(void* hwnd, u32 msg, u64 wp, i64 proc_rc) {
+  dlg_after_message((u64)(uintptr_t)hwnd, msg, wp, proc_rc);
+}
+
+i64 trt_dialog_send_item(void* dlg, int id, u32 msg, u64 wp, i64 lp,
+                         int wide) {
+  dlg_control c;
+  if (!dlg_find_control((u64)(uintptr_t)dlg, id, &c)) {
+    trt_SetLastError(1421);  // ERROR_CONTROL_ID_NOT_FOUND
+    return 0;
+  }
+  void* ctl = (void*)(uintptr_t)c.hwnd;
+  if (!wide && msg == k_wm_settext && lp) {
+    std::vector<u16> text;
+    for (const char* s = (const char*)(uintptr_t)lp; *s; ++s)
+      text.push_back((u8)*s);
+    text.push_back(0);
+    int handled = 0;
+    return trt_dialog_control_message(ctl, msg, wp,
+                                      (i64)(uintptr_t)text.data(), &handled);
+  }
+  if (!wide && msg == k_wm_gettext && lp && (i64)wp > 0) {
+    std::vector<u16> text((size_t)wp);
+    int handled = 0;
+    const i64 len = trt_dialog_control_message(
+        ctl, msg, wp, (i64)(uintptr_t)text.data(), &handled);
+    char* out = (char*)(uintptr_t)lp;
+    for (i64 i = 0; i < len; ++i)
+      out[i] = text[i] < 0x80 ? (char)text[i] : '?';
+    out[len] = 0;
+    return len;
+  }
+  int handled = 0;
+  const i64 rc = trt_dialog_control_message(ctl, msg, wp, lp, &handled);
+  if (handled) return rc;
+  return trt_SendMessageW(ctl, msg, wp, lp);  // guest/custom control proc
 }
 
 int TRT_STDCALL trt_MessageBoxW(void* parent, const u16* text, const u16* cap,
@@ -3715,10 +4525,12 @@ int TRT_STDCALL trt_DrawTextExW(void* dc, u16* s, int n, i32* r, u32 f, text_par
 u32 TRT_STDCALL trt_GetDialogBaseUnits(void) {
   return (16u << 16) | 8u;
 }
-// The sandbox has no modal desktop dialog loop. Do not report an OK click.
-void* TRT_STDCALL trt_DialogBoxIndirectParamA(void*,const void* tmpl,void*,void*,i64) {
-  trt_SetLastError(tmpl ? 50 : 87);
-  return (void*)(intptr_t)-1;
+void* TRT_STDCALL trt_DialogBoxIndirectParamA(void* inst, const void* tmpl,
+                                              void* parent, void* proc,
+                                              i64 init) {
+  // The indirect template is a DLGTEMPLATE (wide fields) for both A/W.
+  return dlg_box_indirect(inst, tmpl, dlg_indirect_cap(tmpl), parent, proc,
+                          init, "DialogBoxIndirectParamA");
 }
 int TRT_STDCALL trt_OemToCharA(const char* src,char* dest) {
   if (!src || !dest) { trt_SetLastError(87); return 0; }
@@ -3774,45 +4586,49 @@ int TRT_STDCALL trt_TranslateMDISysAccel(void* client,const void* msg) {
 void* TRT_STDCALL trt_DialogBoxIndirectParamW(void* inst, const void* tmpl,
                                               void* parent, void* proc,
                                               i64 init) {
-  (void)inst; (void)parent; (void)proc; (void)init;
-  log_dialog_template(tmpl, "user32: DialogBoxIndirectParamW");
-  return (void*)(uintptr_t)-1;
+  return dlg_box_indirect(inst, tmpl, dlg_indirect_cap(tmpl), parent, proc,
+                          init, "DialogBoxIndirectParamW");
 }
-void* TRT_STDCALL trt_DialogBoxParamW(void* inst, const u16* tmpl, void* parent,
-                                      void* proc, i64 init) {
-  (void)inst; (void)parent; (void)proc; (void)init;
-  const uintptr_t v = (uintptr_t)tmpl;
-  if (v <= 0xFFFF) {
-    // A template from the exe's own resources: the id is all we can name
-    // without walking the resource section.
-    char line[160];
-    snprintf(line, sizeof(line),
-             "user32: DialogBoxParamW -> -1 (template resource #%u; no dialog "
-             "host)",
-             (unsigned)v);
-    LOG(line);
-  } else {
-    log_dialog_template(tmpl, "user32: DialogBoxParamW");
+void* TRT_STDCALL trt_DialogBoxParamW(void* inst, const u16* tmpl,
+                                      void* parent, void* proc, i64 init) {
+  return dlg_box_param(inst, tmpl, parent, proc, init, "DialogBoxParamW");
+}
+int TRT_STDCALL trt_SetDlgItemTextW(void* hDlg, int nIDDlgItem,
+                                    const u16* lpString) {
+  if (!trt_dialog_set_item_text(hDlg, nIDDlgItem, lpString)) {
+    trt_SetLastError(1421);  // ERROR_CONTROL_ID_NOT_FOUND
+    return 0;
   }
-  return (void*)(uintptr_t)-1;
-}
-int TRT_STDCALL trt_SetDlgItemTextW(void* hDlg, int nIDDlgItem, const u16* lpString) {
-  (void)hDlg; (void)nIDDlgItem; (void)lpString;
   return 1;
 }
-int TRT_STDCALL trt_SetDlgItemTextA(void* hDlg, int nIDDlgItem, const char* lpString) {
-  (void)hDlg; (void)nIDDlgItem; (void)lpString;
-  return 1;
+int TRT_STDCALL trt_SetDlgItemTextA(void* hDlg, int nIDDlgItem,
+                                    const char* lpString) {
+  std::vector<u16> wide;
+  if (lpString)
+    for (const char* s = lpString; *s; ++s) wide.push_back((u8)*s);
+  wide.push_back(0);
+  return trt_SetDlgItemTextW(hDlg, nIDDlgItem, wide.data());
 }
-u32 TRT_STDCALL trt_GetDlgItemTextW(void* hDlg, int nIDDlgItem, u16* lpString, int cchMax) {
-  (void)hDlg; (void)nIDDlgItem;
-  if (lpString && cchMax > 0) lpString[0] = 0;
-  return 0;
+u32 TRT_STDCALL trt_GetDlgItemTextW(void* hDlg, int nIDDlgItem, u16* lpString,
+                                    int cchMax) {
+  if (!lpString || cchMax <= 0) { trt_SetLastError(87); return 0; }
+  const int len = trt_dialog_item_text(hDlg, nIDDlgItem, lpString, cchMax);
+  if (len < 0) {
+    lpString[0] = 0;
+    trt_SetLastError(1421);
+    return 0;
+  }
+  return (u32)(len < cchMax ? len : cchMax - 1);
 }
-u32 TRT_STDCALL trt_GetDlgItemTextA(void* hDlg, int nIDDlgItem, char* lpString, int cchMax) {
-  (void)hDlg; (void)nIDDlgItem;
-  if (lpString && cchMax > 0) lpString[0] = 0;
-  return 0;
+u32 TRT_STDCALL trt_GetDlgItemTextA(void* hDlg, int nIDDlgItem, char* lpString,
+                                    int cchMax) {
+  if (!lpString || cchMax <= 0) { trt_SetLastError(87); return 0; }
+  std::vector<u16> wide((size_t)cchMax);
+  const u32 len = trt_GetDlgItemTextW(hDlg, nIDDlgItem, wide.data(), cchMax);
+  for (u32 i = 0; i < len; ++i)
+    lpString[i] = wide[i] < 0x80 ? (char)wide[i] : '?';
+  lpString[len] = 0;
+  return len;
 }
 // Button check state per (dialog, control id): no visual controls, but the
 // state contract is real -- CheckDlgButton/CheckRadioButton write it and
@@ -3827,11 +4643,20 @@ u64 check_key(void* hDlg, int id) {
 }  // namespace
 int TRT_STDCALL trt_CheckDlgButton(void* hDlg, int nIDButton, u32 uCheck) {
   if (!hDlg) { trt_SetLastError(87); return 0; }
+  const u32 value = uCheck > 2 ? 1 : uCheck;
+  dlg_control c;
+  if (dlg_find_control((u64)(uintptr_t)hDlg, nIDButton, &c)) {
+    int handled = 0;
+    trt_dialog_control_message((void*)(uintptr_t)c.hwnd, 0x00F1 /*BM_SETCHECK*/,
+                               value, 0, &handled);
+  }
   std::lock_guard<std::mutex> lk(g_check_mu);
-  g_checks[check_key(hDlg, nIDButton)] = uCheck > 2 ? 1 : uCheck;
+  g_checks[check_key(hDlg, nIDButton)] = value;
   return 1;
 }
 u32 TRT_STDCALL trt_IsDlgButtonChecked(void* hDlg, int nIDButton) {
+  dlg_control c;
+  if (dlg_find_control((u64)(uintptr_t)hDlg, nIDButton, &c)) return c.check;
   std::lock_guard<std::mutex> lk(g_check_mu);
   auto it = g_checks.find(check_key(hDlg, nIDButton));
   return it == g_checks.end() ? 0 : it->second;
@@ -3841,6 +4666,15 @@ int TRT_STDCALL trt_CheckRadioButton(void* hDlg, int idFirst, int idLast,
   if (!hDlg || idFirst > idCheck || idCheck > idLast) {
     trt_SetLastError(87);
     return 0;
+  }
+  for (int id = idFirst; id <= idLast; ++id) {
+    dlg_control c;
+    if (dlg_find_control((u64)(uintptr_t)hDlg, id, &c)) {
+      int handled = 0;
+      trt_dialog_control_message((void*)(uintptr_t)c.hwnd,
+                                 0x00F1 /*BM_SETCHECK*/,
+                                 id == idCheck ? 1 : 0, 0, &handled);
+    }
   }
   std::lock_guard<std::mutex> lk(g_check_mu);
   for (int id = idFirst; id <= idLast; ++id)
@@ -3861,24 +4695,125 @@ int TRT_STDCALL trt_MapDialogRect(void* hDlg, i32* lpRect) {
 }
 extern "C" int TRT_STDCALL trt_DestroyWindow(void* hwnd);
 i64 TRT_STDCALL trt_DefDlgProcW(void* hDlg, u32 msg, u64 wp, i64 lp) {
-  if (msg == 0x0110 /*WM_INITDIALOG*/) return 1;
-  if (msg == 0x0010 /*WM_CLOSE*/) { trt_DestroyWindow(hDlg); return 0; }
-  return trt_DefWindowProcW(hDlg, msg, wp, lp);
+  return dlg_def_proc(hDlg, msg, wp, lp);
 }
 i64 TRT_STDCALL trt_DefDlgProcA(void* hDlg, u32 msg, u64 wp, i64 lp) {
-  return trt_DefDlgProcW(hDlg, msg, wp, lp);
+  return dlg_def_proc(hDlg, msg, wp, lp);
 }
 i64 TRT_STDCALL trt_SendDlgItemMessageW(void* hDlg, int nIDDlgItem, u32 Msg,
                                         u64 wParam, i64 lParam) {
-  (void)hDlg; (void)nIDDlgItem; (void)Msg; (void)wParam; (void)lParam;
-  return 0;
+  return trt_dialog_send_item(hDlg, nIDDlgItem, Msg, wParam, lParam, 1);
 }
 int TRT_STDCALL trt_IsDialogMessageW(void* hDlg, void* lpMsg) {
-  // R17: no dialog host exists (DialogBox* fail, CreateDialog* makes a
-  // plain record), so no message is consumed as a dialog message.
-  // FALSE lets the guest loop process Tab/Enter/Escape itself.
+  // Truthful dialog keyboard handling over the record controls: TRUE
+  // only when the message was consumed as Tab/Enter/Escape/Space/
+  // arrow/mnemonic navigation or activation. Everything else (mouse,
+  // chars, keys for an edit, messages for other windows) returns FALSE
+  // so the guest loop translates/dispatches it itself.
   if (!lpMsg) { trt_SetLastError(87); return 0; }
-  if (!trt_IsWindow(hDlg)) { trt_SetLastError(1400); return 0; }
+  dlg_state d;
+  if (!dlg_copy((u64)(uintptr_t)hDlg, &d)) {
+    trt_SetLastError(1400);  // not a dialog this host created
+    return 0;
+  }
+  const dlg_msg* m = (const dlg_msg*)lpMsg;
+  if (m->message != 0x0100 /*WM_KEYDOWN*/ &&
+      m->message != 0x0104 /*WM_SYSKEYDOWN*/)
+    return 0;
+  if (m->hwnd && m->hwnd != d.hwnd) {
+    u64 owner = 0;
+    dlg_control target;
+    if (!dlg_control_by_hwnd(m->hwnd, &owner, &target) || owner != d.hwnd)
+      return 0;
+  }
+  const u32 vk = (u32)m->wparam;
+  const u64 focus = (u64)(uintptr_t)trt_GetFocus();
+  auto tabstops = [&] {
+    std::vector<dlg_control> out;
+    for (const dlg_control& c : d.controls)
+      if ((c.style & 0x00010000u) && (c.style & 0x10000000u) &&
+          !(c.style & 0x08000000u))
+        out.push_back(c);
+    return out;
+  };
+  auto move_focus = [&](bool previous) -> int {
+    const std::vector<dlg_control> stops = tabstops();
+    if (stops.empty()) return 0;
+    size_t idx = previous ? stops.size() - 1 : 0;
+    for (size_t i = 0; i < stops.size(); ++i)
+      if (stops[i].hwnd == focus) {
+        idx = previous ? (i + stops.size() - 1) % stops.size()
+                       : (i + 1) % stops.size();
+        break;
+      }
+    trt_SetFocus((void*)(uintptr_t)stops[idx].hwnd);
+    return 1;
+  };
+  dlg_control focused;
+  const bool have_focused = dlg_control_by_hwnd(focus, nullptr, &focused) &&
+      [&] { u64 o = 0; dlg_control t;
+            return dlg_control_by_hwnd(focus, &o, &t) && o == d.hwnd; }();
+  if (vk == 0x09)  // VK_TAB
+    return move_focus((trt_GetKeyState(0x10) & 0x8000) != 0);
+  if (vk == 0x0D) {  // VK_RETURN: default button, never invented
+    if (have_focused && focused.cls_atom == 0x0081 &&
+        (focused.style & 0x1000u))  // ES_WANTRETURN edit keeps Enter
+      return 0;
+    if (have_focused && focused.cls_atom == 0x0080)
+      return dlg_activate_control(d, focused) ? 1 : 0;
+    dlg_control def;
+    if (dlg_find_control(d.hwnd, d.default_id, &def) &&
+        def.cls_atom == 0x0080)
+      return dlg_activate_control(d, def) ? 1 : 0;
+    dlg_send_command(d, d.default_id, 0, def.hwnd);
+    return 1;
+  }
+  if (vk == 0x1B) {  // VK_ESCAPE -> IDCANCEL command
+    dlg_control cancel;
+    dlg_find_control(d.hwnd, 2, &cancel);
+    dlg_send_command(d, 2, 0, cancel.hwnd);
+    return 1;
+  }
+  if (vk == 0x20) {  // VK_SPACE activates a focused button only
+    if (have_focused && focused.cls_atom == 0x0080)
+      return dlg_activate_control(d, focused) ? 1 : 0;
+    return 0;
+  }
+  if (vk >= 0x25 && vk <= 0x28) {  // arrows move within the group
+    if (!have_focused) return 0;
+    const bool previous = (vk == 0x25 || vk == 0x26);
+    if (!move_focus(previous)) return 0;
+    dlg_control now;
+    u64 owner = 0;
+    if (dlg_control_by_hwnd((u64)(uintptr_t)trt_GetFocus(), &owner, &now) &&
+        owner == d.hwnd && now.cls_atom == 0x0080 &&
+        (now.style & 0x0Fu) == 9)
+      dlg_activate_control(d, now);  // arrowing onto a radio checks it
+    return 1;
+  }
+  // Mnemonic: Alt+<char> (WM_SYSKEYDOWN, or keydown with context bit)
+  // matching an &X in a control caption.
+  const bool alt = m->message == 0x0104 || (m->lparam & (1ll << 29));
+  if (alt && ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))) {
+    for (size_t i = 0; i < d.controls.size(); ++i) {
+      const dlg_control& c = d.controls[i];
+      for (size_t j = 0; j + 1 < c.text.size(); ++j) {
+        if (c.text[j] != '&') continue;
+        u16 ch = c.text[j + 1];
+        if (ch >= 'a' && ch <= 'z') ch = (u16)(ch - 'a' + 'A');
+        if (ch != vk) continue;
+        if (c.cls_atom == 0x0080) return dlg_activate_control(d, c) ? 1 : 0;
+        // Static mnemonic focuses the next tabstop after the label.
+        for (size_t k = i + 1; k < d.controls.size(); ++k)
+          if ((d.controls[k].style & 0x00010000u) &&
+              (d.controls[k].style & 0x10000000u)) {
+            trt_SetFocus((void*)(uintptr_t)d.controls[k].hwnd);
+            return 1;
+          }
+        return 0;
+      }
+    }
+  }
   return 0;
 }
 int TRT_STDCALL trt_IsDialogMessageA(void* hDlg, void* lpMsg) {
@@ -4668,33 +5603,35 @@ int TRT_STDCALL trt_DragDetect(void* hwnd, u64 pt_packed) {
 void* TRT_STDCALL trt_CreateDialogParamW(void* hInst, const u16* tmpl,
                                          void* parent, void* dlgProc,
                                          i64 initParam) {
-  (void)tmpl;
-  static const u16 k_dialog[] = {'D', 'i', 'a', 'l', 'o', 'g', 0};
-  return trt_CreateWindowExW(0, nullptr, k_dialog,
-                             0x00CF0000u /*WS_OVERLAPPEDWINDOW*/, 0, 0, 320, 200,
-                             parent, nullptr, hInst,
-                             (void*)(uintptr_t)initParam ? (void*)(uintptr_t)initParam : dlgProc);
+  return dlg_create_param(hInst, tmpl, parent, dlgProc, initParam,
+                          "CreateDialogParamW");
 }
-
 void* TRT_STDCALL trt_CreateDialogParamA(void* hInst, const char* tmpl,
                                          void* parent, void* dlgProc,
                                          i64 initParam) {
-  (void)tmpl;
-  return trt_CreateDialogParamW(hInst, nullptr, parent, dlgProc, initParam);
+  const uintptr_t v = (uintptr_t)tmpl;
+  if (v <= 0xFFFF)
+    return dlg_create_param(hInst, (const u16*)v, parent, dlgProc, initParam,
+                            "CreateDialogParamA");
+  std::vector<u16> name;
+  for (const char* s = tmpl; *s; ++s) name.push_back((u8)*s);
+  name.push_back(0);
+  return dlg_create_param(hInst, name.data(), parent, dlgProc, initParam,
+                          "CreateDialogParamA");
 }
 void* TRT_STDCALL trt_CreateDialogIndirectParamW(void* hInst,
                                                  const void* tmpl,
                                                  void* parent, void* dlgProc,
                                                  i64 initParam) {
-  (void)tmpl;  // same no-dialog-host model as CreateDialogParamW
-  return trt_CreateDialogParamW(hInst, nullptr, parent, dlgProc, initParam);
+  return dlg_create(hInst, tmpl, dlg_indirect_cap(tmpl), parent, dlgProc,
+                    initParam, false, "CreateDialogIndirectParamW");
 }
 void* TRT_STDCALL trt_CreateDialogIndirectParamA(void* hInst,
                                                  const void* tmpl,
                                                  void* parent, void* dlgProc,
                                                  i64 initParam) {
-  return trt_CreateDialogIndirectParamW(hInst, tmpl, parent, dlgProc,
-                                        initParam);
+  return dlg_create(hInst, tmpl, dlg_indirect_cap(tmpl), parent, dlgProc,
+                    initParam, false, "CreateDialogIndirectParamA");
 }
 i64 TRT_STDCALL trt_DefFrameProcW(void* hwnd, void* hwnd_mdi_client, u32 msg,
                                   u64 wp, i64 lp) {
@@ -6003,17 +6940,60 @@ int TRT_STDCALL trt_GetTitleBarInfo(void* hwnd, void* pti) {
 }
 void* TRT_STDCALL trt_GetNextDlgGroupItem(void* hDlg, void* hCtl,
                                           int bPrevious) {
-  // No dialog controls exist to step through; Windows returns the
-  // dialog itself when there is no next group item.
-  (void)hCtl; (void)bPrevious;
-  if (!win_valid((u64)(uintptr_t)hDlg)) { win_invalid(); return nullptr; }
+  dlg_state d;
+  if (!dlg_copy((u64)(uintptr_t)hDlg, &d)) {
+    if (!win_valid((u64)(uintptr_t)hDlg)) { win_invalid(); return nullptr; }
+    return hDlg;
+  }
+  if (d.controls.empty()) return hDlg;
+  size_t begin = 0, end = d.controls.size();
+  const u64 ctl = (u64)(uintptr_t)hCtl;
+  size_t self = d.controls.size();
+  for (size_t i = 0; i < d.controls.size(); ++i)
+    if (d.controls[i].hwnd == ctl) self = i;
+  if (self < d.controls.size()) {
+    for (size_t i = self + 1; i-- > 0;)
+      if (d.controls[i].style & 0x00020000u) { begin = i; break; }
+    for (size_t i = self + 1; i < d.controls.size(); ++i)
+      if (d.controls[i].style & 0x00020000u) { end = i; break; }
+  }
+  auto usable = [&](const dlg_control& c) {
+    return (c.style & 0x10000000u) && !(c.style & 0x08000000u);
+  };
+  const size_t span = end - begin;
+  for (size_t step = 1; step <= span; ++step) {
+    const size_t idx = self < d.controls.size()
+        ? begin + (bPrevious ? (self - begin + span - step) % span
+                             : (self - begin + step) % span)
+        : (bPrevious ? end - step : begin + step - 1);
+    if (usable(d.controls[idx]))
+      return (void*)(uintptr_t)d.controls[idx].hwnd;
+  }
   return hDlg;
 }
 void* TRT_STDCALL trt_GetNextDlgTabItem(void* hDlg, void* hCtl,
                                         int bPrevious) {
-  (void)hCtl; (void)bPrevious;
-  if (!win_valid((u64)(uintptr_t)hDlg)) { win_invalid(); return nullptr; }
-  return hDlg;
+  dlg_state d;
+  if (!dlg_copy((u64)(uintptr_t)hDlg, &d)) {
+    if (!win_valid((u64)(uintptr_t)hDlg)) { win_invalid(); return nullptr; }
+    return hDlg;
+  }
+  std::vector<dlg_control> stops;
+  for (const dlg_control& c : d.controls)
+    if ((c.style & 0x00010000u) && (c.style & 0x10000000u) &&
+        !(c.style & 0x08000000u))
+      stops.push_back(c);
+  if (stops.empty()) return hDlg;
+  const u64 ctl = (u64)(uintptr_t)hCtl;
+  for (size_t i = 0; i < stops.size(); ++i)
+    if (stops[i].hwnd == ctl) {
+      const size_t idx = bPrevious
+          ? (i + stops.size() - 1) % stops.size()
+          : (i + 1) % stops.size();
+      return (void*)(uintptr_t)stops[idx].hwnd;
+    }
+  return (void*)(uintptr_t)(bPrevious ? stops.back().hwnd
+                                      : stops.front().hwnd);
 }
 u32 TRT_STDCALL trt_RealGetWindowClassW(void* hwnd, u16* buf, u32 max_cnt) {
   return (u32)trt_GetClassNameW(hwnd, buf, (int)max_cnt);

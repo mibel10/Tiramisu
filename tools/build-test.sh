@@ -1812,3 +1812,9 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_user32_r17.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_user32_r17"
 "$out/test_user32_r17"
+# --- 76. Dialog host slice: DLGTEMPLATE/EX parse, record controls,
+#         WM_INITDIALOG, modal loop, truthful IsDialogMessage. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_dialog_host.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_dialog_host"
+"$out/test_dialog_host"

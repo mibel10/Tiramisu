@@ -70,6 +70,23 @@ typedef struct trt_dc_text_state {
 int trt_user32_dc_get_text_state(void* hdc, trt_dc_text_state* out);
 int trt_user32_dc_set_text_state(void* hdc, const trt_dc_text_state* in);
 
+// ---- Dialog host (bridge_user32_gap.cpp) ----
+// Real DLGTEMPLATE host: record controls, WM_INITDIALOG, modal loop,
+// truthful IsDialogMessage. Internal helpers for bridge_user32.cpp,
+// the x86 bridge and DlgItemInt.
+void* trt_dialog_get_item(void* dlg, int id);
+int trt_dialog_is_dialog(void* hwnd);
+int trt_dialog_end(void* dlg, i64 result);
+void* trt_dialog_box_param_a(void* inst, const char* tmpl, void* parent,
+                             void* proc, i64 init);
+i64 trt_dialog_send_item(void* dlg, int id, u32 msg, u64 wp, i64 lp,
+                         int wide);
+i64 trt_dialog_control_message(void* hwnd, u32 msg, u64 wp, i64 lp,
+                               int* handled);
+void trt_dialog_after_message(void* hwnd, u32 msg, u64 wp, i64 proc_rc);
+int trt_dialog_item_text(void* dlg, int id, u16* buf, int cap);
+int trt_dialog_set_item_text(void* dlg, int id, const u16* text);
+
 // ---- Icon object table (shared with bridge_shell ExtractIconEx*) ----
 void* trt_user32_icon_alloc(int w, int h);
 int   trt_user32_icon_free(void* hicon);

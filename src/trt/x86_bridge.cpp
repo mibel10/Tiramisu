@@ -551,8 +551,21 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         auto bad=[&]() -> u32 { ctx->last_error=87; return 0; };
         if (sym_eq(symbol,"SetLastErrorEx")) { ctx->last_error=args[0]; return 0; }
         if (sym_eq(symbol,"DialogBoxIndirectParamA")) {
-            ctx->last_error=args[1] ? 50 : 87;
-            return ~0u;
+            // Dialog host slice: a NULL DLGPROC runs the real modal
+            // loop (DefDlgProc + queued Enter/Escape). A guest x86
+            // DLGPROC cannot be called back yet -- named failure,
+            // never an invented IDOK.
+            if (args[3]) { ctx->last_error=50; return ~0u; }
+            if (!args[1] || !x86_nt_span(ctx,args[1],18)) {
+                ctx->last_error=87; return ~0u;
+            }
+            using DlgBox = void* (TRT_BRIDGE_ABI*)(void*,const void*,void*,
+                                                   void*,int64_t);
+            void* r = ((DlgBox)fn)((void*)(uintptr_t)args[0],ptr(args[1]),
+                                   (void*)(uintptr_t)args[2],nullptr,
+                                   (int32_t)args[4]);
+            if (r==(void*)(intptr_t)-1) ctx->last_error=trt_GetLastError();
+            return (u32)(uintptr_t)r;
         }
         if (sym_eq(symbol,"TranslateMDISysAccel")) {
             if (!x86_nt_span(ctx,args[1],28)) return bad();

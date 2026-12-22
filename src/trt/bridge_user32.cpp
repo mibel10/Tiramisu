@@ -802,6 +802,10 @@ i64 TRT_STDCALL trt_DispatchMessageW(const guest_msg* m) {
     log_line(line);
   }
   const i64 rc = dispatch(target, m->message, m->wParam, m->lParam);
+  // Dialog default processing (DefDlgProc contract) when the guest
+  // DLGPROC returned FALSE for WM_CLOSE / WM_COMMAND IDOK-IDCANCEL.
+  trt_dialog_after_message((void*)(uintptr_t)target, m->message,
+                           m->wParam, rc);
   if (m->message == 0x0002u) {
     std::lock_guard<std::mutex> lk(g_win_mu);
     if (guest_window* w = find_win_locked(target)) {
@@ -1342,6 +1346,10 @@ u64 TRT_STDCALL trt_GetKeyboardLayout(u32 tid) {
   return 0x04090409;  // en-US
 }
 i64 TRT_STDCALL trt_SendMessageW(void* hwnd, u32 msg, u64 wp, i64 lp) {
+  int dlg_handled = 0;
+  const i64 dlg_rc = trt_dialog_control_message(hwnd, msg, wp, lp,
+                                                &dlg_handled);
+  if (dlg_handled) return dlg_rc;
   guest_msg m{};
   m.hwnd = (u64)(uintptr_t)hwnd;
   m.message = msg;
@@ -1974,40 +1982,21 @@ int TRT_STDCALL trt_GetDlgCtrlID(void* hwnd) {
 }
 
 void* TRT_STDCALL trt_GetDlgItem(void* dlg, int id) {
-  char line[96];
-  snprintf(line, sizeof(line),
-           "user32: GetDlgItem(dlg=%p id=%d) -> NULL (no dialog host)", dlg, id);
-  log_line(line);
-  return nullptr;
+  return trt_dialog_get_item(dlg, id);
 }
 
-void* TRT_STDCALL trt_SendDlgItemMessageA(void* dlg, int id, u32 msg, u64 /*wp*/,
-                                          i64 /*lp*/) {
-  char line[128];
-  snprintf(line, sizeof(line),
-           "user32: SendDlgItemMessageA(dlg=%p id=%d msg=0x%x) -> 0 (no "
-           "dialog host)", dlg, id, msg);
-  log_line(line);
-  return nullptr;
+void* TRT_STDCALL trt_SendDlgItemMessageA(void* dlg, int id, u32 msg, u64 wp,
+                                          i64 lp) {
+  return (void*)(uintptr_t)trt_dialog_send_item(dlg, id, msg, wp, lp, 0);
 }
 
 void* TRT_STDCALL trt_DialogBoxParamA(void* inst, const char* tmpl, void* parent,
                                       void* proc, i64 init) {
-  char nm[96];
-  name_or_id(tmpl, nm, sizeof(nm));
-  char line[160];
-  snprintf(line, sizeof(line),
-           "user32: DialogBoxParamA(tmpl=%s) -> -1 (no dialog host; the "
-           "crash handler UI is a named gap)",
-           nm);
-  log_line(line);
-  (void)inst; (void)parent; (void)proc; (void)init;
-  return (void*)(uintptr_t)-1;  // -1 = dialog creation failed (IDCANCEL won't do)
+  return trt_dialog_box_param_a(inst, tmpl, parent, proc, init);
 }
 
 int TRT_STDCALL trt_EndDialog(void* dlg, i64 result) {
-  (void)dlg; (void)result;
-  return 1;
+  return trt_dialog_end(dlg, result);
 }
 
 void* TRT_STDCALL trt_GetWindowLongA(void* hwnd, int idx) {
