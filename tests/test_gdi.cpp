@@ -1748,6 +1748,317 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- R17 gdi honesty slice: MaskBlt/PlgBlt/FloodFill/AngleArc/ArcTo/
+  // PolyDraw/CreateEllipticRgnIndirect real; metafile/printer/ICM named --
+  {
+    static const char* k_r17[] = {
+        "MaskBlt", "PlgBlt", "FloodFill", "ExtFloodFill", "AngleArc",
+        "ArcTo", "PolyDraw", "CreateEllipticRgnIndirect",
+        "TabbedTextOutA", "TabbedTextOutW", "GetTabbedTextExtentA",
+        "GetTabbedTextExtentW", "PolyTextOutA", "PolyTextOutW",
+        "CreateMetaFileA", "CreateMetaFileW", "CloseMetaFile",
+        "DeleteMetaFile", "GetMetaFileA", "GetMetaFileW", "PlayMetaFile",
+        "EnumMetaFile", "GetMetaFileBitsEx", "SetMetaFileBitsEx",
+        "CreateEnhMetaFileA", "CreateEnhMetaFileW", "CloseEnhMetaFile",
+        "DeleteEnhMetaFile", "GetEnhMetaFileA", "GetEnhMetaFileW",
+        "CopyEnhMetaFileA", "CopyEnhMetaFileW", "PlayEnhMetaFile",
+        "EnumEnhMetaFile", "GetEnhMetaFileBits", "SetEnhMetaFileBits",
+        "GetEnhMetaFileHeader", "GetEnhMetaFileDescriptionA",
+        "GetEnhMetaFileDescriptionW", "GetEnhMetaFilePaletteEntries",
+        "GetWinMetaFileBits", "SetWinMetaFileBits", "StartDocA", "StartDocW",
+        "StartPage", "EndPage", "EndDoc", "AbortDoc", "SetAbortProc",
+        "ResetDCA", "ResetDCW", "CreateColorSpaceA", "CreateColorSpaceW",
+        "DeleteColorSpace", "SetColorSpace", "GetColorSpace",
+        "GetLogColorSpaceA", "GetLogColorSpaceW", "CheckColorsInGamut",
+        "EnumICMProfilesA", "EnumICMProfilesW", "UpdateICMRegKeyA",
+        "UpdateICMRegKeyW", "SetICMProfileA", "SetICMProfileW",
+        "ColorMatchToTarget", "TranslateBitmapBits",
+    };
+    int r17_resolved = 0;
+    for (const char* name : k_r17)
+      if (resolve_gdi(name)) ++r17_resolved;
+    CHECK(r17_resolved == (int)(sizeof(k_r17) / sizeof(k_r17[0])),
+          "R17: all 67 gdi honesty exports resolve");
+
+    using fn_dc1 = void*(TRT_GUEST_ABI*)(void*);
+    using fn_i1 = int(TRT_GUEST_ABI*)(void*);
+    using fn_sel = void*(TRT_GUEST_ABI*)(void*, void*);
+    using fn_brush = void*(TRT_GUEST_ABI*)(u32);
+    using fn_pen = void*(TRT_GUEST_ABI*)(int, int, u32);
+    using fn_pat = int(TRT_GUEST_ABI*)(void*, int, int, int, int, u32);
+    using fn_pix = u32(TRT_GUEST_ABI*)(void*, int, int);
+    using fn_rect = int(TRT_GUEST_ABI*)(void*, int, int, int, int);
+    using fn_move = int(TRT_GUEST_ABI*)(void*, int, int, void*);
+    using fn_cur = int(TRT_GUEST_ABI*)(void*, void*);
+    auto ccdc = (fn_dc1)resolve_gdi("CreateCompatibleDC");
+    auto deldc = (fn_i1)resolve_gdi("DeleteDC");
+    auto sel = (fn_sel)resolve_gdi("SelectObject");
+    auto mkbrush = (fn_brush)resolve_gdi("CreateSolidBrush");
+    auto mkpen = (fn_pen)resolve_gdi("CreatePen");
+    auto patblt = (fn_pat)resolve_gdi("PatBlt");
+    auto getpix = (fn_pix)resolve_gdi("GetPixel");
+    auto rect = (fn_rect)resolve_gdi("Rectangle");
+    auto moveto = (fn_move)resolve_gdi("MoveToEx");
+    auto getcur = (fn_cur)resolve_gdi("GetCurrentPositionEx");
+    void* dc = ccdc(nullptr);
+    CHECK(dc != nullptr, "R17: memory DC for the honesty slice");
+    if (dc) {
+      const u32 kWhite = 0x00FFFFFFu, kBlack = 0x00000000u;
+      const u32 kRed = 0x000000FFu, kGreen = 0x0000FF00u, kBlue = 0x00FF0000u;
+      sel(dc, mkbrush(kWhite));
+      patblt(dc, 0, 0, 1400, 700, 0x00F00021u);  // PATCOPY white
+
+      // MaskBlt: mask bit 1 -> SRCCOPY, bit 0 -> DSTCOPY (unchanged).
+      void* src = ccdc(nullptr);
+      sel(src, mkbrush(kBlack));
+      patblt(src, 0, 0, 16, 16, 0x00F00021u);
+      u8 mask_bits[16 * 4] = {};
+      for (int y = 0; y < 16; ++y) mask_bits[y * 4] = 0xFF;  // left half
+      using fn_bmp = void*(TRT_GUEST_ABI*)(int, int, u32, u32, const void*);
+      auto mkbmp = (fn_bmp)resolve_gdi("CreateBitmap");
+      void* mask = mkbmp(16, 16, 1, 1, mask_bits);
+      using fn_maskblt = int(TRT_GUEST_ABI*)(void*, int, int, int, int, void*,
+                                             int, int, void*, int, int, u32);
+      auto maskblt = (fn_maskblt)resolve_gdi("MaskBlt");
+      CHECK(maskblt(dc, 10, 10, 16, 16, src, 0, 0, mask, 0, 0, 0xAACC0020u) == 1,
+            "MaskBlt MAKEROP4(SRCCOPY,DSTCOPY) returns TRUE");
+      CHECK(getpix(dc, 12, 12) == kBlack && getpix(dc, 22, 12) == kWhite,
+            "MaskBlt copied where the mask bit is 1, left dest where 0");
+      CHECK(maskblt(dc, 40, 10, 16, 16, src, 0, 0, mask, 0, 0, 0x12345678u) == 0 &&
+                getpix(dc, 42, 12) == kWhite,
+            "MaskBlt unsupported ROP4 -> FALSE and draws nothing");
+      void* color_bmp = mkbmp(16, 16, 1, 32, nullptr);
+      CHECK(maskblt(dc, 40, 10, 16, 16, src, 0, 0, color_bmp, 0, 0,
+                    0xAACC0020u) == 0,
+            "MaskBlt non-monochrome mask -> FALSE (named)");
+
+      // PlgBlt: 20x20 red source scaled onto a 40x40 parallelogram.
+      sel(src, mkbrush(kRed));
+      patblt(src, 0, 0, 20, 20, 0x00F00021u);
+      using fn_plg = int(TRT_GUEST_ABI*)(void*, const void*, void*, int, int,
+                                         int, int, void*, int, int);
+      auto plgblt = (fn_plg)resolve_gdi("PlgBlt");
+      i32 plg_pts[6] = {100, 100, 140, 100, 100, 140};
+      CHECK(plgblt(dc, plg_pts, src, 0, 0, 20, 20, nullptr, 0, 0) == 1,
+            "PlgBlt returns TRUE");
+      CHECK(getpix(dc, 110, 110) == kRed && getpix(dc, 145, 145) == kWhite,
+            "PlgBlt mapped the source onto the parallelogram only");
+      i32 flat_pts[6] = {200, 100, 240, 100, 280, 100};
+      CHECK(plgblt(dc, flat_pts, src, 0, 0, 20, 20, nullptr, 0, 0) == 0,
+            "PlgBlt degenerate parallelogram -> FALSE (named)");
+      deldc(src);
+
+      // FloodFill (border) then ExtFloodFill (surface).
+      sel(dc, mkbrush(kBlack));
+      sel(dc, mkpen(0, 1, kBlack));
+      rect(dc, 200, 200, 260, 260);
+      sel(dc, mkbrush(kWhite));
+      rect(dc, 205, 205, 255, 255);
+      sel(dc, mkbrush(kGreen));
+      using fn_flood = int(TRT_GUEST_ABI*)(void*, int, int, u32);
+      using fn_extflood = int(TRT_GUEST_ABI*)(void*, int, int, u32, u32);
+      auto flood = (fn_flood)resolve_gdi("FloodFill");
+      auto extflood = (fn_extflood)resolve_gdi("ExtFloodFill");
+      CHECK(flood(dc, 220, 220, kBlack) == 1,
+            "FloodFill inside the frame returns TRUE");
+      CHECK(getpix(dc, 230, 230) == kGreen && getpix(dc, 202, 202) == kBlack &&
+                getpix(dc, 280, 230) == kWhite,
+            "FloodFill filled to the boundary colour and no further");
+      CHECK(flood(dc, 202, 202, kBlack) == 0,
+            "FloodFill seed on the boundary -> FALSE");
+      sel(dc, mkbrush(kBlue));
+      CHECK(extflood(dc, 230, 230, kGreen, 1) == 1 &&
+                getpix(dc, 230, 230) == kBlue,
+            "ExtFloodFill FLOODFILLSURFACE replaced the green run");
+      CHECK(extflood(dc, 230, 230, kBlue, 7) == 0,
+            "ExtFloodFill bad type -> FALSE (named)");
+
+      // AngleArc: line from current pos, arc, current pos at the arc end.
+      sel(dc, mkpen(0, 1, kRed));
+      moveto(dc, 300, 300, nullptr);
+      using fn_angle = int(TRT_GUEST_ABI*)(void*, int, int, u32, float, float);
+      auto anglearc = (fn_angle)resolve_gdi("AngleArc");
+      CHECK(anglearc(dc, 340, 300, 40, 0.0f, 90.0f) == 1,
+            "AngleArc returns TRUE");
+      i32 cur[2] = {-1, -1};
+      getcur(dc, cur);
+      CHECK(cur[0] == 340 && cur[1] == 260,
+            "AngleArc left the current position at the arc end (340,260)");
+      bool arc_ink = false;
+      for (int y = 262; y < 290 && !arc_ink; ++y)
+        for (int x = 352; x < 382 && !arc_ink; ++x)
+          if (getpix(dc, x, y) == kRed) arc_ink = true;
+      CHECK(arc_ink && getpix(dc, 320, 300) == kRed,
+            "AngleArc drew the joining line and the quarter arc");
+
+      // ArcTo: line to the arc start, arc, current pos at the arc end.
+      moveto(dc, 400, 400, nullptr);
+      using fn_arcto = int(TRT_GUEST_ABI*)(void*, int, int, int, int, int, int,
+                                           int, int);
+      auto arcto = (fn_arcto)resolve_gdi("ArcTo");
+      CHECK(arcto(dc, 420, 380, 500, 460, 420, 420, 500, 420) == 1,
+            "ArcTo returns TRUE");
+      getcur(dc, cur);
+      CHECK(cur[0] == 500 && cur[1] == 420,
+            "ArcTo left the current position at the arc end (500,420)");
+
+      // PolyDraw: moveto/lineto/closefigure, plus a bad-type rejection.
+      i32 pd_pts[6] = {550, 100, 600, 100, 600, 150};
+      u8 pd_types[3] = {6, 2, 3};  // MOVETO, LINETO, LINETO|CLOSEFIGURE
+      using fn_polydraw = int(TRT_GUEST_ABI*)(void*, const void*, const u8*, int);
+      auto polydraw = (fn_polydraw)resolve_gdi("PolyDraw");
+      CHECK(polydraw(dc, pd_pts, pd_types, 3) == 1, "PolyDraw returns TRUE");
+      CHECK(getpix(dc, 575, 100) == kRed && getpix(dc, 600, 125) == kRed,
+            "PolyDraw drew the figure segments");
+      u8 bad_types[2] = {6, 99};
+      CHECK(polydraw(dc, pd_pts, bad_types, 2) == 0,
+            "PolyDraw unknown point type -> FALSE (named)");
+
+      // Shaped regions: ellipse indirect, polygon, combine honesty.
+      using fn_rgn_ind = void*(TRT_GUEST_ABI*)(const void*);
+      using fn_ptin = int(TRT_GUEST_ABI*)(void*, int, int);
+      using fn_rgnbox = int(TRT_GUEST_ABI*)(void*, void*);
+      using fn_rectin = int(TRT_GUEST_ABI*)(void*, const void*);
+      using fn_fillrgn = int(TRT_GUEST_ABI*)(void*, void*, void*);
+      using fn_combine = int(TRT_GUEST_ABI*)(void*, void*, void*, int);
+      auto ell_ind = (fn_rgn_ind)resolve_gdi("CreateEllipticRgnIndirect");
+      auto ptin = (fn_ptin)resolve_gdi("PtInRegion");
+      auto rgnbox = (fn_rgnbox)resolve_gdi("GetRgnBox");
+      auto rectin = (fn_rectin)resolve_gdi("RectInRegion");
+      auto fillrgn = (fn_fillrgn)resolve_gdi("FillRgn");
+      auto combine = (fn_combine)resolve_gdi("CombineRgn");
+      i32 ell_rect[4] = {700, 100, 780, 180};
+      void* ell = ell_ind(ell_rect);
+      i32 box[4] = {};
+      CHECK(ell && ptin(ell, 740, 140) == 1 && ptin(ell, 702, 102) == 0,
+            "CreateEllipticRgnIndirect: centre in, corner out (real ellipse)");
+      CHECK(rgnbox(ell, box) == 3 && box[0] == 700 && box[2] == 780,
+            "GetRgnBox shaped region -> COMPLEXREGION with bounds");
+      i32 corner_rect[4] = {700, 100, 710, 110};
+      CHECK(rectin(ell, corner_rect) == 0,
+            "RectInRegion ellipse corner rect -> 0 (not bounding-box)");
+      CHECK(ell_ind(nullptr) == nullptr,
+            "CreateEllipticRgnIndirect(NULL) -> NULL (named)");
+      void* green_brush = mkbrush(kGreen);
+      CHECK(fillrgn(dc, ell, green_brush) == 1 &&
+                getpix(dc, 740, 140) == kGreen &&
+                getpix(dc, 702, 102) == kWhite,
+            "FillRgn filled the ellipse, not its bounding box");
+      using fn_polyrgn = void*(TRT_GUEST_ABI*)(const void*, int, int);
+      auto polyrgn = (fn_polyrgn)resolve_gdi("CreatePolygonRgn");
+      i32 tri[6] = {850, 100, 930, 100, 850, 180};
+      void* tri_rgn = polyrgn(tri, 3, 1);
+      CHECK(tri_rgn && ptin(tri_rgn, 860, 110) == 1 &&
+                ptin(tri_rgn, 920, 170) == 0,
+            "CreatePolygonRgn is a real triangle, not empty/bounding-box");
+      using fn_rectrgn = void*(TRT_GUEST_ABI*)(int, int, int, int);
+      auto rectrgn = (fn_rectrgn)resolve_gdi("CreateRectRgn");
+      void* dst_rgn = rectrgn(0, 0, 0, 0);
+      void* other = rectrgn(10, 10, 20, 20);
+      CHECK(combine(dst_rgn, ell, other, 3) == 0,
+            "CombineRgn RGN_XOR complex result -> ERROR (named, not faked)");
+      CHECK(combine(dst_rgn, ell, nullptr, 5) == 3 &&
+                ptin(dst_rgn, 702, 102) == 0 && ptin(dst_rgn, 740, 140) == 1,
+            "CombineRgn RGN_COPY carries the ellipse shape");
+
+      // SelectClipRgn with a shaped region clips to the shape.
+      i32 clip_rect[4] = {1100, 100, 1180, 180};
+      void* clip_ell = ell_ind(clip_rect);
+      using fn_selclip = int(TRT_GUEST_ABI*)(void*, void*);
+      auto selclip = (fn_selclip)resolve_gdi("SelectClipRgn");
+      CHECK(selclip(dc, clip_ell) == 3, "SelectClipRgn ellipse -> COMPLEX");
+      sel(dc, mkbrush(kBlack));
+      patblt(dc, 1100, 100, 80, 80, 0x00F00021u);
+      CHECK(getpix(dc, 1140, 140) == kBlack && getpix(dc, 1102, 102) == kWhite,
+            "shaped clip kept the ellipse inside, rejected the corner");
+      selclip(dc, nullptr);
+
+      // CreateDC / pattern brush / pen-indirect / gamma / ICM honesty.
+      using fn_createdc = void*(TRT_GUEST_ABI*)(const char*, const char*,
+                                                const char*, const void*);
+      auto createdca = (fn_createdc)resolve_gdi("CreateDCA");
+      void* disp = createdca("DISPLAY", nullptr, nullptr, nullptr);
+      CHECK(disp != nullptr, "CreateDCA(DISPLAY) is real");
+      if (disp) deldc(disp);
+      CHECK(createdca("WINSPOOL", "Printer", nullptr, nullptr) == nullptr,
+            "CreateDCA(WINSPOOL, printer) -> NULL (no printer, named)");
+      using fn_h1 = void*(TRT_GUEST_ABI*)(void*);
+      auto patbrush = (fn_h1)resolve_gdi("CreatePatternBrush");
+      CHECK(patbrush(mask) == nullptr,
+            "CreatePatternBrush -> NULL (not a fake black brush)");
+      using fn_ind = void*(TRT_GUEST_ABI*)(const void*);
+      auto brush_ind = (fn_ind)resolve_gdi("CreateBrushIndirect");
+      u32 hatch[4] = {2, kRed, 0, 0};  // BS_HATCHED
+      CHECK(brush_ind(hatch) == nullptr,
+            "CreateBrushIndirect(BS_HATCHED) -> NULL (named)");
+      auto pen_ind = (fn_ind)resolve_gdi("CreatePenIndirect");
+      u32 logpen[4] = {0, 1, 0, kBlue};
+      void* blue_pen = pen_ind(logpen);
+      sel(dc, blue_pen);
+      moveto(dc, 1000, 300, nullptr);
+      using fn_lineto = int(TRT_GUEST_ABI*)(void*, int, int);
+      auto lineto = (fn_lineto)resolve_gdi("LineTo");
+      lineto(dc, 1050, 300);
+      CHECK(blue_pen && getpix(dc, 1025, 300) == kBlue,
+            "CreatePenIndirect kept the LOGPEN colour (blue line)");
+      using fn_gamma = int(TRT_GUEST_ABI*)(void*, void*);
+      auto setgamma = (fn_gamma)resolve_gdi("SetDeviceGammaRamp");
+      u16 ramp[768] = {};
+      CHECK(setgamma(dc, ramp) == 0,
+            "SetDeviceGammaRamp -> FALSE (named, was fake TRUE)");
+      using fn_icmmode = int(TRT_GUEST_ABI*)(void*, int);
+      auto seticm = (fn_icmmode)resolve_gdi("SetICMMode");
+      CHECK(seticm(dc, 3) == 2 && seticm(dc, 1) == 0,
+            "SetICMMode query -> ICM_OFF; ICM_ON -> 0 (no ICM, named)");
+
+      // Metafile / printer / ICM named failures.
+      using fn_null1 = void*(TRT_GUEST_ABI*)(const void*);
+      using fn_emf = void*(TRT_GUEST_ABI*)(void*, const void*, const void*,
+                                           const void*);
+      auto create_emf = (fn_emf)resolve_gdi("CreateEnhMetaFileW");
+      CHECK(create_emf(dc, nullptr, nullptr, nullptr) == nullptr,
+            "CreateEnhMetaFileW -> NULL (no metafile recording, named)");
+      using fn_doc = int(TRT_GUEST_ABI*)(void*, const void*);
+      auto startdoc = (fn_doc)resolve_gdi("StartDocW");
+      auto startpage = (fn_i1)resolve_gdi("StartPage");
+      CHECK(startdoc(dc, nullptr) == -1 && startpage(dc) == -1,
+            "StartDocW/StartPage -> SP_ERROR (no printer, named)");
+      auto create_cs = (fn_null1)resolve_gdi("CreateColorSpaceW");
+      CHECK(create_cs(nullptr) == nullptr,
+            "CreateColorSpaceW -> NULL (no ICM, named)");
+
+      // Tabbed + poly text.
+      using fn_tabext = u32(TRT_GUEST_ABI*)(void*, const char*, int, int,
+                                            const int*);
+      auto tabext = (fn_tabext)resolve_gdi("GetTabbedTextExtentA");
+      const u32 one = tabext(dc, "A", 1, 0, nullptr) & 0xFFFFu;
+      const u32 tabbed = tabext(dc, "A\tB", 3, 0, nullptr) & 0xFFFFu;
+      CHECK(one > 0 && tabbed == 9 * one,
+            "GetTabbedTextExtentA tab advances to the 8-cell stop");
+      using fn_tabout = int(TRT_GUEST_ABI*)(void*, int, int, const char*, int,
+                                            int, const int*, int);
+      auto tabout = (fn_tabout)resolve_gdi("TabbedTextOutA");
+      sel(dc, mkbrush(kWhite));
+      CHECK(tabout(dc, 100, 400, "A\tB", 3, 0, nullptr, 100) > 0,
+            "TabbedTextOutA draws and returns the packed size");
+      u8 poly[56] = {};
+      *(i32*)(poly + 0) = 300;
+      *(i32*)(poly + 4) = 400;
+      *(u32*)(poly + 8) = 2;
+      *(const char**)(poly + 16) = "Hi";
+      using fn_polytext = int(TRT_GUEST_ABI*)(void*, const void*, int);
+      auto polytext = (fn_polytext)resolve_gdi("PolyTextOutA");
+      CHECK(polytext(dc, poly, 1) == 1, "PolyTextOutA draws its array");
+      bool text_ink = false;
+      for (int y = 400; y < 440 && !text_ink; ++y)
+        for (int x = 300; x < 360 && !text_ink; ++x)
+          if (getpix(dc, x, y) != kWhite) text_ink = true;
+      CHECK(text_ink, "PolyTextOutA left glyph pixels on the surface");
+
+      deldc(dc);
+    }
+  }
+
   if (failures) {
     printf("RESULT: %d FAIL\n", failures);
     return 1;

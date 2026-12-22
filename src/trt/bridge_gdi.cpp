@@ -63,6 +63,16 @@ struct gdi_obj {
   u16 pal_count;
   u32 pal_entries[256];
   i32 rg_l, rg_t, rg_r, rg_b;  // region bounds (CreateRectRgn)
+  // Shaped regions: kind 0 = rectangle (bounds only), 1 = ellipse inscribed
+  // in the bounds, 2 = polygon (rg_n vertices in rg_pts, rg_mode is the
+  // ALTERNATE/WINDING fill mode). Bounds alone used to answer PtInRegion /
+  // FillRgn for ellipses and polygons, which is a different shape.
+  i32 rg_kind;
+  i32 rg_mode;
+  i32 rg_n;
+  i32 rg_pts[256];  // up to 128 polygon vertices
+  i32 pen_width;    // CreatePen/ExtCreatePen width (0 = cosmetic 1px)
+  u32 pen_style;
   bool used;
 };
 constexpr int GDI_MAX_OBJECTS = 128;
@@ -94,6 +104,81 @@ int obj_alloc(u32 type) {
     }
   }
   return -1;
+}
+
+// ---- shaped regions -------------------------------------------------------
+// Point membership for the region shapes this bridge can represent exactly.
+// Complex boolean results (union/xor of disjoint shapes) are NOT faked with
+// bounding boxes in CombineRgn; they fail named there instead.
+bool rg_contains(const gdi_obj* o, i32 x, i32 y) {
+  if (!o || o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return false;
+  if (x < o->rg_l || x >= o->rg_r || y < o->rg_t || y >= o->rg_b)
+    return false;
+  if (o->rg_kind == 1) {  // ellipse inscribed in the bounds
+    const double cx = ((double)o->rg_l + (double)o->rg_r) / 2.0;
+    const double cy = ((double)o->rg_t + (double)o->rg_b) / 2.0;
+    const double rx = ((double)o->rg_r - (double)o->rg_l) / 2.0;
+    const double ry = ((double)o->rg_b - (double)o->rg_t) / 2.0;
+    const double dx = ((double)x + 0.5 - cx) / rx;
+    const double dy = ((double)y + 0.5 - cy) / ry;
+    return dx * dx + dy * dy <= 1.0;
+  }
+  if (o->rg_kind == 2 && o->rg_n >= 3) {  // polygon, even-odd or winding
+    int winding = 0;
+    bool inside = false;
+    for (i32 i = 0, j = o->rg_n - 1; i < o->rg_n; j = i++) {
+      const i32 xi = o->rg_pts[i * 2], yi = o->rg_pts[i * 2 + 1];
+      const i32 xj = o->rg_pts[j * 2], yj = o->rg_pts[j * 2 + 1];
+      if ((yi > y) != (yj > y)) {
+        const double xint = (double)xi +
+            (double)(y - yi) * (double)(xj - xi) / (double)(yj - yi);
+        if ((double)x < xint) inside = !inside;
+      }
+      if (yj <= y) {
+        if (yi > y && (double)(xi - xj) * (y - yj) -
+                           (double)(x - xj) * (yi - yj) > 0)
+          ++winding;
+      } else if (yi <= y && (double)(xi - xj) * (y - yj) -
+                                (double)(x - xj) * (yi - yj) < 0) {
+        --winding;
+      }
+    }
+    return o->rg_mode == 2 ? winding != 0 : inside;  // WINDING / ALTERNATE
+  }
+  return true;  // rectangle: bounds test above is the whole shape
+}
+
+void rg_set_rect(gdi_obj* o, i32 l, i32 t, i32 r, i32 b) {
+  o->rg_l = l; o->rg_t = t; o->rg_r = r; o->rg_b = b;
+  o->rg_kind = 0; o->rg_n = 0; o->rg_mode = 1;
+}
+
+// Flattened outline points for clip/fill of a shaped region.
+void rg_outline(const gdi_obj* o, std::vector<i32>* xy) {
+  xy->clear();
+  if (o->rg_kind == 2 && o->rg_n >= 3) {
+    for (i32 i = 0; i < o->rg_n; ++i) {
+      xy->push_back(o->rg_pts[i * 2]);
+      xy->push_back(o->rg_pts[i * 2 + 1]);
+    }
+    return;
+  }
+  if (o->rg_kind == 1) {
+    const double cx = ((double)o->rg_l + (double)o->rg_r) / 2.0;
+    const double cy = ((double)o->rg_t + (double)o->rg_b) / 2.0;
+    const double rx = ((double)o->rg_r - (double)o->rg_l) / 2.0;
+    const double ry = ((double)o->rg_b - (double)o->rg_t) / 2.0;
+    const int steps = 72;
+    for (int i = 0; i < steps; ++i) {
+      const double a = 6.283185307179586 * (double)i / (double)steps;
+      xy->push_back((i32)(cx + rx * cos(a)));
+      xy->push_back((i32)(cy + ry * sin(a)));
+    }
+    return;
+  }
+  const i32 rect[8] = {o->rg_l, o->rg_t, o->rg_r, o->rg_t,
+                       o->rg_r, o->rg_b, o->rg_l, o->rg_b};
+  xy->assign(rect, rect + 8);
 }
 
 // ---- per-DC selection ----------------------------------------------------
@@ -486,35 +571,87 @@ void* TRT_GUEST_ABI trt_CreateSolidBrush(u32 color) {
 }
 
 void* TRT_GUEST_ABI trt_CreateBrushIndirect(const void* plbrush) {
-  u32 color = 0;
-  if (plbrush) color = *((const u32*)plbrush + 1);
-  return trt_CreateSolidBrush(color);
+  if (!plbrush) {
+    log_line("gdi32: CreateBrushIndirect(NULL) -> NULL");
+    return nullptr;
+  }
+  // LOGBRUSH { UINT lbStyle; COLORREF lbColor; ULONG_PTR lbHatch; }
+  const u32* b = (const u32*)plbrush;
+  if (b[0] == 1) return (void*)(uintptr_t)0x80000005u;  // BS_NULL stock
+  if (b[0] != 0) {  // BS_HATCHED / BS_PATTERN / BS_DIBPATTERN...
+    char line[128];
+    snprintf(line, sizeof(line),
+             "gdi32: CreateBrushIndirect(style %u) -> NULL (only BS_SOLID "
+             "brushes implemented)", b[0]);
+    log_line(line);
+    return nullptr;
+  }
+  return trt_CreateSolidBrush(b[1]);
 }
 void* TRT_GUEST_ABI trt_CreatePatternBrush(void* hbm) {
-  (void)hbm;
-  return trt_CreateSolidBrush(0);
+  // The raster fills through a single brush colour; there is no pattern
+  // tile in the fill path. A black solid brush would paint the wrong
+  // pixels while claiming success, so this fails named instead.
+  char line[128];
+  snprintf(line, sizeof(line),
+           "gdi32: CreatePatternBrush(hbm=%p) -> NULL (pattern brush "
+           "fills not implemented)", hbm);
+  log_line(line);
+  return nullptr;
 }
 void* TRT_GUEST_ABI trt_CreateDIBPatternBrushPt(const void* lpPackedDIB, u32 iUsage) {
-  (void)lpPackedDIB; (void)iUsage;
-  return trt_CreateSolidBrush(0);
+  (void)iUsage;
+  char line[144];
+  snprintf(line, sizeof(line),
+           "gdi32: CreateDIBPatternBrushPt(dib=%p) -> NULL (pattern brush "
+           "fills not implemented)", lpPackedDIB);
+  log_line(line);
+  return nullptr;
 }
 
 void* TRT_GUEST_ABI trt_CreatePen(int iStyle, int cWidth, u32 color) {
-  (void)iStyle; (void)cWidth;
   const int slot = obj_alloc(TRT_GDI_OBJ_PEN);
   if (slot < 0) return nullptr;
   g_objs[slot].color = color;
+  g_objs[slot].pen_style = (u32)iStyle;
+  g_objs[slot].pen_width = cWidth > 0 ? cWidth : 1;
   return make_handle(slot);
 }
 void* TRT_GUEST_ABI trt_CreatePenIndirect(const void* plpen) {
-  (void)plpen;
-  return trt_CreatePen(0, 1, 0);
+  if (!plpen) {
+    log_line("gdi32: CreatePenIndirect(NULL) -> NULL");
+    return nullptr;
+  }
+  // LOGPEN { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor; }
+  const u32* p = (const u32*)plpen;
+  return trt_CreatePen((int)p[0], (int)p[1], p[3]);
 }
 void* TRT_GUEST_ABI trt_ExtCreatePen(u32 iPenStyle, u32 cWidth,
                                      const void* plbrush, u32 cStyle,
                                      const u32* pstyle) {
-  (void)iPenStyle; (void)cWidth; (void)plbrush; (void)cStyle; (void)pstyle;
-  return trt_CreatePen(0, 1, 0);
+  (void)cStyle; (void)pstyle;
+  if (!plbrush) {
+    log_line("gdi32: ExtCreatePen(NULL brush) -> NULL");
+    return nullptr;
+  }
+  // LOGBRUSH { UINT lbStyle; COLORREF lbColor; ULONG_PTR lbHatch; }
+  // Only solid pens have a colour to carry; a hatch or pattern pen would
+  // paint solid here, so name that instead.
+  const u32* b = (const u32*)plbrush;
+  if (b[0] != 0) {  // BS_SOLID
+    char line[128];
+    snprintf(line, sizeof(line),
+             "gdi32: ExtCreatePen(brush style %u) -> NULL (only BS_SOLID "
+             "pens implemented)", b[0]);
+    log_line(line);
+    return nullptr;
+  }
+  void* h = trt_CreatePen((int)(iPenStyle & 0xFFu), (int)cWidth, b[1]);
+  if (h) {
+    gdi_obj* o = obj_by_handle((u32)(uintptr_t)h);
+    if (o) o->pen_style = iPenStyle;
+  }
+  return h;
 }
 
 void* TRT_GUEST_ABI trt_CreateRectRgn(i32 a, i32 b, i32 c, i32 d) {
@@ -532,11 +669,57 @@ void* TRT_GUEST_ABI trt_CreateRectRgnIndirect(const void* lprect) {
   return trt_CreateRectRgn(r[0], r[1], r[2], r[3]);
 }
 void* TRT_GUEST_ABI trt_CreatePolygonRgn(const void* pptl, int cPoint, int iMode) {
-  (void)pptl; (void)cPoint; (void)iMode;
-  return trt_CreateRectRgn(0, 0, 0, 0);
+  if (!pptl || cPoint < 3 || (iMode != 1 && iMode != 2)) {
+    log_line("gdi32: CreatePolygonRgn -> NULL (bad points or fill mode)");
+    return nullptr;
+  }
+  if (cPoint > 128) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "gdi32: CreatePolygonRgn(%d points) -> NULL (region model "
+             "holds 128 vertices)", cPoint);
+    log_line(line);
+    return nullptr;
+  }
+  const i32* pts = (const i32*)pptl;
+  const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
+  if (slot < 0) return nullptr;
+  gdi_obj* o = &g_objs[slot];
+  i32 l = pts[0], r = pts[0], t = pts[1], b = pts[1];
+  for (int i = 0; i < cPoint; ++i) {
+    o->rg_pts[i * 2] = pts[i * 2];
+    o->rg_pts[i * 2 + 1] = pts[i * 2 + 1];
+    if (pts[i * 2] < l) l = pts[i * 2];
+    if (pts[i * 2] > r) r = pts[i * 2];
+    if (pts[i * 2 + 1] < t) t = pts[i * 2 + 1];
+    if (pts[i * 2 + 1] > b) b = pts[i * 2 + 1];
+  }
+  o->rg_l = l; o->rg_t = t; o->rg_r = r; o->rg_b = b;
+  o->rg_kind = 2;
+  o->rg_mode = iMode;
+  o->rg_n = cPoint;
+  return make_handle(slot);
 }
 void* TRT_GUEST_ABI trt_CreateEllipticRgn(int x1, int y1, int x2, int y2) {
-  return trt_CreateRectRgn(x1, y1, x2, y2);
+  const int slot = obj_alloc(TRT_GDI_OBJ_REGION);
+  if (slot < 0) return nullptr;
+  gdi_obj* o = &g_objs[slot];
+  o->rg_l = x1 < x2 ? x1 : x2;
+  o->rg_r = x1 < x2 ? x2 : x1;
+  o->rg_t = y1 < y2 ? y1 : y2;
+  o->rg_b = y1 < y2 ? y2 : y1;
+  o->rg_kind = 1;
+  o->rg_mode = 1;
+  o->rg_n = 0;
+  return make_handle(slot);
+}
+void* TRT_GUEST_ABI trt_CreateEllipticRgnIndirect(const void* lprect) {
+  if (!lprect) {
+    log_line("gdi32: CreateEllipticRgnIndirect(NULL) -> NULL");
+    return nullptr;
+  }
+  const i32* r = (const i32*)lprect;
+  return trt_CreateEllipticRgn(r[0], r[1], r[2], r[3]);
 }
 int TRT_GUEST_ABI trt_CombineRgn(void* hrgnDst, void* hrgnSrc1, void* hrgnSrc2, int iMode) {
   gdi_obj* dst = obj_by_handle((u32)(uintptr_t)hrgnDst);
@@ -549,6 +732,20 @@ int TRT_GUEST_ABI trt_CombineRgn(void* hrgnDst, void* hrgnSrc1, void* hrgnSrc2, 
   if (iMode == 5) { // RGN_COPY
     dst->rg_l = s1->rg_l; dst->rg_t = s1->rg_t;
     dst->rg_r = s1->rg_r; dst->rg_b = s1->rg_b;
+    dst->rg_kind = s1->rg_kind; dst->rg_mode = s1->rg_mode;
+    dst->rg_n = s1->rg_n;
+    memcpy(dst->rg_pts, s1->rg_pts, sizeof(dst->rg_pts));
+  } else if (iMode == 3 || s1->rg_kind != 0 ||
+             (s2 && s2->rg_kind != 0)) {
+    // The region model holds one shape; a complex boolean result cannot
+    // be represented, and a bounding box would claim pixels the result
+    // does not contain. ERROR is the honest answer.
+    char line[144];
+    snprintf(line, sizeof(line),
+             "gdi32: CombineRgn(mode %d) -> ERROR (complex region result "
+             "not representable)", iMode);
+    log_line(line);
+    return 0;
   } else if (iMode == 1) { // RGN_AND
     if (!s2 || s2->type != TRT_GDI_OBJ_REGION) return 0;
     dst->rg_l = (s1->rg_l > s2->rg_l) ? s1->rg_l : s2->rg_l;
@@ -572,7 +769,7 @@ int TRT_GUEST_ABI trt_CombineRgn(void* hrgnDst, void* hrgnSrc1, void* hrgnSrc2, 
     }
   }
   if (dst->rg_r <= dst->rg_l || dst->rg_b <= dst->rg_t) return 1; // NULLREGION
-  return 2; // SIMPLEREGION
+  return dst->rg_kind == 0 ? 2 : 3;  // SIMPLEREGION / COMPLEXREGION
 }
 int TRT_GUEST_ABI trt_OffsetRgn(void* hrgn, int x, int y) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
@@ -582,7 +779,12 @@ int TRT_GUEST_ABI trt_OffsetRgn(void* hrgn, int x, int y) {
   }
   o->rg_l += x; o->rg_r += x;
   o->rg_t += y; o->rg_b += y;
-  return 2;
+  for (i32 i = 0; i < o->rg_n; ++i) {
+    o->rg_pts[i * 2] += x;
+    o->rg_pts[i * 2 + 1] += y;
+  }
+  if (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return 1;  // NULLREGION
+  return o->rg_kind == 0 ? 2 : 3;  // SIMPLE / COMPLEX
 }
 int TRT_GUEST_ABI trt_PtInRegion(void* hrgn, int x, int y) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
@@ -590,8 +792,7 @@ int TRT_GUEST_ABI trt_PtInRegion(void* hrgn, int x, int y) {
     log_line("gdi32: PtInRegion(bad handle) -> 0");
     return 0;
   }
-  if (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return 0;
-  return (x >= o->rg_l && x < o->rg_r && y >= o->rg_t && y < o->rg_b) ? 1 : 0;
+  return rg_contains(o, x, y) ? 1 : 0;
 }
 int TRT_GUEST_ABI trt_RectInRegion(void* hrgn, const void* lprect) {
   if (!lprect) return 0;
@@ -608,7 +809,20 @@ int TRT_GUEST_ABI trt_RectInRegion(void* hrgn, const void* lprect) {
   i32 it = (rt > o->rg_t) ? rt : o->rg_t;
   i32 ir = (rr < o->rg_r) ? rr : o->rg_r;
   i32 ib = (rb < o->rg_b) ? rb : o->rg_b;
-  return (ir > il && ib > it) ? 1 : 0;
+  if (ir <= il || ib <= it) return 0;
+  if (o->rg_kind == 0) return 1;
+  // Shaped region: the rect must share a pixel with the shape, not just
+  // with its bounding box (an ellipse corner rect shares none). Sample
+  // the overlap border/centre, then scan it when it is small enough.
+  const i32 probes[5][2] = {{il, it}, {ir - 1, it}, {il, ib - 1},
+                            {ir - 1, ib - 1}, {(il + ir) / 2, (it + ib) / 2}};
+  for (auto& p : probes)
+    if (rg_contains(o, p[0], p[1])) return 1;
+  if ((i64)(ir - il) * (i64)(ib - it) > 262144) return 1;  // large: bounds hit
+  for (i32 y = it; y < ib; ++y)
+    for (i32 x = il; x < ir; ++x)
+      if (rg_contains(o, x, y)) return 1;
+  return 0;
 }
 int TRT_GUEST_ABI trt_GetRgnBox(void* hrgn, void* lprc) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
@@ -621,7 +835,7 @@ int TRT_GUEST_ABI trt_GetRgnBox(void* hrgn, void* lprc) {
     r[0] = o->rg_l; r[1] = o->rg_t; r[2] = o->rg_r; r[3] = o->rg_b;
   }
   if (o->rg_r <= o->rg_l || o->rg_b <= o->rg_t) return 1;  // NULLREGION
-  return 2;
+  return o->rg_kind == 0 ? 2 : 3;  // SIMPLEREGION / COMPLEXREGION
 }
 
 void* TRT_GUEST_ABI trt_GetStockObject(i32 obj) {
@@ -661,14 +875,54 @@ void* TRT_GUEST_ABI trt_CreateCompatibleDC(void* hdc) {
   (void)hdc;
   return trt_user32_dc_alloc();
 }
+namespace {
+// The console has one display and no printer. DISPLAY (or an empty
+// driver/device, which GDI treats as the display) is real; anything else
+// (WINSPOOL, a printer name, a port) fails named instead of handing back
+// a display DC that would silently swallow a print job.
+bool display_name_a(const char* s) {
+  if (!s || !*s) return true;
+  const char* want = "DISPLAY";
+  for (int i = 0; want[i]; ++i) {
+    char c = s[i];
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    if (c != want[i]) return false;
+  }
+  return s[7] == 0;
+}
+bool display_name_w(const u16* s) {
+  if (!s || !*s) return true;
+  const char* want = "DISPLAY";
+  for (int i = 0; want[i]; ++i) {
+    u16 c = s[i];
+    if (c >= 'a' && c <= 'z') c = (u16)(c - 'a' + 'A');
+    if (c != (u16)want[i]) return false;
+  }
+  return s[7] == 0;
+}
+}  // namespace
 void* TRT_GUEST_ABI trt_CreateDCW(const u16* pwszDriver, const u16* pwszDevice,
                                   const u16* pszPort, const void* pdm) {
-  (void)pwszDriver; (void)pwszDevice; (void)pszPort; (void)pdm;
+  (void)pszPort; (void)pdm;
+  if (!display_name_w(pwszDriver) ||
+      (pwszDevice && *pwszDevice && !display_name_w(pwszDevice) &&
+       !(pwszDevice[0] == '\\' && pwszDevice[1] == '\\'))) {
+    log_line("gdi32: CreateDCW -> NULL (no printer/device DC on console; "
+             "only DISPLAY exists)");
+    return nullptr;
+  }
   return trt_user32_dc_alloc();
 }
 void* TRT_GUEST_ABI trt_CreateDCA(const char* pszDriver, const char* pszDevice,
                                   const char* pszPort, const void* pdm) {
-  (void)pszDriver; (void)pszDevice; (void)pszPort; (void)pdm;
+  (void)pszPort; (void)pdm;
+  if (!display_name_a(pszDriver) ||
+      (pszDevice && *pszDevice && !display_name_a(pszDevice) &&
+       !(pszDevice[0] == '\\' && pszDevice[1] == '\\'))) {
+    log_line("gdi32: CreateDCA -> NULL (no printer/device DC on console; "
+             "only DISPLAY exists)");
+    return nullptr;
+  }
   return trt_user32_dc_alloc();
 }
 int TRT_GUEST_ABI trt_DeleteDC(void* hdc) {
@@ -2115,6 +2369,20 @@ int TRT_GUEST_ABI trt_SelectClipRgn(void* hdc, void* hrgn) {
   }
   trt_raster::set_clip(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b);
   char line[128];
+  if (o->rg_kind != 0) {
+    // Shaped region: the clip is the shape mask, not its bounding box.
+    std::vector<i32> xy;
+    rg_outline(o, &xy);
+    int count = (int)(xy.size() / 2);
+    if (count >= 3 &&
+        trt_raster::clip_path(hdc, xy.data(), &count, 1, o->rg_mode, false)) {
+      snprintf(line, sizeof(line),
+               "gdi32: SelectClipRgn shaped (%d,%d)-(%d,%d)", o->rg_l,
+               o->rg_t, o->rg_r, o->rg_b);
+      log_line(line);
+      return 3;  // COMPLEXREGION
+    }
+  }
   trt_raster::clear_mask(hdc);  // a region replaces any SelectClipPath mask
   snprintf(line, sizeof(line), "gdi32: SelectClipRgn (%d,%d)-(%d,%d)", o->rg_l,
            o->rg_t, o->rg_r, o->rg_b);
@@ -2128,7 +2396,7 @@ int TRT_GUEST_ABI trt_GetClipRgn(void* hdc, void* hrgn) {
   if (!trt_raster::clip_snapshot(hdc,&state)) return 0;
   if (state.has_mask && trt_raster::clip_region_type(hdc)==3) return -1;
   if (!state.explicit_clip && !state.has_mask) return 0;
-  obj->rg_l=state.l; obj->rg_t=state.t; obj->rg_r=state.r; obj->rg_b=state.b;
+  rg_set_rect(obj, state.l, state.t, state.r, state.b);
   return 1;
 }
 int TRT_GUEST_ABI trt_ExtSelectClipRgn(void* hdc, void* hrgn, int mode) {
@@ -2505,10 +2773,7 @@ int TRT_GUEST_ABI trt_RectVisible(void* hdc, const void* lprect) {
 int TRT_GUEST_ABI trt_SetRectRgn(void* hrgn, int l, int t, int r, int b) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
-  o->rg_l = l;
-  o->rg_t = t;
-  o->rg_r = r;
-  o->rg_b = b;
+  rg_set_rect(o, l, t, r, b);
   return 1;
 }
 u32 TRT_GUEST_ABI trt_GetObjectType(void* h) {
@@ -2933,10 +3198,14 @@ int TRT_GUEST_ABI trt_PathToRegion(void* hdc) {
     if (xy[i + 1] < t) t = xy[i + 1];
     if (xy[i + 1] > b) b = xy[i + 1];
   }
+  if (counts.size() == 1 && counts[0] >= 3 && counts[0] <= 128) {
+    void* hrgn = trt_CreatePolygonRgn(xy.data(), counts[0], p->fill_mode);
+    if (hrgn) return (int)(intptr_t)hrgn;
+  }
   char line[160];
   snprintf(line, sizeof(line),
-           "gdi32: PathToRegion -> bounding box (%d,%d)-(%d,%d) (outline "
-           "region not implemented)",
+           "gdi32: PathToRegion -> bounding box (%d,%d)-(%d,%d) (multi-"
+           "subpath or >128 vertices: complex region not representable)",
            l, t, r, b);
   log_line(line);
   return (int)(intptr_t)trt_CreateRectRgn(l, t, r + 1, b + 1);
@@ -3239,6 +3508,679 @@ int TRT_GUEST_ABI trt_Chord(void* hdc, int l, int t, int r, int b, int sx,
                             int sy, int ex, int ey) {
   return arc_common(hdc, l, t, r, b, sx, sy, ex, ey, 2);
 }
+// ---- MaskBlt / PlgBlt / FloodFill / AngleArc / ArcTo / PolyDraw ----------
+// R17 gdi32 remainder slice. Each of these is real where the raster
+// surface supports it and fails named where it does not; none of them
+// returns TRUE for pixels that were never drawn.
+namespace {
+// Resolve a MaskBlt/PlgBlt mask bitmap to its 1bpp bits. A NULL mask is
+// legal (foreground everywhere); a non-bitmap or non-monochrome handle is
+// not, and must not be treated as "no mask".
+bool mask_bitmap(void* hbm, const char* fn, const u8** bits, i32* w, i32* h,
+                 i32* stride) {
+  *bits = nullptr; *w = 0; *h = 0; *stride = 0;
+  if (!hbm) return true;
+  gdi_obj* o = obj_by_handle((u32)(uintptr_t)hbm);
+  if (!o || o->type != TRT_GDI_OBJ_BITMAP || !o->bm_bits) {
+    char line[144];
+    snprintf(line, sizeof(line),
+             "gdi32: %s -> FALSE (mask handle %p is not a bitmap)", fn, hbm);
+    log_line(line);
+    return false;
+  }
+  if (o->bm_bpp != 1) {
+    char line[144];
+    snprintf(line, sizeof(line),
+             "gdi32: %s -> FALSE (mask bitmap is %u bpp, want monochrome)",
+             fn, o->bm_bpp);
+    log_line(line);
+    return false;
+  }
+  *bits = (const u8*)o->bm_bits;
+  *w = o->bm_w;
+  *h = o->bm_h;
+  *stride = (i32)((((size_t)o->bm_w + 31) / 32) * 4);
+  return true;
+}
+
+void dc_cur_get(void* hdc, i32* x, i32* y) {
+  std::lock_guard<std::mutex> lk(g_sel_mu);
+  dc_selection* s = dc_sel(hdc, true);
+  *x = s ? s->cur_x : 0;
+  *y = s ? s->cur_y : 0;
+}
+void dc_cur_set(void* hdc, i32 x, i32 y) {
+  std::lock_guard<std::mutex> lk(g_sel_mu);
+  dc_selection* s = dc_sel(hdc, true);
+  if (s) { s->cur_x = x; s->cur_y = y; }
+}
+// One pen line in logical units (viewport origin applied once).
+void draw_pen_line(void* hdc, i32 x0, i32 y0, i32 x1, i32 y1) {
+  if (dc_pen_is_null(hdc)) return;
+  dc_translate(hdc, &x0, &y0);
+  dc_translate(hdc, &x1, &y1);
+  trt_raster::line(hdc, x0, y0, x1, y1, dc_pen_color(hdc), 1);
+}
+}  // namespace
+
+int TRT_GUEST_ABI trt_MaskBlt(void* hdc, int x, int y, int cx, int cy,
+                              void* hdcSrc, int sx, int sy, void* hbmMask,
+                              int mx, int my, u32 rop4) {
+  if (!trt_user32_dc_is_valid(hdc) || !trt_user32_dc_is_valid(hdcSrc)) {
+    log_line("gdi32: MaskBlt -> FALSE (destination or source is not a DC)");
+    return 0;
+  }
+  const u8* bits; i32 mw, mh, stride;
+  if (!mask_bitmap(hbmMask, "MaskBlt", &bits, &mw, &mh, &stride)) return 0;
+  if (!trt_raster::mask_blit(hdc, x, y, cx, cy, hdcSrc, sx, sy, bits, mw, mh,
+                             stride, mx, my, rop4, dc_brush_color(hdc))) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "gdi32: MaskBlt -> FALSE (ROP4 0x%x half not implemented by "
+             "the raster surface)", rop4);
+    log_line(line);
+    return 0;
+  }
+  char done[144];
+  snprintf(done, sizeof(done), "gdi32: MaskBlt %dx%d @(%d,%d) rop4=0x%x (drawn)",
+           cx, cy, x, y, rop4);
+  log_line(done);
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_PlgBlt(void* hdc, const void* lpPoint, void* hdcSrc,
+                             int sx, int sy, int cx, int cy, void* hbmMask,
+                             int mx, int my) {
+  if (!trt_user32_dc_is_valid(hdc) || !trt_user32_dc_is_valid(hdcSrc) ||
+      !lpPoint) {
+    log_line("gdi32: PlgBlt -> FALSE (bad DC or NULL parallelogram points)");
+    return 0;
+  }
+  const u8* bits; i32 mw, mh, stride;
+  if (!mask_bitmap(hbmMask, "PlgBlt", &bits, &mw, &mh, &stride)) return 0;
+  if (!trt_raster::plg_blit(hdc, (const i32*)lpPoint, hdcSrc, sx, sy, cx, cy,
+                            bits, mw, mh, stride, mx, my)) {
+    log_line("gdi32: PlgBlt -> FALSE (degenerate parallelogram or empty "
+             "source rectangle)");
+    return 0;
+  }
+  char done[144];
+  snprintf(done, sizeof(done), "gdi32: PlgBlt %dx%d source (drawn)", cx, cy);
+  log_line(done);
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_ExtFloodFill(void* hdc, int x, int y, u32 color,
+                                   u32 type) {
+  if (!trt_user32_dc_is_valid(hdc)) {
+    log_line("gdi32: ExtFloodFill -> FALSE (not a user32 DC)");
+    return 0;
+  }
+  if (type != 0 && type != 1) {  // FLOODFILLBORDER / FLOODFILLSURFACE
+    char line[128];
+    snprintf(line, sizeof(line),
+             "gdi32: ExtFloodFill type=%u -> FALSE (want 0 border / 1 "
+             "surface)", type);
+    log_line(line);
+    return 0;
+  }
+  if (dc_brush_is_null(hdc)) return 1;  // NULL_BRUSH paints nothing, legally
+  int dx = x, dy = y;
+  dc_translate(hdc, &dx, &dy);
+  if (!trt_raster::flood_fill(hdc, dx, dy, color, dc_brush_color(hdc),
+                              (int)type)) {
+    char line[160];
+    snprintf(line, sizeof(line),
+             "gdi32: ExtFloodFill(%d,%d) -> FALSE (seed outside the "
+             "surface/clip or on the boundary colour)", x, y);
+    log_line(line);
+    return 0;
+  }
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_FloodFill(void* hdc, int x, int y, u32 color) {
+  // FloodFill is the border form: fill until the boundary colour.
+  return trt_ExtFloodFill(hdc, x, y, color, 0);
+}
+
+int TRT_GUEST_ABI trt_AngleArc(void* hdc, int x, int y, u32 radius,
+                               float start_angle, float sweep_angle) {
+  if (!trt_user32_dc_is_valid(hdc) || radius == 0) {
+    log_line("gdi32: AngleArc -> FALSE (bad DC or zero radius)");
+    return 0;
+  }
+  const double kDeg = 3.141592653589793 / 180.0;
+  const double a0 = (double)start_angle * kDeg;
+  const double a1 = ((double)start_angle + (double)sweep_angle) * kDeg;
+  // Angles are degrees counter-clockwise from the +x axis (y up in the
+  // angle convention, so the start point is above the centre at 90 deg).
+  const i32 sx = x + (i32)lround((double)radius * cos(a0));
+  const i32 sy = y - (i32)lround((double)radius * sin(a0));
+  const i32 ex = x + (i32)lround((double)radius * cos(a1));
+  const i32 ey = y - (i32)lround((double)radius * sin(a1));
+  i32 cur_x, cur_y;
+  dc_cur_get(hdc, &cur_x, &cur_y);
+  const int steps = (int)(radius > 720 ? 720 : radius < 16 ? 16 : radius);
+  if (path_recording(hdc)) {
+    path_rec* p = path_find(hdc, false);
+    path_to(p, sx, sy);  // line from the current position to the arc start
+    for (int i = 1; i <= steps; ++i) {
+      const double a = a0 + (a1 - a0) * (double)i / (double)steps;
+      path_to(p, x + (i32)lround((double)radius * cos(a)),
+              y - (i32)lround((double)radius * sin(a)));
+    }
+  } else {
+    draw_pen_line(hdc, cur_x, cur_y, sx, sy);
+    i32 px = sx, py = sy;
+    for (int i = 1; i <= steps; ++i) {
+      const double a = a0 + (a1 - a0) * (double)i / (double)steps;
+      const i32 nx = x + (i32)lround((double)radius * cos(a));
+      const i32 ny = y - (i32)lround((double)radius * sin(a));
+      draw_pen_line(hdc, px, py, nx, ny);
+      px = nx; py = ny;
+    }
+  }
+  dc_cur_set(hdc, ex, ey);
+  return 1;
+}
+
+int TRT_GUEST_ABI trt_ArcTo(void* hdc, int l, int t, int r, int b, int sx,
+                            int sy, int ex, int ey) {
+  if (!trt_user32_dc_is_valid(hdc) || r <= l || b <= t) {
+    log_line("gdi32: ArcTo -> FALSE (bad DC or empty bounding rectangle)");
+    return 0;
+  }
+  // The arc starts where the radial line centre->(sx,sy) meets the ellipse
+  // and ends where centre->(ex,ey) meets it; a line joins the current
+  // position to the start, and the current position ends at the arc end.
+  const double cx = ((double)l + (double)r) / 2.0;
+  const double cy = ((double)t + (double)b) / 2.0;
+  const double rx = ((double)r - (double)l) / 2.0;
+  const double ry = ((double)b - (double)t) / 2.0;
+  auto on_ellipse = [&](int px, int py, i32* ox, i32* oy) {
+    const double dx = ((double)px - cx) / rx;
+    const double dy = ((double)py - cy) / ry;
+    const double len = sqrt(dx * dx + dy * dy);
+    if (len == 0.0) { *ox = (i32)(cx + rx); *oy = (i32)cy; return; }
+    *ox = (i32)lround(cx + rx * dx / len);
+    *oy = (i32)lround(cy + ry * dy / len);
+  };
+  i32 start_x, start_y, end_x, end_y;
+  on_ellipse(sx, sy, &start_x, &start_y);
+  on_ellipse(ex, ey, &end_x, &end_y);
+  i32 cur_x, cur_y;
+  dc_cur_get(hdc, &cur_x, &cur_y);
+  if (!path_recording(hdc)) draw_pen_line(hdc, cur_x, cur_y, start_x, start_y);
+  const int rc = arc_common(hdc, l, t, r, b, sx, sy, ex, ey, 0);
+  if (rc) dc_cur_set(hdc, end_x, end_y);
+  return rc;
+}
+
+int TRT_GUEST_ABI trt_PolyDraw(void* hdc, const void* apt, const u8* abTypes,
+                               int cpt) {
+  if (!trt_user32_dc_is_valid(hdc) || !apt || !abTypes || cpt < 1) {
+    log_line("gdi32: PolyDraw -> FALSE (bad DC, NULL points/types or <1)");
+    return 0;
+  }
+  // Validate the whole stream first: a bad type mid-array must not leave
+  // a half-drawn figure behind a FALSE return.
+  // PT_CLOSEFIGURE=1 (flag), PT_LINETO=2, PT_BEZIERTO=4, PT_MOVETO=6.
+  for (int i = 0; i < cpt;) {
+    const u8 ty = abTypes[i] & 0xFEu;
+    if (ty == 6 || ty == 2) { ++i; continue; }
+    if (ty == 4) {
+      if (i + 2 >= cpt || (abTypes[i + 1] & 0xFEu) != 4 ||
+          (abTypes[i + 2] & 0xFEu) != 4) {
+        log_line("gdi32: PolyDraw -> FALSE (PT_BEZIERTO needs 3 points)");
+        return 0;
+      }
+      i += 3;
+      continue;
+    }
+    char line[128];
+    snprintf(line, sizeof(line),
+             "gdi32: PolyDraw -> FALSE (unknown point type 0x%x at %d)",
+             abTypes[i], i);
+    log_line(line);
+    return 0;
+  }
+  const i32* pt = (const i32*)apt;
+  const bool rec = path_recording(hdc);
+  path_rec* p = rec ? path_find(hdc, false) : nullptr;
+  i32 cur_x, cur_y, sub_x, sub_y;
+  dc_cur_get(hdc, &cur_x, &cur_y);
+  sub_x = cur_x; sub_y = cur_y;
+  for (int i = 0; i < cpt;) {
+    const u8 raw = abTypes[i];
+    const u8 ty = raw & 0xFEu;
+    const i32 x = pt[i * 2], y = pt[i * 2 + 1];
+    if (ty == 6) {  // PT_MOVETO
+      if (rec) path_start(p, x, y);
+      cur_x = sub_x = x; cur_y = sub_y = y;
+      ++i;
+    } else if (ty == 2) {  // PT_LINETO
+      if (rec) path_to(p, x, y);
+      else draw_pen_line(hdc, cur_x, cur_y, x, y);
+      cur_x = x; cur_y = y;
+      ++i;
+    } else {  // PT_BEZIERTO: three points, curve from the current position
+      if (rec) {
+        path_add_bezier(p, pt + i * 2, 1);
+      } else if (!dc_pen_is_null(hdc)) {
+        i32 px = cur_x, py = cur_y;
+        const int steps = 16;
+        for (int s = 1; s <= steps; ++s) {
+          const float t = (float)s / (float)steps, u = 1.0f - t;
+          const i32 nx = (i32)(u * u * u * (float)cur_x +
+              3.0f * u * u * t * (float)pt[i * 2] +
+              3.0f * u * t * t * (float)pt[i * 2 + 2] +
+              t * t * t * (float)pt[i * 2 + 4]);
+          const i32 ny = (i32)(u * u * u * (float)cur_y +
+              3.0f * u * u * t * (float)pt[i * 2 + 1] +
+              3.0f * u * t * t * (float)pt[i * 2 + 3] +
+              t * t * t * (float)pt[i * 2 + 5]);
+          draw_pen_line(hdc, px, py, nx, ny);
+          px = nx; py = ny;
+        }
+      }
+      cur_x = pt[i * 2 + 4]; cur_y = pt[i * 2 + 5];
+      if (abTypes[i + 2] & 1u) {  // PT_CLOSEFIGURE on the curve end
+        if (rec) path_close(p);
+        else draw_pen_line(hdc, cur_x, cur_y, sub_x, sub_y);
+        cur_x = sub_x; cur_y = sub_y;
+      }
+      i += 3;
+      continue;
+    }
+    if (raw & 1u) {  // PT_CLOSEFIGURE on the last point of the figure
+      if (rec) path_close(p);
+      else draw_pen_line(hdc, cur_x, cur_y, sub_x, sub_y);
+      cur_x = sub_x; cur_y = sub_y;
+    }
+  }
+  dc_cur_set(hdc, cur_x, cur_y);
+  return 1;
+}
+
+// ---- tabbed / poly text ---------------------------------------------------
+// The embedded face is monospace, so tab stops are exact in character
+// cells: a tab advances to the next stop (explicit pixel stops when the
+// caller supplies them, else every 8 cells).
+namespace {
+i32 tabbed_width(void* hdc, const u16* s, int c, int n_tabs,
+                 const int* tabs, i32* cell_h) {
+  trt_raster::text_style st;
+  fill_text_style(hdc, &st);
+  if (cell_h) *cell_h = st.height;
+  const i32 adv = st.advance > 0 ? st.advance : 8;
+  i32 x = 0;
+  for (int i = 0; i < c; ++i) {
+    if (s[i] != '\t') { x += adv; continue; }
+    if (n_tabs == 1 && tabs && tabs[0] > 0) {
+      x = (x / tabs[0] + 1) * tabs[0];
+    } else if (n_tabs > 1 && tabs) {
+      i32 next = -1;
+      for (int t = 0; t < n_tabs; ++t)
+        if (tabs[t] > x) { next = tabs[t]; break; }
+      x = next >= 0 ? next : x + 8 * adv;
+    } else {
+      x = (x / (8 * adv) + 1) * (8 * adv);
+    }
+  }
+  return x;
+}
+int tabbed_out_w(void* hdc, int x, int y, const u16* s, int c, int n_tabs,
+                 const int* tabs, int tab_origin) {
+  if (!trt_user32_dc_is_valid(hdc) || !s) {
+    log_line("gdi32: TabbedTextOut -> 0 (bad DC or NULL string)");
+    return 0;
+  }
+  if (c < 0) { c = 0; while (s[c]) ++c; }
+  i32 cell_h = 0;
+  const i32 width = tabbed_width(hdc, s, c, n_tabs, tabs, &cell_h);
+  trt_raster::text_style st;
+  fill_text_style(hdc, &st);
+  const i32 adv = st.advance > 0 ? st.advance : 8;
+  i32 pen = 0;
+  int run = 0;
+  for (int i = 0; i <= c; ++i) {
+    if (i < c && s[i] != '\t') continue;
+    if (i > run) {
+      if (!textout_w(hdc, x + pen, y, s + run, i - run)) return 0;
+      pen += (i - run) * adv;
+    }
+    if (i < c) {  // the tab: advance pen to the next stop
+      const i32 rel = pen - (tab_origin - x);
+      i32 next;
+      if (n_tabs == 1 && tabs && tabs[0] > 0)
+        next = (rel / tabs[0] + 1) * tabs[0];
+      else if (n_tabs > 1 && tabs) {
+        next = rel + 8 * adv;
+        for (int t = 0; t < n_tabs; ++t)
+          if (tabs[t] > rel) { next = tabs[t]; break; }
+      } else
+        next = (rel / (8 * adv) + 1) * (8 * adv);
+      pen = next + (tab_origin - x);
+      run = i + 1;
+    }
+  }
+  return (int)(((u32)cell_h << 16) | ((u32)width & 0xFFFFu));
+}
+}  // namespace
+
+int TRT_GUEST_ABI trt_gdi_TabbedTextOutW(void* hdc, int x, int y, const u16* s,
+                                     int c, int n_tabs, const int* tabs,
+                                     int tab_origin) {
+  return tabbed_out_w(hdc, x, y, s, c, n_tabs, tabs, tab_origin);
+}
+int TRT_GUEST_ABI trt_gdi_TabbedTextOutA(void* hdc, int x, int y, const char* s,
+                                     int c, int n_tabs, const int* tabs,
+                                     int tab_origin) {
+  if (!s) return 0;
+  if (c < 0) { c = 0; while (s[c]) ++c; }
+  if (c > 4096) c = 4096;
+  u16 buf[512];
+  u16* wide = c <= 512 ? buf : (u16*)malloc(sizeof(u16) * (size_t)c);
+  if (!wide) return 0;
+  for (int i = 0; i < c; ++i) wide[i] = (u16)(u8)s[i];
+  const int rc = tabbed_out_w(hdc, x, y, wide, c, n_tabs, tabs, tab_origin);
+  if (wide != buf) free(wide);
+  return rc;
+}
+u32 TRT_GUEST_ABI trt_gdi_GetTabbedTextExtentW(void* hdc, const u16* s, int c,
+                                           int n_tabs, const int* tabs) {
+  if (!trt_user32_dc_is_valid(hdc) || !s) return 0;
+  if (c < 0) { c = 0; while (s[c]) ++c; }
+  i32 cell_h = 0;
+  const i32 width = tabbed_width(hdc, s, c, n_tabs, tabs, &cell_h);
+  return ((u32)cell_h << 16) | ((u32)width & 0xFFFFu);
+}
+u32 TRT_GUEST_ABI trt_gdi_GetTabbedTextExtentA(void* hdc, const char* s, int c,
+                                           int n_tabs, const int* tabs) {
+  if (!s) return 0;
+  if (c < 0) { c = 0; while (s[c]) ++c; }
+  if (c > 4096) c = 4096;
+  u16 buf[512];
+  u16* wide = c <= 512 ? buf : (u16*)malloc(sizeof(u16) * (size_t)c);
+  if (!wide) return 0;
+  for (int i = 0; i < c; ++i) wide[i] = (u16)(u8)s[i];
+  const u32 rc = trt_gdi_GetTabbedTextExtentW(hdc, wide, c, n_tabs, tabs);
+  if (wide != buf) free(wide);
+  return rc;
+}
+
+int TRT_GUEST_ABI trt_PolyTextOutW(void* hdc, const void* ppt, int n) {
+  if (!trt_user32_dc_is_valid(hdc) || !ppt || n < 1) {
+    log_line("gdi32: PolyTextOutW -> FALSE (bad DC, NULL array or <1)");
+    return 0;
+  }
+  // POLYTEXTW (PE64 layout): x,y,n,pad,lpstr,uiFlags,rcl[4],pad,pdx.
+  const u8* p = (const u8*)ppt;
+  for (int i = 0; i < n; ++i) {
+    const u8* e = p + (size_t)i * 56;
+    const i32 x = *(const i32*)(e + 0), y = *(const i32*)(e + 4);
+    const u32 count = *(const u32*)(e + 8);
+    const u16* str = *(u16* const*)(e + 16);
+    const u32 flags = *(const u32*)(e + 24);
+    const void* rcl = e + 28;
+    const int* pdx = *(int* const*)(e + 48);
+    if (!str) {
+      log_line("gdi32: PolyTextOutW -> FALSE (NULL string in array)");
+      return 0;
+    }
+    if (!trt_ExtTextOutW(hdc, x, y, flags, rcl, str, count, pdx)) return 0;
+  }
+  return 1;
+}
+int TRT_GUEST_ABI trt_PolyTextOutA(void* hdc, const void* ppt, int n) {
+  if (!trt_user32_dc_is_valid(hdc) || !ppt || n < 1) {
+    log_line("gdi32: PolyTextOutA -> FALSE (bad DC, NULL array or <1)");
+    return 0;
+  }
+  const u8* p = (const u8*)ppt;
+  for (int i = 0; i < n; ++i) {
+    const u8* e = p + (size_t)i * 56;
+    const i32 x = *(const i32*)(e + 0), y = *(const i32*)(e + 4);
+    const u32 count = *(const u32*)(e + 8);
+    const char* str = *(char* const*)(e + 16);
+    const u32 flags = *(const u32*)(e + 24);
+    const void* rcl = e + 28;
+    const int* pdx = *(int* const*)(e + 48);
+    if (!str) {
+      log_line("gdi32: PolyTextOutA -> FALSE (NULL string in array)");
+      return 0;
+    }
+    if (!trt_ExtTextOutA(hdc, x, y, flags, rcl, str, count, pdx)) return 0;
+  }
+  return 1;
+}
+
+// ---- metafile / printer / ICM: honest named failures ----------------------
+// The console has no metafile recorder/player, no printer and no ICM
+// colour management. These used to be absent (load-time import failure)
+// or, for CreateDC(WINSPOOL), fake-succeed into the display raster. Now
+// they resolve and fail by name, so a guest takes its documented
+// no-printer / no-metafile / no-profile path.
+namespace {
+int gdi_named_fail(const char* fn, const char* what, int rc) {
+  char line[192];
+  snprintf(line, sizeof(line), "gdi32: %s -> %s (%s)", fn,
+           rc == -1 ? "SP_ERROR" : rc == 0 ? "FALSE/NULL" : "0", what);
+  log_line(line);
+  return rc;
+}
+}  // namespace
+#define GDI_NAMED_NULL(fn, what) \
+  return (void*)(uintptr_t)gdi_named_fail(fn, what, 0)
+#define GDI_NAMED_ZERO(fn, what) return gdi_named_fail(fn, what, 0)
+#define GDI_NAMED_SP(fn, what) return gdi_named_fail(fn, what, -1)
+
+void* TRT_GUEST_ABI trt_CreateMetaFileA(const char* f) {
+  (void)f; GDI_NAMED_NULL("CreateMetaFileA", "no metafile recording on console");
+}
+void* TRT_GUEST_ABI trt_CreateMetaFileW(const u16* f) {
+  (void)f; GDI_NAMED_NULL("CreateMetaFileW", "no metafile recording on console");
+}
+void* TRT_GUEST_ABI trt_CloseMetaFile(void* hdc) {
+  (void)hdc; GDI_NAMED_NULL("CloseMetaFile", "no metafile DC exists");
+}
+int TRT_GUEST_ABI trt_DeleteMetaFile(void* hmf) {
+  (void)hmf; GDI_NAMED_ZERO("DeleteMetaFile", "no metafile objects exist");
+}
+void* TRT_GUEST_ABI trt_GetMetaFileA(const char* f) {
+  (void)f; GDI_NAMED_NULL("GetMetaFileA", "no metafile playback on console");
+}
+void* TRT_GUEST_ABI trt_GetMetaFileW(const u16* f) {
+  (void)f; GDI_NAMED_NULL("GetMetaFileW", "no metafile playback on console");
+}
+int TRT_GUEST_ABI trt_PlayMetaFile(void* hdc, void* hmf) {
+  (void)hdc; (void)hmf;
+  GDI_NAMED_ZERO("PlayMetaFile", "no metafile playback on console");
+}
+int TRT_GUEST_ABI trt_EnumMetaFile(void* hdc, void* hmf, void* fn, void* lp) {
+  (void)hdc; (void)hmf; (void)fn; (void)lp;
+  GDI_NAMED_ZERO("EnumMetaFile", "no metafile objects exist");
+}
+u32 TRT_GUEST_ABI trt_GetMetaFileBitsEx(void* hmf, u32 n, void* bits) {
+  (void)hmf; (void)n; (void)bits;
+  return (u32)gdi_named_fail("GetMetaFileBitsEx", "no metafile objects exist", 0);
+}
+void* TRT_GUEST_ABI trt_SetMetaFileBitsEx(u32 n, const u8* bits) {
+  (void)n; (void)bits;
+  GDI_NAMED_NULL("SetMetaFileBitsEx", "no metafile playback on console");
+}
+void* TRT_GUEST_ABI trt_CreateEnhMetaFileA(void* hdc, const char* f,
+                                           const void* r, const char* d) {
+  (void)hdc; (void)f; (void)r; (void)d;
+  GDI_NAMED_NULL("CreateEnhMetaFileA", "no metafile recording on console");
+}
+void* TRT_GUEST_ABI trt_CreateEnhMetaFileW(void* hdc, const u16* f,
+                                           const void* r, const u16* d) {
+  (void)hdc; (void)f; (void)r; (void)d;
+  GDI_NAMED_NULL("CreateEnhMetaFileW", "no metafile recording on console");
+}
+void* TRT_GUEST_ABI trt_CloseEnhMetaFile(void* hdc) {
+  (void)hdc; GDI_NAMED_NULL("CloseEnhMetaFile", "no metafile DC exists");
+}
+int TRT_GUEST_ABI trt_DeleteEnhMetaFile(void* hemf) {
+  (void)hemf; GDI_NAMED_ZERO("DeleteEnhMetaFile", "no metafile objects exist");
+}
+void* TRT_GUEST_ABI trt_GetEnhMetaFileA(const char* f) {
+  (void)f; GDI_NAMED_NULL("GetEnhMetaFileA", "no metafile playback on console");
+}
+void* TRT_GUEST_ABI trt_GetEnhMetaFileW(const u16* f) {
+  (void)f; GDI_NAMED_NULL("GetEnhMetaFileW", "no metafile playback on console");
+}
+void* TRT_GUEST_ABI trt_CopyEnhMetaFileA(void* hemf, const char* f) {
+  (void)hemf; (void)f;
+  GDI_NAMED_NULL("CopyEnhMetaFileA", "no metafile objects exist");
+}
+void* TRT_GUEST_ABI trt_CopyEnhMetaFileW(void* hemf, const u16* f) {
+  (void)hemf; (void)f;
+  GDI_NAMED_NULL("CopyEnhMetaFileW", "no metafile objects exist");
+}
+int TRT_GUEST_ABI trt_PlayEnhMetaFile(void* hdc, void* hemf, const void* r) {
+  (void)hdc; (void)hemf; (void)r;
+  GDI_NAMED_ZERO("PlayEnhMetaFile", "no metafile playback on console");
+}
+int TRT_GUEST_ABI trt_EnumEnhMetaFile(void* hdc, void* hemf, void* fn,
+                                      void* lp, const void* r) {
+  (void)hdc; (void)hemf; (void)fn; (void)lp; (void)r;
+  GDI_NAMED_ZERO("EnumEnhMetaFile", "no metafile objects exist");
+}
+u32 TRT_GUEST_ABI trt_GetEnhMetaFileBits(void* hemf, u32 n, u8* bits) {
+  (void)hemf; (void)n; (void)bits;
+  return (u32)gdi_named_fail("GetEnhMetaFileBits", "no metafile objects exist", 0);
+}
+void* TRT_GUEST_ABI trt_SetEnhMetaFileBits(u32 n, const u8* bits) {
+  (void)n; (void)bits;
+  GDI_NAMED_NULL("SetEnhMetaFileBits", "no metafile playback on console");
+}
+u32 TRT_GUEST_ABI trt_GetEnhMetaFileHeader(void* hemf, u32 n, void* hdr) {
+  (void)hemf; (void)n; (void)hdr;
+  return (u32)gdi_named_fail("GetEnhMetaFileHeader", "no metafile objects exist", 0);
+}
+u32 TRT_GUEST_ABI trt_GetEnhMetaFileDescriptionA(void* hemf, u32 n, char* s) {
+  (void)hemf; (void)n; (void)s;
+  return (u32)gdi_named_fail("GetEnhMetaFileDescriptionA",
+                             "no metafile objects exist", 0);
+}
+u32 TRT_GUEST_ABI trt_GetEnhMetaFileDescriptionW(void* hemf, u32 n, u16* s) {
+  (void)hemf; (void)n; (void)s;
+  return (u32)gdi_named_fail("GetEnhMetaFileDescriptionW",
+                             "no metafile objects exist", 0);
+}
+u32 TRT_GUEST_ABI trt_GetEnhMetaFilePaletteEntries(void* hemf, u32 n, void* e) {
+  (void)hemf; (void)n; (void)e;
+  return (u32)gdi_named_fail("GetEnhMetaFilePaletteEntries",
+                             "no metafile objects exist", 0);
+}
+u32 TRT_GUEST_ABI trt_GetWinMetaFileBits(void* hemf, u32 n, u8* bits, int mode,
+                                         void* hdc) {
+  (void)hemf; (void)n; (void)bits; (void)mode; (void)hdc;
+  return (u32)gdi_named_fail("GetWinMetaFileBits", "no metafile objects exist", 0);
+}
+void* TRT_GUEST_ABI trt_SetWinMetaFileBits(u32 n, const u8* bits, void* hdc,
+                                           const void* pict) {
+  (void)n; (void)bits; (void)hdc; (void)pict;
+  GDI_NAMED_NULL("SetWinMetaFileBits", "no metafile playback on console");
+}
+int TRT_GUEST_ABI trt_StartDocA(void* hdc, const void* di) {
+  (void)hdc; (void)di; GDI_NAMED_SP("StartDocA", "no printer on console");
+}
+int TRT_GUEST_ABI trt_StartDocW(void* hdc, const void* di) {
+  (void)hdc; (void)di; GDI_NAMED_SP("StartDocW", "no printer on console");
+}
+int TRT_GUEST_ABI trt_StartPage(void* hdc) {
+  (void)hdc; GDI_NAMED_SP("StartPage", "no printer on console");
+}
+int TRT_GUEST_ABI trt_EndPage(void* hdc) {
+  (void)hdc; GDI_NAMED_SP("EndPage", "no printer on console");
+}
+int TRT_GUEST_ABI trt_EndDoc(void* hdc) {
+  (void)hdc; GDI_NAMED_SP("EndDoc", "no printer on console");
+}
+int TRT_GUEST_ABI trt_AbortDoc(void* hdc) {
+  (void)hdc; GDI_NAMED_SP("AbortDoc", "no printer on console");
+}
+int TRT_GUEST_ABI trt_SetAbortProc(void* hdc, void* fn) {
+  (void)hdc; (void)fn; GDI_NAMED_ZERO("SetAbortProc", "no printer on console");
+}
+void* TRT_GUEST_ABI trt_ResetDCA(void* hdc, const void* dm) {
+  (void)hdc; (void)dm;
+  GDI_NAMED_NULL("ResetDCA", "no printer/device DC to reset on console");
+}
+void* TRT_GUEST_ABI trt_ResetDCW(void* hdc, const void* dm) {
+  (void)hdc; (void)dm;
+  GDI_NAMED_NULL("ResetDCW", "no printer/device DC to reset on console");
+}
+void* TRT_GUEST_ABI trt_CreateColorSpaceA(const void* lcs) {
+  (void)lcs; GDI_NAMED_NULL("CreateColorSpaceA", "no ICM on console");
+}
+void* TRT_GUEST_ABI trt_CreateColorSpaceW(const void* lcs) {
+  (void)lcs; GDI_NAMED_NULL("CreateColorSpaceW", "no ICM on console");
+}
+int TRT_GUEST_ABI trt_DeleteColorSpace(void* hcs) {
+  (void)hcs; GDI_NAMED_ZERO("DeleteColorSpace", "no ICM color spaces exist");
+}
+void* TRT_GUEST_ABI trt_SetColorSpace(void* hdc, void* hcs) {
+  (void)hdc; (void)hcs; GDI_NAMED_NULL("SetColorSpace", "no ICM on console");
+}
+void* TRT_GUEST_ABI trt_GetColorSpace(void* hdc) {
+  (void)hdc; GDI_NAMED_NULL("GetColorSpace", "no ICM on console");
+}
+int TRT_GUEST_ABI trt_GetLogColorSpaceA(void* hcs, void* lcs, u32 n) {
+  (void)hcs; (void)lcs; (void)n;
+  GDI_NAMED_ZERO("GetLogColorSpaceA", "no ICM color spaces exist");
+}
+int TRT_GUEST_ABI trt_GetLogColorSpaceW(void* hcs, void* lcs, u32 n) {
+  (void)hcs; (void)lcs; (void)n;
+  GDI_NAMED_ZERO("GetLogColorSpaceW", "no ICM color spaces exist");
+}
+int TRT_GUEST_ABI trt_CheckColorsInGamut(void* hdc, void* rgb, void* res,
+                                         u32 n) {
+  (void)hdc; (void)rgb; (void)res; (void)n;
+  GDI_NAMED_ZERO("CheckColorsInGamut", "no ICM gamut checking on console");
+}
+int TRT_GUEST_ABI trt_EnumICMProfilesA(void* hdc, void* fn, void* lp) {
+  (void)hdc; (void)fn; (void)lp;
+  return gdi_named_fail("EnumICMProfilesA", "no ICM profiles on console", -1);
+}
+int TRT_GUEST_ABI trt_EnumICMProfilesW(void* hdc, void* fn, void* lp) {
+  (void)hdc; (void)fn; (void)lp;
+  return gdi_named_fail("EnumICMProfilesW", "no ICM profiles on console", -1);
+}
+int TRT_GUEST_ABI trt_UpdateICMRegKeyA(u32 r, char* a, char* b, u32 cmd) {
+  (void)r; (void)a; (void)b; (void)cmd;
+  GDI_NAMED_ZERO("UpdateICMRegKeyA", "no ICM profile registry on console");
+}
+int TRT_GUEST_ABI trt_UpdateICMRegKeyW(u32 r, u16* a, u16* b, u32 cmd) {
+  (void)r; (void)a; (void)b; (void)cmd;
+  GDI_NAMED_ZERO("UpdateICMRegKeyW", "no ICM profile registry on console");
+}
+int TRT_GUEST_ABI trt_SetICMProfileA(void* hdc, char* f) {
+  (void)hdc; (void)f; GDI_NAMED_ZERO("SetICMProfileA", "no ICM on console");
+}
+int TRT_GUEST_ABI trt_SetICMProfileW(void* hdc, u16* f) {
+  (void)hdc; (void)f; GDI_NAMED_ZERO("SetICMProfileW", "no ICM on console");
+}
+int TRT_GUEST_ABI trt_ColorMatchToTarget(void* hdc, void* htarget, u32 act) {
+  (void)hdc; (void)htarget; (void)act;
+  GDI_NAMED_ZERO("ColorMatchToTarget", "no ICM colour matching on console");
+}
+int TRT_GUEST_ABI trt_TranslateBitmapBits(void* hdc, void* src, u32 sfmt,
+                                          void* dst, u32 dfmt, void* cs,
+                                          u32 intent, u32 flags, void* res,
+                                          u32 n) {
+  (void)hdc; (void)src; (void)sfmt; (void)dst; (void)dfmt; (void)cs;
+  (void)intent; (void)flags; (void)res; (void)n;
+  GDI_NAMED_ZERO("TranslateBitmapBits", "no ICM bitmap translation on console");
+}
+#undef GDI_NAMED_NULL
+#undef GDI_NAMED_ZERO
+#undef GDI_NAMED_SP
+
 int TRT_GUEST_ABI trt_GdiFlush(void) { return 1; }
 
 // ---- pixel-format & gamma surface ----
@@ -3309,7 +4251,11 @@ int TRT_GUEST_ABI trt_SwapBuffers(void* hdc) {
 }
 int TRT_GUEST_ABI trt_SetDeviceGammaRamp(void* hdc, void* lpRamp) {
   (void)hdc; (void)lpRamp;
-  return 1;
+  // No gamma control reaches the console display from here; the identity
+  // ramp GetDeviceGammaRamp reports is the truth, so a set fails named
+  // rather than claiming a ramp that was never applied.
+  log_line("gdi32: SetDeviceGammaRamp -> FALSE (no display gamma control)");
+  return 0;
 }
 int TRT_GUEST_ABI trt_GetDeviceGammaRamp(void* hdc, void* lpRamp) {
   (void)hdc;
@@ -3682,7 +4628,7 @@ struct gdi_xform_state {
   int arc_direction = 1;  // AD_COUNTERCLOCKWISE
   float miter_limit = 10.0f;
   u32 sys_pal_use = 1;    // SYSPAL_STATIC
-  int icm_mode = 1;       // ICM_OFF
+  int icm_mode = 2;       // ICM_OFF (1 = ICM_ON, 2 = ICM_OFF)
   bool bounds_enabled = false;
   bool bounds_empty = true;
   i32 bounds_rect[4] = {0, 0, 0, 0};
@@ -3910,12 +4856,42 @@ static u32 TRT_GUEST_ABI trt_GetBoundsRect(void* hdc, void* lprc, u32 flags) {
 
 // ---- Clipping & Regions ----
 static void* TRT_GUEST_ABI trt_CreateRoundRectRgn(int x1, int y1, int x2, int y2,
-                                                  int /*w*/, int /*h*/) {
-  return trt_CreateRectRgn(x1, y1, x2, y2);
+                                                  int w, int h) {
+  // Flatten the rounded outline into a polygon region (corner ellipses
+  // are w x h, centred on the rectangle corners, as in RoundRect).
+  if (x2 < x1) { const int tmp = x1; x1 = x2; x2 = tmp; }
+  if (y2 < y1) { const int tmp = y1; y1 = y2; y2 = tmp; }
+  const double rx = (w > 0 ? w : 1) / 2.0, ry = (h > 0 ? h : 1) / 2.0;
+  if (rx * 2 > x2 - x1 || ry * 2 > y2 - y1)
+    return trt_CreateEllipticRgn(x1, y1, x2, y2);
+  i32 pts[64];
+  int n = 0;
+  const double corners[4][3] = {
+      {x2 - rx, y1 + ry, -1.5707963267948966},
+      {x2 - rx, y2 - ry, 0.0},
+      {x1 + rx, y2 - ry, 1.5707963267948966},
+      {x1 + rx, y1 + ry, 3.141592653589793}};
+  for (auto& c : corners) {
+    for (int i = 0; i <= 7 && n < 32; ++i) {
+      const double a = c[2] + 1.5707963267948966 * i / 7.0;
+      pts[n * 2] = (i32)lround(c[0] + rx * cos(a));
+      pts[n * 2 + 1] = (i32)lround(c[1] + ry * sin(a));
+      ++n;
+    }
+  }
+  return trt_CreatePolygonRgn(pts, n, 1);
 }
 static void* TRT_GUEST_ABI trt_CreatePolyPolygonRgn(const void* pptl, const int* pc,
-                                                    int cPoly, int /*iMode*/) {
-  if (!pptl || !pc || cPoly <= 0) return trt_CreateRectRgn(0, 0, 0, 0);
+                                                    int cPoly, int iMode) {
+  if (!pptl || !pc || cPoly <= 0) {
+    log_line("gdi32: CreatePolyPolygonRgn -> NULL (bad points)");
+    return nullptr;
+  }
+  if (cPoly == 1) return trt_CreatePolygonRgn(pptl, pc[0], iMode);
+  // Multiple disjoint polygons cannot be one shaped region in this model;
+  // the bounding box below is named in the log, never silent.
+  log_line("gdi32: CreatePolyPolygonRgn(multi) -> bounding-box region "
+           "(complex region not representable)");
   const i32* pts = (const i32*)pptl;
   int total = 0;
   for (int i = 0; i < cPoly; ++i) {
@@ -3940,6 +4916,9 @@ static int TRT_GUEST_ABI trt_EqualRgn(void* hrgn1, void* hrgn2) {
   bool e2 = (o2->rg_r <= o2->rg_l || o2->rg_b <= o2->rg_t);
   if (e1 && e2) return 1;
   if (e1 != e2) return 0;
+  if (o1->rg_kind != o2->rg_kind || o1->rg_n != o2->rg_n) return 0;
+  for (i32 i = 0; i < o1->rg_n * 2; ++i)
+    if (o1->rg_pts[i] != o2->rg_pts[i]) return 0;
   return (o1->rg_l == o2->rg_l && o1->rg_t == o2->rg_t &&
           o1->rg_r == o2->rg_r && o1->rg_b == o2->rg_b) ? 1 : 0;
 }
@@ -4028,7 +5007,15 @@ static int TRT_GUEST_ABI trt_FillRgn(void* hdc, void* hrgn, void* hbr) {
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
   if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
-    trt_raster::fill(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, trt_gdi_brush_color(hbr));
+    const u32 color = trt_gdi_brush_color(hbr);
+    if (o->rg_kind == 1) {
+      trt_raster::ellipse(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, color, 1,
+                          true);
+    } else if (o->rg_kind == 2 && o->rg_n >= 3) {
+      trt_raster::polygon(hdc, o->rg_pts, o->rg_n, color, 1, true);
+    } else {
+      trt_raster::fill(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, color);
+    }
   }
   return 1;
 }
@@ -4039,7 +5026,15 @@ static int TRT_GUEST_ABI trt_FrameRgn(void* hdc, void* hrgn, void* hbr, int w, i
   if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
     int pw = w > h ? w : h;
     if (pw < 1) pw = 1;
-    trt_raster::frame(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, trt_gdi_brush_color(hbr), pw);
+    const u32 color = trt_gdi_brush_color(hbr);
+    if (o->rg_kind == 1) {
+      trt_raster::ellipse(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, color, pw,
+                          false);
+    } else if (o->rg_kind == 2 && o->rg_n >= 3) {
+      trt_raster::polygon(hdc, o->rg_pts, o->rg_n, color, pw, false);
+    } else {
+      trt_raster::frame(hdc, o->rg_l, o->rg_t, o->rg_r, o->rg_b, color, pw);
+    }
   }
   return 1;
 }
@@ -4057,9 +5052,22 @@ static int TRT_GUEST_ABI trt_InvertRgn(void* hdc, void* hrgn) {
   if (!trt_user32_dc_is_valid(hdc)) return 0;
   gdi_obj* o = obj_by_handle((u32)(uintptr_t)hrgn);
   if (!o || o->type != TRT_GDI_OBJ_REGION) return 0;
-  if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
+  if (o->rg_r > o->rg_l && o->rg_b > o->rg_t && o->rg_kind == 0) {
     trt_raster::blit(hdc, o->rg_l, o->rg_t, o->rg_r - o->rg_l, o->rg_b - o->rg_t,
                      hdc, o->rg_l, o->rg_t, 0x00550009u /* DSTINVERT */, 0);
+  } else if (o->rg_r > o->rg_l && o->rg_b > o->rg_t) {
+    // Shaped: invert only the pixels the shape actually contains.
+    if ((i64)(o->rg_r - o->rg_l) * (i64)(o->rg_b - o->rg_t) > 4194304) {
+      log_line("gdi32: InvertRgn -> FALSE (shaped region too large)");
+      return 0;
+    }
+    for (i32 y = o->rg_t; y < o->rg_b; ++y)
+      for (i32 x = o->rg_l; x < o->rg_r; ++x) {
+        if (!rg_contains(o, x, y)) continue;
+        bool ok = false;
+        const u32 c = trt_raster::get_pixel(hdc, x, y, &ok);
+        if (ok) trt_raster::set_pixel(hdc, x, y, (~c) & 0x00FFFFFFu);
+      }
   }
   return 1;
 }
@@ -4363,6 +5371,12 @@ static int TRT_GUEST_ABI trt_SetICMMode(void* hdc, int mode) {
   std::lock_guard<std::mutex> lk(g_gdi_xform_mu);
   auto& st = g_gdi_xform[(uintptr_t)hdc];
   int prev = st.icm_mode;
+  if (mode == 1 || mode == 4) {  // ICM_ON / ICM_DONE_OUTSIDEDC
+    // There is no ICM profile or colour transform on the console, so
+    // enabling colour management cannot succeed; ICM_OFF/ICM_QUERY can.
+    log_line("gdi32: SetICMMode(ICM_ON) -> 0 (no ICM on console)");
+    return 0;
+  }
   if (mode != 3) st.icm_mode = mode;  // ICM_QUERY=3 does not change mode
   return prev;
 }
@@ -4664,6 +5678,74 @@ int trt_bridge_register_gdi(void) {
       {"SetICMMode", (void*)&trt_SetICMMode},
       {"PolyPolygon", (void*)&trt_PolyPolygon},
       {"PolyPolyline", (void*)&trt_PolyPolyline},
+      // R17 gdi honesty slice: real blit/draw/text + named metafile/printer/ICM
+      {"MaskBlt", (void*)&trt_MaskBlt},
+      {"PlgBlt", (void*)&trt_PlgBlt},
+      {"FloodFill", (void*)&trt_FloodFill},
+      {"ExtFloodFill", (void*)&trt_ExtFloodFill},
+      {"AngleArc", (void*)&trt_AngleArc},
+      {"ArcTo", (void*)&trt_ArcTo},
+      {"PolyDraw", (void*)&trt_PolyDraw},
+      {"CreateEllipticRgnIndirect", (void*)&trt_CreateEllipticRgnIndirect},
+      {"TabbedTextOutA", (void*)&trt_gdi_TabbedTextOutA},
+      {"TabbedTextOutW", (void*)&trt_gdi_TabbedTextOutW},
+      {"GetTabbedTextExtentA", (void*)&trt_gdi_GetTabbedTextExtentA},
+      {"GetTabbedTextExtentW", (void*)&trt_gdi_GetTabbedTextExtentW},
+      {"PolyTextOutA", (void*)&trt_PolyTextOutA},
+      {"PolyTextOutW", (void*)&trt_PolyTextOutW},
+      {"CreateMetaFileA", (void*)&trt_CreateMetaFileA},
+      {"CreateMetaFileW", (void*)&trt_CreateMetaFileW},
+      {"CloseMetaFile", (void*)&trt_CloseMetaFile},
+      {"DeleteMetaFile", (void*)&trt_DeleteMetaFile},
+      {"GetMetaFileA", (void*)&trt_GetMetaFileA},
+      {"GetMetaFileW", (void*)&trt_GetMetaFileW},
+      {"PlayMetaFile", (void*)&trt_PlayMetaFile},
+      {"EnumMetaFile", (void*)&trt_EnumMetaFile},
+      {"GetMetaFileBitsEx", (void*)&trt_GetMetaFileBitsEx},
+      {"SetMetaFileBitsEx", (void*)&trt_SetMetaFileBitsEx},
+      {"CreateEnhMetaFileA", (void*)&trt_CreateEnhMetaFileA},
+      {"CreateEnhMetaFileW", (void*)&trt_CreateEnhMetaFileW},
+      {"CloseEnhMetaFile", (void*)&trt_CloseEnhMetaFile},
+      {"DeleteEnhMetaFile", (void*)&trt_DeleteEnhMetaFile},
+      {"GetEnhMetaFileA", (void*)&trt_GetEnhMetaFileA},
+      {"GetEnhMetaFileW", (void*)&trt_GetEnhMetaFileW},
+      {"CopyEnhMetaFileA", (void*)&trt_CopyEnhMetaFileA},
+      {"CopyEnhMetaFileW", (void*)&trt_CopyEnhMetaFileW},
+      {"PlayEnhMetaFile", (void*)&trt_PlayEnhMetaFile},
+      {"EnumEnhMetaFile", (void*)&trt_EnumEnhMetaFile},
+      {"GetEnhMetaFileBits", (void*)&trt_GetEnhMetaFileBits},
+      {"SetEnhMetaFileBits", (void*)&trt_SetEnhMetaFileBits},
+      {"GetEnhMetaFileHeader", (void*)&trt_GetEnhMetaFileHeader},
+      {"GetEnhMetaFileDescriptionA", (void*)&trt_GetEnhMetaFileDescriptionA},
+      {"GetEnhMetaFileDescriptionW", (void*)&trt_GetEnhMetaFileDescriptionW},
+      {"GetEnhMetaFilePaletteEntries", (void*)&trt_GetEnhMetaFilePaletteEntries},
+      {"GetWinMetaFileBits", (void*)&trt_GetWinMetaFileBits},
+      {"SetWinMetaFileBits", (void*)&trt_SetWinMetaFileBits},
+      {"StartDocA", (void*)&trt_StartDocA},
+      {"StartDocW", (void*)&trt_StartDocW},
+      {"StartPage", (void*)&trt_StartPage},
+      {"EndPage", (void*)&trt_EndPage},
+      {"EndDoc", (void*)&trt_EndDoc},
+      {"AbortDoc", (void*)&trt_AbortDoc},
+      {"SetAbortProc", (void*)&trt_SetAbortProc},
+      {"ResetDCA", (void*)&trt_ResetDCA},
+      {"ResetDCW", (void*)&trt_ResetDCW},
+      {"CreateColorSpaceA", (void*)&trt_CreateColorSpaceA},
+      {"CreateColorSpaceW", (void*)&trt_CreateColorSpaceW},
+      {"DeleteColorSpace", (void*)&trt_DeleteColorSpace},
+      {"SetColorSpace", (void*)&trt_SetColorSpace},
+      {"GetColorSpace", (void*)&trt_GetColorSpace},
+      {"GetLogColorSpaceA", (void*)&trt_GetLogColorSpaceA},
+      {"GetLogColorSpaceW", (void*)&trt_GetLogColorSpaceW},
+      {"CheckColorsInGamut", (void*)&trt_CheckColorsInGamut},
+      {"EnumICMProfilesA", (void*)&trt_EnumICMProfilesA},
+      {"EnumICMProfilesW", (void*)&trt_EnumICMProfilesW},
+      {"UpdateICMRegKeyA", (void*)&trt_UpdateICMRegKeyA},
+      {"UpdateICMRegKeyW", (void*)&trt_UpdateICMRegKeyW},
+      {"SetICMProfileA", (void*)&trt_SetICMProfileA},
+      {"SetICMProfileW", (void*)&trt_SetICMProfileW},
+      {"ColorMatchToTarget", (void*)&trt_ColorMatchToTarget},
+      {"TranslateBitmapBits", (void*)&trt_TranslateBitmapBits},
   };
   trt_module_register("gdi32.dll", TRT_ROUTE_BUILTIN, k_gdi32_fns,
                       (int)(sizeof(k_gdi32_fns) / sizeof(k_gdi32_fns[0])));

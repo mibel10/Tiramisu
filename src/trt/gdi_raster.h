@@ -111,6 +111,31 @@ bool blit(void* hdc_dst, i32 x, i32 y, i32 cx, i32 cy, void* hdc_src, i32 sx,
 bool stretch(void* hdc_dst, i32 x, i32 y, i32 w, i32 h, void* hdc_src, i32 sx,
              i32 sy, i32 sw, i32 sh, u32 rop, u32 pat_colorref);
 
+// MaskBlt: rop4 packs a foreground ROP3 (low word) applied where the
+// monochrome mask bit is 1 and a background ROP3 (high word) where it is 0
+// (MAKEROP4). Mask bits are MSB-first, mask_stride bytes per row; a NULL
+// mask applies the foreground ROP everywhere. Returns false (drawing
+// nothing) for an unsupported ROP3 half so the bridge can name it.
+bool mask_blit(void* hdc_dst, i32 x, i32 y, i32 cx, i32 cy, void* hdc_src,
+               i32 sx, i32 sy, const u8* mask_bits, i32 mask_w, i32 mask_h,
+               i32 mask_stride, i32 mx, i32 my, u32 rop4, u32 pat_colorref);
+
+// PlgBlt: the source rectangle maps onto the parallelogram whose corners
+// are (x0,y0)=upper-left, (x1,y1)=upper-right, (x2,y2)=lower-left of the
+// source. A mask bit of 0 leaves the destination pixel untouched. Returns
+// false for a degenerate parallelogram or empty source.
+bool plg_blit(void* hdc_dst, const i32* pts, void* hdc_src, i32 sx, i32 sy,
+              i32 cx, i32 cy, const u8* mask_bits, i32 mask_w, i32 mask_h,
+              i32 mask_stride, i32 mx, i32 my);
+
+// ExtFloodFill: mode 0 = FLOODFILLBORDER (fill the area containing (x,y)
+// bounded by colorref), mode 1 = FLOODFILLSURFACE (replace the contiguous
+// run of colorref containing (x,y)). Fills with brush_colorref, confined
+// to the clip rectangle/mask. Returns false when the seed is outside the
+// surface/clip or (border mode) already on the boundary colour.
+bool flood_fill(void* hdc, i32 x, i32 y, u32 colorref, u32 brush_colorref,
+                int mode);
+
 // Alpha-aware variants (GDI+ ARGB, msimg32 AlphaBlend). `argb` is
 // 0xAARRGGBB; alpha 255 means a plain overwrite.
 void fill_argb(void* hdc, i32 l, i32 t, i32 r, i32 b, u32 argb);
