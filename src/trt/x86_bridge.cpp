@@ -1209,6 +1209,23 @@ static unsigned lookup_wide_mask(const char* module, const char* symbol) {
     unsigned wide = 0;
     lookup_generated_abi(module, symbol, nullptr, &wide);
     if (wide) return wide;
+    // R11: httpapi u64 *_ID parameters (two guest slots each;
+    // HTTPAPI_VERSION by value is one slot and stays narrow).
+    if (mod_eq(module, "httpapi")) {
+        if (sym_eq(symbol, "HttpCloseServerSession")) return 0x1;
+        if (sym_eq(symbol, "HttpCreateUrlGroup")) return 0x1;
+        if (sym_eq(symbol, "HttpCloseUrlGroup")) return 0x1;
+        if (sym_eq(symbol, "HttpAddUrlToUrlGroup")) return 0x5;
+        if (sym_eq(symbol, "HttpRemoveUrlFromUrlGroup")) return 0x1;
+        if (sym_eq(symbol, "HttpReceiveHttpRequest")) return 0x2;
+        if (sym_eq(symbol, "HttpSendHttpResponse")) return 0x2;
+        if (sym_eq(symbol, "HttpCancelHttpRequest")) return 0x2;
+        if (sym_eq(symbol, "HttpWaitForDisconnect")) return 0x2;
+        if (sym_eq(symbol, "HttpSetUrlGroupProperty")) return 0x1;
+        if (sym_eq(symbol, "HttpQueryUrlGroupProperty")) return 0x1;
+        if (sym_eq(symbol, "HttpSetServerSessionProperty")) return 0x1;
+        if (sym_eq(symbol, "HttpQueryServerSessionProperty")) return 0x1;
+    }
     // run113: oleaut32 DATE doubles (parameter 0 is two guest slots).
     if (mod_eq(module, "oleaut32") &&
         (sym_eq(symbol, "VarBstrFromDate") || sym_eq(symbol, "#114") ||
@@ -4060,6 +4077,70 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     ARGENTRY("dmscript", "DllUnregisterServer", 0)
     ARGENTRY("dmscript", "DllInstall", 2)
     ARGENTRY("dmusic", "DirectMusicCreate", 3)
+    // R11 net services (bridge_net_services): stdcall pops, in
+    // guest slots (httpapi u64 *_ID params are two slots; the
+    // wide mask in lookup_wide_mask rejoins them). Hand entries
+    // until gen_abi regen (SPEC_FOR_MODULE sensapi/rasapi32/
+    // httpapi/websocket added there).
+    ARGENTRY("sensapi", "IsNetworkAlive", 1)
+    ARGENTRY("sensapi", "IsDestinationReachableA", 2)
+    ARGENTRY("sensapi", "IsDestinationReachableW", 2)
+    ARGENTRY("rasapi32", "RasDialA", 6)
+    ARGENTRY("rasapi32", "RasDialW", 6)
+    ARGENTRY("rasapi32", "RasEnumConnectionsA", 3)
+    ARGENTRY("rasapi32", "RasEnumConnectionsW", 3)
+    ARGENTRY("rasapi32", "RasEnumEntriesA", 5)
+    ARGENTRY("rasapi32", "RasEnumEntriesW", 5)
+    ARGENTRY("rasapi32", "RasEnumDevicesA", 3)
+    ARGENTRY("rasapi32", "RasEnumDevicesW", 3)
+    ARGENTRY("rasapi32", "RasGetConnectStatusA", 2)
+    ARGENTRY("rasapi32", "RasGetConnectStatusW", 2)
+    ARGENTRY("rasapi32", "RasHangUpA", 1)
+    ARGENTRY("rasapi32", "RasHangUpW", 1)
+    ARGENTRY("rasapi32", "RasGetProjectionInfoA", 4)
+    ARGENTRY("rasapi32", "RasGetProjectionInfoW", 4)
+    ARGENTRY("rasapi32", "RasGetEntryPropertiesA", 6)
+    ARGENTRY("rasapi32", "RasGetEntryPropertiesW", 6)
+    ARGENTRY("rasapi32", "RasValidateEntryNameA", 2)
+    ARGENTRY("rasapi32", "RasValidateEntryNameW", 2)
+    ARGENTRY("rasapi32", "RasGetCountryInfoA", 2)
+    ARGENTRY("rasapi32", "RasGetCountryInfoW", 2)
+    ARGENTRY("rasapi32", "RasGetErrorStringA", 3)
+    ARGENTRY("rasapi32", "RasGetErrorStringW", 3)
+    ARGENTRY("httpapi", "HttpInitialize", 3)
+    ARGENTRY("httpapi", "HttpTerminate", 2)
+    ARGENTRY("httpapi", "HttpCreateHttpHandle", 2)
+    ARGENTRY("httpapi", "HttpCreateRequestQueue", 5)
+    ARGENTRY("httpapi", "HttpCloseRequestQueue", 1)
+    ARGENTRY("httpapi", "HttpCreateServerSession", 3)
+    ARGENTRY("httpapi", "HttpCloseServerSession", 2)
+    ARGENTRY("httpapi", "HttpCreateUrlGroup", 4)
+    ARGENTRY("httpapi", "HttpCloseUrlGroup", 2)
+    ARGENTRY("httpapi", "HttpAddUrlToUrlGroup", 6)
+    ARGENTRY("httpapi", "HttpRemoveUrlFromUrlGroup", 4)
+    ARGENTRY("httpapi", "HttpReceiveHttpRequest", 8)
+    ARGENTRY("httpapi", "HttpSendHttpResponse", 11)
+    ARGENTRY("httpapi", "HttpCancelHttpRequest", 4)
+    ARGENTRY("httpapi", "HttpWaitForDisconnect", 4)
+    ARGENTRY("httpapi", "HttpSetUrlGroupProperty", 5)
+    ARGENTRY("httpapi", "HttpQueryUrlGroupProperty", 6)
+    ARGENTRY("httpapi", "HttpSetServerSessionProperty", 5)
+    ARGENTRY("httpapi", "HttpQueryServerSessionProperty", 6)
+    ARGENTRY("httpapi", "HttpSetRequestQueueProperty", 4)
+    ARGENTRY("httpapi", "HttpQueryRequestQueueProperty", 5)
+    ARGENTRY("websocket", "WebSocketCreateClientHandle", 3)
+    ARGENTRY("websocket", "WebSocketCreateServerHandle", 3)
+    ARGENTRY("websocket", "WebSocketBeginClientHandshake", 7)
+    ARGENTRY("websocket", "WebSocketEndClientHandshake", 8)
+    ARGENTRY("websocket", "WebSocketBeginServerHandshake", 7)
+    ARGENTRY("websocket", "WebSocketEndServerHandshake", 1)
+    ARGENTRY("websocket", "WebSocketSend", 4)
+    ARGENTRY("websocket", "WebSocketReceive", 4)
+    ARGENTRY("websocket", "WebSocketGetAction", 7)
+    ARGENTRY("websocket", "WebSocketCompleteAction", 3)
+    ARGENTRY("websocket", "WebSocketAbortHandle", 1)
+    ARGENTRY("websocket", "WebSocketDeleteHandle", 1)
+    ARGENTRY("websocket", "WebSocketGetGlobalProperty", 3)
     // urlmon R7 slice 1 (bridge_urlmon): stdcall pops. Hand entries until
     // the next gen_abi regen picks up the urlmon Wine spec (SPEC_FOR_MODULE
     // now maps it); the hand table wins where both exist.

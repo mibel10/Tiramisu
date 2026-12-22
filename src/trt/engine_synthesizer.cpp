@@ -64,6 +64,7 @@
 #include "bridge_imm32.h"
 #include "bridge_urlmon.h"
 #include "bridge_dmusic.h"
+#include "bridge_net_services.h"
 #include "bridge_wininet.h"
 #include "bridge_winhttp.h"
 #include "bridge_iphlpapi.h"
@@ -339,6 +340,21 @@ bool directmusic_module_lower(const std::string& m) {
 
 // DirectShow family (R5 slice 1): import names only; CoCreateInstance-only
 // titles are named by the bridge's CLSID personalities at call time.
+// R11 net services: sensapi/rasapi32 are notes (the title runs;
+// connectivity answers are named-unknown / truthful-empty),
+// httpapi/websocket carry a named reason (self-hosting and the
+// Win32 WebSocket service are unsupported). None is a blocker:
+// titles commonly degrade to offline/single-player.
+bool net_probe_module_lower(const std::string& m) {
+  const std::string base = base_name_lower(m);
+  return base == "sensapi.dll" || base == "rasapi32.dll";
+}
+
+bool net_services_module_lower(const std::string& m) {
+  const std::string base = base_name_lower(m);
+  return base == "httpapi.dll" || base == "websocket.dll";
+}
+
 bool directshow_module_lower(const std::string& m) {
   const std::string base = base_name_lower(m);
   return base == "quartz.dll" || base == "devenum.dll" ||
@@ -2278,6 +2294,7 @@ int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_pro
   trt_bridge_register_winhttp();
   trt_bridge_register_urlmon();
   trt_bridge_register_dmusic();
+  trt_bridge_register_net_services();
   trt_bridge_register_iphlpapi();
   trt_bridge_register_crypt32();
   trt_bridge_register_prng();
@@ -2603,12 +2620,16 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
   std::vector<std::string> directplay;
   std::vector<std::string> directmusic;
   std::vector<std::string> directshow;
+  std::vector<std::string> net_probe;
+  std::vector<std::string> net_services;
   for (const auto& m : prof->imported_modules) {
     if (m.empty()) continue;
     if (anti_cheat_module_lower(m)) ac.push_back(m);
     if (directplay_module_lower(m)) directplay.push_back(m);
     if (directmusic_module_lower(m)) directmusic.push_back(m);
     if (directshow_module_lower(m)) directshow.push_back(m);
+    if (net_probe_module_lower(m)) net_probe.push_back(m);
+    if (net_services_module_lower(m)) net_services.push_back(m);
     if (trt_runtime_depot_has_source(m.c_str()) && !on_disk(m)) {
       char path[1024];
       if (trt_runtime_find_depot_dll(m.c_str(), path, sizeof(path)) == 0 &&
@@ -2654,6 +2675,22 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
     note("DirectMusic score unsupported (silent): imported (" +
          join(directmusic, 3) +
          "); no DirectMusic synthesizer here, music will not play");
+  }
+  if (!net_probe.empty()) {
+    // Not a blocker: sensapi answers named-unknown when the WAN
+    // probe fails, rasapi32 enumeration is truthful-empty.
+    note("network probe imported (" + join(net_probe, 3) +
+         "): connectivity state may report unknown, no dial-up/VPN "
+         "connections exist here");
+  }
+  if (!net_services.empty()) {
+    // Named reason, still not a blocker: the title runs, its
+    // self-hosted server / Win32 WebSocket service does not.
+    note("self-hosting HTTP server unsupported / uses Win32 "
+         "WebSocket services, unsupported: imported (" +
+         join(net_services, 3) +
+         "); no HTTP server or Win32 WebSocket client here "
+         "(WinHTTP WebSocket is available)");
   }
   // DirectShow is a note, not a blocker: the FilterGraph shell fails
   // RenderFile named (VFW_E_CANNOT_RENDER + EC_ERRORABORT) so titles

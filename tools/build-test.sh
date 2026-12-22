@@ -1779,3 +1779,11 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_directshow.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_directshow"
 "$out/test_directshow"
+
+# --- 72. Net services R11 slice 1: sensapi cached WAN-not-LAN
+#         probe + named unknown, rasapi32 truthful-empty, httpapi
+#         validation + NOT_SUPPORTED, websocket E_NOTIMPL. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_net_services.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_net_services"
+"$out/test_net_services"

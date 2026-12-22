@@ -152,6 +152,13 @@ SPEC_FOR_MODULE = {
     "dmcompos": "dmcompos",
     "dmusic32": "dmusic32",
     "dmscript": "dmscript",
+    # R11 net services: Wine specs exist for all four; hand
+    # ARGENTRYs in x86_bridge.cpp answer arity until a regen
+    # fetches the specs.
+    "sensapi": "sensapi",
+    "rasapi32": "rasapi32",
+    "httpapi": "httpapi",
+    "websocket": "websocket",
     "msvfw32": "msvfw32",
     "mswsock": "mswsock",
     "ncrypt": "ncrypt",

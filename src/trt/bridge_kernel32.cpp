@@ -67,6 +67,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_avifil32.h"
 #include "bridge_msxml.h"
 #include "bridge_dmusic.h"
+#include "bridge_net_services.h"
 #include "bridge_d3dx.h"
 #include "bridge_dinput.h"
 #include "bridge_audio.h"
@@ -2194,6 +2195,8 @@ void trt_bridge_boot(const trt_backend* be) {
   trt_bridge_register_msxml();
   // dmusic family: DirectMusic honest shell (R6)
   trt_bridge_register_dmusic();
+  // sensapi/rasapi32/httpapi/websocket honest surface (R11)
+  trt_bridge_register_net_services();
   // shell32: SHGetFolderPath/KnownFolderPath for save-game dirs
   trt_bridge_register_shell();
   // shlwapi: Path* string/file helpers

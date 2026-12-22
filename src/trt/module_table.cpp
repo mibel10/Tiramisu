@@ -1358,6 +1358,10 @@ const mod_default k_defaults[] = {
     {"dmcompos.dll", TRT_ROUTE_BUILTIN},
     {"dmusic32.dll", TRT_ROUTE_BUILTIN},
     {"dmscript.dll", TRT_ROUTE_BUILTIN},
+    {"sensapi.dll", TRT_ROUTE_BUILTIN},   // R11: cached WAN probe, named unknown
+    {"rasapi32.dll", TRT_ROUTE_BUILTIN},  // R11: truthful-empty RAS
+    {"httpapi.dll", TRT_ROUTE_BUILTIN},   // R11: self-hosting unsupported
+    {"websocket.dll", TRT_ROUTE_BUILTIN}, // R11: Win32 WebSocket E_NOTIMPL
     {"dinput8.dll", TRT_ROUTE_STUB},     // console input = XInput
     {"dinput.dll", TRT_ROUTE_STUB},
     {"gameinput.dll", TRT_ROUTE_STUB},   // GDK input
