@@ -3939,6 +3939,20 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     ARGENTRY("dpnhpast", "DirectPlay8NATResolverCreate", 3)
     ARGENTRY("dpvoice", "DirectPlayVoiceCreate", 3)
 
+    // MSXML COM server exports (bridge_msxml): stdcall pops.
+    ARGENTRY("msxml3", "DllGetClassObject", 3)
+    ARGENTRY("msxml3", "DllCanUnloadNow", 0)
+    ARGENTRY("msxml3", "DllRegisterServer", 0)
+    ARGENTRY("msxml3", "DllUnregisterServer", 0)
+    ARGENTRY("msxml6", "DllGetClassObject", 3)
+    ARGENTRY("msxml6", "DllCanUnloadNow", 0)
+    ARGENTRY("msxml6", "DllRegisterServer", 0)
+    ARGENTRY("msxml6", "DllUnregisterServer", 0)
+    ARGENTRY("msxml", "DllGetClassObject", 3)
+    ARGENTRY("msxml", "DllCanUnloadNow", 0)
+    ARGENTRY("msxml", "DllRegisterServer", 0)
+    ARGENTRY("msxml", "DllUnregisterServer", 0)
+
     if (symbol && symbol[0] == '?') {
         int mn = 0;
         if (decode_msvc_mangled_abi(symbol, nullptr, &mn)) return mn;

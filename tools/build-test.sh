@@ -1742,3 +1742,10 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_codepages.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_codepages"
 "$out/test_codepages"
+
+# --- 68. MSXML (R4): DOMDocument COM creation, real XML parse, XPath
+#         subset, honest E_NOTIMPL for XSLT/schemas/async. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_msxml.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_msxml"
+"$out/test_msxml"
