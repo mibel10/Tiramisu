@@ -19,4 +19,9 @@ bool trt_needs_live_validate(const std::string& text);
 void trt_needs_live_set_cache_path(const char* path);
 bool trt_needs_live_lookup(uint32_t appid, const char* game_name,
                            const char* exe_name, trt_game_needs* out);
+// Identity of the feed the lookups are answering from, for the verdict
+// staleness stamp: "baked" when no live feed is loaded, otherwise a hash of
+// the loaded feed text. Any feed change changes this, expiring verdicts
+// that were stamped against the old feed.
+std::string trt_needs_live_generation();
 void trt_needs_live_reset_for_test();

@@ -3615,11 +3615,13 @@ void draw_quick_menu() {
   g_ctx->DrawLine({right_x + sx(20.0f), ay - sy(10.0f)},
                   {right_x + right_w - sx(20.0f), ay - sy(10.0f)}, g_br_border, sc(1.0f));
   wchar_t ah[96];
+  // These are the local bridge's achievements: stored on this console
+  // only, never uploaded to the Steam account. Say so on the header.
   if (g_steam_achs.empty())
-    swprintf(ah, 96, L"ACHIEVEMENTS (NONE FOR ACTIVE SESSION)");
+    swprintf(ah, 96, L"ACHIEVEMENTS — THIS CONSOLE ONLY (NONE YET)");
   else
-    swprintf(ah, 96, L"ACHIEVEMENTS (%d / %zu UNLOCKED)", ach_unlocked,
-             g_steam_achs.size());
+    swprintf(ah, 96, L"ACHIEVEMENTS — THIS CONSOLE ONLY (%d / %zu)",
+             ach_unlocked, g_steam_achs.size());
   text_out(g_f_small, right_x + sx(20.0f), ay, right_w - sx(40.0f), sy(24.0f),
            ah, g_br_accent);
   for (size_t i = 0; i < g_steam_achs.size() && i < 2; ++i) {

@@ -159,6 +159,16 @@ struct trt_engine_profile {
   bool import_roles_scanned = false;
   std::vector<trt_import_dependency> dependencies;
   size_t dependency_edges_omitted = 0;
+  // Anti-cheat helper/driver files found in the install folder (relative
+  // paths), e.g. EasyAntiCheat/BEService/Vanguard/Ricochet/XIGNCODE. The
+  // main exe often does not import these directly, so imports alone miss
+  // them; presence in the folder is the detection signal. Detection only:
+  // kernel anti-cheat is NOT SUPPORTED, never emulated or bypassed.
+  std::vector<std::string> anti_cheat_files;
+  // Copy-protection signatures found on the main exe (protector section
+  // names) or in the folder (protector binaries). Detection only, for the
+  // verdict: no circumvention of any kind.
+  std::vector<std::string> copy_protection_markers;
   std::string summary;
 };
 
@@ -216,10 +226,17 @@ enum trt_preflight_blocker {
   TRT_PRE_NO_GFX_DEVICE = 1u << 3,    // chosen API has no host device
   TRT_PRE_GFX_NOT_EXECUTED = 1u << 4, // API recorded/trapped, never drawn
   TRT_PRE_NO_COMPOSITOR = 1u << 5,    // pixels cannot reach a window
-  TRT_PRE_ANTI_CHEAT = 1u << 6,       // EAC / BattlEye imported
+  TRT_PRE_ANTI_CHEAT = 1u << 6,       // kernel anti-cheat (EAC/BattlEye/Vanguard/...)
   TRT_PRE_STUB_MODULES = 1u << 7,     // graphics/audio imports serviced by stubs
-  TRT_PRE_UNMET_NEEDS = 1u << 8      // runtime hints with no candidate provider
+  TRT_PRE_UNMET_NEEDS = 1u << 8,      // runtime hints with no candidate provider
+  TRT_PRE_COPY_PROTECTION = 1u << 9,  // Denuvo/VMProtect/Themida/... signature
+  TRT_PRE_DIRECTPLAY = 1u << 10       // DirectPlay multiplayer (dplayx/dpnet/...)
 };
+
+// Bump when verdict detection changes shape (new blocker, wider lists) so
+// stored verdicts stamped by an older detector expire and rescan instead of
+// keeping a stale SUPPORTED/NOT SUPPORTED on the shelf.
+inline constexpr unsigned trt_verdict_detector_version = 1;
 
 struct trt_preflight_report {
   unsigned blockers = 0;              // OR of trt_preflight_blocker
@@ -278,6 +295,20 @@ int trt_engine_launch_preflight(const trt_engine_profile* prof,
 
 // Names the profile's chosen graphics API is expected to fail on this build.
 const char* trt_preflight_blocker_name(unsigned flag);
+
+// The running build's version string, for the verdict staleness stamp the
+// preflight writes into profile.json. The host sets this from its package
+// version before scanning/launching; unset (offline harness) stamps "".
+void trt_preflight_set_build_version(const char* version);
+
+// Pure name classifiers behind the preflight blockers (case-insensitive).
+// Module names are import DLL names; file names are install-relative paths;
+// section names are PE section names of the main exe. Detection only.
+bool trt_anti_cheat_module_name(const char* module_name);
+bool trt_anti_cheat_file_name(const char* relative_path);
+bool trt_copy_protection_section_name(const char* section_name);
+bool trt_copy_protection_file_name(const char* relative_path);
+bool trt_directplay_module_name(const char* module_name);
 
 // Seed missing Unreal GameUserSettings.ini files with the synthesized screen.
 // Existing files in Saved/Config/<platform> are preserved. drive_c is the

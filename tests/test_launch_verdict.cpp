@@ -5,7 +5,12 @@
 // exactly as launch wrote it (including the "never checked" null case).
 #include "../src/host/launch_failure.h"
 #include "../src/host/launch_verdict.h"
+#include "../src/trt/bridge_directplay.h"
 #include "../src/trt/engine_synthesizer.h"
+#include "../src/trt/trt.h"
+
+extern "C" int __attribute__((ms_abi))
+trt_dplay_DirectPlayCreate(void* guid, void** out, void* outer);
 
 #include <cstdio>
 #include <cstdlib>
@@ -37,7 +42,8 @@ static bool contains(const std::string& hay, const char* needle) {
 // Minimal but structurally real PE64 whose import directory names the given
 // modules, so the scan is exercised on an actual import table.
 static void make_pe_with_imports(const std::string& path,
-                                 const std::vector<std::string>& modules) {
+                                 const std::vector<std::string>& modules,
+                                 const char* section_name = ".idata") {
   std::vector<unsigned char> buf(0x600, 0);
   buf[0] = 'M';
   buf[1] = 'Z';
@@ -61,7 +67,8 @@ static void make_pe_with_imports(const std::string& path,
   memcpy(&buf[dirs + 8], &imp_rva, 4);
   memcpy(&buf[dirs + 12], &imp_size, 4);
   const size_t sec = opt + opt_size;
-  memcpy(&buf[sec], ".idata", 6);
+  memcpy(&buf[sec], section_name,
+         strlen(section_name) < 8 ? strlen(section_name) : 8);
   const uint32_t vsize = 0x200, va = 0x1000, raw_size = 0x200, raw_ptr = 0x400;
   memcpy(&buf[sec + 8], &vsize, 4);
   memcpy(&buf[sec + 12], &va, 4);
@@ -114,6 +121,8 @@ int main() {
       {TRT_PRE_ANTI_CHEAT, "anti-cheat"},
       {TRT_PRE_STUB_MODULES, "stubbed"},
       {TRT_PRE_UNMET_NEEDS, "file that isn't here"},
+      {TRT_PRE_COPY_PROTECTION, "copy protection"},
+      {TRT_PRE_DIRECTPLAY, "DirectPlay"},
   };
   for (const auto& e : k_expected) {
     const char* words = longan::launch_verdict_flag_words(e.flag);
@@ -541,6 +550,125 @@ int main() {
     CHECK(!longan::launch_verdict_why(scanned, launch_verdict_history())
                .empty(),
           "scan verdict carries a plain-words reason");
+
+    // --- staleness stamp: stored verdicts expire and rescan -------------
+    launch_verdict stamped;
+    CHECK(longan::launch_verdict_read(scan_dir, &stamped) &&
+              stamped.stamp.present && stamped.stamp.exe == "Game.exe" &&
+              stamped.stamp.exe_size > 0 && stamped.stamp.detector ==
+                  trt_verdict_detector_version,
+          "scan stamps the verdict with exe/build/feed/detector");
+    // Offline the build version is "" and no live feed is loaded ("baked").
+    CHECK(longan::launch_verdict_stamp_current(stamped, scan_dir, "",
+                                               "baked"),
+          "fresh stamp is current");
+    CHECK(!longan::launch_verdict_stamp_current(stamped, scan_dir, "9.9.9.9",
+                                                "baked"),
+          "a new Tiramisu build expires the stored verdict");
+    CHECK(!longan::launch_verdict_stamp_current(stamped, scan_dir, "",
+                                                "feed-deadbeef-1"),
+          "a new needs feed expires the stored verdict");
+    {
+      FILE* f = fopen((scan_dir + "/Game.exe").c_str(), "ab");
+      if (f) { fputc(0, f); fclose(f); }
+    }
+    CHECK(!longan::launch_verdict_stamp_current(stamped, scan_dir, "",
+                                                "baked"),
+          "an updated game exe expires the stored verdict");
+    CHECK(longan::launch_verdict_scan(scan_dir, "Game.exe", full, &scanned) &&
+              longan::launch_verdict_stamp_current(scanned, scan_dir, "",
+                                                   "baked"),
+          "rescan after expiry stamps a current verdict again");
+    launch_verdict unstamped;
+    unstamped.state = launch_verdict_state::should_boot;
+    CHECK(!longan::launch_verdict_stamp_current(unstamped, scan_dir, "",
+                                                "baked"),
+          "a verdict stored before stamping expires on first sight");
+
+    // --- widened anti-cheat detection (tools list, runtime) -------------
+    CHECK(trt_anti_cheat_module_name("vanguard.dll") &&
+              trt_anti_cheat_module_name("Ricochet64.dll") &&
+              trt_anti_cheat_module_name("xigncode3.dll") &&
+              trt_anti_cheat_module_name("nprotect.dll") &&
+              trt_anti_cheat_module_name("punkbuster.dll") &&
+              trt_anti_cheat_module_name("fairfight.dll") &&
+              trt_anti_cheat_module_name("EasyAntiCheat_x64.dll"),
+          "anti-cheat import names match the tools list");
+    CHECK(!trt_anti_cheat_module_name("vacuum.dll") &&
+              !trt_anti_cheat_module_name("d3d11.dll") &&
+              !trt_anti_cheat_file_name("Content/vanguard_level.pak"),
+          "anti-cheat detection does not false-positive on lookalikes");
+    CHECK(trt_anti_cheat_file_name("EasyAntiCheat/EasyAntiCheat_x64.dll") &&
+              trt_anti_cheat_file_name("BEService.exe") &&
+              trt_anti_cheat_file_name("vgc.exe") &&
+              trt_anti_cheat_file_name("XIGNCODE3.xem"),
+          "anti-cheat helper/driver files are detected in the folder");
+
+    // Folder-marker scan: main exe imports nothing anti-cheat, the helper
+    // beside it is the signal.
+    char fm_root[] = "/tmp/tslv_scan_fm_XXXXXX";
+    CHECK(mkdtemp(fm_root) != nullptr, "temp folder-marker game dir created");
+    const std::string fm_dir = fm_root;
+    make_pe_with_imports(fm_dir + "/Game.exe", {"d3d11.dll"});
+    mkdir((fm_dir + "/EasyAntiCheat").c_str(), 0755);
+    { FILE* f = fopen((fm_dir + "/EasyAntiCheat/EasyAntiCheat_x64.dll").c_str(), "wb"); if (f) fclose(f); }
+    CHECK(longan::launch_verdict_scan(fm_dir, "Game.exe", full, &scanned) &&
+              scanned.state == launch_verdict_state::may_not_boot &&
+              (scanned.blockers & TRT_PRE_ANTI_CHEAT) != 0,
+          "scan blocks on anti-cheat helper files in the folder");
+    CHECK(contains(longan::launch_verdict_line(scanned), "NOT SUPPORTED") &&
+              contains(longan::launch_verdict_line(scanned), "anti-cheat"),
+          "folder anti-cheat verdict is NOT SUPPORTED plainly");
+
+    // --- copy-protection detection (verdict only, no bypass) ------------
+    CHECK(trt_copy_protection_section_name(".vmp0") &&
+              trt_copy_protection_section_name(".themida") &&
+              trt_copy_protection_section_name(".enigma1") &&
+              !trt_copy_protection_section_name(".upx0") &&
+              !trt_copy_protection_section_name(".text"),
+          "protector sections detected, packer sections are not DRM");
+    CHECK(trt_copy_protection_file_name("denuvo.dll") &&
+              !trt_copy_protection_file_name("docs/denuvo-notes.txt"),
+          "protector binaries detected, mentions in docs are not");
+    char drm_root[] = "/tmp/tslv_scan_drm_XXXXXX";
+    CHECK(mkdtemp(drm_root) != nullptr, "temp copy-protection game dir created");
+    const std::string drm_dir = drm_root;
+    make_pe_with_imports(drm_dir + "/Game.exe", {"d3d11.dll"}, ".vmp0");
+    CHECK(longan::launch_verdict_scan(drm_dir, "Game.exe", full, &scanned) &&
+              scanned.state == launch_verdict_state::may_not_boot &&
+              (scanned.blockers & TRT_PRE_COPY_PROTECTION) != 0,
+          "scan blocks on a protector section signature");
+    CHECK(contains(longan::launch_verdict_line(scanned), "NOT SUPPORTED") &&
+              contains(longan::launch_verdict_line(scanned),
+                       "copy protection"),
+          "copy-protection verdict is NOT SUPPORTED with the reason");
+
+    // --- DirectPlay: verdict naming + honest-fail registration ----------
+    CHECK(trt_directplay_module_name("dplayx.dll") &&
+              trt_directplay_module_name("DPNET.DLL") &&
+              !trt_directplay_module_name("dplay_helper.dll"),
+          "DirectPlay module names are exact");
+    char dp_root[] = "/tmp/tslv_scan_dp_XXXXXX";
+    CHECK(mkdtemp(dp_root) != nullptr, "temp DirectPlay game dir created");
+    const std::string dp_dir = dp_root;
+    make_pe_with_imports(dp_dir + "/Game.exe", {"d3d11.dll", "dplayx.dll"});
+    CHECK(longan::launch_verdict_scan(dp_dir, "Game.exe", full, &scanned) &&
+              scanned.state == launch_verdict_state::may_not_boot &&
+              (scanned.blockers & TRT_PRE_DIRECTPLAY) != 0,
+          "scan blocks on DirectPlay imports");
+    CHECK(contains(longan::launch_verdict_line(scanned), "NOT SUPPORTED") &&
+              contains(longan::launch_verdict_line(scanned), "DirectPlay"),
+          "DirectPlay verdict names DirectPlay multiplayer");
+    CHECK(trt_bridge_register_directplay() == 0 &&
+              trt_module_route("dplayx.dll") == TRT_ROUTE_BUILTIN &&
+              trt_module_query("dplayx.dll", "DirectPlayCreate") == 1 &&
+              trt_module_query("dpnet.dll", "DirectPlay8PeerCreate") == 1 &&
+              trt_abi_arg_count("dplayx.dll", "DirectPlayCreate") == 3,
+          "DirectPlay exports are registered honest-fail, ABI known");
+    void* dp_out = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1234));
+    const int dp_hr = trt_dplay_DirectPlayCreate(nullptr, &dp_out, nullptr);
+    CHECK(dp_hr == static_cast<int>(0x80004001u) && dp_out == nullptr,
+          "DirectPlayCreate fails honestly (E_NOTIMPL, out nulled)");
   }
 
   printf("\n%d checks, %d failure(s)\n", checks, failures);

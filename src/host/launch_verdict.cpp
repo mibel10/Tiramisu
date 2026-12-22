@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 namespace longan {
@@ -107,6 +108,33 @@ bool member_bool(const std::string& text, const char* key, size_t from, size_t t
   return false;
 }
 
+bool member_string(const std::string& text, const char* key, size_t from,
+                   size_t to, std::string* out) {
+  size_t value = 0;
+  if (!find_member(text, key, from, to, &value)) return false;
+  if (value >= to || text[value] != '"') return false;
+  std::string one;
+  size_t pos = value + 1;
+  while (pos < to && text[pos] != '"') {
+    if (text[pos] == '\\' && pos + 1 < to) ++pos;
+    one += text[pos++];
+  }
+  if (pos >= to) return false;
+  *out = one;
+  return true;
+}
+
+bool member_int64(const std::string& text, const char* key, size_t from,
+                  size_t to, int64_t* out) {
+  size_t value = 0;
+  if (!find_member(text, key, from, to, &value)) return false;
+  char* stop = nullptr;
+  const long long parsed = strtoll(text.c_str() + value, &stop, 10);
+  if (stop == text.c_str() + value) return false;
+  *out = static_cast<int64_t>(parsed);
+  return true;
+}
+
 bool member_uint(const std::string& text, const char* key, size_t from, size_t to,
                  unsigned* out) {
   size_t value = 0;
@@ -149,10 +177,12 @@ unsigned flag_from_name(const std::string& name) {
   static const unsigned k_flags[] = {
       TRT_PRE_NOT_A_PE,     TRT_PRE_PAYLOAD_MISSING, TRT_PRE_MANAGED_HOST,
       TRT_PRE_NO_GFX_DEVICE, TRT_PRE_GFX_NOT_EXECUTED, TRT_PRE_NO_COMPOSITOR,
-      TRT_PRE_ANTI_CHEAT,   TRT_PRE_STUB_MODULES,   TRT_PRE_UNMET_NEEDS};
+      TRT_PRE_ANTI_CHEAT,   TRT_PRE_STUB_MODULES,   TRT_PRE_UNMET_NEEDS,
+      TRT_PRE_COPY_PROTECTION, TRT_PRE_DIRECTPLAY};
   static const char* k_names[] = {"not_a_pe",    "payload_missing", "no_managed_host",
                                   "no_gfx_device", "gfx_not_executed", "no_compositor",
-                                  "anti_cheat",  "stub_modules",    "unmet_needs"};
+                                  "anti_cheat",  "stub_modules",    "unmet_needs",
+                                  "copy_protection", "directplay"};
   for (size_t i = 0; i < sizeof(k_flags) / sizeof(k_flags[0]); ++i) {
     if (name == k_names[i]) return k_flags[i];
   }
@@ -181,6 +211,10 @@ const char* launch_verdict_flag_words(unsigned flag) {
       return "needs parts that are only stubbed in";
     case TRT_PRE_UNMET_NEEDS:
       return "needs a file that isn't here";
+    case TRT_PRE_COPY_PROTECTION:
+      return "uses copy protection the console can't run";
+    case TRT_PRE_DIRECTPLAY:
+      return "uses DirectPlay multiplayer, which isn't supported";
     default:
       return nullptr;
   }
@@ -224,6 +258,31 @@ bool launch_verdict_read(const std::string& game_dir, launch_verdict* out) {
     if (!out->detail.empty()) break;
   }
 
+  // Staleness stamp (absent in verdicts stored before stamping; those
+  // expire and rescan). Parsed from the nested "stamp" object only.
+  {
+    size_t stamp_value = 0;
+    if (find_member(text, "stamp", value, region_end, &stamp_value) &&
+        stamp_value < region_end && text[stamp_value] == '{') {
+      size_t stamp_end = 0;
+      if (object_end(text, stamp_value, region_end, &stamp_end)) {
+        launch_verdict_stamp stamp;
+        int64_t exe_size = 0;
+        member_string(text, "exe", stamp_value, stamp_end, &stamp.exe);
+        if (member_int64(text, "exe_size", stamp_value, stamp_end, &exe_size) &&
+            exe_size > 0)
+          stamp.exe_size = static_cast<uint64_t>(exe_size);
+        member_int64(text, "exe_mtime", stamp_value, stamp_end,
+                     &stamp.exe_mtime);
+        member_string(text, "build", stamp_value, stamp_end, &stamp.build);
+        member_string(text, "feed", stamp_value, stamp_end, &stamp.feed);
+        member_uint(text, "detector", stamp_value, stamp_end, &stamp.detector);
+        stamp.present = !stamp.exe.empty();
+        out->stamp = stamp;
+      }
+    }
+  }
+
   out->blockers = blockers;
   if (has_runnable)
     out->state = runnable ? launch_verdict_state::should_boot
@@ -247,6 +306,30 @@ bool launch_verdict_read(const std::string& game_dir, launch_verdict* out) {
     if (out->reason.empty()) out->reason = "the console can't run it as it is";
   }
   return true;
+}
+
+bool launch_verdict_stamp_current(const launch_verdict& verdict,
+                                  const std::string& game_dir,
+                                  const std::string& build,
+                                  const std::string& feed) {
+  const launch_verdict_stamp& stamp = verdict.stamp;
+  if (!stamp.present || game_dir.empty()) return false;
+  if (stamp.detector != trt_verdict_detector_version) return false;
+  if (stamp.build != build || stamp.feed != feed) return false;
+  if (stamp.exe_size == 0 || stamp.exe_mtime == 0) return false;
+  // The stamp's exe is install-relative; separators follow the host that
+  // wrote it. Forward slashes resolve on both, so normalize to them.
+  std::string rel = stamp.exe;
+  for (char& c : rel)
+    if (c == '\\') c = '/';
+  const std::string path = join_path(game_dir, rel.c_str());
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec || static_cast<uint64_t>(size) != stamp.exe_size) return false;
+  const auto mtime = std::filesystem::last_write_time(path, ec);
+  if (ec) return false;
+  return static_cast<int64_t>(mtime.time_since_epoch().count()) ==
+         stamp.exe_mtime;
 }
 
 launch_verdict_label launch_verdict_label_of(launch_verdict_state state,
