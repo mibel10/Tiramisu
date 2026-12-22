@@ -2987,4 +2987,9 @@ int TRT_GUEST_ABI dx_CreateFontA_real(void* dev, int height, u32 width, u32 weig
   return 0;
 }
 
+// D3DX8 registration rides the d3dx9 registrar (shared subset + adapters
+// above); separate entry so callers/tests can ask for it by name. Safe to
+// call alongside trt_bridge_register_d3dx9 (module tables merge).
+int trt_bridge_register_d3dx8(void) { return trt_bridge_register_d3dx9(); }
+
 }  // extern "C"

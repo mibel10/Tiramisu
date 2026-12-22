@@ -234,7 +234,7 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
     }
   }
 
-  dd_obj* s = (dd_obj*)malloc(sizeof(dd_obj));
+  dd_obj* s = (dd_obj*)calloc(1, sizeof(dd_obj));
   s->vtbl = g_dds7_vtbl;
   s->refcount = 1;
   s->kind = 2;
@@ -714,7 +714,7 @@ int TRT_GUEST_ABI trt_DirectDrawCreate(void* guid, void** out_dd, void*) {
   (void)guid;
   if (!out_dd) return DDERR_INVALIDPARAM_;
   if (!g_dd1) {
-    g_dd1 = (dd_obj*)malloc(sizeof(dd_obj));
+    g_dd1 = (dd_obj*)calloc(1, sizeof(dd_obj));
     g_dd1->vtbl = g_dd1_vtbl;
     g_dd1->refcount = 1;
     g_dd1->kind = 1;
@@ -731,7 +731,7 @@ int TRT_GUEST_ABI trt_DirectDrawCreateEx(void* guid, void** out_dd,
   (void)guid; (void)iid;
   if (!out_dd) return DDERR_INVALIDPARAM_;
   if (!g_dd7) {
-    g_dd7 = (dd_obj*)malloc(sizeof(dd_obj));
+    g_dd7 = (dd_obj*)calloc(1, sizeof(dd_obj));
     g_dd7->vtbl = g_dd7_vtbl;
     g_dd7->refcount = 1;
     g_dd7->kind = 1;
