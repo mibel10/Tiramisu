@@ -866,6 +866,19 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_d3dx9"
 "$out/test_d3dx9" "$out/guest_d3dx9.exe"
 
+# --- d3dx8: D3DX8 math + textures + sprite (shared d3dx9 subset + adapters) --
+rm -f "$out/d3dx8.lib"
+"$LLD_LINK" /lib /def:src/guest/d3dx8.def /out:"$out/d3dx8.lib" /machine:x64 /noentry
+"$CLANG" --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-builtin \
+  -c src/guest/guest_d3dx8.c -o "$out/guest_d3dx8.obj"
+"$LLD_LINK" "$out/guest_d3dx8.obj" "$out/d3dx8.lib" \
+  /NODEFAULTLIB /ENTRY:guest_d3dx8_main /SUBSYSTEM:WINDOWS /MACHINE:X64 \
+  /DYNAMICBASE /BASE:0x1F00000 /OUT:"$out/guest_d3dx8.exe"
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_d3dx8.cpp "$out/libtrt.a" \
+  -o "$out/test_d3dx8"
+"$out/test_d3dx8" "$out/guest_d3dx8.exe"
+
 # --- 16a. d3dx9 full math port: Wine math.c through the IAT ------------------
 rm -f "$out/d3dx9_full.lib"
 "$LLD_LINK" /lib /def:src/guest/d3dx9_full.def /out:"$out/d3dx9_full.lib" /machine:x64 /noentry

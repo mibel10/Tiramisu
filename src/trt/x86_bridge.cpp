@@ -904,6 +904,9 @@ static const char* abi_module_alias(const char* mod) {
         {"sechost", "advapi32"}, {"d3d12core", "d3d12"},
         {"shfolder", "shell32"}, {"dbgcore", "dbghelp"},
         {"sspicli", "secur32"},
+        // D3DX8 shares the identical-signature subset of D3DX9 (Wine has no
+        // d3dx8 spec); differing entry points are overridden below.
+        {"d3dx8_92", "d3dx9_36"}, {"d3dx8_81", "d3dx9_36"},
     };
     for (const auto& a : k_alias)
         if (strcasecmp(a.from, mod) == 0) return a.to;
@@ -3476,6 +3479,14 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     // entry so a deliberate correction there is authoritative. The alias
     // rewrites above may have folded the module onto a sibling (mfplat -> mf,
     // winmmbase -> winmm), so try the import's own name too.
+    // D3DX8 Assemble* is 6-arg (src,len,flags,constants,shader,errors),
+    // not D3DX9's 7-arg defines/include form the alias above would give.
+    if (module_in && (mod_eq(module_in, "d3dx8_92") ||
+                      mod_eq(module_in, "d3dx8_81")) &&
+        symbol && (sym_eq(symbol, "D3DXAssembleShader") ||
+                   sym_eq(symbol, "D3DXAssembleVertexShader") ||
+                   sym_eq(symbol, "D3DXAssemblePixelShader")))
+        return 6;
     int gen = lookup_generated_abi(module, symbol, nullptr);
     if (gen < 0 && module_in != module)
         gen = lookup_generated_abi(module_in, symbol, nullptr);

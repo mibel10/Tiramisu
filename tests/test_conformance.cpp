@@ -291,6 +291,11 @@ int main(int argc, char** argv) {
       {"kernel32", "VerLanguageNameW", 3},
       {"mf", "MFCreateFile", 5},
       {"mfplat", "MFCreateFile", 5},
+      {"d3dx8_92", "D3DXAssembleShader", 6},
+      {"d3dx8_92", "D3DXAssembleVertexShader", 6},
+      {"d3dx8_92", "D3DXMatrixTranslation", 4},
+      {"d3dx8_92", "D3DXCreateSprite", 2},
+      {"d3dx8_81", "D3DXCheckVersion", 2},
       {"version", "VerLanguageNameA", 3},
       {"version", "VerLanguageNameW", 3},
   };
