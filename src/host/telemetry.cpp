@@ -143,6 +143,83 @@ std::atomic<bool> g_funnel_audio_started{false};
 std::atomic<uint64_t> g_funnel_real_presents{0};
 std::atomic<int64_t> g_funnel_first_present_ms{-1};
 
+// Hang heartbeat state (Slice 5, see telemetry.h). Atomics only: the
+// present/input/stage hot paths and the watchdog thread never take
+// g_session_mu. Inactive until the first telemetry_begin_session.
+std::atomic<bool> g_hb_active{false};
+std::atomic<int64_t> g_hb_last_progress_ms{0};
+std::atomic<int64_t> g_hb_longest_ms{0};
+std::atomic<bool> g_hb_hung_latched{false};
+std::atomic<bool> g_hb_concluded{false};
+std::atomic<uint64_t> g_hb_generation{0};
+std::atomic<uint64_t> g_hb_watchdog_generation{0};
+
+int64_t funnel_now_ms();  // defined below (perf clock, session t0)
+
+void heartbeat_observe_stretch_ms(int64_t stretch_ms) {
+  if (stretch_ms <= 0) return;
+  int64_t cur = g_hb_longest_ms.load(std::memory_order_relaxed);
+  while (stretch_ms > cur &&
+         !g_hb_longest_ms.compare_exchange_weak(
+             cur, stretch_ms, std::memory_order_relaxed)) {
+  }
+  if (stretch_ms >= k_telemetry_hang_threshold_ms)
+    g_hb_hung_latched.store(true, std::memory_order_relaxed);
+}
+
+// Real guest progress at ms since begin_session: closes the open
+// stretch (latching longest/hung) and moves the progress clock
+// forward only -- an out-of-order stamp never rewinds it.
+void heartbeat_progress_ms(int64_t ms) {
+  if (!g_hb_active.load(std::memory_order_relaxed) || ms < 0) return;
+  int64_t last = g_hb_last_progress_ms.load(std::memory_order_relaxed);
+  while (ms > last) {
+    if (g_hb_last_progress_ms.compare_exchange_weak(
+            last, ms, std::memory_order_relaxed)) {
+      heartbeat_observe_stretch_ms(ms - last);
+      return;
+    }
+  }
+}
+
+void heartbeat_reset() {
+  g_hb_longest_ms.store(0, std::memory_order_relaxed);
+  g_hb_last_progress_ms.store(0, std::memory_order_relaxed);
+  g_hb_hung_latched.store(false, std::memory_order_relaxed);
+  g_hb_concluded.store(false, std::memory_order_relaxed);
+  g_hb_generation.fetch_add(1, std::memory_order_relaxed);
+  g_hb_active.store(true, std::memory_order_relaxed);
+}
+
+// Watchdog thread body (opt-in sessions only, spawned in
+// telemetry_begin_session): 1 s tick latching the open no-progress
+// stretch while the guest is alive, so a hang is recorded even if
+// progress later resumes. Exits when the session concludes, a new
+// session begins, or crash_report opt-in is turned off. Touches
+// atomics + the settings getter only; never fabricates progress.
+void heartbeat_watchdog(uint64_t generation) {
+  uint64_t cur = g_hb_watchdog_generation.load(std::memory_order_relaxed);
+  while (generation > cur &&
+         !g_hb_watchdog_generation.compare_exchange_weak(
+             cur, generation, std::memory_order_relaxed)) {
+  }
+  while (generation == g_hb_generation.load(std::memory_order_relaxed) &&
+         !g_hb_concluded.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (generation != g_hb_generation.load(std::memory_order_relaxed) ||
+        g_hb_concluded.load(std::memory_order_relaxed))
+      break;
+    if (!trt_settings_crash_report()) break;  // opt-in revoked
+    const int64_t last =
+        g_hb_last_progress_ms.load(std::memory_order_relaxed);
+    const int64_t now = funnel_now_ms();
+    if (now > last) heartbeat_observe_stretch_ms(now - last);
+  }
+  uint64_t expected = generation;
+  g_hb_watchdog_generation.compare_exchange_strong(
+      expected, 0, std::memory_order_relaxed);
+}
+
 void funnel_reset() {
   g_funnel_furthest.store(0, std::memory_order_relaxed);
   for (auto& s : g_funnel_stage_ms) s.store(-1, std::memory_order_relaxed);
@@ -152,6 +229,7 @@ void funnel_reset() {
   g_funnel_audio_started.store(false, std::memory_order_relaxed);
   g_funnel_real_presents.store(0, std::memory_order_relaxed);
   g_funnel_first_present_ms.store(-1, std::memory_order_relaxed);
+  heartbeat_reset();
   g_funnel_active.store(true, std::memory_order_relaxed);
 }
 
@@ -507,6 +585,11 @@ struct telemetry_record_fields {
   uint32_t input_count = 0;
   int audio_started = 0;
   uint32_t save_count = 0;
+  // Hang heartbeat (Slice 5). Serialized only with the funnel schema
+  // (session begun): always emitted then, caps per telemetry.h.
+  int hung = 0;
+  int64_t no_progress_secs = 0;
+  int64_t heartbeat_stale_secs = 0;
   // Render completeness (Slice 4). Serialized only with the funnel
   // schema (session begun): counters always emitted then (0 = measured,
   // none), res only when a present reported a size. presents (above)
@@ -598,6 +681,9 @@ std::string sanitize_short_field(std::string_view raw, size_t max_len) {
 // of presents_d3d11 marks this schema; older records' presents is
 // D3D11/FNA-only including generated. presents_gdi stays reserved and
 // unemitted (GDI has no path to screen; absent = not measured).
+// Hang heartbeat (2026-12-22, Slice 5) emits hung / no_progress_secs /
+// heartbeat_stale_secs with the funnel schema -- reserved in the ingest
+// allowlist before the guest emitted them (hung 0/1, secs 0..86400).
 // Perf instrumentation (2026-12-22) adds NO new top-level keys: its
 // "perf:..." summary lines ride the allowlisted progress/last_events
 // arrays (append_perf_summary), so no allowlist change is needed for it.
@@ -639,6 +725,16 @@ std::string serialize_record_raw(const telemetry_record_fields& r) {
     json += ",\"input_count\":";   json += std::to_string(r.input_count);
     json += ",\"audio_started\":"; json += std::to_string(r.audio_started ? 1 : 0);
     json += ",\"save_count\":";    json += std::to_string(r.save_count);
+    // Heartbeat always emitted once a session began (0 = measured).
+    json += ",\"hung\":";          json += std::to_string(r.hung ? 1 : 0);
+    json += ",\"no_progress_secs\":";
+    json += std::to_string(std::min<int64_t>(
+        std::max<int64_t>(r.no_progress_secs, 0),
+        k_telemetry_heartbeat_cap_secs));
+    json += ",\"heartbeat_stale_secs\":";
+    json += std::to_string(std::min<int64_t>(
+        std::max<int64_t>(r.heartbeat_stale_secs, 0),
+        k_telemetry_heartbeat_cap_secs));
     json += ",\"presents_d3d11\":"; json += std::to_string(r.presents_d3d11);
     json += ",\"presents_d3d12\":"; json += std::to_string(r.presents_d3d12);
     json += ",\"presents_d3d9\":";  json += std::to_string(r.presents_d3d9);
@@ -1083,6 +1179,22 @@ void telemetry_begin_session(const std::string& game, const std::string& exe) {
   g_session_progress.clear();
   g_session_progress_seen.clear();
   funnel_reset();
+  // Hang watchdog: opt-in only. Detached; exits on conclusion, a new
+  // session, or opt-in revoked (see heartbeat_watchdog).
+  if (trt_settings_crash_report()) {
+    const uint64_t generation =
+        g_hb_generation.load(std::memory_order_relaxed);
+    // Announce synchronously so watchdog_running is true as soon as
+    // begin_session returns (the thread re-announces with max-only).
+    g_hb_watchdog_generation.store(generation, std::memory_order_relaxed);
+    try {
+      std::thread(heartbeat_watchdog, generation).detach();
+    } catch (...) {
+      uint64_t expected = generation;
+      g_hb_watchdog_generation.compare_exchange_strong(
+          expected, 0, std::memory_order_relaxed);
+    }
+  }
   g_session_events.clear();
   g_session_last_dbg.clear();
   g_session_exc.clear();
@@ -1250,6 +1362,9 @@ void funnel_saturating_inc(std::atomic<uint32_t>& counter, uint32_t cap) {
 
 void telemetry_funnel_mark_ms(funnel_stage stage, int64_t ms) {
   if (!g_funnel_active.load(std::memory_order_relaxed) || ms < 0) return;
+  // Stage reach is guest progress; clean_exit is the conclusion, not
+  // progress (it must not close/reset the final stretch as activity).
+  if (stage != funnel_stage::clean_exit) heartbeat_progress_ms(ms);
   const int idx = static_cast<int>(stage);
   if (idx < 0 || idx >= 9) return;
   if (stage == funnel_stage::audio)
@@ -1277,6 +1392,7 @@ void telemetry_funnel_present_ms(bool generated, int64_t ms) {
   // never set first_present and never count toward sustained. The bridge
   // tags the generated present call site (bridge_d3d.cpp record_present).
   if (generated) return;
+  heartbeat_progress_ms(ms);
   int64_t expected = -1;
   if (g_funnel_first_present_ms.compare_exchange_strong(
           expected, ms, std::memory_order_relaxed)) {
@@ -1316,6 +1432,21 @@ void telemetry_funnel_save_ms(int64_t ms) {
 }
 
 void telemetry_funnel_save() { telemetry_funnel_save_ms(funnel_now_ms()); }
+
+void telemetry_heartbeat_tick_ms(int64_t ms) {
+  if (!g_hb_active.load(std::memory_order_relaxed) || ms < 0) return;
+  const int64_t last = g_hb_last_progress_ms.load(std::memory_order_relaxed);
+  if (ms > last) heartbeat_observe_stretch_ms(ms - last);
+}
+
+bool telemetry_heartbeat_watchdog_running() {
+  const uint64_t generation =
+      g_hb_generation.load(std::memory_order_relaxed);
+  return generation != 0 &&
+         g_hb_watchdog_generation.load(std::memory_order_relaxed) ==
+             generation &&
+         !g_hb_concluded.load(std::memory_order_relaxed);
+}
 
 void telemetry_record_exception(uint32_t code) {
   char buf[16];
@@ -1502,8 +1633,22 @@ namespace {
 // stays false and no funnel keys serialize (old schema). Crash and launch
 // records for one launch read the same atomics, so twin records carry
 // identical funnel fields as far as they were reached.
-void fill_funnel(telemetry_record_fields& r) {
+void fill_funnel(telemetry_record_fields& r, bool clean_exit) {
   if (!g_funnel_active.load(std::memory_order_relaxed)) return;
+  // Heartbeat snapshot: latch the open stretch up to record time
+  // (the guest was alive until this conclusion), then report it.
+  // Clean exit is never hung; no_progress_secs stays truthful.
+  // heartbeat_stale_secs is 0 on a concluded record (reconstruction
+  // of an unconcluded session is not implemented; see telemetry.h).
+  telemetry_heartbeat_tick_ms(funnel_now_ms());
+  r.hung = (!clean_exit &&
+            g_hb_hung_latched.load(std::memory_order_relaxed))
+               ? 1
+               : 0;
+  r.no_progress_secs = std::min<int64_t>(
+      g_hb_longest_ms.load(std::memory_order_relaxed) / 1000,
+      k_telemetry_heartbeat_cap_secs);
+  r.heartbeat_stale_secs = 0;
   r.funnel_present = true;
   r.funnel_stage =
       funnel_stage_name(g_funnel_furthest.load(std::memory_order_relaxed));
@@ -2306,7 +2451,8 @@ bool telemetry_record_crash(const std::string& local_state, bool opted_in,
     r.last_api = telemetry_session_last_api();
     r.guard_hit = telemetry_session_guard_hit();
     r.loaded_modules = telemetry_session_loaded_modules();
-    fill_funnel(r);
+    fill_funnel(r, false);  // crash: hung latch carries into the record
+    g_hb_concluded.store(true, std::memory_order_relaxed);
     r.include_backtrace = true;
     r.backtrace.reserve(std::min(in.backtrace.size(), k_telemetry_max_backtrace));
     for (const auto& raw_frame : in.backtrace) {
@@ -2420,9 +2566,11 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
         telemetry_note_event(ev);
       }
     }
-    if ((in.outcome == launch_outcome::returned ||
+    const bool clean_exit =
+        (in.outcome == launch_outcome::returned ||
          in.outcome == launch_outcome::guest_exit) &&
-        in.code == 0) {
+        in.code == 0;
+    if (clean_exit) {
       telemetry_funnel_mark(funnel_stage::clean_exit);
     }
     r.progress = telemetry_session_progress();
@@ -2434,7 +2582,8 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
     r.presents = trt_telemetry_presents();
     r.last_api = telemetry_session_last_api();
     r.exit_gpa = telemetry_session_exit_gpa();
-    fill_funnel(r);
+    fill_funnel(r, clean_exit);
+    g_hb_concluded.store(true, std::memory_order_relaxed);
     r.guard_hit = telemetry_session_guard_hit();
     r.loaded_modules = telemetry_session_loaded_modules();
     if (!in.backtrace.empty()) {

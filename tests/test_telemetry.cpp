@@ -141,8 +141,11 @@ int main() {
     CHECK(json.find("funnel_stage") == std::string::npos &&
               json.find("input_count") == std::string::npos &&
               json.find("audio_started") == std::string::npos &&
-              json.find("save_count") == std::string::npos,
-          "funnel: no-session record carries no funnel keys");
+              json.find("save_count") == std::string::npos &&
+              json.find("\"hung\"") == std::string::npos &&
+              json.find("no_progress_secs") == std::string::npos &&
+              json.find("heartbeat_stale_secs") == std::string::npos,
+          "funnel: no-session record carries no funnel/heartbeat keys");
     longan::telemetry_purge_queue(local_state);
   }
 
@@ -1556,6 +1559,121 @@ int main() {
               std::string::npos,
           "render: non-DXGI present reaches first_present funnel stage");
     trt_gpu_reset_render_stats();
+
+    // Hang heartbeat (Slice 5): always emitted once a session began,
+    // hung=1 only at >=60 s no progress, clean exit hung=0, crash
+    // carries the latch, caps enforced, watchdog opt-in only.
+    {
+      // Measured, short stretches: hung=0, longest stretch reported.
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      longan::telemetry_funnel_present_ms(false, 0);
+      longan::telemetry_funnel_input_ms(5000);
+      longan::telemetry_heartbeat_tick_ms(10000);
+      json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+      CHECK(json.find("\"hung\":0") != std::string::npos &&
+                json.find("\"no_progress_secs\":5") != std::string::npos &&
+                json.find("\"heartbeat_stale_secs\":0") !=
+                    std::string::npos,
+            "heartbeat: measured-zero hung, longest stretch, stale 0");
+
+      // Boundary: 59,999 ms is not hung; generated presents are not
+      // progress and do not reset the stretch.
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      longan::telemetry_funnel_present_ms(false, 0);
+      longan::telemetry_funnel_present_ms(true, 30000);  // generated
+      longan::telemetry_heartbeat_tick_ms(59999);
+      json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+      CHECK(json.find("\"hung\":0") != std::string::npos &&
+                json.find("\"no_progress_secs\":59") != std::string::npos,
+            "heartbeat: 59999 ms no progress is not hung");
+
+      // Boundary: exactly 60,000 ms is hung.
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      longan::telemetry_funnel_present_ms(false, 0);
+      longan::telemetry_heartbeat_tick_ms(60000);
+      json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+      CHECK(json.find("\"hung\":1") != std::string::npos &&
+                json.find("\"no_progress_secs\":60") != std::string::npos,
+            "heartbeat: 60000 ms no progress is hung");
+
+      // Progress before the threshold resets the open stretch.
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      longan::telemetry_funnel_present_ms(false, 0);
+      longan::telemetry_funnel_input_ms(59000);
+      longan::telemetry_heartbeat_tick_ms(118000);
+      json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+      CHECK(json.find("\"hung\":0") != std::string::npos &&
+                json.find("\"no_progress_secs\":59") != std::string::npos,
+            "heartbeat: input progress resets the stretch");
+
+      // A hang that later recovers stays latched on a non-clean exit,
+      // with the longest stretch preserved.
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      longan::telemetry_funnel_present_ms(false, 0);
+      longan::telemetry_heartbeat_tick_ms(70000);
+      longan::telemetry_funnel_input_ms(70000);
+      longan::telemetry_funnel_present_ms(false, 71000);
+      json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+      CHECK(json.find("\"hung\":1") != std::string::npos &&
+                json.find("\"no_progress_secs\":70") != std::string::npos,
+            "heartbeat: recovered hang latched, longest kept");
+
+      // Clean exit is never hung, even after a >=60 s stretch;
+      // no_progress_secs still reports the stretch truthfully.
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      longan::telemetry_funnel_present_ms(false, 0);
+      longan::telemetry_heartbeat_tick_ms(70000);
+      json = funnel_launch(longan::launch_outcome::returned, 0);
+      CHECK(json.find("\"hung\":0") != std::string::npos &&
+                json.find("\"no_progress_secs\":70") != std::string::npos &&
+                json.find("\"funnel_stage\":\"clean_exit\"") !=
+                    std::string::npos,
+            "heartbeat: clean exit hung=0, stretch still reported");
+
+      // Crash record carries the hung latch.
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      longan::telemetry_funnel_present_ms(false, 0);
+      longan::telemetry_heartbeat_tick_ms(60000);
+      longan::telemetry_purge_queue(local_state);
+      longan::telemetry_crash_input hci;
+      hci.game = "HangGame";
+      hci.exe = "hang.exe";
+      hci.fault_code = 0xc0000005u;
+      hci.phase = longan::launch_phase::native_entry;
+      CHECK(longan::telemetry_record_crash(local_state, true, hci),
+            "heartbeat: crash queued");
+      json = funnel_last_json();
+      CHECK(json.find("\"hung\":1") != std::string::npos &&
+                json.find("\"no_progress_secs\":60") != std::string::npos &&
+                json.find("\"heartbeat_stale_secs\":0") !=
+                    std::string::npos,
+            "heartbeat: crash record carries hung");
+
+      // Cap: no_progress_secs saturates at 86400 (ingest cap).
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      longan::telemetry_funnel_present_ms(false, 0);
+      longan::telemetry_heartbeat_tick_ms(90000000);
+      json = funnel_launch(longan::launch_outcome::guest_exit, 1);
+      CHECK(json.find("\"hung\":1") != std::string::npos &&
+                json.find("\"no_progress_secs\":86400") !=
+                    std::string::npos,
+            "heartbeat: no_progress_secs capped at 86400");
+
+      // Watchdog thread is opt-in only.
+      longan::host_settings hs;
+      hs.crash_report = true;
+      CHECK(longan::settings_store(hs, local_state),
+            "heartbeat: enable crash_report for watchdog test");
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      CHECK(longan::telemetry_heartbeat_watchdog_running(),
+            "heartbeat: watchdog runs when opted in");
+      hs.crash_report = false;
+      CHECK(longan::settings_store(hs, local_state),
+            "heartbeat: disable crash_report after watchdog test");
+      longan::telemetry_begin_session("HangGame", "hang.exe");
+      CHECK(!longan::telemetry_heartbeat_watchdog_running(),
+            "heartbeat: no watchdog when opted out");
+    }
 
     // Opt-in off: nothing queued even with funnel marks.
     longan::telemetry_begin_session("FunnelGame", "funnel.exe");
