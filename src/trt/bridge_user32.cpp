@@ -262,13 +262,14 @@ static bool is_builtin_class(const u16* cls) {
       "button", "combobox", "combolbox", "ddemlevent", "edit", "listbox",
       "mdiclient", "message", "scrollbar", "static", "#32768", "#32769",
       "#32770", "#32771", "#32772",
-      // comctl32 slice 4a state classes (bridge_comctl.cpp). ListView/
-      // TreeView/ComboBoxEx/ReBar/IPAddress/Pager/NativeFont deliberately
-      // absent: CreateWindow for them fails 1407 until slice 4b.
+      // comctl32 slice 4a+4b state classes (bridge_comctl.cpp).
+      // ComboBoxEx/ReBar/IPAddress/Pager/NativeFont deliberately absent:
+      // CreateWindow for them fails 1407 until backed.
       "msctls_progress32", "msctls_trackbar32", "msctls_updown32",
       "msctls_statusbar32", "systabcontrol32", "sysheader32",
       "tooltips_class32", "syslink", "toolbarwindow32",
-      "sysdatetimepick32", "sysmonthcal32", "msctls_hotkey32"};
+      "sysdatetimepick32", "sysmonthcal32", "msctls_hotkey32",
+      "syslistview32", "systreeview32"};
   for (const char* b : kBuiltin)
     if (strcmp(name, b) == 0) return true;
   return false;

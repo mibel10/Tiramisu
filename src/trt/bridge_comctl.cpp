@@ -17,7 +17,10 @@
 #include <string.h>
 #include <time.h>
 
+#include <algorithm>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "images.h"  // trt_call_guest (subclass base dispatch)
 
@@ -99,20 +102,21 @@ static std::mutex g_comctl_mu;
 extern "C" {
 
 // ICC bits whose classes are fully backed by real state procs below
-// (slice 4a). STANDARD = user32 builtin classes (button/edit/... exist).
-// LISTVIEW/TREEVIEW/USEREX/COOL/INTERNET/PAGESCROLLER/NATIVEFNT classes
-// do not exist yet (slice 4b): requesting them returns FALSE and names
-// them, instead of the old accept-everything TRUE that left CreateWindow
-// to fail later on a NULL HWND the caller might not check.
+// (slices 4a+4b). STANDARD = user32 builtin classes (button/edit/...
+// exist). USEREX/COOL/INTERNET/PAGESCROLLER/NATIVEFNT classes do not
+// exist yet: requesting them returns FALSE and names them, instead of
+// the old accept-everything TRUE that left CreateWindow to fail later
+// on a NULL HWND the caller might not check.
 constexpr u32 k_icc_supported =
-    ICC_BAR_CLASSES | ICC_TAB_CLASSES | ICC_UPDOWN_CLASS |
-    ICC_PROGRESS_CLASS | ICC_HOTCLASS | ICC_DATE_CLASSES |
-    ICC_STANDARD_CLASSES | ICC_LINK_CLASS;
+    ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES |
+    ICC_TAB_CLASSES | ICC_UPDOWN_CLASS | ICC_PROGRESS_CLASS |
+    ICC_HOTCLASS | ICC_DATE_CLASSES | ICC_STANDARD_CLASSES |
+    ICC_LINK_CLASS;
 
 void TRT_GUEST_ABI trt_InitCommonControls(void) {
   log_line("comctl32: InitCommonControls (supported classes registered: "
-           "bar/tab/updown/progress/hotkey/date/standard/link; "
-           "listview/treeview/userex/cool/internet/pagescroller/nativefont "
+           "listview/treeview/bar/tab/updown/progress/hotkey/date/"
+           "standard/link; userex/cool/internet/pagescroller/nativefont "
            "absent)");
 }
 
@@ -951,10 +955,11 @@ u16 TRT_GUEST_ABI trt_GetMUILanguage(void) {
 // WM_USER-range messages are named in the log once and return 0, and no
 // notify is synthesised for programmatic changes (Windows does not send
 // TCN_SELCHANGE/UDN_DELTAPOS/etc for TCM_SETCURSEL/UDM_SETPOS either).
-// SysListView32/SysTreeView32/ComboBoxEx32/ReBarWindow32/SysIPAddress32/
-// SysPager/NativeFontCtl do NOT exist yet: CreateWindow for them fails
-// ERROR_CLASS_DOES_NOT_EXIST and their ICC bits make InitCommonControlsEx
-// return FALSE (slice 4b work, named in the log).
+// SysListView32/SysTreeView32 are slice 4b below (real item/column/
+// subitem and node/expand state). ComboBoxEx32/ReBarWindow32/
+// SysIPAddress32/SysPager/NativeFontCtl do NOT exist yet: CreateWindow
+// for them fails ERROR_CLASS_DOES_NOT_EXIST and their ICC bits make
+// InitCommonControlsEx return FALSE (named in the log).
 //
 // Dispatch model: bridge_user32 dispatch() routes every window message
 // through trt_comctl_dispatch (weak hook). If the window has a comctl
@@ -972,12 +977,15 @@ extern "C" void* TRT_STDCALL trt_CreateWindowExW(u32, const u16*, const u16*,
 extern "C" i64 TRT_STDCALL trt_SetWindowTextW(void*, const u16*);
 extern "C" int TRT_STDCALL trt_GetWindowTextW(u64, u16*, int);
 extern "C" i64 TRT_STDCALL trt_GetWindowLongPtrW(u64, int);
+extern "C" i64 TRT_STDCALL trt_SendMessageW(void*, u32, u64, i64);
+extern "C" int TRT_STDCALL trt_DestroyWindow(void*);
 
 namespace ctl {
 
 enum kind {
   K_NONE = 0, K_PROGRESS, K_TRACKBAR, K_UPDOWN, K_STATUS, K_TAB, K_HEADER,
-  K_TOOLTIP, K_SYSLINK, K_TOOLBAR, K_DATETIME, K_MONTHCAL, K_HOTKEY
+  K_TOOLTIP, K_SYSLINK, K_TOOLBAR, K_DATETIME, K_MONTHCAL, K_HOTKEY,
+  K_LISTVIEW, K_TREEVIEW
 };
 
 struct item {
@@ -1064,6 +1072,8 @@ int kind_of(const u16* cls) {
   if (name_eq(cls, "sysdatetimepick32")) return K_DATETIME;
   if (name_eq(cls, "sysmonthcal32")) return K_MONTHCAL;
   if (name_eq(cls, "msctls_hotkey32")) return K_HOTKEY;
+  if (name_eq(cls, "syslistview32")) return K_LISTVIEW;
+  if (name_eq(cls, "systreeview32")) return K_TREEVIEW;
   return K_NONE;
 }
 
@@ -1081,6 +1091,8 @@ const char* kind_name(int k) {
     case K_DATETIME: return "SysDateTimePick32";
     case K_MONTHCAL: return "SysMonthCal32";
     case K_HOTKEY: return "msctls_hotkey32";
+    case K_LISTVIEW: return "SysListView32";
+    case K_TREEVIEW: return "SysTreeView32";
     default: return "?";
   }
 }
@@ -1135,10 +1147,13 @@ control* get_locked(u64 hwnd, int k) {
   return nullptr;
 }
 
+extern "C++" void forget_lv_tv_locked(u64 hwnd);  // slice 4b, below
+
 void forget_locked(u64 hwnd) {
   for (int i = 0; i < k_max_controls; ++i)
     if (g_controls[i].used && g_controls[i].hwnd == hwnd)
       g_controls[i].used = 0;
+  forget_lv_tv_locked(hwnd);
 }
 
 i32 clamp_pos(const control& c, i32 v) {
@@ -1266,6 +1281,1587 @@ i64 item_delete(control& c, int idx) {
   return 1;
 }
 
+
+extern "C++" {  // slice 4b: C++ types inside the extern C ctl namespace
+// ---- R9 slice 4b: SysListView32 + SysTreeView32 real state ---------------
+// Items/columns/subitems and tree nodes are stored per window (dynamic,
+// no fixed item cap below 1M); every message below reads/writes that
+// store. No rendering: WM_PAINT draws nothing, geometry queries
+// (rects/hittest/string width) return honest empty/FALSE/-1 and are
+// logged once, label edit and drag images return NULL (no edit session
+// or image exists), and no WM_NOTIFY is synthesised for programmatic
+// changes (same rule as slice 4a; LVN_/TVN_ notify + owner-data
+// LVN_GETDISPINFO are parked, named in the log where they matter).
+// Sort comparators and header-child creation run OUTSIDE g_mu (deferred
+// to the proc epilogue): a guest comparator may SendMessage the control,
+// and creating the SysHeader32 child dispatches WM_CREATE back here.
+
+struct defer {
+  int type = 0;        // 1 = LVM_SORTITEMS(EX), 2 = TVM_SORTCHILDRENCB
+  void* fn = nullptr;
+  i64 param = 0;
+  u64 node = 0;        // TV parent handle for type 2
+  bool ex = false;
+  bool need_header = false;
+  bool sync_header = false;
+};
+
+using ustr = std::basic_string<u16>;
+constexpr size_t k_max_text = 8192;
+constexpr size_t k_max_lv_items = 1000000;
+constexpr size_t k_max_tv_nodes = 1000000;
+constexpr int k_max_lv_cols = 256;
+
+ustr read_text(const void* p, bool wide, bool* callback) {
+  *callback = false;
+  ustr out;
+  if (!p) return out;
+  if (p == (const void*)-1) {  // LPSTR_TEXTCALLBACK
+    *callback = true;
+    return out;
+  }
+  if (wide) {
+    const u16* s = (const u16*)p;
+    for (size_t i = 0; i < k_max_text && s[i]; ++i) out.push_back(s[i]);
+  } else {
+    const char* s = (const char*)p;
+    for (size_t i = 0; i < k_max_text && s[i]; ++i)
+      out.push_back((u16)(u8)s[i]);
+  }
+  return out;
+}
+void write_text(const ustr& s, void* dst, int cap, bool wide) {
+  if (!dst || cap <= 0) return;
+  int i = 0;
+  if (wide) {
+    u16* d = (u16*)dst;
+    for (; i + 1 < cap && i < (int)s.size(); ++i) d[i] = s[(size_t)i];
+    d[i] = 0;
+  } else {
+    char* d = (char*)dst;
+    for (; i + 1 < cap && i < (int)s.size(); ++i)
+      d[i] = s[(size_t)i] < 128 ? (char)s[(size_t)i] : '?';
+    d[i] = 0;
+  }
+}
+u16 fold16(u16 c) {
+  return (c >= 'A' && c <= 'Z') ? (u16)(c + 32) : c;
+}
+int ustr_cmp_ci(const ustr& a, const ustr& b) {
+  const size_t n = a.size() < b.size() ? a.size() : b.size();
+  for (size_t i = 0; i < n; ++i) {
+    const u16 x = fold16(a[i]), y = fold16(b[i]);
+    if (x != y) return x < y ? -1 : 1;
+  }
+  if (a.size() == b.size()) return 0;
+  return a.size() < b.size() ? -1 : 1;
+}
+bool ustr_prefix_ci(const ustr& s, const ustr& prefix) {
+  if (prefix.size() > s.size()) return false;
+  for (size_t i = 0; i < prefix.size(); ++i)
+    if (fold16(s[i]) != fold16(prefix[i])) return false;
+  return true;
+}
+
+// Guest struct field access (x64 layouts verified against mingw commctrl.h)
+u32 rd32(const u8* p, int off) { return *(const u32*)(p + off); }
+i32 rdi32(const u8* p, int off) { return *(const i32*)(p + off); }
+u64 rd64(const u8* p, int off) { return *(const u64*)(p + off); }
+i64 rdi64(const u8* p, int off) { return *(const i64*)(p + off); }
+void wr32(u8* p, int off, u32 v) { *(u32*)(p + off) = v; }
+void wri32(u8* p, int off, i32 v) { *(i32*)(p + off) = v; }
+void wr64(u8* p, int off, u64 v) { *(u64*)(p + off) = v; }
+
+// ---- ListView state --------------------------------------------------------
+// LVITEMW/A x64: mask@0 iItem@4 iSubItem@8 state@12 stateMask@16
+// pszText@24 cchTextMax@32 iImage@36 lParam@40 iIndent@48 iGroupId@52.
+// LVCOLUMNW/A x64: mask@0 fmt@4 cx@8 pszText@16 cchTextMax@24
+// iSubItem@28 iImage@32 iOrder@36 cxMin@40 cxDefault@44 cxIdeal@48.
+struct lv_sub {
+  ustr text;
+  bool text_callback = false;
+  i32 image = -2;  // I_IMAGENONE
+  u32 state = 0;
+};
+struct lv_item {
+  std::vector<lv_sub> subs;  // subs[0] is the item text/image
+  u32 state = 0;
+  i64 lparam = 0;
+  i32 indent = 0;
+  i32 group_id = -1;
+  u32 id = 0;  // LVM_MAPINDEXTOID stable id, never reused in this control
+  i32 pos_x = 0, pos_y = 0;
+  bool has_pos = false;
+};
+struct lv_col {
+  u32 fmt = 0;
+  i32 cx = 0;
+  ustr text;
+  bool text_callback = false;
+  i32 subitem = 0;
+  i32 image = -2;
+  i32 order = 0;
+  i32 cx_min = 0, cx_default = 0, cx_ideal = 0;
+};
+struct lv_state {
+  u64 hwnd = 0;
+  std::vector<lv_item> items;
+  std::vector<lv_col> cols;
+  std::vector<i32> col_order;
+  u32 bk = 0xFFFFFFFFu;         // CLR_NONE
+  u32 text_color = 0;
+  u32 text_bk = 0xFFFFFFFFu;    // CLR_NONE
+  u64 imagelist[4] = {};        // LVSIL_NORMAL/SMALL/STATE/GROUPHEADER
+  u32 callback_mask = 0;
+  u32 ex_style = 0;
+  i32 hot = -1;
+  i32 sel_mark = -1;
+  u32 hover = 0xFFFFFFFFu;      // HOVER_DEFAULT
+  u64 tooltips = 0;
+  u64 header = 0;               // real SysHeader32 child, created on demand
+  i32 view = 0;
+  i32 selected_col = -1;
+  u64 hot_cursor = 0;
+  std::vector<i32> work_areas;  // RECTs flattened, max 16
+  u32 bkimg_flags = 0;
+  u64 bkimg_hbm = 0;
+  ustr bkimg_text;
+  i32 bkimg_x = 0, bkimg_y = 0;
+  u32 outline = 0xFFFFFFFFu;
+  u32 insertmark_color = 0xFFFFFFFFu;
+  i32 icon_spacing_x = 0, icon_spacing_y = 0;
+  u32 next_id = 1;
+  u64 generation = 1;  // bumped on mutation; sort aborts if it moves
+  bool virtual_mode = false;  // LVS_OWNERDATA
+};
+std::vector<lv_state> g_lv_states;
+
+lv_state* get_lv_locked(u64 hwnd, u32 style, bool create) {
+  for (auto& s : g_lv_states)
+    if (s.hwnd == hwnd) return &s;
+  if (!create) return nullptr;
+  lv_state s;
+  s.hwnd = hwnd;
+  s.view = (i32)(style & 0x3u);  // LVS_ICON/REPORT/SMALLICON/LIST == LV_VIEW_*
+  s.virtual_mode = (style & 0x1000u) != 0;  // LVS_OWNERDATA
+  g_lv_states.push_back(std::move(s));
+  return &g_lv_states.back();
+}
+
+void lv_ensure_sub(lv_item& it, int sub) {
+  if ((int)it.subs.size() <= sub) it.subs.resize((size_t)sub + 1);
+}
+
+// Apply LVITEM fields (mask-selected) to an item. Caller holds g_mu.
+bool lv_apply_item(lv_item& it, const u8* p, bool wide) {
+  const u32 mask = rd32(p, 0);
+  const i32 sub = rdi32(p, 8);
+  if (sub < 0 || sub >= k_max_lv_cols) return false;
+  lv_ensure_sub(it, sub);
+  if (mask & 0x0001u) {  // LVIF_TEXT
+    bool cb = false;
+    it.subs[(size_t)sub].text =
+        read_text((const void*)(uintptr_t)rd64(p, 24), wide, &cb);
+    it.subs[(size_t)sub].text_callback = cb;
+  }
+  if (mask & 0x0002u) it.subs[(size_t)sub].image = rdi32(p, 36);  // LVIF_IMAGE
+  if (mask & 0x0004u) it.lparam = rdi64(p, 40);                   // LVIF_PARAM
+  if (mask & 0x0008u) {                                           // LVIF_STATE
+    const u32 smask = rd32(p, 16);
+    u32& target = (sub == 0) ? it.state : it.subs[(size_t)sub].state;
+    target = (target & ~smask) | (rd32(p, 12) & smask);
+  }
+  if (mask & 0x0010u) it.indent = rdi32(p, 48);      // LVIF_INDENT
+  if (mask & 0x0100u) it.group_id = rdi32(p, 52);    // LVIF_GROUPID
+  if (mask & 0x10200u)  // LVIF_COLUMNS|LVIF_COLFMT: tile view, parked
+    log_line("comctl32: SysListView32 LVIF_COLUMNS/COLFMT (tile view) "
+             "unimplemented, item stored without tile columns");
+  return true;
+}
+
+bool lv_fill_item(const lv_item& it, u8* p, bool wide) {
+  const u32 mask = rd32(p, 0);
+  const i32 sub = rdi32(p, 8);
+  if (sub < 0 || sub >= k_max_lv_cols) return false;
+  static const lv_sub k_empty_sub;
+  const lv_sub& s =
+      sub < (int)it.subs.size() ? it.subs[(size_t)sub] : k_empty_sub;
+  if (mask & 0x0001u) {  // LVIF_TEXT
+    if (s.text_callback) {
+      wr64(p, 24, (u64)-1);  // LPSTR_TEXTCALLBACK round-trips
+    } else if (rd64(p, 24)) {
+      write_text(s.text, (void*)(uintptr_t)rd64(p, 24), rdi32(p, 32), wide);
+    }
+  }
+  if (mask & 0x0002u) wri32(p, 36, s.image);
+  if (mask & 0x0004u) wr64(p, 40, (u64)it.lparam);
+  if (mask & 0x0008u) {
+    const u32 smask = rd32(p, 16);
+    const u32 state = (sub == 0) ? it.state : s.state;
+    wr32(p, 12, smask ? (state & smask) : state);
+  }
+  if (mask & 0x0010u) wri32(p, 48, it.indent);
+  if (mask & 0x0100u) wri32(p, 52, it.group_id);
+  return true;
+}
+
+bool lv_apply_col(lv_col& col, const u8* p, bool wide, int idx) {
+  const u32 mask = rd32(p, 0);
+  if (mask & 0x0001u) col.fmt = rd32(p, 4);        // LVCF_FMT
+  if (mask & 0x0002u) col.cx = rdi32(p, 8);        // LVCF_WIDTH
+  if (mask & 0x0004u) {                            // LVCF_TEXT
+    bool cb = false;
+    col.text = read_text((const void*)(uintptr_t)rd64(p, 16), wide, &cb);
+    col.text_callback = cb;
+  }
+  col.subitem = (mask & 0x0008u) ? rdi32(p, 28) : idx;  // LVCF_SUBITEM
+  if (mask & 0x0010u) col.image = rdi32(p, 32);          // LVCF_IMAGE
+  if (mask & 0x0040u) col.cx_min = rdi32(p, 40);         // LVCF_MINWIDTH
+  if (mask & 0x0080u) col.cx_default = rdi32(p, 44);     // LVCF_DEFAULTWIDTH
+  if (mask & 0x0100u) col.cx_ideal = rdi32(p, 48);       // LVCF_IDEALWIDTH
+  return true;
+}
+
+void lv_fill_col(const lv_col& col, u8* p, bool wide) {
+  const u32 mask = rd32(p, 0);
+  if (mask & 0x0001u) wr32(p, 4, col.fmt);
+  if (mask & 0x0002u) wri32(p, 8, col.cx);
+  if ((mask & 0x0004u) && rd64(p, 16)) {
+    if (col.text_callback) wr64(p, 16, (u64)-1);
+    else write_text(col.text, (void*)(uintptr_t)rd64(p, 16), rdi32(p, 24), wide);
+  }
+  if (mask & 0x0008u) wri32(p, 28, col.subitem);
+  if (mask & 0x0010u) wri32(p, 32, col.image);
+  if (mask & 0x0020u) wri32(p, 36, col.order);  // LVCF_ORDER
+  if (mask & 0x0040u) wri32(p, 40, col.cx_min);
+  if (mask & 0x0080u) wri32(p, 44, col.cx_default);
+  if (mask & 0x0100u) wri32(p, 48, col.cx_ideal);
+}
+
+// Keep col_order a permutation of [0, cols) and each col.order in sync.
+void lv_fix_col_order(lv_state& s) {
+  if ((int)s.col_order.size() != (int)s.cols.size()) {
+    s.col_order.clear();
+    for (int i = 0; i < (int)s.cols.size(); ++i) s.col_order.push_back(i);
+  }
+  for (int i = 0; i < (int)s.col_order.size(); ++i)
+    if (s.col_order[(size_t)i] >= 0 &&
+        s.col_order[(size_t)i] < (int)s.cols.size())
+      s.cols[(size_t)s.col_order[(size_t)i]].order = i;
+}
+
+// LVM handler. Caller holds g_mu. Returns handled.
+bool lv_handle(u64 hwnd, u32 style, u32 msg, u64 wp, i64 lp, i64* result,
+               defer* d) {
+  lv_state& s = *get_lv_locked(hwnd, style, true);
+  const int count = (int)s.items.size();
+  const u8* p = (const u8*)(uintptr_t)lp;
+  u8* pw = (u8*)(uintptr_t)lp;
+  auto bump = [&]() { ++s.generation; };
+  switch (msg) {
+    case 0x1000: *result = (i64)(i32)s.bk; return true;             // GETBKCOLOR
+    case 0x1001: {                                                  // SETBKCOLOR
+      const u32 prev = s.bk;
+      s.bk = (u32)wp;
+      *result = (i64)(i32)prev;
+      return true;
+    }
+    case 0x1002:  // GETIMAGELIST (wp = LVSIL_*)
+      *result = wp < 4 ? (i64)s.imagelist[wp] : 0;
+      return true;
+    case 0x1003: {  // SETIMAGELIST, returns previous
+      if (wp >= 4) return true;
+      const u64 prev = s.imagelist[wp];
+      s.imagelist[wp] = (u64)lp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x1004: *result = count; return true;  // GETITEMCOUNT
+    case 0x1005: case 0x104B: {                 // GETITEMA/W
+      if (!p) return true;
+      const i32 idx = rdi32(p, 4);
+      if (idx < 0 || idx >= count) return true;
+      *result = lv_fill_item(s.items[(size_t)idx], pw, msg == 0x104B) ? 1 : 0;
+      return true;
+    }
+    case 0x1006: case 0x104C: {  // SETITEMA/W
+      if (!p) return true;
+      const i32 idx = rdi32(p, 4);
+      if (idx < 0 || idx >= count) return true;
+      *result = lv_apply_item(s.items[(size_t)idx], p, msg == 0x104C) ? 1 : 0;
+      if (*result) bump();
+      return true;
+    }
+    case 0x1007: case 0x104D: {  // INSERTITEMA/W
+      if (!p || rdi32(p, 8) != 0) { *result = -1; return true; }
+      if (s.items.size() >= k_max_lv_items) {
+        log_line("comctl32: SysListView32 item cap reached -> -1");
+        *result = -1;
+        return true;
+      }
+      i32 idx = rdi32(p, 4);
+      if (idx < 0) idx = 0;
+      if (idx > count) idx = count;
+      lv_item it;
+      it.id = s.next_id++;
+      lv_ensure_sub(it, 0);
+      if (!lv_apply_item(it, p, msg == 0x104D)) { *result = -1; return true; }
+      s.items.insert(s.items.begin() + idx, std::move(it));
+      if (s.hot >= idx) ++s.hot;
+      if (s.sel_mark >= idx) ++s.sel_mark;
+      bump();
+      *result = idx;
+      return true;
+    }
+    case 0x1008: {  // DELETEITEM
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= count) return true;
+      s.items.erase(s.items.begin() + idx);
+      if (s.hot == idx) s.hot = -1;
+      else if (s.hot > idx) --s.hot;
+      if (s.sel_mark == idx) s.sel_mark = -1;
+      else if (s.sel_mark > idx) --s.sel_mark;
+      bump();
+      *result = 1;
+      return true;
+    }
+    case 0x1009:  // DELETEALLITEMS
+      s.items.clear();
+      s.hot = -1;
+      s.sel_mark = -1;
+      bump();
+      *result = 1;
+      return true;
+    case 0x100A: *result = s.callback_mask; return true;  // GETCALLBACKMASK
+    case 0x100B: s.callback_mask = (u32)wp; *result = 1; return true;
+    case 0x100C: {  // GETNEXTITEM (wp = start, lp = LVNI_* flags)
+      const u32 flags = (u32)lp;
+      if (flags & 0x0C00u) { *result = -1; return true; }  // LEFT/RIGHT: no geometry
+      const bool prev = (flags & 0x0020u) || (flags & 0x0100u);  // PREVIOUS|ABOVE
+      const u32 want = flags & 0x000Fu;  // FOCUSED|SELECTED|CUT|DROPHILITED
+      i32 i = (i32)wp;
+      for (;;) {
+        i += prev ? -1 : 1;
+        if (i < 0 || i >= count) { *result = -1; return true; }
+        if (!want || (s.items[(size_t)i].state & want) == want) {
+          *result = i;
+          return true;
+        }
+      }
+    }
+    case 0x100D: case 0x1053: {  // FINDITEMA/W (wp = start, lp = LVFINDINFO*)
+      *result = -1;
+      if (!p) return true;
+      const u32 flags = rd32(p, 0);
+      bool cb = false;
+      const ustr needle =
+          (flags & 0x0002u)  // LVFI_STRING
+              ? read_text((const void*)(uintptr_t)rd64(p, 8), msg == 0x1053, &cb)
+              : ustr();
+      const i32 start = (i32)wp;
+      for (int pass = 0; pass < 2; ++pass) {
+        const int lo = pass == 0 ? start + 1 : 0;
+        const int hi = pass == 0 ? count : start + 1;
+        if (pass == 1 && !(flags & 0x0020u)) break;  // LVFI_WRAP
+        for (int i = lo; i < hi && i < count; ++i) {
+          if (i < 0) continue;
+          const lv_item& it = s.items[(size_t)i];
+          bool ok = true;
+          if (flags & 0x0001u) ok = ok && it.lparam == rdi64(p, 16);  // PARAM
+          if (flags & 0x0002u) {
+            static const ustr k_no_text;
+            const ustr& text = it.subs.empty() ? k_no_text : it.subs[0].text;
+            ok = ok && ((flags & 0x0008u)  // LVFI_PARTIAL
+                            ? ustr_prefix_ci(text, needle)
+                            : ustr_cmp_ci(text, needle) == 0);
+          }
+          if (ok && (flags & 0x0003u)) { *result = i; return true; }
+        }
+      }
+      return true;
+    }
+    case 0x100E: case 0x1038:  // GETITEMRECT/GETSUBITEMRECT: no geometry
+      if (pw) memset(pw, 0, 16);
+      log_unhandled(K_LISTVIEW, msg);
+      return true;  // *result stays 0 = FALSE
+    case 0x100F: {  // SETITEMPOSITION (lp = MAKELPARAM(x,y))
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= count) return true;
+      s.items[(size_t)idx].pos_x = (i32)(i16)(lp & 0xFFFF);
+      s.items[(size_t)idx].pos_y = (i32)(i16)((lp >> 16) & 0xFFFF);
+      s.items[(size_t)idx].has_pos = true;
+      bump();
+      *result = 1;
+      return true;
+    }
+    case 0x1031: {  // SETITEMPOSITION32 (lp = POINT*)
+      const i32 idx = (i32)wp;
+      if (!p || idx < 0 || idx >= count) return true;
+      s.items[(size_t)idx].pos_x = rdi32(p, 0);
+      s.items[(size_t)idx].pos_y = rdi32(p, 4);
+      s.items[(size_t)idx].has_pos = true;
+      bump();
+      *result = 1;
+      return true;
+    }
+    case 0x1010: {  // GETITEMPOSITION (lp = POINT*)
+      const i32 idx = (i32)wp;
+      if (!pw || idx < 0 || idx >= count) return true;
+      const lv_item& it = s.items[(size_t)idx];
+      wri32(pw, 0, it.has_pos ? it.pos_x : 0);
+      wri32(pw, 4, it.has_pos ? it.pos_y : 0);
+      *result = it.has_pos ? 1 : 0;  // auto layout position does not exist
+      return true;
+    }
+    case 0x1011: case 0x1057:  // GETSTRINGWIDTHA/W: no font metrics
+      log_unhandled(K_LISTVIEW, msg);
+      return true;
+    case 0x1012: case 0x1039: {  // HITTEST/SUBITEMHITTEST: nothing rendered
+      if (pw) {
+        // LVHITTESTINFO x64: pt@0 flags@8 iItem@12 iSubItem@16
+        wr32(pw, 8, 0x0001u);  // LVHT_NOWHERE
+        wri32(pw, 12, -1);
+        wri32(pw, 16, -1);
+      }
+      *result = -1;
+      return true;
+    }
+    case 0x1013:  // ENSUREVISIBLE: exists = visible in the state model
+      *result = ((i32)wp >= 0 && (i32)wp < count) ? 1 : 0;
+      return true;
+    case 0x1014:  // SCROLL: no viewport to scroll
+      log_unhandled(K_LISTVIEW, msg);
+      return true;
+    case 0x1015: case 0x1016: case 0x102A:  // REDRAWITEMS/ARRANGE/UPDATE
+      *result = 1;  // accepted no-op: nothing is drawn either way
+      return true;
+    case 0x1017: case 0x1076:  // EDITLABELA/W: no edit session exists
+      log_unhandled(K_LISTVIEW, msg);
+      return true;  // NULL edit control
+    case 0x1018: return true;  // GETEDITCONTROL: NULL, none exists
+    case 0x1019: case 0x105F: {  // GETCOLUMNA/W (wp = column)
+      if (!p || (i32)wp < 0 || (i32)wp >= (int)s.cols.size()) return true;
+      lv_fill_col(s.cols[(size_t)wp], pw, msg == 0x105F);
+      *result = 1;
+      return true;
+    }
+    case 0x101A: case 0x1060: {  // SETCOLUMNA/W
+      if (!p || (i32)wp < 0 || (i32)wp >= (int)s.cols.size()) return true;
+      lv_col& col = s.cols[(size_t)wp];
+      const u32 mask = rd32(p, 0);
+      lv_apply_col(col, p, msg == 0x1060, (i32)wp);
+      if (mask & 0x0020u) {  // LVCF_ORDER: move in the order array
+        const i32 want = rdi32(p, 36);
+        lv_fix_col_order(s);
+        for (int i = 0; i < (int)s.col_order.size(); ++i) {
+          if (s.col_order[(size_t)i] != (i32)wp) continue;
+          s.col_order.erase(s.col_order.begin() + i);
+          i32 at = want < 0 ? 0 : want;
+          if (at > (int)s.col_order.size()) at = (int)s.col_order.size();
+          s.col_order.insert(s.col_order.begin() + at, (i32)wp);
+          break;
+        }
+        lv_fix_col_order(s);
+      }
+      bump();
+      if (s.header) d->sync_header = true;
+      *result = 1;
+      return true;
+    }
+    case 0x101B: case 0x1061: {  // INSERTCOLUMNA/W (wp = index)
+      if (!p || (int)s.cols.size() >= k_max_lv_cols) { *result = -1; return true; }
+      i32 idx = (i32)wp;
+      if (idx < 0) idx = 0;
+      if (idx > (int)s.cols.size()) idx = (int)s.cols.size();
+      lv_col col;
+      lv_apply_col(col, p, msg == 0x1061, idx);
+      s.cols.insert(s.cols.begin() + idx, std::move(col));
+      for (auto& o : s.col_order)
+        if (o >= idx) ++o;
+      s.col_order.insert(s.col_order.begin() + idx, idx);
+      lv_fix_col_order(s);
+      bump();
+      if (s.header) d->sync_header = true;
+      *result = idx;
+      return true;
+    }
+    case 0x101C: {  // DELETECOLUMN
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= (int)s.cols.size()) return true;
+      s.cols.erase(s.cols.begin() + idx);
+      for (auto& it : s.items)
+        if (idx < (int)it.subs.size())
+          it.subs.erase(it.subs.begin() + idx);
+      std::vector<i32> order;
+      for (i32 o : s.col_order) {
+        if (o == idx) continue;
+        order.push_back(o > idx ? o - 1 : o);
+      }
+      s.col_order = std::move(order);
+      lv_fix_col_order(s);
+      bump();
+      if (s.header) d->sync_header = true;
+      *result = 1;
+      return true;
+    }
+    case 0x101D: {  // GETCOLUMNWIDTH
+      if ((i32)wp < 0 || (i32)wp >= (int)s.cols.size()) return true;
+      const i32 cx = s.cols[(size_t)wp].cx;
+      *result = cx >= 0 ? cx : 0;  // -1/-2 autosize has no metrics to compute
+      return true;
+    }
+    case 0x101E: {  // SETCOLUMNWIDTH (lp = cx, -1/-2 autosize stored as-is)
+      if ((i32)wp < 0 || (i32)wp >= (int)s.cols.size()) return true;
+      s.cols[(size_t)wp].cx = (i32)lp;
+      bump();
+      if (s.header) d->sync_header = true;
+      *result = 1;
+      return true;
+    }
+    case 0x101F:  // GETHEADER: real SysHeader32 child, created outside lock
+      if (s.header) *result = (i64)s.header;
+      else d->need_header = true;
+      return true;
+    case 0x1021: return true;  // CREATEDRAGIMAGE: NULL, no image exists
+    case 0x1022:               // GETVIEWRECT: no geometry
+      if (pw) memset(pw, 0, 16);
+      log_unhandled(K_LISTVIEW, msg);
+      return true;
+    case 0x1023: *result = (i64)(i32)s.text_color; return true;
+    case 0x1024: s.text_color = (u32)wp; *result = 1; return true;
+    case 0x1025: *result = (i64)(i32)s.text_bk; return true;
+    case 0x1026: s.text_bk = (u32)wp; *result = 1; return true;
+    case 0x1027: *result = 0; return true;        // GETTOPINDEX: never scrolled
+    case 0x1028: *result = count; return true;    // GETCOUNTPERPAGE: all fit
+    case 0x1029:                                  // GETORIGIN
+      if (pw) { wri32(pw, 0, 0); wri32(pw, 4, 0); }
+      *result = 1;
+      return true;
+    case 0x102B: {  // SETITEMSTATE (wp = index or -1 all, lp = LVITEM*)
+      if (!p) return true;
+      const u32 smask = rd32(p, 16);
+      const u32 state = rd32(p, 12);
+      const i32 idx = (i32)wp;
+      if (idx == -1) {
+        for (auto& it : s.items)
+          it.state = (it.state & ~smask) | (state & smask);
+        bump();
+        *result = 1;
+      } else if (idx >= 0 && idx < count) {
+        lv_item& it = s.items[(size_t)idx];
+        it.state = (it.state & ~smask) | (state & smask);
+        bump();
+        *result = 1;
+      }
+      return true;
+    }
+    case 0x102C: {  // GETITEMSTATE (wp = index, lp = mask)
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= count) return true;
+      *result = s.items[(size_t)idx].state & (u32)lp;
+      return true;
+    }
+    case 0x102D: case 0x1073: {  // GETITEMTEXTA/W (wp = index)
+      if (!p || (i32)wp < 0 || (i32)wp >= count) return true;
+      u8 buf[88];
+      memset(buf, 0, sizeof(buf));
+      wr32(buf, 0, 0x0001u);              // LVIF_TEXT
+      wri32(buf, 8, rdi32(p, 8));         // iSubItem
+      wr64(buf, 24, rd64(p, 24));         // pszText
+      wri32(buf, 32, rdi32(p, 32));       // cchTextMax
+      lv_fill_item(s.items[(size_t)wp], buf, msg == 0x1073);
+      // Return value is the text length copied.
+      const i32 sub = rdi32(p, 8);
+      if (sub >= 0 && sub < (int)s.items[(size_t)wp].subs.size() &&
+          !s.items[(size_t)wp].subs[(size_t)sub].text_callback) {
+        const size_t len = s.items[(size_t)wp].subs[(size_t)sub].text.size();
+        const i32 cap = rdi32(p, 32);
+        *result = cap > 0 && (i64)len >= cap ? cap - 1 : (i64)len;
+      }
+      return true;
+    }
+    case 0x102E: case 0x1074: {  // SETITEMTEXTA/W (wp = index)
+      if (!p || (i32)wp < 0 || (i32)wp >= count) return true;
+      u8 buf[88];
+      memset(buf, 0, sizeof(buf));
+      wr32(buf, 0, 0x0001u);
+      wri32(buf, 8, rdi32(p, 8));
+      wr64(buf, 24, rd64(p, 24));
+      *result = lv_apply_item(s.items[(size_t)wp], buf, msg == 0x1074) ? 1 : 0;
+      if (*result) bump();
+      return true;
+    }
+    case 0x102F: {  // SETITEMCOUNT
+      if (!s.virtual_mode) {
+        *result = 1;  // allocation hint only; count is the real item count
+        return true;
+      }
+      const i32 want = (i32)wp;
+      if (want < 0 || (size_t)want > k_max_lv_items) return true;
+      while ((int)s.items.size() < want) {
+        lv_item it;
+        it.id = s.next_id++;
+        lv_ensure_sub(it, 0);
+        s.items.push_back(std::move(it));
+      }
+      if ((int)s.items.size() > want) s.items.resize((size_t)want);
+      log_line("comctl32: SysListView32 LVS_OWNERDATA count set; item text "
+               "is owner-supplied via LVN_GETDISPINFO (notify parked), "
+               "state/selection stored here");
+      bump();
+      *result = 1;
+      return true;
+    }
+    case 0x1030: case 0x1051: {  // SORTITEMS / SORTITEMSEX: guest comparator
+      if (!lp) return true;
+      d->type = 1;
+      d->fn = (void*)(uintptr_t)lp;
+      d->param = (i64)wp;
+      d->ex = msg == 0x1051;
+      return true;  // result set by lv_sort outside the lock
+    }
+    case 0x1032: {  // GETSELECTEDCOUNT
+      int n = 0;
+      for (const auto& it : s.items)
+        if (it.state & 0x0002u) ++n;  // LVIS_SELECTED
+      *result = n;
+      return true;
+    }
+    case 0x1033: return true;  // GETITEMSPACING: 0, no geometry
+    case 0x1034: case 0x1075:  // GETISEARCHSTRINGA/W: no search string
+      if (pw) pw[0] = 0;
+      return true;
+    case 0x1035: {  // SETICONSPACING, returns previous packed
+      *result = (i64)(u32)((u16)s.icon_spacing_x |
+                           ((u32)(u16)s.icon_spacing_y << 16));
+      s.icon_spacing_x = (i32)(i16)(lp & 0xFFFF);
+      s.icon_spacing_y = (i32)(i16)((lp >> 16) & 0xFFFF);
+      return true;
+    }
+    case 0x1036: {  // SETEXTENDEDLISTVIEWSTYLE (wp = mask, lp = style)
+      const u32 prev = s.ex_style;
+      const u32 mask = wp ? (u32)wp : 0xFFFFFFFFu;
+      s.ex_style = (s.ex_style & ~mask) | ((u32)lp & mask);
+      *result = prev;
+      return true;
+    }
+    case 0x1037: *result = s.ex_style; return true;
+    case 0x103A: {  // SETCOLUMNORDERARRAY (wp = count, lp = int*)
+      const i32 n = (i32)wp;
+      if (!p || n != (int)s.cols.size()) return true;
+      std::vector<i32> order;
+      std::vector<int> seen(s.cols.size(), 0);
+      for (i32 i = 0; i < n; ++i) {
+        const i32 o = rdi32(p, i * 4);
+        if (o < 0 || o >= n || seen[(size_t)o]) return true;  // not a permutation
+        seen[(size_t)o] = 1;
+        order.push_back(o);
+      }
+      s.col_order = std::move(order);
+      lv_fix_col_order(s);
+      bump();
+      *result = 1;
+      return true;
+    }
+    case 0x103B: {  // GETCOLUMNORDERARRAY
+      const i32 n = (i32)wp;
+      if (!pw || n < 0) return true;
+      lv_fix_col_order(s);
+      for (i32 i = 0; i < n && i < (int)s.col_order.size(); ++i)
+        wri32(pw, i * 4, s.col_order[(size_t)i]);
+      *result = 1;
+      return true;
+    }
+    case 0x103C: {  // SETHOTITEM, returns previous
+      const i32 prev = s.hot;
+      const i32 idx = (i32)wp;
+      s.hot = (idx >= -1 && idx < count) ? idx : prev;
+      *result = prev;
+      return true;
+    }
+    case 0x103D: *result = s.hot; return true;  // GETHOTITEM
+    case 0x103E: {                              // SETHOTCURSOR
+      const u64 prev = s.hot_cursor;
+      s.hot_cursor = wp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x103F: *result = (i64)s.hot_cursor; return true;
+    case 0x1040:  // APPROXIMATEVIEWRECT: no geometry
+      if (pw) memset(pw, 0, 16);
+      log_unhandled(K_LISTVIEW, msg);
+      return true;
+    case 0x1041: {  // SETWORKAREAS (wp = count, lp = RECT*)
+      const i32 n = (i32)wp;
+      if (!p || n < 0 || n > 16) return true;
+      s.work_areas.clear();
+      for (i32 i = 0; i < n * 4; ++i) s.work_areas.push_back(rdi32(p, i * 4));
+      *result = 1;
+      return true;
+    }
+    case 0x1047: {  // SETHOVERTIME, returns previous
+      const u32 prev = s.hover;
+      s.hover = (u32)wp;
+      *result = (i64)(i32)prev;
+      return true;
+    }
+    case 0x1048: *result = (i64)(i32)s.hover; return true;  // GETHOVERTIME
+    case 0x1046: {  // GETWORKAREAS
+      const i32 n = (i32)wp;
+      if (!pw || n < 0) return true;
+      const int have = (int)s.work_areas.size() / 4;
+      for (i32 i = 0; i < n && i < have; ++i)
+        for (int j = 0; j < 4; ++j)
+          wri32(pw, (i * 4 + j) * 4, s.work_areas[(size_t)(i * 4 + j)]);
+      *result = 1;
+      return true;
+    }
+    case 0x1049: {  // GETNUMBEROFWORKAREAS (lp = UINT*)
+      if (pw) wr32(pw, 0, (u32)(s.work_areas.size() / 4));
+      *result = 1;
+      return true;
+    }
+    case 0x1042: *result = s.sel_mark; return true;  // GETSELECTIONMARK
+    case 0x1043: {                                   // SETSELECTIONMARK
+      const i32 prev = s.sel_mark;
+      const i32 idx = (i32)wp;
+      s.sel_mark = (idx >= -1 && idx < count) ? idx : prev;
+      *result = prev;
+      return true;
+    }
+    case 0x104A: {  // SETTOOLTIPS, returns previous
+      const u64 prev = s.tooltips;
+      s.tooltips = wp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x104E: *result = (i64)s.tooltips; return true;  // GETTOOLTIPS
+    case 0x1044: case 0x108A: {  // SETBKIMAGEA/W (LVBKIMAGE x64 below)
+      if (!p) return true;
+      // ulFlags@0 hbm@8 pszImage@16 cchImageMax@24 xOffsetPercent@28
+      // yOffsetPercent@32
+      s.bkimg_flags = rd32(p, 0);
+      s.bkimg_hbm = rd64(p, 8);
+      bool cb = false;
+      s.bkimg_text = read_text((const void*)(uintptr_t)rd64(p, 16),
+                               msg == 0x108A, &cb);
+      s.bkimg_x = rdi32(p, 28);
+      s.bkimg_y = rdi32(p, 32);
+      *result = 1;
+      return true;
+    }
+    case 0x1045: case 0x108B: {  // GETBKIMAGEA/W
+      if (!pw) return true;
+      wr32(pw, 0, s.bkimg_flags);
+      wr64(pw, 8, s.bkimg_hbm);
+      if (rd64(p, 16))
+        write_text(s.bkimg_text, (void*)(uintptr_t)rd64(p, 16), rdi32(p, 24),
+                   msg == 0x108B);
+      wri32(pw, 28, s.bkimg_x);
+      wri32(pw, 32, s.bkimg_y);
+      *result = 1;
+      return true;
+    }
+    case 0x108C: s.selected_col = (i32)wp; return true;  // SETSELECTEDCOLUMN
+    case 0x10AE: *result = s.selected_col; return true;  // GETSELECTEDCOLUMN
+    case 0x108E: {                                       // SETVIEW
+      if ((i32)wp < 0 || (i32)wp > 4) { *result = -1; return true; }
+      s.view = (i32)wp;
+      *result = 1;
+      return true;
+    }
+    case 0x108F: *result = s.view; return true;  // GETVIEW
+    case 0x1098: *result = 0; return true;       // GETGROUPCOUNT: none stored
+    case 0x109D: {                               // ENABLEGROUPVIEW
+      *result = wp ? -1 : 0;  // enabling groups is parked, disabling is real
+      if (wp) log_unhandled(K_LISTVIEW, msg);
+      return true;
+    }
+    case 0x10A1: return true;  // HASGROUP: FALSE, no groups exist
+    case 0x10AF: return true;  // ISGROUPVIEWENABLED: FALSE
+    case 0x10AA: case 0x10AB: {  // SET/GETINSERTMARKCOLOR
+      if (msg == 0x10AA) {
+        const u32 prev = s.insertmark_color;
+        s.insertmark_color = (u32)wp;
+        *result = (i64)(i32)prev;
+      } else {
+        *result = (i64)(i32)s.insertmark_color;
+      }
+      return true;
+    }
+    case 0x10B1: case 0x10B0: {  // SET/GETOUTLINECOLOR
+      if (msg == 0x10B1) {
+        const u32 prev = s.outline;
+        s.outline = (u32)wp;
+        *result = (i64)(i32)prev;
+      } else {
+        *result = (i64)(i32)s.outline;
+      }
+      return true;
+    }
+    case 0x10B4: {  // MAPINDEXTOID
+      const i32 idx = (i32)wp;
+      if (idx < 0 || idx >= count) { *result = -1; return true; }
+      *result = s.items[(size_t)idx].id;
+      return true;
+    }
+    case 0x10B5: {  // MAPIDTOINDEX
+      *result = -1;
+      for (int i = 0; i < count; ++i)
+        if (s.items[(size_t)i].id == (u32)wp) { *result = i; break; }
+      return true;
+    }
+    case 0x10B6:  // ISITEMVISIBLE: all items visible in the state model
+      *result = ((i32)wp >= 0 && (i32)wp < count) ? 1 : 0;
+      return true;
+    default:
+      return false;  // groups/tile/insertmark/etc: named by log_unhandled
+  }
+}
+
+typedef int (TRT_GUEST_ABI * lv_compare_fn)(i64, i64, i64);
+
+// LVM_SORTITEMS(EX) outside g_mu: snapshot, guest comparator, replace
+// only if nothing mutated the control during the callbacks.
+i64 lv_sort(u64 hwnd, void* fn, i64 param, bool ex) {
+  std::vector<lv_item> items;
+  u64 generation = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    lv_state* s = get_lv_locked(hwnd, 0, false);
+    if (!s) return 0;
+    items = s->items;
+    generation = s->generation;
+  }
+  std::vector<size_t> order(items.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  auto* cmp = (lv_compare_fn)fn;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    const i64 x = ex ? (i64)a : items[a].lparam;
+    const i64 y = ex ? (i64)b : items[b].lparam;
+    return cmp(x, y, param) < 0;
+  });
+  std::lock_guard<std::mutex> lk(g_mu);
+  lv_state* s = get_lv_locked(hwnd, 0, false);
+  if (!s || s->generation != generation || s->items.size() != items.size()) {
+    log_line("comctl32: SysListView32 sort aborted, control mutated "
+             "during comparator callbacks");
+    return 0;
+  }
+  std::vector<lv_item> sorted;
+  sorted.reserve(items.size());
+  for (size_t i : order) sorted.push_back(std::move(items[i]));
+  s->items = std::move(sorted);
+  ++s->generation;
+  return 1;
+}
+
+// Push LV columns into the header child (HDM_*), outside g_mu. Direct
+// header edits by the guest are not pulled back (parked drift, named in
+// the log on first sync).
+void lv_sync_header(u64 hwnd) {
+  std::vector<lv_col> cols;
+  u64 header = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    lv_state* s = get_lv_locked(hwnd, 0, false);
+    if (!s || !s->header) return;
+    cols = s->cols;
+    header = s->header;
+  }
+  void* hh = (void*)(uintptr_t)header;
+  i64 n = trt_SendMessageW(hh, 0x1200, 0, 0);  // HDM_GETITEMCOUNT
+  while (n-- > 0) trt_SendMessageW(hh, 0x1202, 0, 0);  // HDM_DELETEITEM 0
+  for (int i = 0; i < (int)cols.size(); ++i) {
+    // HDITEMW x64: mask@0 cxy@4 pszText@8 hbm@16 cchTextMax@24 fmt@28
+    // lParam@32 iImage@40 iOrder@44
+    u8 buf[56];
+    memset(buf, 0, sizeof(buf));
+    u16 text[256] = {};
+    write_text(cols[(size_t)i].text, text, 256, true);
+    wr32(buf, 0, 0x0001u | 0x0002u | 0x0004u | 0x0020u);  // WIDTH|TEXT|FORMAT|IMAGE
+    wri32(buf, 4, cols[(size_t)i].cx >= 0 ? cols[(size_t)i].cx : 0);
+    wr64(buf, 8, (u64)(uintptr_t)text);
+    wri32(buf, 24, 256);
+    wr32(buf, 28, (cols[(size_t)i].fmt & 0x3u) | 0x4000u |
+                      (cols[(size_t)i].fmt & 0x800u));  // HDF_STRING|HDF_IMAGE
+    wri32(buf, 40, cols[(size_t)i].image);
+    trt_SendMessageW(hh, 0x120A, (u64)i, (i64)(uintptr_t)buf);  // INSERTITEMW
+  }
+}
+
+// LVM_GETHEADER outside g_mu: create the real SysHeader32 child once.
+i64 lv_ensure_header(u64 hwnd) {
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    lv_state* s = get_lv_locked(hwnd, 0, false);
+    if (!s) return 0;
+    if (s->header) return (i64)s->header;
+  }
+  u16 wcls[32] = {};
+  copy_a(wcls, 32, "SysHeader32");
+  void* hh = trt_CreateWindowExW(0, wcls, nullptr, 0x50000000u, 0, 0, 0, 0,
+                                 (void*)(uintptr_t)hwnd, nullptr, nullptr,
+                                 nullptr);
+  if (!hh) {
+    log_line("comctl32: SysListView32 header child creation failed -> NULL");
+    return 0;
+  }
+  u64 existing = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    lv_state* s = get_lv_locked(hwnd, 0, false);
+    if (s && !s->header) {
+      s->header = (u64)(uintptr_t)hh;
+      existing = s->header;
+    } else if (s) {
+      existing = s->header;
+    }
+  }
+  if (existing != (u64)(uintptr_t)hh) {
+    trt_DestroyWindow(hh);  // lost a race or the listview died meanwhile
+    return (i64)existing;
+  }
+  log_line("comctl32: SysListView32 header child created; columns sync "
+           "listview->header, direct header edits are not pulled back");
+  lv_sync_header(hwnd);
+  return (i64)(uintptr_t)hh;
+}
+
+
+// ---- TreeView state --------------------------------------------------------
+// TVITEMW/A x64: mask@0 hItem@8 state@16 stateMask@20 pszText@24
+// cchTextMax@32 iImage@36 iSelectedImage@40 cChildren@44 lParam@48
+// (TVITEMEX adds iIntegral@56 uStateEx@60 hwnd@64 iExpandedImage@72).
+// TVINSERTSTRUCTW/A x64: hParent@0 hInsertAfter@8 item@16.
+// HTREEITEM handles are opaque, monotonic, never reused (global counter),
+// so a stale handle fails lookup instead of aliasing a new node.
+// Sibling order is an explicit order key per node; traversal is DFS in
+// sibling order, visibility respects TVIS_EXPANDED on ancestors.
+struct tv_node {
+  u64 id = 0;
+  u64 parent = 0;  // 0 = root level
+  i64 order = 0;   // sibling order key
+  ustr text;
+  bool text_callback = false;
+  u32 state = 0;
+  u32 state_ex = 0;
+  i32 image = -2;           // I_IMAGENONE
+  i32 sel_image = -2;
+  i32 expanded_image = -2;
+  i32 children_flag = 0;    // cChildren as set (1 = has/claims children,
+                            // -1 = I_CHILDRENCALLBACK)
+  i64 lparam = 0;
+  i32 integral = 1;
+};
+struct tv_state {
+  u64 hwnd = 0;
+  std::vector<tv_node> nodes;
+  u64 caret = 0;
+  u64 drophilite = 0;
+  u64 first_visible = 0;
+  u64 hot = 0;
+  u64 insert_mark = 0;
+  bool insert_mark_after = false;
+  i32 indent = 19;
+  i32 item_height = 16;
+  u64 imagelist[3] = {};  // TVSIL_NORMAL(0) / STATE(2)
+  u64 tooltips = 0;
+  u32 bk = 0xFFFFFFFFu;          // CLR_NONE = default
+  u32 text_color = 0xFFFFFFFFu;  // CLR_NONE = default (documented for TV)
+  u32 line_color = 0xFFFFFFFFu;
+  u32 insertmark_color = 0xFFFFFFFFu;
+  u32 ex_style = 0;
+  u32 scroll_time = 100;
+  u32 border_flags = 0;
+  i32 autoscroll_rate = 0, autoscroll_period = 0;
+  u64 generation = 1;
+};
+std::vector<tv_state> g_tv_states;
+u64 g_tv_next_handle = 1;
+
+tv_state* get_tv_locked(u64 hwnd, bool create) {
+  for (auto& s : g_tv_states)
+    if (s.hwnd == hwnd) return &s;
+  if (!create) return nullptr;
+  tv_state s;
+  s.hwnd = hwnd;
+  g_tv_states.push_back(std::move(s));
+  return &g_tv_states.back();
+}
+
+tv_node* tv_find(tv_state& s, u64 id) {
+  if (!id) return nullptr;
+  for (auto& n : s.nodes)
+    if (n.id == id) return &n;
+  return nullptr;
+}
+
+// Child ids of parent (0 = roots) in sibling order.
+std::vector<u64> tv_children(const tv_state& s, u64 parent) {
+  std::vector<const tv_node*> kids;
+  for (const auto& n : s.nodes)
+    if (n.parent == parent) kids.push_back(&n);
+  std::sort(kids.begin(), kids.end(),
+            [](const tv_node* a, const tv_node* b) { return a->order < b->order; });
+  std::vector<u64> out;
+  for (const tv_node* n : kids) out.push_back(n->id);
+  return out;
+}
+
+void tv_collect_dfs(const tv_state& s, u64 parent, bool visible_only,
+                    std::vector<u64>* out) {
+  for (u64 id : tv_children(s, parent)) {
+    out->push_back(id);
+    const tv_node* n = nullptr;
+    for (const auto& cand : s.nodes)
+      if (cand.id == id) n = &cand;
+    if (!n) continue;
+    if (!visible_only || (n->state & 0x0020u))  // TVIS_EXPANDED
+      tv_collect_dfs(s, id, visible_only, out);
+  }
+}
+
+bool tv_is_descendant(const tv_state& s, u64 id, u64 ancestor) {
+  u64 cur = id;
+  while (cur) {
+    if (cur == ancestor) return true;
+    const tv_node* n = nullptr;
+    for (const auto& cand : s.nodes)
+      if (cand.id == cur) n = &cand;
+    cur = n ? n->parent : 0;
+  }
+  return false;
+}
+
+void tv_apply_item(tv_node& n, const u8* p, bool wide) {
+  const u32 mask = rd32(p, 0);
+  if (mask & 0x0001u) {  // TVIF_TEXT
+    bool cb = false;
+    n.text = read_text((const void*)(uintptr_t)rd64(p, 24), wide, &cb);
+    n.text_callback = cb;
+  }
+  if (mask & 0x0002u) n.image = rdi32(p, 36);        // TVIF_IMAGE
+  if (mask & 0x0020u) n.sel_image = rdi32(p, 40);    // TVIF_SELECTEDIMAGE
+  if (mask & 0x0040u) n.children_flag = rdi32(p, 44);  // TVIF_CHILDREN
+  if (mask & 0x0004u) n.lparam = rdi64(p, 48);       // TVIF_PARAM
+  if (mask & 0x0008u) {                              // TVIF_STATE
+    const u32 smask = rd32(p, 20);
+    n.state = (n.state & ~smask) | (rd32(p, 16) & smask);
+  }
+  if (mask & 0x0080u) n.integral = rdi32(p, 56);     // TVIF_INTEGRAL (EX)
+  if (mask & 0x0100u) n.state_ex = rd32(p, 60);      // TVIF_STATEEX (EX)
+  if (mask & 0x0200u) n.expanded_image = rdi32(p, 72);  // TVIF_EXPANDEDIMAGE
+}
+
+void tv_fill_item(const tv_state& s, const tv_node& n, u8* p, bool wide) {
+  const u32 mask = rd32(p, 0);
+  if (mask & 0x0010u) wr64(p, 8, n.id);  // TVIF_HANDLE
+  if (mask & 0x0001u) {                  // TVIF_TEXT
+    if (n.text_callback) {
+      wr64(p, 24, (u64)-1);  // LPSTR_TEXTCALLBACK round-trips
+    } else if (rd64(p, 24)) {
+      write_text(n.text, (void*)(uintptr_t)rd64(p, 24), rdi32(p, 32), wide);
+    }
+  }
+  if (mask & 0x0002u) wri32(p, 36, n.image);
+  if (mask & 0x0020u) wri32(p, 40, n.sel_image);
+  if (mask & 0x0040u) {  // TVIF_CHILDREN: claimed flag, raised by reality
+    const bool has = !tv_children(s, n.id).empty();
+    wri32(p, 44, n.children_flag == -1 ? -1
+                                       : (has && n.children_flag < 1
+                                              ? 1
+                                              : n.children_flag));
+  }
+  if (mask & 0x0004u) wr64(p, 48, (u64)n.lparam);
+  if (mask & 0x0008u) {
+    const u32 smask = rd32(p, 20);
+    wr32(p, 16, smask ? (n.state & smask) : n.state);
+  }
+  if (mask & 0x0080u) wri32(p, 56, n.integral);
+  if (mask & 0x0100u) wr32(p, 60, n.state_ex);
+  if (mask & 0x0200u) wri32(p, 72, n.expanded_image);
+}
+
+// Delete a subtree (or all when root_id == 0). Caller holds g_mu.
+void tv_delete_subtree(tv_state& s, u64 root_id) {
+  std::vector<u64> doomed;
+  if (root_id == 0) {
+    for (const auto& n : s.nodes) doomed.push_back(n.id);
+  } else {
+    doomed.push_back(root_id);
+    tv_collect_dfs(s, root_id, false, &doomed);
+  }
+  auto is_doomed = [&](u64 id) {
+    for (u64 d : doomed)
+      if (d == id) return true;
+    return false;
+  };
+  std::vector<tv_node> keep;
+  for (auto& n : s.nodes)
+    if (!is_doomed(n.id)) keep.push_back(std::move(n));
+  s.nodes = std::move(keep);
+  if (is_doomed(s.caret)) s.caret = 0;
+  if (is_doomed(s.drophilite)) s.drophilite = 0;
+  if (is_doomed(s.first_visible)) s.first_visible = 0;
+  if (is_doomed(s.hot)) s.hot = 0;
+  if (is_doomed(s.insert_mark)) s.insert_mark = 0;
+  ++s.generation;
+}
+
+// Sort children of parent by text (case-insensitive), optionally recursive.
+void tv_sort_text(tv_state& s, u64 parent, bool recursive) {
+  std::vector<u64> kids = tv_children(s, parent);
+  std::stable_sort(kids.begin(), kids.end(), [&](u64 a, u64 b) {
+    const tv_node* na = tv_find(s, a);
+    const tv_node* nb = tv_find(s, b);
+    return ustr_cmp_ci(na ? na->text : ustr(), nb ? nb->text : ustr()) < 0;
+  });
+  for (size_t i = 0; i < kids.size(); ++i)
+    if (tv_node* n = tv_find(s, kids[i])) n->order = (i64)i;
+  if (recursive)
+    for (u64 id : kids) tv_sort_text(s, id, true);
+}
+
+// TVM handler. Caller holds g_mu. Returns handled.
+bool tv_handle(u64 hwnd, u32 msg, u64 wp, i64 lp, i64* result, defer* d) {
+  tv_state& s = *get_tv_locked(hwnd, true);
+  const u8* p = (const u8*)(uintptr_t)lp;
+  u8* pw = (u8*)(uintptr_t)lp;
+  const u64 k_tvi_root = (u64)-0x10000ll;
+  const u64 k_tvi_first = (u64)-0xFFFFll;
+  const u64 k_tvi_last = (u64)-0xFFFell;
+  const u64 k_tvi_sort = (u64)-0xFFFDll;
+  switch (msg) {
+    case 0x1100: case 0x1132: {  // INSERTITEMA/W (lp = TVINSERTSTRUCT*)
+      if (!p || s.nodes.size() >= k_max_tv_nodes) return true;
+      u64 parent = rd64(p, 0);
+      const u64 after = rd64(p, 8);
+      if (parent == k_tvi_root || parent == 0) parent = 0;
+      else if (!tv_find(s, parent)) return true;
+      tv_node n;
+      n.id = 0x5456000000000000ull | (g_tv_next_handle++ & 0xFFFFFFFFull);
+      n.parent = parent;
+      tv_apply_item(n, p + 16, msg == 0x1132);
+      const std::vector<u64> kids = tv_children(s, parent);
+      if (after == k_tvi_first) {
+        n.order = kids.empty() ? 0 : tv_find(s, kids[0])->order - 1;
+      } else if (after == k_tvi_last || after == k_tvi_root || after == 0) {
+        n.order = kids.empty() ? 0 : tv_find(s, kids.back())->order + 1;
+      } else if (after == k_tvi_sort) {
+        n.order = kids.empty() ? 0 : tv_find(s, kids.back())->order + 1;
+        const u64 sorted_id = n.id;
+        s.nodes.push_back(std::move(n));
+        tv_sort_text(s, parent, false);
+        ++s.generation;
+        *result = (i64)sorted_id;
+        return true;
+      } else {
+        tv_node* anchor = tv_find(s, after);
+        if (!anchor || anchor->parent != parent) return true;
+        n.order = anchor->order + 1;
+        for (auto& sib : s.nodes)
+          if (sib.parent == parent && sib.order >= n.order) ++sib.order;
+      }
+      const u64 new_id = n.id;
+      s.nodes.push_back(std::move(n));
+      ++s.generation;
+      *result = (i64)new_id;
+      return true;
+    }
+    case 0x1101: {  // DELETEITEM (lp = node, TVI_ROOT = all)
+      const u64 id = (u64)lp;
+      if (id == k_tvi_root) {
+        tv_delete_subtree(s, 0);
+        *result = 1;
+      } else if (tv_find(s, id)) {
+        tv_delete_subtree(s, id);
+        *result = 1;
+      }
+      return true;
+    }
+    case 0x1102: {  // EXPAND (wp = TVE_*, lp = node)
+      tv_node* n = tv_find(s, (u64)lp);
+      if (!n) return true;
+      const u32 code = (u32)wp;
+      const bool expanded = (n->state & 0x0020u) != 0;  // TVIS_EXPANDED
+      // TVE_COLLAPSE=1, TVE_EXPAND=2, TVE_TOGGLE=3 (both bits).
+      const bool want_expand =
+          (code & 0x0003u) == 0x0003u ? !expanded : (code & 0x0002u) != 0;
+      if (want_expand) {
+        n->state |= 0x0020u | 0x0040u;                  // EXPANDED|EXPANDEDONCE
+        if (code & 0x4000u) n->state |= 0x0080u;        // EXPANDPARTIAL
+      } else if (code & 0x0003u) {                      // collapse/toggle off
+        n->state &= ~(0x0020u | 0x0080u);
+        if (code & 0x8000u) {  // TVE_COLLAPSERESET: children are removed
+          n->state &= ~0x0040u;
+          const u64 id = n->id;
+          std::vector<u64> kids = tv_children(s, id);
+          for (u64 kid : kids) tv_delete_subtree(s, kid);
+        }
+      }
+      ++s.generation;
+      *result = 1;
+      return true;
+    }
+    case 0x1104:  // GETITEMRECT: no geometry (item handle rides in RECT.left)
+      if (pw) memset(pw, 0, 16);
+      log_unhandled(K_TREEVIEW, msg);
+      return true;  // FALSE
+    case 0x1105: *result = (i64)s.nodes.size(); return true;  // GETCOUNT
+    case 0x1106: *result = s.indent; return true;             // GETINDENT
+    case 0x1107:                                              // SETINDENT
+      s.indent = (i32)wp < 0 ? 0 : (i32)wp;
+      *result = 1;
+      return true;
+    case 0x1108:  // GETIMAGELIST (wp = TVSIL_*)
+      *result = wp < 3 ? (i64)s.imagelist[wp] : 0;
+      return true;
+    case 0x1109: {  // SETIMAGELIST, returns previous
+      if (wp >= 3) return true;
+      const u64 prev = s.imagelist[wp];
+      s.imagelist[wp] = (u64)lp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x110A: {  // GETNEXTITEM (wp = TVGN_*, lp = node)
+      const u64 id = (u64)lp;
+      std::vector<u64> visible;
+      tv_collect_dfs(s, 0, true, &visible);
+      auto visible_index = [&](u64 want) {
+        for (size_t i = 0; i < visible.size(); ++i)
+          if (visible[i] == want) return (int)i;
+        return -1;
+      };
+      switch (wp) {
+        case 0x0: {  // TVGN_ROOT
+          const std::vector<u64> roots = tv_children(s, 0);
+          *result = roots.empty() ? 0 : (i64)roots[0];
+          return true;
+        }
+        case 0x1: case 0x2: {  // NEXT/PREVIOUS sibling
+          tv_node* n = tv_find(s, id);
+          if (!n) return true;
+          const std::vector<u64> sibs = tv_children(s, n->parent);
+          for (size_t i = 0; i < sibs.size(); ++i) {
+            if (sibs[i] != id) continue;
+            const int j = wp == 0x1 ? (int)i + 1 : (int)i - 1;
+            if (j >= 0 && j < (int)sibs.size()) *result = (i64)sibs[(size_t)j];
+            return true;
+          }
+          return true;
+        }
+        case 0x3: {  // TVGN_PARENT
+          tv_node* n = tv_find(s, id);
+          *result = n ? (i64)n->parent : 0;
+          return true;
+        }
+        case 0x4: {  // TVGN_CHILD
+          if (!tv_find(s, id)) return true;
+          const std::vector<u64> kids = tv_children(s, id);
+          *result = kids.empty() ? 0 : (i64)kids[0];
+          return true;
+        }
+        case 0x5:  // TVGN_FIRSTVISIBLE
+          if (s.first_visible && visible_index(s.first_visible) >= 0)
+            *result = (i64)s.first_visible;
+          else
+            *result = visible.empty() ? 0 : (i64)visible[0];
+          return true;
+        case 0x6: case 0x7: {  // NEXTVISIBLE/PREVIOUSVISIBLE
+          const int i = visible_index(id);
+          if (i < 0) return true;
+          const int j = wp == 0x6 ? i + 1 : i - 1;
+          if (j >= 0 && j < (int)visible.size()) *result = (i64)visible[(size_t)j];
+          return true;
+        }
+        case 0x8: *result = (i64)s.drophilite; return true;  // DROPHILITE
+        case 0x9: *result = (i64)s.caret; return true;       // CARET
+        case 0xA:  // LASTVISIBLE
+          *result = visible.empty() ? 0 : (i64)visible.back();
+          return true;
+        case 0xB: {  // NEXTSELECTED (DFS order, after lp)
+          std::vector<u64> all;
+          tv_collect_dfs(s, 0, false, &all);
+          bool past = id == 0;
+          for (u64 cand : all) {
+            if (!past) {
+              if (cand == id) past = true;
+              continue;
+            }
+            tv_node* n = tv_find(s, cand);
+            if (n && (n->state & 0x0002u)) { *result = (i64)cand; return true; }
+          }
+          return true;
+        }
+        default:
+          return true;
+      }
+    }
+    case 0x110B: {  // SELECTITEM (wp = TVGN_*, lp = node or 0)
+      const u64 id = (u64)lp;
+      if (id && !tv_find(s, id)) return true;
+      if (wp == 0x9) {  // TVGN_CARET
+        for (auto& n : s.nodes) n.state &= ~0x0002u;  // TVIS_SELECTED
+        s.caret = id;
+        if (tv_node* n = tv_find(s, id)) n->state |= 0x0002u;
+        ++s.generation;
+        *result = 1;
+      } else if (wp == 0x8) {  // TVGN_DROPHILITE
+        for (auto& n : s.nodes) n.state &= ~0x0008u;  // TVIS_DROPHILITED
+        s.drophilite = id;
+        if (tv_node* n = tv_find(s, id)) n->state |= 0x0008u;
+        ++s.generation;
+        *result = 1;
+      } else if (wp == 0x5) {  // TVGN_FIRSTVISIBLE: scroll anchor
+        s.first_visible = id;
+        *result = 1;
+      }
+      return true;
+    }
+    case 0x110C: case 0x113E: {  // GETITEMA/W (lp = TVITEM*, hItem inside)
+      if (!p) return true;
+      tv_node* n = tv_find(s, rd64(p, 8));
+      if (!n) return true;
+      tv_fill_item(s, *n, pw, msg == 0x113E);
+      *result = 1;
+      return true;
+    }
+    case 0x110D: case 0x113F: {  // SETITEMA/W
+      if (!p) return true;
+      tv_node* n = tv_find(s, rd64(p, 8));
+      if (!n) return true;
+      tv_apply_item(*n, p, msg == 0x113F);
+      // Keep caret/selection coherent when TVIS_SELECTED is set directly.
+      if ((rd32(p, 0) & 0x0008u) && (rd32(p, 20) & 0x0002u) &&
+          (n->state & 0x0002u))
+        s.caret = n->id;
+      ++s.generation;
+      *result = 1;
+      return true;
+    }
+    case 0x110E: case 0x1141:  // EDITLABELA/W: no edit session exists
+      log_unhandled(K_TREEVIEW, msg);
+      return true;  // NULL edit control
+    case 0x110F: return true;  // GETEDITCONTROL: NULL, none exists
+    case 0x1110: {             // GETVISIBLECOUNT
+      std::vector<u64> visible;
+      tv_collect_dfs(s, 0, true, &visible);
+      *result = (i64)visible.size();
+      return true;
+    }
+    case 0x1111: {  // HITTEST: nothing rendered
+      if (pw) {
+        // TVHITTESTINFO x64: pt@0 flags@8 hItem@16
+        wr32(pw, 8, 0x0001u);  // TVHT_NOWHERE
+        wr64(pw, 16, 0);
+      }
+      return true;  // NULL item
+    }
+    case 0x1112: return true;  // CREATEDRAGIMAGE: NULL, no image exists
+    case 0x1113: {             // SORTCHILDREN (wp = recursive, lp = parent)
+      u64 parent = (u64)lp;
+      if (parent == k_tvi_root) parent = 0;
+      if (parent && !tv_find(s, parent)) return true;
+      tv_sort_text(s, parent, wp != 0);
+      ++s.generation;
+      *result = 1;
+      return true;
+    }
+    case 0x1114: {  // ENSUREVISIBLE: expand ancestors, anchor scroll there
+      tv_node* n = tv_find(s, (u64)lp);
+      if (!n) return true;
+      u64 cur = n->parent;
+      while (cur) {
+        tv_node* anc = tv_find(s, cur);
+        if (!anc) break;
+        anc->state |= 0x0020u | 0x0040u;
+        cur = anc->parent;
+      }
+      s.first_visible = n->id;
+      ++s.generation;
+      *result = 1;
+      return true;
+    }
+    case 0x1115: {  // SORTCHILDRENCB (lp = TVSORTCB*): guest comparator
+      if (!p || !rd64(p, 8)) return true;
+      u64 parent = rd64(p, 0);
+      if (parent == k_tvi_root) parent = 0;
+      if (parent && !tv_find(s, parent)) return true;
+      d->type = 2;
+      d->fn = (void*)(uintptr_t)rd64(p, 8);
+      d->param = rdi64(p, 16);
+      d->node = parent;
+      return true;  // result set by tv_sort_cb outside the lock
+    }
+    case 0x1116: return true;  // ENDEDITLABELNOW: FALSE, no edit session
+    case 0x1117: case 0x1140:  // GETISEARCHSTRINGA/W: no search string
+      if (pw) pw[0] = 0;
+      return true;
+    case 0x1118: {  // SETTOOLTIPS, returns previous
+      const u64 prev = s.tooltips;
+      s.tooltips = wp;
+      *result = (i64)prev;
+      return true;
+    }
+    case 0x1119: *result = (i64)s.tooltips; return true;  // GETTOOLTIPS
+    case 0x111A: {                                        // SETINSERTMARK
+      const u64 id = (u64)lp;
+      if (id && !tv_find(s, id)) return true;
+      s.insert_mark = id;
+      s.insert_mark_after = wp != 0;
+      *result = 1;
+      return true;
+    }
+    case 0x111B: {  // SETITEMHEIGHT, returns previous
+      const i32 prev = s.item_height;
+      s.item_height = (i32)lp < 0 ? 16 : (i32)lp;  // -1 = default height
+      *result = prev;
+      return true;
+    }
+    case 0x111C: *result = s.item_height; return true;  // GETITEMHEIGHT
+    case 0x111D: {                                      // SETBKCOLOR
+      const u32 prev = s.bk;
+      s.bk = (u32)lp;
+      *result = (i64)(i32)prev;
+      return true;
+    }
+    case 0x111E: {  // SETTEXTCOLOR
+      const u32 prev = s.text_color;
+      s.text_color = (u32)lp;
+      *result = (i64)(i32)prev;
+      return true;
+    }
+    case 0x111F: *result = (i64)(i32)s.bk; return true;          // GETBKCOLOR
+    case 0x1120: *result = (i64)(i32)s.text_color; return true;  // GETTEXTCOLOR
+    case 0x1121: {                                               // SETSCROLLTIME
+      const u32 prev = s.scroll_time;
+      s.scroll_time = (u32)wp;
+      *result = prev;
+      return true;
+    }
+    case 0x1122: *result = s.scroll_time; return true;  // GETSCROLLTIME
+    case 0x1123: {                                      // SETBORDER (flags)
+      const u32 prev = s.border_flags;
+      s.border_flags = (u32)wp;
+      *result = prev;
+      return true;
+    }
+    case 0x1125: {  // SETINSERTMARKCOLOR
+      const u32 prev = s.insertmark_color;
+      s.insertmark_color = (u32)lp;
+      *result = (i64)(i32)prev;
+      return true;
+    }
+    case 0x1126: *result = (i64)(i32)s.insertmark_color; return true;
+    case 0x1127: {  // GETITEMSTATE (wp = node, lp = mask)
+      tv_node* n = tv_find(s, wp);
+      if (n) *result = n->state & (u32)lp;
+      return true;
+    }
+    case 0x1128: {  // SETLINECOLOR
+      const u32 prev = s.line_color;
+      s.line_color = (u32)lp;
+      *result = (i64)(i32)prev;
+      return true;
+    }
+    case 0x1129: *result = (i64)(i32)s.line_color; return true;
+    case 0x112A: {  // MAPACCIDTOHTREEITEM (wp = 1-based DFS index)
+      std::vector<u64> all;
+      tv_collect_dfs(s, 0, false, &all);
+      if (wp >= 1 && wp <= all.size()) *result = (i64)all[wp - 1];
+      return true;
+    }
+    case 0x112B: {  // MAPHTREEITEMTOACCID (wp = node)
+      std::vector<u64> all;
+      tv_collect_dfs(s, 0, false, &all);
+      for (size_t i = 0; i < all.size(); ++i)
+        if (all[i] == wp) { *result = (i64)i + 1; break; }
+      return true;
+    }
+    case 0x112C: {  // SETEXTENDEDSTYLE (wp = mask, lp = style)
+      const u32 prev = s.ex_style;
+      const u32 mask = wp ? (u32)wp : 0xFFFFFFFFu;
+      s.ex_style = (s.ex_style & ~mask) | ((u32)lp & mask);
+      *result = prev;
+      return true;
+    }
+    case 0x112D: *result = s.ex_style; return true;  // GETEXTENDEDSTYLE
+    case 0x113A: {                                   // SETHOT (lp = node)
+      const u64 id = (u64)lp;
+      if (id && !tv_find(s, id)) return true;
+      s.hot = id;
+      *result = 1;
+      return true;
+    }
+    case 0x113B:  // SETAUTOSCROLLINFO (wp = rate, lp = period)
+      s.autoscroll_rate = (i32)wp;
+      s.autoscroll_period = (i32)lp;
+      return true;
+    case 0x1146: {  // GETSELECTEDCOUNT
+      int n = 0;
+      for (const auto& node : s.nodes)
+        if (node.state & 0x0002u) ++n;
+      *result = n;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+typedef int (TRT_GUEST_ABI * tv_compare_fn)(i64, i64, i64);
+
+// TVM_SORTCHILDRENCB outside g_mu, same snapshot/generation rule as LV.
+i64 tv_sort_cb(u64 hwnd, u64 parent, void* fn, i64 param) {
+  std::vector<u64> kids;
+  std::vector<i64> lparams;
+  u64 generation = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    tv_state* s = get_tv_locked(hwnd, false);
+    if (!s) return 0;
+    kids = tv_children(*s, parent);
+    for (u64 id : kids) {
+      tv_node* n = tv_find(*s, id);
+      lparams.push_back(n ? n->lparam : 0);
+    }
+    generation = s->generation;
+  }
+  std::vector<size_t> order(kids.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  auto* cmp = (tv_compare_fn)fn;
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return cmp(lparams[a], lparams[b], param) < 0;
+  });
+  std::lock_guard<std::mutex> lk(g_mu);
+  tv_state* s = get_tv_locked(hwnd, false);
+  if (!s || s->generation != generation) {
+    log_line("comctl32: SysTreeView32 sort aborted, control mutated "
+             "during comparator callbacks");
+    return 0;
+  }
+  for (size_t i = 0; i < order.size(); ++i)
+    if (tv_node* n = tv_find(*s, kids[order[i]])) n->order = (i64)i;
+  ++s->generation;
+  return 1;
+}
+
+// Drop LV/TV state for a destroyed window. Called from forget_locked.
+void forget_lv_tv_locked(u64 hwnd) {
+  for (size_t i = 0; i < g_lv_states.size(); ++i)
+    if (g_lv_states[i].hwnd == hwnd) {
+      g_lv_states.erase(g_lv_states.begin() + (int)i);
+      break;
+    }
+  for (size_t i = 0; i < g_tv_states.size(); ++i)
+    if (g_tv_states[i].hwnd == hwnd) {
+      g_tv_states.erase(g_tv_states.begin() + (int)i);
+      break;
+    }
+}
+
+}  // extern "C++" slice 4b
 }  // namespace ctl
 
 // The control state proc. Also the GWL_WNDPROC value control windows are
@@ -1302,6 +2898,13 @@ i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd_v, u32 msg, u64 wp,
   i32 buddy_pos = 0;
   i64 result = 0;
   bool handled = true;
+  ctl::defer defer_state;
+  // Window style (LVS_OWNERDATA/view) read before g_mu: the gap TU slot
+  // table has its own lock and must not be entered under ours.
+  const u32 ctl_style =
+      (k == ctl::K_LISTVIEW || k == ctl::K_TREEVIEW)
+          ? (u32)trt_GetWindowLongPtrW(hwnd, -16 /*GWL_STYLE*/)
+          : 0;
   {
     std::lock_guard<std::mutex> lk(ctl::g_mu);
     ctl::control* cp = ctl::get_locked(hwnd, k);
@@ -1314,6 +2917,11 @@ i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd_v, u32 msg, u64 wp,
       case 0x2001: {  // CCM_SETBKCOLOR
         const u32 prev = c.bk_color;
         c.bk_color = (u32)wp;
+        // Keep the LV/TV background store in sync with the common one.
+        if (k == ctl::K_LISTVIEW)
+          ctl::get_lv_locked(hwnd, ctl_style, true)->bk = (u32)wp;
+        if (k == ctl::K_TREEVIEW)
+          ctl::get_tv_locked(hwnd, true)->bk = (u32)wp;
         result = (i64)(i32)prev;
         break;
       }
@@ -1840,9 +3448,25 @@ i64 TRT_GUEST_ABI trt_comctl_control_proc(void* hwnd_v, u32 msg, u64 wp,
           case 0x0403: c.hotkey_rules = (u32)wp; break;  // HKM_SETRULES
           default: handled = false; break;
         }
+      } else if (k == ctl::K_LISTVIEW) {
+        handled = ctl::lv_handle(hwnd, ctl_style, msg, wp, lp, &result,
+                                 &defer_state);
+      } else if (k == ctl::K_TREEVIEW) {
+        handled = ctl::tv_handle(hwnd, msg, wp, lp, &result, &defer_state);
       }
     }
   }
+  // Deferred slice-4b work runs without g_mu: guest sort comparators may
+  // SendMessage the control, and header-child creation dispatches
+  // WM_CREATE back into this proc.
+  if (defer_state.need_header) result = ctl::lv_ensure_header(hwnd);
+  else if (defer_state.sync_header) ctl::lv_sync_header(hwnd);
+  if (defer_state.type == 1)
+    result = ctl::lv_sort(hwnd, defer_state.fn, defer_state.param,
+                          defer_state.ex);
+  else if (defer_state.type == 2)
+    result = ctl::tv_sort_cb(hwnd, defer_state.node, defer_state.fn,
+                             defer_state.param);
   if (buddy_to_update) {
     // UDM_SETPOS writes the buddy edit text on Windows; do the same
     // through the title record so GetWindowText on the buddy agrees.
