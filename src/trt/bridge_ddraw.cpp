@@ -34,6 +34,15 @@
 // over a backbuffer's). SetEntries never presents by itself; the new
 // colors appear on the next Flip/Unlock upload, like real hardware
 // scanout of a changed DAC palette but without inventing a frame.
+// Blt (R16 slice 3): dst/src rects with nearest-neighbor stretch,
+// KEYSRC/KEYDEST against stored SetColorKey state plus DDBLTFX
+// overrides, mirror L/R + U/D, COLORFILL into the dst rect with
+// dwFillColor read at the ABI-correct DDBLTFX offset (x64 +104,
+// x86 +80, chosen by dwSize), clipper cliplist intersection, BltFast
+// src rect + SRCCOLORKEY/DESTCOLORKEY + negative/partial clipping,
+// and format conversion 8/16(555+565 by masks)/24/32 both ways.
+// Unsupported ROP/alpha/z/rotation flags are named DDERR_UNSUPPORTED,
+// never a silent plain copy.
 #include "bridge_ddraw.h"
 #include "bridge_d3d9.h"
 #include "telemetry_present.h"
@@ -89,7 +98,63 @@ constexpr u32 DDPCAPS_ALPHA_ = 0x00000400;
 constexpr u32 DDPCAPS_KNOWN_ = 0x000007FF;
 constexpr u32 DDPF_PALETTEINDEXED8_ = 0x00000020;
 constexpr u32 DDPF_RGB_ = 0x00000040;
-[[maybe_unused]] constexpr int DDERR_UNSUPPORTED_ = (int)0x80004025;
+constexpr int DDERR_UNSUPPORTED_ = (int)0x80004025;  // DDERR_UNSUPPORTED
+// DDBLT flags (ddraw.h).
+constexpr u32 DDBLT_ALPHADEST_ = 0x00000001;
+constexpr u32 DDBLT_ALPHADESTCONSTOVERRIDE_ = 0x00000002;
+constexpr u32 DDBLT_ALPHADESTNEG_ = 0x00000004;
+constexpr u32 DDBLT_ALPHADESTSURFACEOVERRIDE_ = 0x00000008;
+constexpr u32 DDBLT_ALPHAEDGEBLEND_ = 0x00000010;
+constexpr u32 DDBLT_ALPHASRC_ = 0x00000020;
+constexpr u32 DDBLT_ALPHASRCCONSTOVERRIDE_ = 0x00000040;
+constexpr u32 DDBLT_ALPHASRCNEG_ = 0x00000080;
+constexpr u32 DDBLT_ALPHASRCSURFACEOVERRIDE_ = 0x00000100;
+constexpr u32 DDBLT_COLORFILL_ = 0x00000400;
+constexpr u32 DDBLT_DDFX_ = 0x00000800;
+constexpr u32 DDBLT_DDROPS_ = 0x00001000;
+constexpr u32 DDBLT_KEYDEST_ = 0x00002000;
+constexpr u32 DDBLT_KEYDESTOVERRIDE_ = 0x00004000;
+constexpr u32 DDBLT_KEYSRC_ = 0x00008000;
+constexpr u32 DDBLT_KEYSRCOVERRIDE_ = 0x00010000;
+constexpr u32 DDBLT_ROP_ = 0x00020000;
+constexpr u32 DDBLT_ROTATIONANGLE_ = 0x00040000;
+constexpr u32 DDBLT_ZBUFFER_ = 0x00080000;
+constexpr u32 DDBLT_ZBUFFERDESTCONSTOVERRIDE_ = 0x00100000;
+constexpr u32 DDBLT_ZBUFFERDESTOVERRIDE_ = 0x00200000;
+constexpr u32 DDBLT_ZBUFFERSRCOVERRIDE_ = 0x00400000;
+constexpr u32 DDBLT_WAIT_ = 0x01000000;
+constexpr u32 DDBLT_DEPTHFILL_ = 0x02000000;
+constexpr u32 DDBLT_DONOTWAIT_ = 0x08000000;
+constexpr u32 DDBLT_UNSUPPORTED_ =
+    DDBLT_ALPHADEST_ | DDBLT_ALPHADESTCONSTOVERRIDE_ | DDBLT_ALPHADESTNEG_ |
+    DDBLT_ALPHADESTSURFACEOVERRIDE_ | DDBLT_ALPHAEDGEBLEND_ | DDBLT_ALPHASRC_ |
+    DDBLT_ALPHASRCCONSTOVERRIDE_ | DDBLT_ALPHASRCNEG_ |
+    DDBLT_ALPHASRCSURFACEOVERRIDE_ | DDBLT_DDROPS_ | DDBLT_ROTATIONANGLE_ |
+    DDBLT_ZBUFFER_ | DDBLT_ZBUFFERDESTCONSTOVERRIDE_ |
+    DDBLT_ZBUFFERDESTOVERRIDE_ | DDBLT_ZBUFFERSRCOVERRIDE_ | DDBLT_DEPTHFILL_;
+constexpr u32 DDBLT_KNOWN_ = DDBLT_UNSUPPORTED_ | DDBLT_COLORFILL_ |
+    DDBLT_DDFX_ | DDBLT_KEYDEST_ | DDBLT_KEYDESTOVERRIDE_ | DDBLT_KEYSRC_ |
+    DDBLT_KEYSRCOVERRIDE_ | DDBLT_ROP_ | DDBLT_WAIT_ | DDBLT_DONOTWAIT_;
+// DDBLTFX dwDDFX bits.
+[[maybe_unused]] constexpr u32 DDBLTFX_ARITHSTRETCHY_ = 0x00000001;
+constexpr u32 DDBLTFX_MIRRORLEFTRIGHT_ = 0x00000002;
+constexpr u32 DDBLTFX_MIRRORUPDOWN_ = 0x00000004;
+[[maybe_unused]] constexpr u32 DDBLTFX_NOTEARING_ = 0x00000008;
+constexpr u32 DDBLTFX_UNSUPPORTED_ = 0x00000010 | 0x00000020 | 0x00000040 |
+                                     0x00000080 | 0x00000100;  // rotate/z
+// DDBLTFAST flags.
+constexpr u32 DDBLTFAST_SRCCOLORKEY_ = 0x00000001;
+constexpr u32 DDBLTFAST_DESTCOLORKEY_ = 0x00000002;
+constexpr u32 DDBLTFAST_NOCOLORKEY_ = 0x00000008;
+constexpr u32 DDBLTFAST_WAIT_ = 0x00000010;
+constexpr u32 DDBLTFAST_DONOTWAIT_ = 0x00000020;
+// DDCKEY flags for SetColorKey/GetColorKey.
+constexpr u32 DDCKEY_COLORSPACE_ = 0x00000001;
+constexpr u32 DDCKEY_DESTBLT_ = 0x00000002;
+constexpr u32 DDCKEY_DESTOVERLAY_ = 0x00000004;
+constexpr u32 DDCKEY_SRCBLT_ = 0x00000008;
+constexpr u32 DDCKEY_SRCOVERLAY_ = 0x00000010;
+constexpr u32 SRCCOPY_ROP_ = 0x00CC0020;
 
 // display mode the console host runs (the swapchain size)
 u32 g_disp_w = 1280;
@@ -108,8 +173,13 @@ struct dd_obj {
   u32 kind;  // 1 = DirectDraw, 2 = surface, 3 = clipper, 4 = palette
   // surface state
   u8* pixels;
-  u32 w, h, bpp;     // bpp = bytes per pixel (2 or 4)
+  u32 w, h, bpp;     // bpp = bytes per pixel (1, 2, 3 or 4)
   u32 pitch;
+  u32 bits;          // 8, 16, 24 or 32
+  u32 rmask, gmask, bmask, amask;  // 0 for 8bpp palettized
+  // stored colorkeys (SetColorKey); lo..hi is the colorspace range
+  u32 ck_src_lo, ck_src_hi, ck_src_set;
+  u32 ck_dst_lo, ck_dst_hi, ck_dst_set;
   u32 is_primary;
   u32 locked;
   u32 caps;           // DDSCAPS dwCaps this surface was created with
@@ -435,19 +505,38 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
     if (back_count < 1 || back_count > 3) return DDERR_INVALIDCAPS_;
   }
 
-  // pixel format: DDPF_RGB flag + dwRGBBitCount at ddpf+8
-  u32 bpp = 4;  // default XRGB8888 for the primary
+  // Pixel format: DDPF_RGB flag + dwRGBBitCount at ddpf+8, masks at
+  // ddpf+16..28. 8/16(555 or 565 by masks)/24/32 are real; anything
+  // else (FOURCC, YUV, 15bpp...) is named DDERR_INVALIDPIXELFORMAT,
+  // never silently widened to 32bpp.
+  u32 bits = 32;  // default XRGB8888 for the primary
+  u32 rmask = 0x00FF0000, gmask = 0x0000FF00, bmask = 0x000000FF, amask = 0;
   if (flags & 0x00001000u) {  // DDSD_PIXELFORMAT
     const u32* pfd = (const u32*)((const u8*)desc + 72);
     if (pfd[1] & DDPF_PALETTEINDEXED8_) {
-      bpp = 1;  // 8bpp palettized (indices, resolved via palette)
+      bits = 8;  // palettized (indices, resolved via palette)
+      rmask = gmask = bmask = amask = 0;
     } else if (pfd[1] & DDPF_RGB_) {
-      const u32 bits = pfd[3];
-      if (bits == 8) bpp = 1;
-      else if (bits == 16 || bits == 24) bpp = 2;
-      else bpp = 4;
+      bits = pfd[3];
+      if (bits != 8 && bits != 16 && bits != 24 && bits != 32)
+        return DDERR_INVALIDPIXELFORMAT_;
+      if (bits == 8) {
+        rmask = gmask = bmask = amask = 0;
+      } else {
+        rmask = pfd[4]; gmask = pfd[5]; bmask = pfd[6]; amask = pfd[7];
+        if (!rmask && !gmask && !bmask) {
+          // no masks given: the era defaults (565 for 16bpp)
+          if (bits == 16) { rmask = 0xF800; gmask = 0x07E0; bmask = 0x001F; }
+          else { rmask = 0x00FF0000; gmask = 0x0000FF00; bmask = 0x000000FF; }
+        } else if (!rmask || !gmask || !bmask) {
+          return DDERR_INVALIDPIXELFORMAT_;
+        }
+      }
+    } else if (pfd[1] != 0) {
+      return DDERR_INVALIDPIXELFORMAT_;  // FOURCC/YUV/alpha-only: named
     }
   }
+  const u32 bpp = bits / 8;
 
   auto make_surface = [&](u32 caps, int primary) -> dd_obj* {
     dd_obj* s = (dd_obj*)calloc(1, sizeof(dd_obj));
@@ -458,6 +547,8 @@ int TRT_GUEST_ABI dd_CreateSurface(void*, void* desc, void*** out_surf,
     s->w = w ? w : g_disp_w;
     s->h = h ? h : g_disp_h;
     s->bpp = bpp;
+    s->bits = bits;
+    s->rmask = rmask; s->gmask = gmask; s->bmask = bmask; s->amask = amask;
     s->pitch = (s->w * bpp + 3) & ~3u;
     s->is_primary = primary;
     s->caps = caps;
@@ -546,14 +637,16 @@ int TRT_GUEST_ABI dd_EnumSurfaces(void*, u32, void*, void*, void*) {
 int TRT_GUEST_ABI dd_FlipToGDISurface(void*) { return DD_OK_; }
 int TRT_GUEST_ABI dd_GetCaps(void*, void* caps, void*) {
   // DDCAPS: dwSize at +0, dwCaps at +4, dwCaps2 at +8... answer the
-  // blit-capable shape: BLT, BLTCOLORFILL, BLTSTRETCH, CBLT, COLORKEY,
-  // GDI, PALETTE, VGA + primary blt
+  // Truthful caps (slice 3): BLT, BLTSTRETCH, PALETTE, COLORKEY,
+  // BLTCOLORFILL, CANCLIP, CANBLTSYSMEM. GDI dropped until GetDC is
+  // real (slice 5); no OVERLAY/ALPHA/Z claims.
   u32* p = (u32*)caps;
   if (p) {
     const u32 size = p[0];
     (void)size;
-    p[1] = 0x84408440;  // dwCaps: BLT(0x40)|GDI(0x400)|PALETTE(0x8000)|
-                        //        COLORKEY(0x400000)|BLTCOLORFILL(0x4000000)|
+    p[1] = 0x94408240;  // dwCaps: BLT(0x40)|BLTSTRETCH(0x200)|
+                        //        PALETTE(0x8000)|COLORKEY(0x400000)|
+                        //        BLTCOLORFILL(0x4000000)|CANCLIP(0x10000000)|
                         //        CANBLTSYSMEM(0x80000000)
     // dwPalCaps at +24 (DDCAPS_DX7): 8-bit palettes are real since
     // slice 2, so PALETTE above is no longer an overclaim.
@@ -675,82 +768,296 @@ int TRT_GUEST_ABI dds_AddAttachedSurface(void* self, void* other_obj) {
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_AddOverlayDirtyRect(void*, void*) { return DD_OK_; }
+// ---- blt core (R16 slice 3) ----
+// Raw pixel access + mask-based format conversion. Same-format blits
+// copy raw bits (indices stay indices, exact 565 stays 565); cross-
+// format blits go through ARGB8888. 8bpp decode uses the source
+// surface's palette (gray index if none attached -- visible, no
+// invented colors); 8bpp encode picks the nearest entry of the
+// destination palette (luminance index if none).
+static u32 dd_read_raw(const dd_obj* s, const u8* base, u32 x, u32 y) {
+  const u8* px = base + (size_t)y * s->pitch + (size_t)x * s->bpp;
+  u32 v = 0;
+  for (u32 i = 0; i < s->bpp; ++i) v |= (u32)px[i] << (8 * i);
+  return v;
+}
+static void dd_write_raw(dd_obj* s, u32 x, u32 y, u32 v) {
+  u8* px = s->pixels + (size_t)y * s->pitch + (size_t)x * s->bpp;
+  for (u32 i = 0; i < s->bpp; ++i) px[i] = (u8)(v >> (8 * i));
+}
+static u32 dd_mask_shift(u32 m) {
+  u32 n = 0;
+  while (m && !(m & 1)) { m >>= 1; ++n; }
+  return n;
+}
+static u32 dd_chan_decode(u32 raw, u32 mask) {
+  if (!mask) return 0;
+  const u32 shift = dd_mask_shift(mask);
+  const u32 maxv = mask >> shift;
+  const u32 v = (raw & mask) >> shift;
+  return maxv ? (u32)(((u64)v * 255 + maxv / 2) / maxv) : 0;
+}
+static u32 dd_chan_encode(u32 c8, u32 mask) {
+  if (!mask) return 0;
+  const u32 shift = dd_mask_shift(mask);
+  const u32 maxv = mask >> shift;
+  return (u32)(((u64)c8 * maxv + 127) / 255) << shift;
+}
+static u32 dd_decode_argb(const dd_obj* s, u32 raw, const dd_obj* pal) {
+  if (s->bits == 8) {
+    if (pal) {
+      const u8* e = pal->pal_entries + (size_t)(raw & 0xFF) * 4;
+      return 0xFF000000u | ((u32)e[0] << 16) | ((u32)e[1] << 8) | e[2];
+    }
+    const u32 v = raw & 0xFF;
+    return 0xFF000000u | (v << 16) | (v << 8) | v;
+  }
+  const u32 a = s->amask ? dd_chan_decode(raw, s->amask) : 0xFF;
+  return (a << 24) | (dd_chan_decode(raw, s->rmask) << 16) |
+         (dd_chan_decode(raw, s->gmask) << 8) | dd_chan_decode(raw, s->bmask);
+}
+static u32 dd_encode_argb(const dd_obj* s, u32 argb) {
+  if (s->bits == 8) {
+    const u32 r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF, b = argb & 0xFF;
+    if (!s->palette) return (r * 299 + g * 587 + b * 114) / 1000;
+    u32 best = 0, best_d = 0xFFFFFFFFu;
+    for (u32 i = 0; i < 256; ++i) {
+      const u8* e = s->palette->pal_entries + (size_t)i * 4;
+      const i32 dr = (i32)r - e[0], dg = (i32)g - e[1], db = (i32)b - e[2];
+      const u32 d = (u32)(dr * dr + dg * dg + db * db);
+      if (d < best_d) { best_d = d; best = i; if (!d) break; }
+    }
+    return best;
+  }
+  // 32bpp with no alpha mask is XRGB: the X byte is opaque 0xFF,
+  // matching what guests write and what present uploads.
+  const u32 alpha = s->amask ? dd_chan_encode((argb >> 24) & 0xFF, s->amask)
+                             : (s->bits == 32 ? 0xFF000000u : 0u);
+  return alpha |
+         dd_chan_encode((argb >> 16) & 0xFF, s->rmask) |
+         dd_chan_encode((argb >> 8) & 0xFF, s->gmask) |
+         dd_chan_encode(argb & 0xFF, s->bmask);
+}
+static bool dd_same_format(const dd_obj* a, const dd_obj* b) {
+  return a->bits == b->bits && a->rmask == b->rmask && a->gmask == b->gmask &&
+         a->bmask == b->bmask && a->amask == b->amask;
+}
+// Clipper cliplist intersection: a destination with an attached
+// clipper carrying an RGNDATA list only receives pixels inside one
+// of its rects. A clipper with only an HWND (windowed) has no list
+// here, so it clips nothing -- the window rect is not ours to invent.
+static bool dd_clip_allows(const dd_obj* d, i64 x, i64 y) {
+  const dd_obj* c = d->clipper;
+  if (!c || !c->cliplist || c->cliplist_size < 32) return true;
+  const u32* hdr = (const u32*)c->cliplist;
+  u32 count = hdr[2];  // RGNDATAHEADER.nCount
+  const u32 max_rects = (c->cliplist_size - 32) / 16;
+  if (count > max_rects) count = max_rects;
+  for (u32 i = 0; i < count; ++i) {
+    const i32* r = (const i32*)(c->cliplist + 32 + (size_t)i * 16);
+    if (x >= r[0] && y >= r[1] && x < r[2] && y < r[3]) return true;
+  }
+  return false;
+}
+struct dd_rect { i64 l, t, r, b; };
+struct dd_blt_opts {
+  bool key_src = false;
+  u32 ks_lo = 0, ks_hi = 0;
+  bool key_dest = false;
+  u32 kd_lo = 0, kd_hi = 0;
+  bool mirror_lr = false;
+  bool mirror_ud = false;
+};
+static bool dd_key_hit(u32 raw, u32 lo, u32 hi) {
+  if (lo > hi) { const u32 t = lo; lo = hi; hi = t; }
+  return raw >= lo && raw <= hi;
+}
+// Nearest-neighbor stretch from sr into dr (both non-empty). Dst is
+// clipped to the destination surface keeping the stretch mapping
+// anchored to the original dst rect; src samples landing outside
+// the source surface are skipped. Same-surface blits snapshot the
+// source store first so overlapping scrolls do not smear.
+static int dd_blt_core(dd_obj* d, dd_rect dr, dd_obj* s, dd_rect sr,
+                       const dd_blt_opts& o) {
+  const i64 dw = dr.r - dr.l, dh = dr.b - dr.t;
+  const i64 sw = sr.r - sr.l, sh = sr.b - sr.t;
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return DDERR_INVALIDPARAM_;
+  const bool clipped = d->clipper && d->clipper->cliplist;
+  // Fast path: 1:1 same-format, no keys/mirror/clip, fully inside.
+  if (!o.key_src && !o.key_dest && !o.mirror_lr && !o.mirror_ud && !clipped &&
+      dd_same_format(d, s) && dw == sw && dh == sh && s != d &&
+      dr.l >= 0 && dr.t >= 0 && dr.r <= d->w && dr.b <= d->h &&
+      sr.l >= 0 && sr.t >= 0 && sr.r <= s->w && sr.b <= s->h) {
+    for (i64 y = 0; y < dh; ++y)
+      memcpy(d->pixels + (size_t)(dr.t + y) * d->pitch +
+                 (size_t)dr.l * d->bpp,
+             s->pixels + (size_t)(sr.t + y) * s->pitch +
+                 (size_t)sr.l * s->bpp,
+             (size_t)dw * d->bpp);
+    return DD_OK_;
+  }
+  u8* snap = nullptr;
+  const u8* sbase = s->pixels;
+  if (s == d) {
+    snap = (u8*)malloc((size_t)s->pitch * s->h);
+    if (!snap) return DDERR_OUTOFMEMORY_;
+    memcpy(snap, s->pixels, (size_t)s->pitch * s->h);
+    sbase = snap;
+  }
+  const bool same_fmt = dd_same_format(d, s);
+  const i64 x0 = dr.l < 0 ? 0 : dr.l, x1 = dr.r > d->w ? d->w : dr.r;
+  const i64 y0 = dr.t < 0 ? 0 : dr.t, y1 = dr.b > d->h ? d->h : dr.b;
+  for (i64 y = y0; y < y1; ++y) {
+    const i64 v = o.mirror_ud ? (dr.b - 1 - y) : (y - dr.t);
+    const i64 sy = sr.t + v * sh / dh;
+    if (sy < 0 || sy >= s->h) continue;
+    for (i64 x = x0; x < x1; ++x) {
+      if (!dd_clip_allows(d, x, y)) continue;
+      const i64 u = o.mirror_lr ? (dr.r - 1 - x) : (x - dr.l);
+      const i64 sx = sr.l + u * sw / dw;
+      if (sx < 0 || sx >= s->w) continue;
+      const u32 raw = dd_read_raw(s, sbase, (u32)sx, (u32)sy);
+      if (o.key_src && dd_key_hit(raw, o.ks_lo, o.ks_hi)) continue;
+      if (o.key_dest &&
+          !dd_key_hit(dd_read_raw(d, d->pixels, (u32)x, (u32)y), o.kd_lo,
+                      o.kd_hi))
+        continue;
+      dd_write_raw(d, (u32)x, (u32)y,
+                   same_fmt ? raw
+                            : dd_encode_argb(
+                                  d, dd_decode_argb(s, raw, s->palette)));
+    }
+  }
+  free(snap);
+  return DD_OK_;
+}
+// DDBLTFX layout depends on the guest ABI, told apart by dwSize:
+// x64 sizeof=128 (dwFillColor +104, ddckDestColorkey +112,
+// ddckSrcColorkey +120), x86 sizeof=100 (+80/+84/+92). dwDDFX is +4
+// and dwROP +8 on both. dwSize 0 is treated as the x64 guest layout;
+// any other size is invalid when fx fields are actually needed.
+struct dd_fx {
+  u32 ddfx = 0, rop = 0, fill = 0;
+  u32 dck_lo = 0, dck_hi = 0, sck_lo = 0, sck_hi = 0;
+};
+static bool dd_parse_fx(const void* fx, dd_fx* out) {
+  if (!fx) return false;
+  const u8* f = (const u8*)fx;
+  const u32 size = *(const u32*)f;
+  u32 fill_off, dck_off, sck_off;
+  if (size == 0 || size >= 128) {
+    fill_off = 104; dck_off = 112; sck_off = 120;
+  } else if (size == 100) {
+    fill_off = 80; dck_off = 84; sck_off = 92;
+  } else {
+    return false;
+  }
+  out->ddfx = *(const u32*)(f + 4);
+  out->rop = *(const u32*)(f + 8);
+  out->fill = *(const u32*)(f + fill_off);
+  out->dck_lo = *(const u32*)(f + dck_off);
+  out->dck_hi = *(const u32*)(f + dck_off + 4);
+  out->sck_lo = *(const u32*)(f + sck_off);
+  out->sck_hi = *(const u32*)(f + sck_off + 4);
+  return true;
+}
+static bool dd_rect_arg(const void* rect, u32 w, u32 h, dd_rect* out) {
+  if (!rect) {
+    *out = {0, 0, (i64)w, (i64)h};
+    return true;
+  }
+  const i32* r = (const i32*)rect;  // RECT left,top,right,bottom
+  *out = {r[0], r[1], r[2], r[3]};
+  return out->r > out->l && out->b > out->t;
+}
+
 int TRT_GUEST_ABI dds_Blt(void* self, void* dst_rect, void* src_obj,
                           void* src_rect, u32 flags, void* fx) {
   dd_obj* d = (dd_obj*)self;
   dd_obj* s = (dd_obj*)src_obj;
-  (void)dst_rect; (void)src_rect; (void)fx;
-  if (!d || !d->pixels) return DDERR_INVALIDPARAM_;
-  if (!s || !s->pixels) {
-    // DDBLT_COLORFILL: fill with the fill color
-    if (flags & 0x00000400u && fx) {
-      // DDBLTFX: dwFillColor is the last union member before ddckDest...;
-      // x64 layout: +0 dwSize, +4 dwDDFX, +8 dwFiveCC?, ... the fill
-      // color lives at +48 (after the 6 DDBCHESS members). Conservative:
-      // many engines use memset-fill via Lock instead; a solid 0 fill is
-      // visibly better than garbage.
-      const u32 fill = *(const u32*)((const u8*)fx + 48);
-      const u32 row_bytes = d->pitch;
-      u8 pat[4] = {(u8)fill, (u8)(fill >> 8), (u8)(fill >> 16),
-                   (u8)(fill >> 24)};
-      for (u32 y = 0; y < d->h; ++y) {
-        u8* row = d->pixels + (size_t)y * d->pitch;
-        for (u32 x = 0; x < row_bytes; x += d->bpp) {
-          for (u32 b = 0; b < d->bpp && x + b < row_bytes; ++b)
-            row[x + b] = pat[b];
-        }
+  if (!d || d->kind != 2 || !d->pixels) return DDERR_INVALIDPARAM_;
+  if (flags & DDBLT_UNSUPPORTED_) return DDERR_UNSUPPORTED_;
+  if (flags & ~DDBLT_KNOWN_) return DDERR_UNSUPPORTED_;
+  dd_rect dr;
+  if (!dd_rect_arg(dst_rect, d->w, d->h, &dr)) return DDERR_INVALIDPARAM_;
+  dd_fx f;
+  const bool fx_needed = flags & (DDBLT_COLORFILL_ | DDBLT_DDFX_ | DDBLT_ROP_ |
+                                  DDBLT_KEYDESTOVERRIDE_ |
+                                  DDBLT_KEYSRCOVERRIDE_);
+  if (fx_needed && !dd_parse_fx(fx, &f)) return DDERR_INVALIDPARAM_;
+  if ((flags & DDBLT_ROP_) && f.rop != SRCCOPY_ROP_)
+    return DDERR_UNSUPPORTED_;  // only SRCCOPY is real
+  dd_blt_opts o;
+  if (flags & DDBLT_DDFX_) {
+    if (f.ddfx & DDBLTFX_UNSUPPORTED_) return DDERR_UNSUPPORTED_;
+    // ARITHSTRETCHY/NOTEARING are quality hints; nearest stretch with
+    // no tearing concept satisfies them honestly enough to accept.
+    o.mirror_lr = (f.ddfx & DDBLTFX_MIRRORLEFTRIGHT_) != 0;
+    o.mirror_ud = (f.ddfx & DDBLTFX_MIRRORUPDOWN_) != 0;
+  }
+  if (flags & DDBLT_KEYDESTOVERRIDE_) {
+    o.key_dest = true; o.kd_lo = f.dck_lo; o.kd_hi = f.dck_hi;
+  } else if (flags & DDBLT_KEYDEST_) {
+    if (!d->ck_dst_set) return DDERR_COLORKEYNOTSET_;
+    o.key_dest = true; o.kd_lo = d->ck_dst_lo; o.kd_hi = d->ck_dst_hi;
+  }
+  if (flags & DDBLT_COLORFILL_) {
+    // dwFillColor is a raw pixel in the destination format. With
+    // KEYDEST, only destination pixels matching the key are filled.
+    const i64 x0 = dr.l < 0 ? 0 : dr.l, x1 = dr.r > d->w ? d->w : dr.r;
+    const i64 y0 = dr.t < 0 ? 0 : dr.t, y1 = dr.b > d->h ? d->h : dr.b;
+    for (i64 y = y0; y < y1; ++y)
+      for (i64 x = x0; x < x1; ++x) {
+        if (!dd_clip_allows(d, x, y)) continue;
+        if (o.key_dest &&
+            !dd_key_hit(dd_read_raw(d, d->pixels, (u32)x, (u32)y), o.kd_lo,
+                        o.kd_hi))
+          continue;
+        dd_write_raw(d, (u32)x, (u32)y, f.fill);
       }
-      return DD_OK_;
-    }
-    return DDERR_INVALIDPARAM_;
+    return DD_OK_;
   }
-  // plain same-size copy (stretch blits: visible later if needed)
-  const u32 copy_h = d->h < s->h ? d->h : s->h;
-  const u32 copy_w = d->w < s->w ? d->w : s->w;
-  const u32 row_bytes = copy_w * d->bpp;
-  for (u32 y = 0; y < copy_h; ++y) {
-    memcpy(d->pixels + (size_t)y * d->pitch,
-           s->pixels + (size_t)y * s->pitch, row_bytes);
+  if (!s || s->kind != 2 || !s->pixels) return DDERR_INVALIDPARAM_;
+  if (flags & DDBLT_KEYSRCOVERRIDE_) {
+    o.key_src = true; o.ks_lo = f.sck_lo; o.ks_hi = f.sck_hi;
+  } else if (flags & DDBLT_KEYSRC_) {
+    if (!s->ck_src_set) return DDERR_COLORKEYNOTSET_;
+    o.key_src = true; o.ks_lo = s->ck_src_lo; o.ks_hi = s->ck_src_hi;
   }
-  return DD_OK_;
+  dd_rect sr;
+  if (!dd_rect_arg(src_rect, s->w, s->h, &sr)) return DDERR_INVALIDPARAM_;
+  return dd_blt_core(d, dr, s, sr, o);
 }
 int TRT_GUEST_ABI dds_BltBatch(void*, void*, u32, u32, void*) {
   return E_NOTIMPL_DD;
 }
-int TRT_GUEST_ABI dds_BltFast(void* self, u32 dx, u32 dy, void* src_obj,
-                              void* src_rect, u32) {
+int TRT_GUEST_ABI dds_BltFast(void* self, u32 dx_u, u32 dy_u, void* src_obj,
+                              void* src_rect, u32 flags) {
   dd_obj* d = (dd_obj*)self;
   dd_obj* s = (dd_obj*)src_obj;
-  if (!d || !d->pixels || !s || !s->pixels) return DDERR_INVALIDPARAM_;
-  if (d->bpp != s->bpp) return DDERR_INVALIDPIXELFORMAT_;
-  // Source window (whole surface, or the guest RECT), clipped to the
-  // source; destination clipped to the destination. All math is
-  // signed 64-bit: dx/dy beyond the destination (or a rect hanging
-  // off any edge) copies only the visible part -- the old u32
-  // `pitch - dx*bpp` underflowed into a huge memcpy.
-  i64 sx = 0, sy = 0, sw = s->w, sh = s->h;
-  i64 tx = dx, ty = dy;
-  if (src_rect) {
-    const i32* r = (const i32*)src_rect;  // RECT left,top,right,bottom
-    if (r[2] <= r[0] || r[3] <= r[1]) return DDERR_INVALIDPARAM_;
-    sx = r[0]; sy = r[1]; sw = (i64)r[2] - r[0]; sh = (i64)r[3] - r[1];
-    if (sx < 0) { tx -= sx; sw += sx; sx = 0; }
-    if (sy < 0) { ty -= sy; sh += sy; sy = 0; }
-    if (sx + sw > s->w) sw = (i64)s->w - sx;
-    if (sy + sh > s->h) sh = (i64)s->h - sy;
+  if (!d || d->kind != 2 || !d->pixels || !s || s->kind != 2 || !s->pixels)
+    return DDERR_INVALIDPARAM_;
+  const u32 known = DDBLTFAST_SRCCOLORKEY_ | DDBLTFAST_DESTCOLORKEY_ |
+                    DDBLTFAST_NOCOLORKEY_ | DDBLTFAST_WAIT_ |
+                    DDBLTFAST_DONOTWAIT_;
+  if (flags & ~known) return DDERR_UNSUPPORTED_;
+  dd_blt_opts o;
+  if (flags & DDBLTFAST_SRCCOLORKEY_) {
+    if (!s->ck_src_set) return DDERR_COLORKEYNOTSET_;
+    o.key_src = true; o.ks_lo = s->ck_src_lo; o.ks_hi = s->ck_src_hi;
   }
-  if (sw <= 0 || sh <= 0 || sx >= s->w || sy >= s->h) return DD_OK_;
-  if (tx < 0) { sx -= tx; sw += tx; tx = 0; }
-  if (ty < 0) { sy -= ty; sh += ty; ty = 0; }
-  if (sw <= 0 || sh <= 0 || tx >= d->w || ty >= d->h) return DD_OK_;
-  const u32 copy_w = (u32)(sw < (i64)d->w - tx ? sw : (i64)d->w - tx);
-  const u32 copy_h = (u32)(sh < (i64)d->h - ty ? sh : (i64)d->h - ty);
-  for (u32 y = 0; y < copy_h; ++y) {
-    memcpy(d->pixels + (size_t)(ty + y) * d->pitch + (size_t)tx * d->bpp,
-           s->pixels + (size_t)(sy + y) * s->pitch + (size_t)sx * s->bpp,
-           (size_t)copy_w * d->bpp);
+  if (flags & DDBLTFAST_DESTCOLORKEY_) {
+    if (!d->ck_dst_set) return DDERR_COLORKEYNOTSET_;
+    o.key_dest = true; o.kd_lo = d->ck_dst_lo; o.kd_hi = d->ck_dst_hi;
   }
-  return DD_OK_;
+  dd_rect sr;
+  if (!dd_rect_arg(src_rect, s->w, s->h, &sr)) return DDERR_INVALIDPARAM_;
+  // dx/dy are DWORDs in the signature but titles pass negative
+  // coordinates for partially-offscreen sprites; reinterpret signed
+  // and clip (the old u32 math underflowed into a huge memcpy).
+  const i64 dx = (i32)dx_u, dy = (i32)dy_u;
+  const dd_rect dr = {dx, dy, dx + (sr.r - sr.l), dy + (sr.b - sr.t)};
+  return dd_blt_core(d, dr, s, sr, o);
 }
 int TRT_GUEST_ABI dds_DeleteAttachedSurface(void* self, u32,
                                             void* other_obj) {
@@ -810,34 +1117,10 @@ int present_store(dd_obj* src, dd_obj* pal) {
   if (!bits) return DDERR_NODIRECTDRAWSUPPORT_;
   for (u32 y = 0; y < src->h; ++y) {
     u32* dst_row = (u32*)bits + (size_t)y * src->w;
-    const u8* srow = src->pixels + (size_t)y * src->pitch;
-    if (src->bpp == 4) {
-      const u32* sp = (const u32*)srow;
-      for (u32 x = 0; x < src->w; ++x) dst_row[x] = sp[x] | 0xFF000000u;
-    } else if (src->bpp == 2) {
-      const u16* sp = (const u16*)srow;  // assumed 5-6-5 (slice 3: masks)
-      for (u32 x = 0; x < src->w; ++x) {
-        const u16 v = sp[x];
-        const u32 r = ((v >> 11) & 0x1F) * 255u / 31u;
-        const u32 g = ((v >> 5) & 0x3F) * 255u / 63u;
-        const u32 b = (v & 0x1F) * 255u / 31u;
-        dst_row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
-      }
-    } else if (pal) {
-      // 8bpp palettized: index -> PALETTEENTRY (bytes R,G,B,peFlags).
-      for (u32 x = 0; x < src->w; ++x) {
-        const u8* e = pal->pal_entries + (size_t)srow[x] * 4;
-        dst_row[x] = 0xFF000000u | ((u32)e[0] << 16) | ((u32)e[1] << 8) |
-                     (u32)e[2];
-      }
-    } else {
-      // 8bpp with no palette attached anywhere: the index itself as
-      // gray (visible, honest -- no invented colors).
-      for (u32 x = 0; x < src->w; ++x) {
-        const u32 v = srow[x];
-        dst_row[x] = 0xFF000000u | (v << 16) | (v << 8) | v;
-      }
-    }
+    for (u32 x = 0; x < src->w; ++x)
+      dst_row[x] = dd_decode_argb(
+                       src, dd_read_raw(src, src->pixels, x, y), pal) |
+                   0xFF000000u;
   }
   hk->unlock(s_dd_tex, hk->user);
   struct dd_vtx { float x, y, z, rhw; u32 col; float u, v; };
@@ -951,8 +1234,21 @@ int TRT_GUEST_ABI dds_GetClipper(void* self, void** out) {
   *out = clip;
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_GetColorKey(void*, u32, void*) {
-  return DDERR_COLORKEYNOTSET_;  // SetColorKey storage is slice 3
+int TRT_GUEST_ABI dds_GetColorKey(void* self, u32 flags, void* out) {
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2 || !out) return DDERR_INVALIDPARAM_;
+  u32* ck = (u32*)out;  // DDCOLORKEY { dwColorSpaceLowValue, HighValue }
+  if (flags & (DDCKEY_SRCBLT_ | DDCKEY_SRCOVERLAY_)) {
+    if (!d->ck_src_set) return DDERR_COLORKEYNOTSET_;
+    ck[0] = d->ck_src_lo; ck[1] = d->ck_src_hi;
+    return DD_OK_;
+  }
+  if (flags & (DDCKEY_DESTBLT_ | DDCKEY_DESTOVERLAY_)) {
+    if (!d->ck_dst_set) return DDERR_COLORKEYNOTSET_;
+    ck[0] = d->ck_dst_lo; ck[1] = d->ck_dst_hi;
+    return DD_OK_;
+  }
+  return DDERR_INVALIDPARAM_;
 }
 int TRT_GUEST_ABI dds_GetDC(void* self, void* hdc_out) {
   // engines that mix GDI drawing need an HDC; the console has no GDI.
@@ -980,28 +1276,29 @@ int TRT_GUEST_ABI dds_GetPalette(void* self, void** out) {
 }
 namespace {
 // DDPIXELFORMAT for a surface's store format. 8bpp is honestly
-// palettized (DDPF_PALETTEINDEXED8, no RGB masks -- the old code
-// reported 565 masks for it); 16bpp assumed 565 (slice 3: masks).
-void write_pixel_format(u32* pfd, u32 bpp) {
+// palettized (DDPF_PALETTEINDEXED8, no RGB masks); 16bpp reports the
+// masks it was created with (555 vs 565), 24/32 theirs.
+void write_pixel_format(u32* pfd, const dd_obj* d) {
+  const u32 bits = d ? d->bits : 32;
   pfd[0] = 32;  // dwSize
   pfd[2] = 0;   // FOURCC
-  pfd[3] = bpp * 8;
-  pfd[7] = 0;
-  if (bpp == 1) {
+  pfd[3] = bits;
+  if (bits == 8) {
     pfd[1] = DDPF_PALETTEINDEXED8_;
-    pfd[4] = pfd[5] = pfd[6] = 0;
+    pfd[4] = pfd[5] = pfd[6] = pfd[7] = 0;
   } else {
-    pfd[1] = DDPF_RGB_;
-    pfd[4] = (bpp == 4) ? 0x00FF0000 : 0xF800;
-    pfd[5] = (bpp == 4) ? 0x0000FF00 : 0x07E0;
-    pfd[6] = (bpp == 4) ? 0x000000FF : 0x001F;
+    pfd[1] = DDPF_RGB_ | ((d && d->amask) ? 0x00000001u : 0u);  // ALPHAPIXELS
+    pfd[4] = d ? d->rmask : 0x00FF0000;
+    pfd[5] = d ? d->gmask : 0x0000FF00;
+    pfd[6] = d ? d->bmask : 0x000000FF;
+    pfd[7] = d ? d->amask : 0;
   }
 }
 }  // namespace
 int TRT_GUEST_ABI dds_GetPixelFormat(void* self, void* out) {
   dd_obj* d = (dd_obj*)self;
   if (!out) return DDERR_INVALIDPARAM_;
-  write_pixel_format((u32*)out, d ? d->bpp : 4);
+  write_pixel_format((u32*)out, d);
   return DD_OK_;
 }
 int TRT_GUEST_ABI dds_GetSurfaceDesc(void* self, void* out) {
@@ -1020,7 +1317,7 @@ int TRT_GUEST_ABI dds_GetSurfaceDesc(void* self, void* out) {
     if (d) for (dd_obj* cur = d->attached; cur; cur = cur->attached) ++backs;
     dsc[5] = backs;  // dwBackBufferCount (+20)
     *(u32*)((u8*)out + 104) = d ? d->caps : 0;  // ddsCaps.dwCaps
-    write_pixel_format((u32*)((u8*)out + 72), d ? d->bpp : 4);
+    write_pixel_format((u32*)((u8*)out + 72), d);
   }
   return DD_OK_;
 }
@@ -1042,7 +1339,7 @@ int TRT_GUEST_ABI dds_Lock(void* self, void*, void* desc_out, u32, void*) {
   dsc[4] = (u32)d->pitch;  // lPitch
   if (size >= 120) {
     *(void**)((u8*)desc_out + 32) = d->pixels;  // lpSurface
-    write_pixel_format((u32*)((u8*)desc_out + 72), d->bpp);
+    write_pixel_format((u32*)((u8*)desc_out + 72), d);
   }
   return DD_OK_;
 }
@@ -1055,7 +1352,24 @@ int TRT_GUEST_ABI dds_SetClipper(void* self, void* clip) {
   o->clipper = (dd_obj*)clip;
   return DD_OK_;
 }
-int TRT_GUEST_ABI dds_SetColorKey(void*, u32, void*) { return DD_OK_; }
+int TRT_GUEST_ABI dds_SetColorKey(void* self, u32 flags, void* ck_arg) {
+  dd_obj* d = (dd_obj*)self;
+  if (!d || d->kind != 2 || !ck_arg) return DDERR_INVALIDPARAM_;
+  const u32 known = DDCKEY_COLORSPACE_ | DDCKEY_DESTBLT_ |
+                    DDCKEY_DESTOVERLAY_ | DDCKEY_SRCBLT_ | DDCKEY_SRCOVERLAY_;
+  if (flags & ~known) return DDERR_INVALIDPARAM_;
+  const u32* ck = (const u32*)ck_arg;
+  bool any = false;
+  if (flags & (DDCKEY_SRCBLT_ | DDCKEY_SRCOVERLAY_)) {
+    d->ck_src_lo = ck[0]; d->ck_src_hi = ck[1]; d->ck_src_set = 1;
+    any = true;
+  }
+  if (flags & (DDCKEY_DESTBLT_ | DDCKEY_DESTOVERLAY_)) {
+    d->ck_dst_lo = ck[0]; d->ck_dst_hi = ck[1]; d->ck_dst_set = 1;
+    any = true;
+  }
+  return any ? DD_OK_ : DDERR_INVALIDPARAM_;
+}
 int TRT_GUEST_ABI dds_SetOverlayPosition(void*, i32, i32) {
   return DDERR_NOOVERLAYDEST_;
 }

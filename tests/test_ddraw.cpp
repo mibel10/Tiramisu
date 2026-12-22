@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
   CHECK(trt_seal_image(&be, img) == TRT_OK, "image sealed (W^X)");
 
   const u64 ret = win64_call(img->base + img->entry_rva, 0, 0, 0);
-  printf("  guest returned 0x%llx (want 0x3fffff)\n", (unsigned long long)ret);
+  printf("  guest returned 0x%llx (want 0xfffffff)\n", (unsigned long long)ret);
 
   CHECK(ret & 0x001u, "DirectDrawCreateEx -> IDirectDraw7");
   CHECK(ret & 0x002u, "SetCooperativeLevel accepted");
@@ -231,7 +231,13 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x80000u, "BltFast partial dst + src-rect clip");
   CHECK(ret & 0x100000u, "palette object create/entries/QI/named depths");
   CHECK(ret & 0x200000u, "8bpp palette present + primary palette wins");
-  CHECK(ret == 0x3FFFFFu, "guest bitmask exact");
+  CHECK(ret & 0x400000u, "Blt subrect + stretch + mirror");
+  CHECK(ret & 0x800000u, "colorkey stored/override/BltFast keys");
+  CHECK(ret & 0x1000000u, "COLORFILL rect + ABI offsets, unsupported named");
+  CHECK(ret & 0x2000000u, "format conversion 565/555/24/8pal both ways");
+  CHECK(ret & 0x4000000u, "clipper cliplist intersection + truthful caps");
+  CHECK(ret & 0x8000000u, "negative/partial clip + overlap no smear");
+  CHECK(ret == 0xFFFFFFFu, "guest bitmask exact");
 
   // host-side present truth: every present was preceded by an upload
   // and a draw, and the presented front-buffer pixel sequence is the
