@@ -1629,9 +1629,12 @@ u32 TRT_STDCALL trt_GetFileAttributesA(const char* path) {
     trt_SetLastError(2);
     return 0xFFFFFFFFu;
   }
-  struct stat st;
-  if (stat(host, &st) != 0) { trt_SetLastError(2); return 0xFFFFFFFFu; }
-  return (st.st_mode & S_IFDIR) ? 0x10u /*DIR*/ : 0x80u /*NORMAL*/;
+  int is_dir = 0;
+  if (trt_vfs_stat(host, &is_dir, nullptr) != 0) {
+    trt_SetLastError(2);
+    return 0xFFFFFFFFu;
+  }
+  return is_dir ? 0x10u /*DIR*/ : 0x80u /*NORMAL*/;
 }
 
 int TRT_STDCALL trt_GetFileTime(void* h, u64* created, u64* accessed,
@@ -1679,17 +1682,21 @@ int TRT_STDCALL trt_MoveFileExW(const u16* src, const u16* dst, u32 flags) {
     trt_SetLastError(2);
     return 0;
   }
-  struct stat st_src;
-  if (stat(hsrc, &st_src) != 0) { trt_SetLastError(2); return 0; }
+  int src_is_dir = 0;
+  if (trt_vfs_stat(hsrc, &src_is_dir, nullptr) != 0) {
+    trt_SetLastError(2);
+    return 0;
+  }
   char hdst_read[1024];
   if (!(flags & 0x1u /*MOVEFILE_REPLACE_EXISTING*/)) {
-    if (trt_vfs_resolve_utf16_rw(dst, 0, hdst_read, sizeof(hdst_read)) == 0) {
-      struct stat st_dst;
-      if (stat(hdst_read, &st_dst) == 0) { trt_SetLastError(183); return 0; }
+    if (trt_vfs_resolve_utf16_rw(dst, 0, hdst_read, sizeof(hdst_read)) == 0 &&
+        trt_vfs_stat(hdst_read, nullptr, nullptr) == 0) {
+      trt_SetLastError(183);
+      return 0;
     }
   }
   trt_vfs_ensure_parents(hdst);
-  const int is_dir = (st_src.st_mode & S_IFDIR) != 0 ? 1 : 0;
+  const int is_dir = src_is_dir;
   char ov_src[1024] = "", ro_src[1024] = "";
   const bool src_is_z =
       trt_vfs_resolve_z_pair_utf16(src, ov_src, sizeof(ov_src),
@@ -1697,9 +1704,9 @@ int TRT_STDCALL trt_MoveFileExW(const u16* src, const u16* dst, u32 flags) {
   const bool src_in_ro = src_is_z && strcmp(hsrc, ro_src) == 0;
   if (!src_in_ro) {
 #ifdef _WIN32
-    if ((flags & 0x1u) && strcmp(hsrc, hdst) != 0) remove(hdst);
+    if ((flags & 0x1u) && strcmp(hsrc, hdst) != 0) trt_vfs_remove_host(hdst);
 #endif
-    if (rename(hsrc, hdst) == 0) {
+    if (trt_vfs_rename_host(hsrc, hdst) == 0) {
       if (src_is_z && trt_vfs_stat(ro_src, nullptr, nullptr) == 0) {
         trt_vfs_mark_z_deleted_utf16(src, 1, is_dir);
       }
