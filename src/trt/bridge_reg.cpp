@@ -7,14 +7,28 @@
 //   value nodes       name + type + bytes
 //
 // Persistence: a flat text hive on the guest's C: drive, rewritten after
-// every write (the hive is small; games write a handful of keys).
+// every write (the hive is small; games write a handful of keys). The
+// rewrite is atomic: write a sibling temp file, flush+sync, rename over
+// the hive, so a crash/power loss mid-write keeps the previous hive
+// instead of truncating the only copy.
 //
 // Handle model: the root keys use Windows' real handle values (0x80000000
 // + index), opened keys get allocated handles from the same table, so the
 // guest can pass them back like real HKEYs.
 #include "bridge_reg.h"
 #include "bridge_crypt32.h"
+#include "images.h"
 #include "thunk.h"
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <io.h>
+#else
+#  include <unistd.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,8 +58,26 @@ constexpr u32 TRT_REG_BINARY = 3;
 constexpr u32 TRT_REG_DWORD = 4;
 constexpr u32 TRT_REG_QWORD = 11;
 
+// Caps (2026-12-22 hardening). The old REG_MAX_KEYS 256 / REG_MAX_VALUES
+// 512 defines were never enforced -- the real limits were the fixed name
+// buffers (key 192, value 128), 256-char path buffers, a 64-entry hive
+// traversal stack, ~1KB of persisted value data, and 128 handles.
+// Installer-class guests hit all of those. Now: key name = Windows' own
+// 255-char limit, value name 512 (Windows allows 16383; names that long
+// do not occur in installers and 512 keeps per-value nodes small), guest
+// key path 1024, handles 1024, value data 16MiB (persisted in full --
+// previously hex truncation silently cut values at ~1023 bytes). Key and
+// value COUNTS stay uncapped by design: nodes are heap-allocated and
+// allocation failure is reported, which beats an artificial ceiling a
+// big installer tree would hit while memory is plentiful.
+constexpr size_t REG_MAX_KEY_NAME = 256;    // incl. NUL (Windows: 255)
+constexpr size_t REG_MAX_VALUE_NAME = 512;  // incl. NUL
+constexpr size_t REG_MAX_PATH = 1024;       // incl. NUL, guest key path
+constexpr u32 REG_MAX_VALUE_DATA = 16u * 1024u * 1024u;
+#define REG_MAX_HANDLES 1024
+
 struct reg_value {
-  char name[128];
+  char name[REG_MAX_VALUE_NAME];
   u32 type;
   u32 size;
   u8* data;
@@ -53,7 +85,7 @@ struct reg_value {
 };
 
 struct reg_key {
-  char name[192];
+  char name[REG_MAX_KEY_NAME];
   struct reg_key* parent;
   reg_key* child;
   reg_key* next_sibling;
@@ -64,9 +96,6 @@ struct reg_key {
   bool is_root;
 };
 
-#define REG_MAX_KEYS 256
-#define REG_MAX_VALUES 512
-#define REG_MAX_HANDLES 128
 
 reg_key g_roots[5];
 const char* g_root_names[5] = {"HKEY_CLASSES_ROOT", "HKEY_CURRENT_USER",
@@ -88,9 +117,22 @@ bool g_hive_dirty = false;
 
 // ------------------------------------------------------------------ helpers
 
+// Registry key/value names are case-insensitive on Windows
+// (case-preserving): Software\\Foo and SOFTWARE\\foo are one key.
+bool reg_ieq(const char* a, const char* b) {
+  while (*a && *b) {
+    char ca = *a, cb = *b;
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+    ++a; ++b;
+  }
+  return *a == *b;
+}
+
 reg_key* find_child(reg_key* parent, const char* name) {
   for (reg_key* k = parent->child; k; k = k->next_sibling)
-    if (strcmp(k->name, name) == 0) return k;
+    if (reg_ieq(k->name, name)) return k;
   return nullptr;
 }
 
@@ -107,7 +149,7 @@ reg_key* create_child(reg_key* parent, const char* name) {
 
 reg_value* find_value(reg_key* key, const char* name) {
   for (reg_value* v = key->values; v; v = v->next)
-    if (strcmp(v->name, name) == 0) return v;
+    if (reg_ieq(v->name, name)) return v;
   return nullptr;
 }
 
@@ -133,10 +175,10 @@ int split_fields(char* line, char** fields, int max_fields, char sep) {
 // path lookup: "Software\Foo\Bar" under a root
 reg_key* open_path(reg_key* root, const char* path, bool create) {
   reg_key* cur = root;
-  char buf[256];
+  char buf[REG_MAX_PATH];
   snprintf(buf, sizeof(buf), "%s", path);
-  char* fields[32];
-  const int n = split_fields(buf, fields, 32, '\\');
+  char* fields[128];
+  const int n = split_fields(buf, fields, 128, '\\');
   for (int fi = 0; fi < n; ++fi) {
     char* tok = fields[fi];
     if (!*tok) continue;
@@ -193,12 +235,13 @@ u64 allocate_handle(reg_key* key) {
 
 // ------------------------------------------------------------------ storage
 
-void set_value(reg_key* key, const char* name, u32 type, const void* data,
+bool set_value(reg_key* key, const char* name, u32 type, const void* data,
                u32 size) {
+  if (!key || size > REG_MAX_VALUE_DATA) return false;
   reg_value* v = find_value(key, name);
   if (!v) {
     v = (reg_value*)calloc(1, sizeof(reg_value));
-    if (!v) return;
+    if (!v) return false;
     snprintf(v->name, sizeof(v->name), "%s", name);
     v->next = nullptr;
     if (key->last_value) key->last_value->next = v;
@@ -207,19 +250,20 @@ void set_value(reg_key* key, const char* name, u32 type, const void* data,
     ++key->value_count;
   }
   u8* copy = (u8*)malloc(size ? size : 1);
-  if (!copy) return;
+  if (!copy) return false;
   if (data && size) memcpy(copy, data, size);
   free(v->data);
   v->data = copy;
   v->type = type;
   v->size = size;
   g_hive_dirty = true;
+  return true;
 }
 
 void delete_value(reg_key* key, const char* name) {
   reg_value* prev = nullptr;
   for (reg_value* v = key->values; v; prev = v, v = v->next) {
-    if (strcmp(v->name, name) != 0) continue;
+    if (!reg_ieq(v->name, name)) continue;
     if (prev) prev->next = v->next;
     else key->values = v->next;
     if (key->last_value == v) key->last_value = prev;
@@ -245,27 +289,120 @@ void host_path_of_hive(char* out, size_t cap, int for_write = 0) {
 
 // full path of a key under its root ("Software\\Tiramisu", "" for a root)
 bool key_path(reg_key* k, char* out, size_t cap) {
-  const char* parts[16];
-  int n = 0;
-  for (reg_key* p = k; p && !p->is_root && n < 16; p = p->parent)
-    parts[n++] = p->name;
+  std::vector<const char*> parts;
+  for (reg_key* p = k; p && !p->is_root; p = p->parent)
+    parts.push_back(p->name);
+  const int n = (int)parts.size();
   out[0] = 0;
-  for (int j = n - 1; j >= 0; --j) {
+  for (int j = n - 1; j >= 0; --j) {  // parts[] is leaf-first
     if (out[0]) strncat(out, "\\", cap - strlen(out) - 1);
     strncat(out, parts[j], cap - strlen(out) - 1);
   }
   return true;
 }
 
-// hex-encode everything that is not a plain number, so UTF-16 strings and
-// binary blobs survive the round trip
-void hex_encode(const u8* data, u32 size, char* out, size_t cap) {
-  size_t o = 0;
-  for (u32 i = 0; i < size && o + 2 < cap; ++i) {
-    snprintf(out + o, cap - o, "%02x", data[i]);
-    o += 2;
+
+// ---- WOW64 registry redirection -------------------------------------------
+// A 32-bit guest's HKLM\SOFTWARE\<x> is HKLM\SOFTWARE\WOW6432Node\<x> on
+// Windows; without this, PE32 titles miss their own installer keys (only
+// the seeded Steam path existed in the 32-bit view). View selection:
+// KEY_WOW64_32KEY (0x200) forces the 32-bit view, KEY_WOW64_64KEY (0x100)
+// the 64-bit view, otherwise the main guest image's bitness decides.
+// Scope, matching Windows: only HKLM\SOFTWARE is redirected (HKCU is
+// shared apart from Classes subkeys we do not model; HKLM\SYSTEM etc.
+// are shared), an already-redirected path is never double-redirected,
+// and the documented shared subkeys below stay in the 64-bit view.
+// Internal callers (seeds, hive load) use open_path directly with
+// physical paths and are never redirected; the hive therefore stores
+// physical paths and old hives load unchanged.
+// path == prefix, or path is under prefix\  (case-insensitive)
+bool reg_path_at_or_under(const char* path, const char* prefix) {
+  const size_t n = strlen(prefix);
+  for (size_t i = 0; i < n; ++i) {
+    char ca = path[i], cb = prefix[i];
+    if (!ca) return false;
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
   }
-  out[o] = 0;
+  return path[n] == 0 || path[n] == '\\';
+}
+bool reg_wow64_shared(const char* rel) {  // rel is under SOFTWARE\
+  static const char* const k_shared[] = {
+      "Microsoft\\COM3", "Microsoft\\Cryptography\\Calais", "Microsoft\\CTF",
+      "Microsoft\\DFS", "Microsoft\\Driver Signing",
+      "Microsoft\\Non-Driver Signing", "Microsoft\\EnterpriseCertificates",
+      "Microsoft\\EventSystem", "Microsoft\\MSMQ", "Microsoft\\RAS",
+      "Microsoft\\RPC", "Microsoft\\SystemCertificates",
+      "Microsoft\\TermServLicensing", "Microsoft\\TransactionServer",
+      "Microsoft\\Windows\\CurrentVersion\\Control Panel\\Cursors\\Schemes",
+      "Microsoft\\Windows\\CurrentVersion\\Explorer\\AutoplayHandlers",
+      "Microsoft\\Windows\\CurrentVersion\\Group Policy",
+      "Microsoft\\Windows\\CurrentVersion\\Policies",
+      "Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+      "Microsoft\\Windows\\CurrentVersion\\Setup",
+      "Microsoft\\Windows NT\\CurrentVersion\\FontDpi",
+      "Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+      "Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
+      "Microsoft\\Windows NT\\CurrentVersion\\Gre_Initialize",
+      "Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options",
+      "Microsoft\\Windows NT\\CurrentVersion\\LanguagePack",
+      "Microsoft\\Windows NT\\CurrentVersion\\Network",
+      "Microsoft\\Windows NT\\CurrentVersion\\Perflib",
+      "Microsoft\\Windows NT\\CurrentVersion\\Ports",
+      "Microsoft\\Windows NT\\CurrentVersion\\Print",
+      "Microsoft\\Windows NT\\CurrentVersion\\ProfileList",
+      "Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
+  };
+  for (const char* p : k_shared)
+    if (reg_path_at_or_under(rel, p)) return true;
+  return false;
+}
+bool reg_guest_is_32bit() {
+  const trt_image* img = trt_images_first();
+  return img && img->is_pe32;
+}
+// Guest-facing open/create: applies WOW64 redirection, then open_path.
+reg_key* open_guest_path(reg_key* base, const char* path, bool create,
+                         u32 sam) {
+  if (!base) return nullptr;
+  if (!path || !path[0]) return base;
+  reg_key* root = base;
+  while (root->parent) root = root->parent;
+  if (root != &g_roots[2]) return open_path(base, path, create);  // HKLM only
+  const bool view32 = (sam & 0x200u) ? true
+                      : (sam & 0x100u) ? false
+                                       : reg_guest_is_32bit();
+  if (!view32) return open_path(base, path, create);
+  char base_path[REG_MAX_PATH];
+  key_path(base, base_path, sizeof(base_path));
+  std::string full = base_path;
+  if (!full.empty()) full += '\\';
+  full += path;
+  if (!reg_path_at_or_under(full.c_str(), "SOFTWARE"))
+    return open_path(base, path, create);
+  if (reg_path_at_or_under(full.c_str(), "SOFTWARE\\WOW6432Node"))
+    return open_path(base, path, create);  // already in the 32-bit view
+  const char* rel = full.c_str() + 8;      // after "SOFTWARE"
+  if (*rel == '\\') ++rel;
+  if (*rel && reg_wow64_shared(rel)) return open_path(base, path, create);
+  std::string redirected = "SOFTWARE\\WOW6432Node";
+  if (*rel) { redirected += '\\'; redirected += rel; }
+  return open_path(&g_roots[2], redirected.c_str(), create);
+}
+
+// hex-encode everything that is not a plain number, so UTF-16 strings and
+// binary blobs survive the round trip. Dynamic: the old fixed 2048-char
+// buffer silently truncated persisted values at ~1023 bytes.
+bool hex_encode(const u8* data, u32 size, std::string* out) {
+  static const char k_hex[] = "0123456789abcdef";
+  out->clear();
+  out->reserve((size_t)size * 2);
+  for (u32 i = 0; i < size; ++i) {
+    out->push_back(k_hex[data[i] >> 4]);
+    out->push_back(k_hex[data[i] & 15]);
+  }
+  return true;
 }
 
 bool hex_decode(const char* hex, u8* out, size_t cap, u32* size) {
@@ -282,33 +419,67 @@ bool hex_decode(const char* hex, u8* out, size_t cap, u32* size) {
 }
 
 void write_hive() {
-  char host[512];
+  char host[1024];
   host_path_of_hive(host, sizeof(host), 1);
   if (!host[0]) return;
-  FILE* f = fopen(host, "wb");
-  if (!f) return;
-  fprintf(f, "# tiramisu registry hive v1\n");
-  for (int i = 0; i < 5; ++i) {
-    reg_key* stack[64];
-    int sp = 0;
-    stack[sp++] = &g_roots[i];
-    while (sp > 0) {
-      reg_key* k = stack[--sp];
+  // Atomic replace: sibling temp + flush/sync + rename. A crash at any
+  // point leaves either the old hive or the new one, never a truncated
+  // mix. The temp name is fixed (single guest process owns the hive);
+  // a stale temp from a crashed write is simply overwritten next time.
+  std::string tmp = std::string(host) + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) return;  // keep g_hive_dirty: a later flush retries
+  bool ok = fprintf(f, "# tiramisu registry hive v1\n") >= 0;
+  for (int i = 0; ok && i < 5; ++i) {
+    // Explicit stack, unbounded: the old 64-entry stack silently dropped
+    // subtrees (and their values) once a root grew past it.
+    std::vector<reg_key*> stack;
+    stack.push_back(&g_roots[i]);
+    while (ok && !stack.empty()) {
+      reg_key* k = stack.back();
+      stack.pop_back();
       for (reg_key* c = k->child; c; c = c->next_sibling)
-        if (sp < 64) stack[sp++] = c;
+        stack.push_back(c);
       if (!k->values) continue;
-      char path[512];
+      char path[REG_MAX_PATH];
       key_path(k, path, sizeof(path));
-      for (reg_value* v = k->values; v; v = v->next) {
-        char name[256], data[2048];
-        hex_encode(v->data, v->size, data, sizeof(data));
-        snprintf(name, sizeof(name), "%s", v->name);
-        fprintf(f, "k\t%s\t%s\t%s\t%u\t%s\n", g_root_names[i], path, name,
-                v->type, data);
+      for (reg_value* v = k->values; v && ok; v = v->next) {
+        std::string data;
+        hex_encode(v->data, v->size, &data);
+        ok = fprintf(f, "k\t%s\t%s\t%s\t%u\t%s\n", g_root_names[i], path,
+                     v->name, v->type, data.c_str()) >= 0;
       }
     }
   }
-  fclose(f);
+  if (ok && fflush(f) != 0) ok = false;
+  if (ok) {
+#if defined(_WIN32)
+    if (_commit(_fileno(f)) != 0) ok = false;
+#else
+    if (fsync(fileno(f)) != 0) ok = false;
+#endif
+  }
+  if (fclose(f) != 0) ok = false;
+  if (!ok) {
+    remove(tmp.c_str());
+    return;  // previous hive intact; dirty stays set for a retry
+  }
+#if defined(_WIN32) && !defined(TIRAMISU_UWP_HOST)
+  ok = MoveFileExA(tmp.c_str(), host,
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#elif defined(_WIN32)
+  // UWP: no MoveFileExA in the app container (same constraint as
+  // steam_auth's write_private). Remove+rename keeps the temp-complete
+  // property; the window where the hive name is absent is one rename.
+  remove(host);
+  ok = rename(tmp.c_str(), host) == 0;
+#else
+  ok = rename(tmp.c_str(), host) == 0;
+#endif
+  if (!ok) {
+    remove(tmp.c_str());
+    return;
+  }
   g_hive_dirty = false;
 }
 
@@ -377,6 +548,23 @@ void seed_registry() {
   const u8 installed_version[8] = {0, 0, 0, 9, 0, 0, 0, 0};
   seed_binary(dx, "InstalledVersion", installed_version,
               sizeof(installed_version));
+  // WOW64 mirrors: a 32-bit guest is redirected under WOW6432Node (see
+  // open_guest_path), so the seeds it probes must exist in that view too
+  // or redirection would *remove* ProductName/DirectX from PE32 titles.
+  // (Valve\\Steam already has its WOW6432Node seed above.)
+  reg_key* cv32 = open_path(
+      hklm, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion", true);
+  seed_sz(cv32, "ProductName", "Windows 10 Pro");
+  seed_sz(cv32, "CurrentVersion", "6.3");
+  seed_sz(cv32, "CurrentBuild", "19045");
+  seed_sz(cv32, "DisplayVersion", "22H2");
+  seed_sz(cv32, "ProgramFilesDir", "C:\\Program Files (x86)");
+  seed_sz(cv32, "CommonFilesDir", "C:\\Program Files (x86)\\Common Files");
+  reg_key* dx32 =
+      open_path(hklm, "SOFTWARE\\WOW6432Node\\Microsoft\\DirectX", true);
+  seed_sz(dx32, "Version", "4.09.00.0904");
+  seed_binary(dx32, "InstalledVersion", installed_version,
+              sizeof(installed_version));
 }
 
 void load_hive() {
@@ -388,13 +576,26 @@ void load_hive() {
     g_roots[i].is_root = true;
   }
   seed_registry();  // before the persisted hive: real values win over seeds
-  char host[512];
+  char host[1024];
   host_path_of_hive(host, sizeof(host), 0);
   if (!host[0]) return;
   FILE* f = fopen(host, "rb");
   if (!f) return;
-  char line[4096];
-  while (fgets(line, sizeof(line), f)) {
+  // Dynamic line: values up to REG_MAX_VALUE_DATA hex-encode to 32MiB of
+  // text; the old 4096-char line / 2048-byte buffer dropped them.
+  std::string line_storage;
+  char chunk[4096];
+  auto next_line = [&]() -> char* {
+    line_storage.clear();
+    while (fgets(chunk, sizeof(chunk), f)) {
+      line_storage += chunk;
+      if (!line_storage.empty() && line_storage.back() == '\n') break;
+      if (line_storage.size() > (size_t)REG_MAX_VALUE_DATA * 2 + 4096)
+        break;  // corrupt/oversized line: split_fields will reject it
+    }
+    return line_storage.empty() ? nullptr : line_storage.data();
+  };
+  while (char* line = next_line()) {
     if (line[0] == '#' || line[0] == '\n') continue;
     char* f[8];
     const int nf = split_fields(line, f, 8, '\t');
@@ -413,7 +614,8 @@ void load_hive() {
     reg_key* key = open_path(&g_roots[ri], path, true);
     if (!key) continue;
     const u32 type = (u32)strtoul(type_s, nullptr, 10);
-    u8 buf[2048];
+    std::vector<u8> buf_storage(strlen(data_s) / 2 + 8);
+    u8* buf = buf_storage.data();
     u32 size = 0;
     const size_t numeric_size = type == TRT_REG_DWORD ? sizeof(u32)
                               : type == TRT_REG_QWORD ? sizeof(u64) : 0;
@@ -425,7 +627,7 @@ void load_hive() {
       if (end == data_s || *end != '\0') continue;
       size = static_cast<u32>(numeric_size);
       memcpy(buf, &number, size);
-    } else if (!hex_decode(data_s, buf, sizeof(buf), &size)) {
+    } else if (!hex_decode(data_s, buf, buf_storage.size(), &size)) {
       continue;
     }
     set_value(key, vname, type, buf, size);
@@ -472,7 +674,7 @@ void trt_registry_set_hive_path(const u16* guest_path) {
 
 int TRT_GUEST_ABI trt_RegOpenKeyExW(u64 hkey, const u16* subkey, u32 options,
                                     u32 sam, void** out) {
-  (void)options; (void)sam;
+  (void)options;
   load_hive();
   reg_key* root = key_for_handle(hkey);
   if (!out) return 87;  // ERROR_INVALID_PARAMETER
@@ -486,9 +688,9 @@ int TRT_GUEST_ABI trt_RegOpenKeyExW(u64 hkey, const u16* subkey, u32 options,
     trt_core_log(line);
     return REG_ERROR_INVALID_HANDLE;
   }
-  char path[256];
+  char path[REG_MAX_PATH];
   reg_to_utf8(subkey, path, sizeof(path));
-  reg_key* key = path[0] ? open_path(root, path, false) : root;
+  reg_key* key = path[0] ? open_guest_path(root, path, false, sam) : root;
   if (!key) {
     // Wine/Windows: opening a missing key with KEY_WOW64_* etc. still fails
     return REG_ERROR_FILE_NOT_FOUND;
@@ -505,7 +707,7 @@ int TRT_GUEST_ABI trt_RegCreateKeyExW(u64 hkey, const u16* subkey, u32 reserved,
   // The private hive has no ACL inheritance or key class metadata.
   if (reserved) return 87;
   if (security) return 50;  // ERROR_NOT_SUPPORTED
-  (void)cls; (void)options; (void)sam;
+  (void)cls; (void)options;
   load_hive();
   reg_key* root = key_for_handle(hkey);
   if (!out) return 87;  // ERROR_INVALID_PARAMETER
@@ -517,7 +719,7 @@ int TRT_GUEST_ABI trt_RegCreateKeyExW(u64 hkey, const u16* subkey, u32 reserved,
     trt_core_log(line);
     return REG_ERROR_INVALID_HANDLE;
   }
-  char path[256];
+  char path[REG_MAX_PATH];
   reg_to_utf8(subkey, path, sizeof(path));
   if (g_handle_count == REG_MAX_HANDLES) {
     bool has_free_slot = false;
@@ -526,10 +728,10 @@ int TRT_GUEST_ABI trt_RegCreateKeyExW(u64 hkey, const u16* subkey, u32 reserved,
     }
     if (!has_free_slot) return REG_ERROR_NOT_ENOUGH_MEMORY;
   }
-  reg_key* existing = path[0] ? open_path(root, path, false) : root;
+  reg_key* existing = path[0] ? open_guest_path(root, path, false, sam) : root;
   reg_key* key = existing;
   if (!key) {
-    key = open_path(root, path, true);
+    key = open_guest_path(root, path, true, sam);
     if (!key) return REG_ERROR_ACCESS_DENIED;
     if (disposition) *disposition = 1;  // REG_CREATED_NEW_KEY
     g_hive_dirty = true;
@@ -548,7 +750,7 @@ int TRT_GUEST_ABI trt_RegQueryValueExW(u64 hkey, const u16* name, u32* reserved,
   (void)reserved;
   load_hive();
   reg_key* key = key_for_handle(hkey);
-  char vname[128];
+  char vname[REG_MAX_VALUE_NAME];
   reg_to_utf8(name, vname, sizeof(vname));
   char line[256];
   snprintf(line, sizeof(line), "trt: RegQueryValueExW(hkey=0x%llx, '%s') key=%p",
@@ -572,9 +774,11 @@ int TRT_GUEST_ABI trt_RegSetValueExW(u64 hkey, const u16* name, u32 reserved,
   load_hive();
   reg_key* key = key_for_handle(hkey);
   if (!key) return REG_ERROR_INVALID_HANDLE;
-  char vname[128];
+  char vname[REG_MAX_VALUE_NAME];
   reg_to_utf8(name, vname, sizeof(vname));
-  set_value(key, vname, type, data, cbData);
+  if (cbData > REG_MAX_VALUE_DATA) return 87;  // ERROR_INVALID_PARAMETER
+  if (!set_value(key, vname, type, data, cbData))
+    return REG_ERROR_NOT_ENOUGH_MEMORY;
   write_hive();
   return REG_SUCCESS;
 }
@@ -583,7 +787,7 @@ int TRT_GUEST_ABI trt_RegDeleteValueW(u64 hkey, const u16* name) {
   load_hive();
   reg_key* key = key_for_handle(hkey);
   if (!key) return REG_ERROR_INVALID_HANDLE;
-  char vname[128];
+  char vname[REG_MAX_VALUE_NAME];
   reg_to_utf8(name, vname, sizeof(vname));
   if (!find_value(key, vname)) return REG_ERROR_FILE_NOT_FOUND;
   delete_value(key, vname);
@@ -622,13 +826,13 @@ void free_subtree(reg_key* key) {
 
 int TRT_GUEST_ABI trt_RegDeleteKeyExW(u64 hkey, const u16* subkey, u32 sam,
                                       u32 reserved) {
-  (void)sam; (void)reserved;
+  (void)reserved;
   load_hive();
   reg_key* root = key_for_handle(hkey);
   if (!root || !subkey || !subkey[0]) return REG_ERROR_INVALID_HANDLE;
-  char path[256];
+  char path[REG_MAX_PATH];
   reg_to_utf8(subkey, path, sizeof(path));
-  reg_key* target = open_path(root, path, false);
+  reg_key* target = open_guest_path(root, path, false, sam);
   if (!target || target->is_root) return REG_ERROR_FILE_NOT_FOUND;
   if (target->child != nullptr) return REG_ERROR_ACCESS_DENIED;
   free_subtree(target);
@@ -651,9 +855,9 @@ int TRT_GUEST_ABI trt_RegDeleteTreeW(u64 hkey, const u16* subkey) {
     write_hive();
     return REG_SUCCESS;
   }
-  char path[256];
+  char path[REG_MAX_PATH];
   reg_to_utf8(subkey, path, sizeof(path));
-  reg_key* target = open_path(root, path, false);
+  reg_key* target = open_guest_path(root, path, false, 0);
   if (!target) return REG_ERROR_FILE_NOT_FOUND;
   if (target->is_root) return REG_ERROR_ACCESS_DENIED;
   free_subtree(target);
@@ -788,9 +992,12 @@ static int get_value(u64 hkey, const u16* subkey, const u16* value, u32 flags,
   load_hive();
   reg_key* root = key_for_handle(hkey);
   if (!root) return failure(REG_ERROR_INVALID_HANDLE);
-  char path[256], vname[128];
+  char path[REG_MAX_PATH], vname[REG_MAX_VALUE_NAME];
   reg_to_utf8(subkey,path,sizeof(path));
-  reg_key* key = *path ? open_path(root,path,false) : root;
+  // RRF_SUBKEY_WOW6432KEY / RRF_SUBKEY_WOW6464KEY select the view.
+  const u32 sam = (flags & 0x00020000u) ? 0x200u
+                  : (flags & 0x00010000u) ? 0x100u : 0u;
+  reg_key* key = *path ? open_guest_path(root,path,false,sam) : root;
   if (!key) return failure(REG_ERROR_FILE_NOT_FOUND);
   reg_to_utf8(value,vname,sizeof(vname));
   reg_value* v = find_value(key,vname);
@@ -1156,8 +1363,8 @@ crypt_hash_handle g_crypt_hashes[32];
 
 int TRT_GUEST_ABI trt_RegOpenKeyExA(u64 hkey, const char* subkey, u32 options,
                                     u32 sam, void** out) {
-  u16 w[256];
-  if (subkey) ascii_to_u16(subkey, w, 256);
+  u16 w[REG_MAX_PATH];
+  if (subkey) ascii_to_u16(subkey, w, REG_MAX_PATH);
   return trt_RegOpenKeyExW(hkey, subkey ? w : nullptr, options, sam, out);
 }
 
@@ -1236,20 +1443,24 @@ int TRT_GUEST_ABI trt_RegSetValueExA(u64 hkey, const char* name, u32 reserved,
   reg_key* key = key_for_handle(hkey);
   if (!key) return REG_ERROR_INVALID_HANDLE;
   const char* vname = (name && name[0]) ? name : "(Default)";
-  if ((type == TRT_REG_SZ || type == TRT_REG_EXPAND_SZ) && data && cbData > 0 && cbData <= 1024) {
-    u16 wbuf[1024];
+  if (cbData > REG_MAX_VALUE_DATA) return 87;
+  bool stored;
+  if ((type == TRT_REG_SZ || type == TRT_REG_EXPAND_SZ) && data && cbData > 0 &&
+      cbData <= REG_MAX_VALUE_DATA / 2) {
+    std::vector<u16> wbuf(cbData);
     for (u32 i = 0; i < cbData; ++i) wbuf[i] = (u16)data[i];
-    set_value(key, vname, type, (const u8*)wbuf, cbData * 2);
+    stored = set_value(key, vname, type, (const u8*)wbuf.data(), cbData * 2);
   } else {
-    set_value(key, vname, type, data, cbData);
+    stored = set_value(key, vname, type, data, cbData);
   }
+  if (!stored) return REG_ERROR_NOT_ENOUGH_MEMORY;
   write_hive();
   return REG_SUCCESS;
 }
 
 int TRT_GUEST_ABI trt_RegDeleteValueA(u64 hkey, const char* name) {
-  u16 w[128];
-  if (name) ascii_to_u16(name, w, 128);
+  u16 w[REG_MAX_VALUE_NAME];
+  if (name) ascii_to_u16(name, w, REG_MAX_VALUE_NAME);
   return trt_RegDeleteValueW(hkey, name ? w : nullptr);
 }
 int TRT_GUEST_ABI trt_RegDeleteKeyExA(u64 hkey, const char* subkey, u32 sam,
@@ -1808,8 +2019,8 @@ int TRT_GUEST_ABI trt_RegCreateKeyTransactedW(u64 hkey, const u16* subkey,
 int TRT_GUEST_ABI trt_RegCreateKeyExA(u64 hkey, const char* subkey, u32 reserved,
                                        void* cls, u32 options, u32 sam,
                                        void* security, void** out, u32* disposition) {
-  u16 w[256];
-  if (subkey) ascii_to_u16(subkey, w, 256);
+  u16 w[REG_MAX_PATH];
+  if (subkey) ascii_to_u16(subkey, w, REG_MAX_PATH);
   return trt_RegCreateKeyExW(hkey, subkey ? w : nullptr, reserved, cls, options,
                              sam, security, out, disposition);
 }
@@ -4051,9 +4262,9 @@ int TRT_GUEST_ABI trt_RegCopyTreeW(u64 hkey_src, const u16* subkey,
   reg_key* dst = key_for_handle(hkey_dest);
   if (!src || !dst) return REG_ERROR_INVALID_HANDLE;
   if (subkey && subkey[0]) {
-    char path[256];
+    char path[REG_MAX_PATH];
     reg_to_utf8(subkey, path, sizeof(path));
-    src = open_path(src, path, false);
+    src = open_guest_path(src, path, false, 0);
     if (!src) return REG_ERROR_FILE_NOT_FOUND;
   }
   if (src == dst) return REG_SUCCESS;
@@ -4139,7 +4350,7 @@ int TRT_GUEST_ABI trt_RegQueryMultipleValuesW(u64 hkey, void* val_list,
   for (u32 i = 0; i < num_vals; ++i) {
     const u16* vname_w = nullptr;
     memcpy(&vname_w, entries + i * 32, 8);
-    char vname[128];
+    char vname[REG_MAX_VALUE_NAME];
     reg_to_utf8(vname_w, vname, sizeof(vname));
     reg_value* v = find_value(key, vname);
     if (!v) return REG_ERROR_FILE_NOT_FOUND;
@@ -4154,7 +4365,7 @@ int TRT_GUEST_ABI trt_RegQueryMultipleValuesW(u64 hkey, void* val_list,
   for (u32 i = 0; i < num_vals; ++i) {
     const u16* vname_w = nullptr;
     memcpy(&vname_w, entries + i * 32, 8);
-    char vname[128];
+    char vname[REG_MAX_VALUE_NAME];
     reg_to_utf8(vname_w, vname, sizeof(vname));
     reg_value* v = find_value(key, vname);
     if (v->size > 0 && v->data) memcpy(out + off, v->data, v->size);

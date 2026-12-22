@@ -4613,6 +4613,19 @@ void find_win_build_pat(const char* dir, const char* pat, u16* out, size_t cap) 
   out[wn] = 0;
 }
 
+// FindFirstFileExW with long-path retry: enumerating a directory deep
+// enough to need the \\?\ form to create must not fail enumeration.
+HANDLE find_win_first(const u16* pat, WIN32_FIND_DATAW* fd) {
+  HANDLE h = FindFirstFileExW((LPCWSTR)pat, FindExInfoStandard, fd,
+                              FindExSearchNameMatch, nullptr, 0);
+  if (h != INVALID_HANDLE_VALUE) return h;
+  u16 lp[4096];
+  if (trt_vfs_longpath_form_w(pat, lp, 4096) == 0)
+    h = FindFirstFileExW((LPCWSTR)lp, FindExInfoStandard, fd,
+                         FindExSearchNameMatch, nullptr, 0);
+  return h;
+}
+
 void find_win_name_utf8(const WIN32_FIND_DATAW& fd, char* out, size_t cap) {
   size_t i = 0;
   for (; fd.cFileName[i] && i + 1 < cap; ++i) out[i] = (char)fd.cFileName[i];
@@ -4692,8 +4705,7 @@ bool find_advance_win(int slot, void* info) {
       if (!c.os_dir_mod[c.mod_dir_index]) {
         u16 wmod[1100];
         find_win_build_pat(c.host_path_mod[c.mod_dir_index].c_str(), c.pattern, wmod, 1100);
-        HANDLE hm = FindFirstFileExW((LPCWSTR)wmod, FindExInfoStandard, &native_fd,
-                                      FindExSearchNameMatch, nullptr, 0);
+        HANDLE hm = find_win_first(wmod, &native_fd);
         if (hm == INVALID_HANDLE_VALUE) {
           ++c.mod_dir_index;
           continue;
@@ -4720,8 +4732,7 @@ bool find_advance_win(int slot, void* info) {
       if (!c.os_dir2) {
         u16 wro[1100];
         find_win_build_pat(c.host_path2, c.pattern, wro, 1100);
-        HANDLE h_ro = FindFirstFileExW((LPCWSTR)wro, FindExInfoStandard, &native_fd,
-                                       FindExSearchNameMatch, nullptr, 0);
+        HANDLE h_ro = find_win_first(wro, &native_fd);
         if (h_ro == INVALID_HANDLE_VALUE) return false;
         c.os_dir2 = (void*)h_ro;
         if (find_win_ro_accept(c, native_fd)) {
@@ -4964,8 +4975,7 @@ void* find_first_file(const u16* name, void* found) {
         u16 wm[1100];
         find_win_build_pat(mdir, "*", wm, 1100);
         WIN32_FIND_DATAW mfd;
-        HANDLE hm = FindFirstFileExW((LPCWSTR)wm, FindExInfoStandard, &mfd,
-                                      FindExSearchNameMatch, nullptr, 0);
+        HANDLE hm = find_win_first(wm, &mfd);
         if (hm != INVALID_HANDLE_VALUE) {
           do {
             char nm[260];
@@ -5175,8 +5185,7 @@ void* find_first_file(const u16* name, void* found) {
     u16 wfull[1100];
     find_win_build_pat(host, pat, wfull, 1100);
     WIN32_FIND_DATAW native_fd;
-    HANDLE h = FindFirstFileExW((LPCWSTR)wfull, FindExInfoStandard, &native_fd,
-                                FindExSearchNameMatch, nullptr, 0);
+    HANDLE h = find_win_first(wfull, &native_fd);
     if (h == INVALID_HANDLE_VALUE) {
       const u32 le = GetLastError();
       err_ref_for_current_thread() = (le == ERROR_PATH_NOT_FOUND) ? 3 : 2;
@@ -5219,8 +5228,7 @@ void* find_first_file(const u16* name, void* found) {
   if (ov[0]) {
     u16 wov[1100];
     find_win_build_pat(ov, pat, wov, 1100);
-    HANDLE h_ov = FindFirstFileExW((LPCWSTR)wov, FindExInfoStandard, &native_fd,
-                                   FindExSearchNameMatch, nullptr, 0);
+    HANDLE h_ov = find_win_first(wov, &native_fd);
     if (h_ov != INVALID_HANDLE_VALUE) {
       c.os_dir = (void*)h_ov;
       c.phase = 0;

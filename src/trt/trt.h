@@ -359,6 +359,12 @@ int trt_vfs_remove_dir_utf16(const u16* guest_path, u32* win_err_out);
 int trt_vfs_ensure_parents(const char* host_path);
 int trt_vfs_mkdir_p(const char* host_dir);
 int trt_vfs_stat(const char* host_path, int* is_dir, u64* size_out);
+// Long-path (\\?\\) form construction + host delete/rename with retry
+// (vfs.cpp). Form returns 0 only for drive-absolute, unprefixed paths.
+int trt_vfs_longpath_form(const char* host, char* out, size_t cap);
+int trt_vfs_longpath_form_w(const u16* host, u16* out, size_t cap);
+int trt_vfs_remove_host(const char* host);
+int trt_vfs_rename_host(const char* from, const char* to);
 // ---- VFS Mod Overlays & Profile ----
 int trt_vfs_mount_mod_overlay(const char* guest_prefix, const char* host_overlay_dir, int is_redirect);
 void trt_vfs_unmount_mod_overlay(const char* guest_prefix);

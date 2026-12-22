@@ -9,9 +9,55 @@
 
 #include <errno.h>
 #include <mutex>
+#include <string>
+#include <vector>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// ---- long-path (\\?\) form ----------------------------------------------
+// One place builds the extended-length form of a host path, used by every
+// retry below (mkdir/rmdir/fopen/remove/rename/stat/enumerate). Pure and
+// platform-independent so the offline gate can test the construction;
+// the retries themselves only fire on Windows, where MAX_PATH bites
+// (POSIX host paths have no 260-char wall, only our buffers did).
+// Only drive-absolute paths qualify: the prefix disables normalization,
+// so relative paths and UNC shares (which need \\?\UNC\) are refused
+// rather than silently retargeted. Already-prefixed paths are refused
+// too -- retrying them would be a no-op. '/' becomes '\\' because the
+// prefix form does not accept forward slashes (the .236 lesson).
+extern "C" int trt_vfs_longpath_form(const char* host, char* out, size_t cap) {
+  if (!host || !host[0] || !host[1] || !out || cap < 8) return -1;
+  const char bs = (char)92;
+  if (host[0] == bs && host[1] == bs && (host[2] == '?' || host[2] == '.') &&
+      host[3] == bs)
+    return -1;
+  const bool drive = ((host[0] >= 'A' && host[0] <= 'Z') ||
+                      (host[0] >= 'a' && host[0] <= 'z')) &&
+                     host[1] == ':' && (host[2] == bs || host[2] == '/');
+  if (!drive) return -1;
+  const size_t n = strlen(host);
+  if (n + 5 > cap) return -1;
+  out[0] = bs; out[1] = bs; out[2] = '?'; out[3] = bs;
+  for (size_t i = 0; i <= n; ++i) out[4 + i] = host[i] == '/' ? bs : host[i];
+  return 0;
+}
+extern "C" int trt_vfs_longpath_form_w(const u16* host, u16* out, size_t cap) {
+  if (!host || !host[0] || !host[1] || !out || cap < 8) return -1;
+  if (host[0] == 92 && host[1] == 92 && (host[2] == '?' || host[2] == '.') &&
+      host[3] == 92)
+    return -1;
+  const bool drive = ((host[0] >= 'A' && host[0] <= 'Z') ||
+                      (host[0] >= 'a' && host[0] <= 'z')) &&
+                     host[1] == ':' && (host[2] == 92 || host[2] == '/');
+  if (!drive) return -1;
+  size_t n = 0;
+  while (host[n]) ++n;
+  if (n + 5 > cap) return -1;
+  out[0] = 92; out[1] = 92; out[2] = '?'; out[3] = 92;
+  for (size_t i = 0; i <= n; ++i) out[4 + i] = host[i] == '/' ? 92 : host[i];
+  return 0;
+}
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -21,47 +67,44 @@
 #  include <direct.h>
 #  include <io.h>
 #  include <sys/stat.h>
+// UTF-8 host path -> wide, dynamically sized (the old 1024-wide buffer
+// truncated deep cache paths before the retry ever saw them).
+static bool vfs_wide_of(const char* p, std::vector<wchar_t>* out) {
+  const int need = MultiByteToWideChar(CP_UTF8, 0, p, -1, nullptr, 0);
+  if (need <= 0) return false;
+  out->assign((size_t)need, 0);
+  if (!MultiByteToWideChar(CP_UTF8, 0, p, -1, out->data(), need))
+    return false;
+  for (wchar_t& w : *out) if (w == L'/') w = L'\\';
+  return true;
+}
 static int vfs_mkdir_one(const char* p) {
   if (!p || !*p) return -1;
-  wchar_t wbuf[1024];
-  MultiByteToWideChar(CP_UTF8, 0, p, -1, wbuf, 1024);
-  for (wchar_t* w = wbuf; *w; ++w) if (*w == L'/') *w = L'\\';
-  if (CreateDirectoryW(wbuf, NULL)) return 0;
-  DWORD err = GetLastError();
-  if (err == ERROR_ALREADY_EXISTS) return 0;
-  // .234 FIX: long-path retry -- Godot's shader-cache leaf
-  // dirs (248-252 chars on the host path) fail the plain
-  // CreateDirectoryW while their parents (~185 chars) are
-  // created fine. Retry with the long-path prefix (limit
-  // ~32k). Only fires on failure, so short paths behave
-  // exactly as before, and the retry names the same
-  // directory as the plain path. Proved (or not) by the
-  // .234 Ultrapool run: "Unable to create shader cache
-  // directory" -> 0 means it worked.
-  {
-    size_t n = 0;
-    while (wbuf[n]) ++n;
-    if (n + 4 < 1024) {
-      wchar_t wlong[1028];
-      // Long-path prefix as codes (92 = backslash, 63 = '?'),
-      // so no backslash literal is needed here.
-      wlong[0] = (wchar_t)92;
-      wlong[1] = (wchar_t)92;
-      wlong[2] = (wchar_t)63;
-      wlong[3] = (wchar_t)92;
-      for (size_t i = 0; i <= n; ++i) wlong[4 + i] = wbuf[i];
-      if (CreateDirectoryW(wlong, NULL)) return 0;
-      if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
-    }
+  std::vector<wchar_t> wbuf;
+  if (!vfs_wide_of(p, &wbuf)) return -1;
+  if (CreateDirectoryW(wbuf.data(), NULL)) return 0;
+  if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+  // Long-path retry (.234): Godot shader-cache leaf dirs at 248-252 host
+  // chars fail plain CreateDirectoryW; the \\?\ form names the same dir.
+  std::vector<u16> wlong(wbuf.size() + 4);
+  if (trt_vfs_longpath_form_w((const u16*)wbuf.data(), wlong.data(),
+                              wlong.size()) == 0) {
+    if (CreateDirectoryW((LPCWSTR)wlong.data(), NULL)) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
   }
   return -1;
 }
 static int vfs_rmdir_one(const char* p) {
   if (!p || !*p) return -1;
-  wchar_t wbuf[1024];
-  MultiByteToWideChar(CP_UTF8, 0, p, -1, wbuf, 1024);
-  for (wchar_t* w = wbuf; *w; ++w) if (*w == L'/') *w = L'\\';
-  return RemoveDirectoryW(wbuf) ? 0 : -1;
+  std::vector<wchar_t> wbuf;
+  if (!vfs_wide_of(p, &wbuf)) return -1;
+  if (RemoveDirectoryW(wbuf.data())) return 0;
+  std::vector<u16> wlong(wbuf.size() + 4);
+  if (trt_vfs_longpath_form_w((const u16*)wbuf.data(), wlong.data(),
+                              wlong.size()) == 0 &&
+      RemoveDirectoryW((LPCWSTR)wlong.data()))
+    return 0;
+  return -1;
 }
 #else
 #  include <dirent.h>
@@ -94,29 +137,43 @@ extern "C" FILE* trt_vfs_fopen_retry(const char* host, const char* mode) {
   FILE* f = fopen(host, mode);
   if (f) return f;
 #if defined(_WIN32)
-  if (host[0] && host[1] == ':' &&
-      (host[2] == (char)92 || host[2] == (char)47)) {
-    size_t n = 0;
-    while (host[n]) ++n;
-    if (n + 4 < 1024) {
-      char lp[1028];
-      lp[0] = (char)92; lp[1] = (char)92; lp[2] = (char)63; lp[3] = (char)92;
-      // .236 FIX: host paths use '/' separators (join_norm), but the
-      // \\?\ prefix disables slash normalization -- a \\?\ path
-      // with '/' fails, so the .235 retry failed every long open
-      // with via=-1 errno=2 even though the parent dirs exist.
-      // (The .234 mkdir retry works precisely because
-      // vfs_mkdir_one converts '/' -> '\\' first.) Copy with
-      // '/' -> '\\' so the retry names the same file.
-      for (size_t i = 0; i <= n; ++i)
-        lp[4 + i] = (host[i] == (char)47) ? (char)92 : host[i];
-      f = fopen(lp, mode);
-      if (f) { g_vfs_fopen_retry_used = 1; return f; }
-    }
+  std::string lp(strlen(host) + 5, '\0');
+  if (trt_vfs_longpath_form(host, lp.data(), lp.size()) == 0) {
+    f = fopen(lp.c_str(), mode);
+    if (f) { g_vfs_fopen_retry_used = 1; return f; }
   }
 #endif
   g_vfs_fopen_retry_used = -1;
   return nullptr;
+}
+
+// Delete/rename with the same long-path retry. Before this, a file deep
+// enough to need the \\?\ form to create could not be deleted or renamed
+// by the guest at all (plain remove/rename failed past MAX_PATH), so
+// cache-cleanup and save-rotate paths broke exactly on deep installs.
+extern "C" int trt_vfs_remove_host(const char* host) {
+  if (!host || !*host) return -1;
+  if (remove(host) == 0) return 0;
+#if defined(_WIN32)
+  std::string lp(strlen(host) + 5, '\0');
+  if (trt_vfs_longpath_form(host, lp.data(), lp.size()) == 0 &&
+      remove(lp.c_str()) == 0)
+    return 0;
+#endif
+  return -1;
+}
+extern "C" int trt_vfs_rename_host(const char* from, const char* to) {
+  if (!from || !to || !*from || !*to) return -1;
+  if (rename(from, to) == 0) return 0;
+#if defined(_WIN32)
+  std::string lf(strlen(from) + 5, '\0'), lt(strlen(to) + 5, '\0');
+  const char* pf = trt_vfs_longpath_form(from, lf.data(), lf.size()) == 0
+                       ? lf.c_str() : from;
+  const char* pt = trt_vfs_longpath_form(to, lt.data(), lt.size()) == 0
+                       ? lt.c_str() : to;
+  if ((pf != from || pt != to) && rename(pf, pt) == 0) return 0;
+#endif
+  return -1;
 }
 
 namespace {
@@ -563,23 +620,26 @@ int trt_vfs_host_to_guest(const char* host_path, char* out, size_t out_cap) {
 
 int trt_vfs_stat(const char* host_path, int* is_dir, u64* size_out) {
   if (!host_path || !*host_path) return -1;
-  char tmp[1024];
-  snprintf(tmp, sizeof(tmp), "%s", host_path);
-  for (char* q = tmp; *q; ++q)
-    if (*q == '\\') *q = '/';
-  size_t len = strlen(tmp);
-  while (len > 1 && tmp[len - 1] == '/') {
-    if (len == 3 && tmp[1] == ':') break;  // preserve "C:/"
-    tmp[--len] = 0;
+  std::string tmp(host_path);
+  for (char& q : tmp)
+    if (q == '\\') q = '/';
+  while (tmp.size() > 1 && tmp.back() == '/') {
+    if (tmp.size() == 3 && tmp[1] == ':') break;  // preserve "C:/"
+    tmp.pop_back();
   }
 #if defined(_WIN32)
   struct __stat64 st{};
-  if (_stat64(tmp, &st) != 0) return -1;
+  if (_stat64(tmp.c_str(), &st) != 0) {
+    std::string lp(tmp.size() + 5, '\0');
+    if (trt_vfs_longpath_form(tmp.c_str(), lp.data(), lp.size()) != 0 ||
+        _stat64(lp.c_str(), &st) != 0)
+      return -1;
+  }
   if (is_dir) *is_dir = (st.st_mode & _S_IFDIR) ? 1 : 0;
   if (size_out) *size_out = (u64)st.st_size;
 #else
   struct stat st{};
-  if (stat(tmp, &st) != 0) return -1;
+  if (stat(tmp.c_str(), &st) != 0) return -1;
   if (is_dir) *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
   if (size_out) *size_out = (u64)st.st_size;
 #endif
@@ -588,17 +648,16 @@ int trt_vfs_stat(const char* host_path, int* is_dir, u64* size_out) {
 
 int trt_vfs_ensure_parents(const char* host_path) {
   if (!host_path || !*host_path) return -1;
-  char tmp[1024];
-  snprintf(tmp, sizeof(tmp), "%s", host_path);
-  for (char* q = tmp; *q; ++q)
-    if (*q == '\\') *q = '/';
-  char* p = tmp + 1;
-  if (tmp[0] && tmp[1] == ':' && tmp[2] == '/') p = tmp + 3;
-  for (; *p; ++p) {
-    if (*p == '/') {
-      *p = 0;
-      if (*tmp) vfs_mkdir_one(tmp);
-      *p = '/';
+  std::string tmp(host_path);
+  for (char& q : tmp)
+    if (q == '\\') q = '/';
+  size_t p = 1;
+  if (tmp.size() > 2 && tmp[1] == ':' && tmp[2] == '/') p = 3;
+  for (; p < tmp.size(); ++p) {
+    if (tmp[p] == '/') {
+      tmp[p] = 0;
+      if (tmp[0]) vfs_mkdir_one(tmp.c_str());
+      tmp[p] = '/';
     }
   }
   return 0;
@@ -606,19 +665,18 @@ int trt_vfs_ensure_parents(const char* host_path) {
 
 int trt_vfs_mkdir_p(const char* host_dir) {
   if (!host_dir || !*host_dir) return -1;
-  char tmp[1024];
-  snprintf(tmp, sizeof(tmp), "%s", host_dir);
-  for (char* q = tmp; *q; ++q)
-    if (*q == '\\') *q = '/';
-  size_t len = strlen(tmp);
-  while (len > 1 && tmp[len - 1] == '/') {
-    if (len == 3 && tmp[1] == ':') break;
-    tmp[--len] = 0;
+  std::string tmp(host_dir);
+  for (char& q : tmp)
+    if (q == '\\') q = '/';
+  while (tmp.size() > 1 && tmp.back() == '/') {
+    if (tmp.size() == 3 && tmp[1] == ':') break;
+    tmp.pop_back();
   }
-  trt_vfs_ensure_parents(tmp);
-  if (vfs_mkdir_one(tmp) == 0) return 0;
+  trt_vfs_ensure_parents(tmp.c_str());
+  if (vfs_mkdir_one(tmp.c_str()) == 0) return 0;
   int is_dir = 0;
-  if (errno == EEXIST || (trt_vfs_stat(tmp, &is_dir, nullptr) == 0 && is_dir))
+  if (errno == EEXIST ||
+      (trt_vfs_stat(tmp.c_str(), &is_dir, nullptr) == 0 && is_dir))
     return 0;
   return -1;
 }
@@ -968,6 +1026,10 @@ int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write, char* out,
       if (for_write) {
         snprintf(out, out_cap, "%s", cand);
         vfs_unlock();
+        // Case-create collision prevention: if a case-variant of the
+        // leaf (or a parent) already exists, reuse its casing instead
+        // of forking a second file on a case-sensitive host.
+        trt_vfs_resolve_case_insensitive(out, out_cap);
         return 0;
       }
       trt_vfs_resolve_case_insensitive(cand, sizeof(cand));
@@ -1032,6 +1094,7 @@ int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write, char* out,
     join_norm(out, out_cap, m->target, "", rest);
     if (for_write) {
       vfs_unlock();
+      trt_vfs_resolve_case_insensitive(out, out_cap);
       return 0;
     }
     int dir_check = 0;
@@ -1065,6 +1128,7 @@ int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write, char* out,
       if (for_write) {
         vfs_unlock();
         snprintf(out, out_cap, "%s", ov);
+        trt_vfs_resolve_case_insensitive(out, out_cap);
         return 0;
       }
 
@@ -1137,8 +1201,16 @@ int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write, char* out,
 
 // Resolve a host path's casing case-insensitively. If the path exists as-is,
 // do nothing. Otherwise walk each component and substitute the actual on-disk
-// casing. Last component is only resolved if it exists (so creates/writes
-// keep their requested name).
+// casing. The last component is substituted only when a case-variant of it
+// already exists -- which is exactly the create-collision case: a guest
+// creating Save.DAT where save.dat exists gets save.dat back and reuses it
+// (Windows semantics), while a genuinely new file keeps its requested name.
+// Applied to read AND write resolves since 2026-12-22; before, writes forked
+// case-variant duplicates on case-sensitive hosts and reads picked one
+// arbitrarily. Not atomic against a simultaneous create of another variant
+// (resolve and create are separate calls); sequential guests are covered.
+// On Windows this is a no-op: the console's storage is case-insensitive, so
+// the OS already reuses the existing casing.
 void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
 #if defined(_WIN32)
   (void)path; (void)cap;
@@ -1149,7 +1221,7 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
   struct stat st{};
   if (stat(path, &st) == 0) return;
   // Walk components.
-  char buf[1024];
+  char buf[4096];
   snprintf(buf, sizeof(buf), "%s", path);
   // Mixed separators: Windows accepts '\\' anywhere, so split on both.
   for (char* q = buf; *q; ++q)
@@ -1159,7 +1231,7 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
   bool had_trailing_sep = buf_len > 1 && buf[buf_len - 1] == '/';
   // Find mount root (everything up to and including the drive letter + colon,
   // or leading slash).
-  char resolved[1024];
+  char resolved[4096];
   resolved[0] = '\0';
   // Handle drive letter prefix like "C:/"
   size_t i = 0;
@@ -1173,7 +1245,7 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
     i = 1;
   }
   // Now walk each path component.
-  char component[1024];
+  char component[4096];
   while (i < strlen(buf)) {
     // Extract next component.
     size_t j = i;
@@ -1184,7 +1256,7 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
     memcpy(component, buf + i, comp_len);
     component[comp_len] = '\0';
     // Try exact first.
-    char candidate[1024];
+    char candidate[4096];
     if (resolved[0] && resolved[strlen(resolved) - 1] == '/')
       snprintf(candidate, sizeof(candidate), "%s%s", resolved, component);
     else if (resolved[0])
@@ -1237,8 +1309,9 @@ void trt_vfs_resolve_case_insensitive(char* path, size_t cap) {
       strlen(resolved) + 1 < sizeof(resolved)) {
     strcat(resolved, "/");
   }
-  // Never hand back an empty path for a non-empty input.
-  if (!resolved[0]) return;
+  // Never hand back an empty path for a non-empty input, and never a
+  // truncated one: if the resolved casing does not fit, keep the input.
+  if (!resolved[0] || strlen(resolved) + 1 > cap) return;
   snprintf(path, cap, "%s", resolved);
 #endif
 }
@@ -1443,6 +1516,11 @@ static bool host_dir_has_non_dot(const char* host_dir, const char* rel_lower,
   snprintf(pat, sizeof(pat), "%s\\*", host_dir);
   WIN32_FIND_DATAA fd;
   HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    char lp[1104];
+    if (trt_vfs_longpath_form(pat, lp, sizeof(lp)) == 0)
+      h = FindFirstFileA(lp, &fd);
+  }
   if (h == INVALID_HANDLE_VALUE) return false;
   bool found_any = false;
   do {
@@ -1492,6 +1570,8 @@ int trt_vfs_delete_file_utf16(const u16* guest_path, u32* win_err_out) {
   if (trt_vfs_resolve_z_pair_utf16(guest_path, ov, sizeof(ov),
                                    ro, sizeof(ro), rel, sizeof(rel)) == 0) {
     if (!rel[0]) { if (win_err_out) *win_err_out = 5; return -1; }
+    trt_vfs_resolve_case_insensitive(ov, sizeof(ov));
+    trt_vfs_resolve_case_insensitive(ro, sizeof(ro));
     int ov_dir = 0, ro_dir = 0;
     const bool ov_exists = ov[0] && trt_vfs_stat(ov, &ov_dir, nullptr) == 0;
     const bool ro_exists = ro[0] && trt_vfs_stat(ro, &ro_dir, nullptr) == 0;
@@ -1506,7 +1586,7 @@ int trt_vfs_delete_file_utf16(const u16* guest_path, u32* win_err_out) {
       if (win_err_out) *win_err_out = 5;
       return -1;
     }
-    if (ov_exists && remove(ov) != 0) {
+    if (ov_exists && trt_vfs_remove_host(ov) != 0) {
       if (win_err_out) *win_err_out = 5;
       return -1;
     }
@@ -1526,7 +1606,7 @@ int trt_vfs_delete_file_utf16(const u16* guest_path, u32* win_err_out) {
     if (win_err_out) *win_err_out = 5;
     return -1;
   }
-  if (remove(host) != 0) {
+  if (trt_vfs_remove_host(host) != 0) {
     if (win_err_out) *win_err_out = 5;
     return -1;
   }
@@ -1543,6 +1623,8 @@ int trt_vfs_remove_dir_utf16(const u16* guest_path, u32* win_err_out) {
   if (trt_vfs_resolve_z_pair_utf16(guest_path, ov, sizeof(ov),
                                    ro, sizeof(ro), rel, sizeof(rel)) == 0) {
     if (!rel[0]) { if (win_err_out) *win_err_out = 5; return -1; }
+    trt_vfs_resolve_case_insensitive(ov, sizeof(ov));
+    trt_vfs_resolve_case_insensitive(ro, sizeof(ro));
     int ov_dir = 0, ro_dir = 0;
     const bool ov_exists = ov[0] && trt_vfs_stat(ov, &ov_dir, nullptr) == 0;
     const bool ro_exists = ro[0] && trt_vfs_stat(ro, &ro_dir, nullptr) == 0;
