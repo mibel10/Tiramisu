@@ -23,6 +23,7 @@
 //   GetFullPathNameW                     — cwd-relative path resolution (VFS-honest)
 //   GetFileSizeEx                        — 64-bit size through the FILE*
 #include "thunk.h"
+#include "codepage.h"
 #include "trt.h"
 #include "images.h"
 #include "pe.h"  // TRT_STDCALL (ms_abi on Linux test hosts — guest-call rule)
@@ -272,40 +273,12 @@ extern "C" int trt_gap_env_free_wblock(const u16* block) {
   return 1;
 }
 
-// locale: cp1252 for the CRT boot path (IsValidCodePage(1252)=1,
-// GetCPInfo fills CPINFO with the max char size + default char)
-constexpr u32 k_cp1252 = 1252;
-constexpr u32 k_utf8 = 65001;
-
-// .161: full Windows codepage list. The UCRT validates the locale ANSI
-// codepage during _create_locale -- "Japanese" resolves to 932 (Shift-JIS),
-// which the old 5-entry list rejected, failing the locale and surfacing
-// as MSVC runtime_error("bad locale name") (.155-.160). GetCPInfo already
-// answers 1 for any codepage, so accepting the list here is consistent.
-bool valid_cp(u32 cp) {
-  if (cp == k_cp1252 || cp == k_utf8 || cp == 0 /*CP_ACP*/ ||
-      cp == 20127 /*US-ASCII*/ || cp == 2019)
-    return true;
-  static const u32 kCps[] = {
-      37, 437, 500, 708, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861,
-      862, 863, 864, 865, 866, 869, 874, 932, 936, 949, 950, 1026, 1047,
-      1140, 1141, 1142, 1143, 1144, 1145, 1146, 1147, 1148, 1149, 1200,
-      1201, 12000, 12001, 1250, 1251, 1253, 1254, 1255, 1256, 1257, 1258,
-      1361, 10000, 10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008,
-      10010, 10017, 10029, 10079, 10081, 10082, 20105, 20106, 20107, 20108,
-      20261, 20269, 20273, 20277, 20278, 20280, 20284, 20285, 20290, 20297,
-      20420, 20423, 20424, 20833, 20838, 20866, 20871, 20880, 20905, 20924,
-      20932, 20936, 20949, 21025, 21027, 21866, 28591, 28592, 28593, 28594,
-      28595, 28596, 28597, 28598, 28599, 28600, 28601, 28602, 28603, 28604,
-      28605, 29001, 50220, 50221, 50222, 50225, 50226, 50227, 50229, 50930,
-      50931, 50932, 50935, 50936, 50937, 50939, 51932, 51936, 51949, 51950,
-      52936, 54936, 57002, 57003, 57004, 57005, 57006, 57007, 57008, 57009,
-      57010, 57011, 65000,
-  };
-  for (size_t i = 0; i < sizeof(kCps) / sizeof(kCps[0]); ++i)
-    if (kCps[i] == cp) return true;
-  return false;
-}
+// Locale/codepage boot: IsValidCodePage keeps the broad Windows list in
+// codepage.cpp (.161: UCRT validates the locale ANSI codepage during
+// _create_locale -- "Japanese" resolves to 932 -- and rejecting a listed
+// CP surfaces as MSVC runtime_error("bad locale name")). Conversion and
+// GetCPInfo are the honest implemented subset; see codepage.h.
+bool valid_cp(u32 cp) { return trt_cp_is_valid_windows(cp) != 0; }
 
 }  // namespace
 
@@ -1066,8 +1039,9 @@ int TRT_STDCALL trt_IsBadStringPtrW(const u16* s, u64 maxlen) {
   return 1;
 }
 int TRT_STDCALL trt_IsDBCSLeadByte(u8 ch) {
-  (void)ch;
-  return 0;  // bridge codepage is single-byte (cp1252/UTF-8)
+  // Against the ACTIVE codepage: 0 for the default CP1252 / UTF-8
+  // manifest, real lead ranges when the manifest selects a DBCS CP.
+  return trt_cp_lead_byte(0 /*CP_ACP*/, ch);
 }
 // __chkstk: the guest passes the frame size in RAX and expects every
 // register except R10/R11 preserved. The bridge thread stack is already
@@ -1076,21 +1050,11 @@ int TRT_STDCALL trt_IsDBCSLeadByte(u8 ch) {
 void TRT_STDCALL trt___chkstk(void) {}
 
 int TRT_STDCALL trt_IsDBCSLeadByteEx(u32 cp, u8 ch) {
-  // .161: real lead-byte ranges for the DBCS codepages (the UCRT uses this
-  // when the locale codepage is double-byte; returning 0 for 932 made every
-  // Shift-JIS byte look single-byte).
-  switch (cp) {
-    case 932:  // Shift-JIS
-      return (ch >= 0x81 && ch <= 0x9F) || (ch >= 0xE0 && ch <= 0xFC) ? 1 : 0;
-    case 936:  // GBK
-    case 949:  // EUC-KR / Unified Hangul
-    case 950:  // Big5
-      return (ch >= 0x81 && ch <= 0xFE) ? 1 : 0;
-    case 1361:  // Johab
-      return (ch >= 0x84 && ch <= 0xD3) ? 1 : 0;
-    default:
-      return 0;
-  }
+  // Real lead ranges for the implemented DBCS codepages (932/936/949/950)
+  // from the conversion tables. Johab (1361) used to claim lead bytes
+  // while conversion decoded it as CP1252; it now honestly reports 0
+  // until its table exists.
+  return trt_cp_lead_byte(cp, ch);
 }
 
 int TRT_STDCALL trt_LCIDToLocaleName(u32 lcid, u16* name, int cch, u32 flags) {

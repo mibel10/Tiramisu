@@ -1705,6 +1705,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"kernel32","GetStdHandle",1},{"kernel32","SetStdHandle",2},
         {"kernel32","GetACP",0},{"kernel32","GetOEMCP",0},
         {"kernel32","IsValidCodePage",1},{"kernel32","GetCPInfo",2},
+        {"kernel32","GetCPInfoExW",3},{"kernel32","GetCPInfoExA",3},
         {"kernel32","GetLocaleInfoA",4},{"kernel32","GetLocaleInfoW",4},
         // Localization api-set entry points OpenTTD resolves by hand. A wrong
         // arity here is fatal, not cosmetic: the 4-arg default popped 12 bytes

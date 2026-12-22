@@ -1722,3 +1722,11 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_wine_networking.cpp "$out/libtrt.a" -lpthread \
   -o "$out/test_wine_networking"
 "$out/test_wine_networking"
+
+# --- 67. Real codepages: DBCS 932/936/949/950 + single-byte tables,
+#         MB/WC_ERR_INVALID_CHARS, GetCPInfo/Ex honesty, activeCodePage
+#         manifest -> GetACP. Exhaustive decode/encode round-trip sweep. ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_codepages.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_codepages"
+"$out/test_codepages"

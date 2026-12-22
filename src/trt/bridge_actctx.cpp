@@ -28,6 +28,12 @@
 
 extern "C" {
 void TRT_STDCALL trt_SetLastError(u32 e);
+// Codepage state (codepage.cpp). Weak: test_actctx includes this TU
+// standalone without libtrt, where the calls become no-ops.
+int trt_cp_parse_active_codepage(const char*, unsigned*)
+    __attribute__((weak));
+int trt_cp_set_active_acp(unsigned) __attribute__((weak));
+void trt_cp_reset(void) __attribute__((weak));
 }
 
 namespace {
@@ -754,6 +760,12 @@ int trt_actctx_current_info(trt_actctx_info* out) {
   out->ui_access = c->m.ui_access;
   out->run_level = c->m.run_level;
   out->dependency_count = (int)c->m.deps.size();
+  out->active_codepage = 0;
+  if (trt_cp_parse_active_codepage && c->m.settings.count("activecodepage")) {
+    unsigned acp = 0;
+    if (trt_cp_parse_active_codepage(c->m.settings["activecodepage"].c_str(), &acp))
+      out->active_codepage = acp;
+  }
   std::string dpi = c->m.settings.count("dpiawareness") ? c->m.settings["dpiawareness"]
                   : c->m.settings.count("dpiaware") ? c->m.settings["dpiaware"] : "";
   std::string d = lower(dpi);
@@ -767,10 +779,28 @@ void* trt_actctx_install_process_default(void* hmod) {
   if (!load_manifest_resource(hmod, (const void*)(uintptr_t)1, 0, &ctx->m)) return nullptr;
   u64 tok = store(ctx);
   g_process_default.store(tok);
+  // <activeCodePage> takes effect process-wide at loader time (Windows
+  // semantics): GetACP/CP_ACP conversions follow it from here on. Only the
+  // process-default (exe) manifest does this; a later CreateActCtx does not.
+  if (trt_cp_parse_active_codepage && trt_cp_set_active_acp &&
+      ctx->m.settings.count("activecodepage")) {
+    unsigned acp = 0;
+    const std::string& v = ctx->m.settings["activecodepage"];
+    if (trt_cp_parse_active_codepage(v.c_str(), &acp)) {
+      trt_cp_set_active_acp(acp);
+    } else {
+      char line[160];
+      snprintf(line, sizeof(line),
+               "actctx: activeCodePage '%s' not implemented, ACP stays 1252",
+               v.c_str());
+      trt_core_log(line);
+    }
+  }
   return (void*)(uintptr_t)tok;
 }
 
 void trt_actctx_reset(void) {
+  if (trt_cp_reset) trt_cp_reset();  // ACP back to 1252 between launches
   std::lock_guard<std::mutex> g(g_mu);
   g_ctxs.clear();
   g_process_default.store(0);

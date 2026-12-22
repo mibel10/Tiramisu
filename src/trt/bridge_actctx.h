@@ -29,6 +29,8 @@ typedef struct trt_actctx_info {
                           // 3 requireAdministrator
   int dpi_aware;          // 0 unset/false, 1 true/system, 2 per-monitor
   int dependency_count;
+  unsigned active_codepage;  // <activeCodePage> resolved (65001=UTF-8,
+                             // numeric CP), 0 = unset/unimplemented
 } trt_actctx_info;
 
 // Merge CreateActCtx* & friends onto kernel32/kernelbase (call after the
