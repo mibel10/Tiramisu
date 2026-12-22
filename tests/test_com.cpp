@@ -55,6 +55,21 @@ static Fn resolve(const char* module, const char* symbol) {
   return (Fn)trt_resolve_export(module, symbol, 0);
 }
 
+// R8 rpcrt4 raise-path probe: catches only our RPC statuses.
+extern "C" void* TRT_STDCALL trt_AddVectoredExceptionHandler(u32 first,
+                                                              void* handler);
+extern "C" u32 TRT_STDCALL trt_RemoveVectoredExceptionHandler(void* handle);
+static u32 g_rpc_caught_code = 0;
+static i32 TRT_GUEST_ABI rpc_test_veh(void* ep) {
+  void* record = ep ? *(void**)ep : nullptr;
+  u32 code = record ? *(u32*)record : 0;
+  if (code == 1722 || code == 1764) {
+    g_rpc_caught_code = code;
+    return -1;  // EXCEPTION_CONTINUE_EXECUTION
+  }
+  return 0;  // EXCEPTION_CONTINUE_SEARCH: never swallow real faults
+}
+
 // --- fake IUnknown (counts AddRef/Release, answers QI for IUnknown) --------
 static const u8 kIidIUnknown[16] = {0, 0, 0, 0, 0, 0, 0, 0,
                                     0xC0, 0, 0, 0, 0, 0, 0, 0x46};
@@ -994,6 +1009,367 @@ int main() {
     CHECK(NdrServerCall(nullptr) == 1722,
           "NdrServerCall honest RPC_S_SERVER_UNAVAILABLE");
   }
+
+  // --- rpcrt4 R8: string bindings, binding handles, honest RPC fail --------
+  {
+    using ComposeAFn = i32 (TRT_STDCALL*)(const void*, const char*,
+                                          const char*, const char*,
+                                          const char*, char**);
+    using ComposeWFn = i32 (TRT_STDCALL*)(const void*, const u16*,
+                                          const u16*, const u16*,
+                                          const u16*, u16**);
+    using ParseAFn = i32 (TRT_STDCALL*)(const char*, void**, char**, char**,
+                                        char**, char**);
+    using ParseWFn = i32 (TRT_STDCALL*)(const u16*, void**, u16**, u16**,
+                                        u16**, u16**);
+    using FromStrAFn = i32 (TRT_STDCALL*)(const char*, void**);
+    using FromStrWFn = i32 (TRT_STDCALL*)(const u16*, void**);
+    using ToStrAFn = i32 (TRT_STDCALL*)(void*, char**);
+    using BindFreeFn = i32 (TRT_STDCALL*)(void**);
+    using BindCopyFn = i32 (TRT_STDCALL*)(void*, void**);
+    using BindResetFn = i32 (TRT_STDCALL*)(void*);
+    using InqObjFn = i32 (TRT_STDCALL*)(void*, void*);
+    using SetObjFn = i32 (TRT_STDCALL*)(void*, const void*);
+    using SetAuthAFn = i32 (TRT_STDCALL*)(void*, const char*, u32, u32,
+                                          void*, u32);
+    using InqAuthAFn = i32 (TRT_STDCALL*)(void*, char**, u32*, u32*, void**,
+                                          u32*);
+    using EpResolveFn = i32 (TRT_STDCALL*)(void*, void*);
+    using IsProtseqAFn = i32 (TRT_STDCALL*)(const char*);
+    using InqProtseqsFn = i32 (TRT_STDCALL*)(void**);
+    using VecFreeFn = i32 (TRT_STDCALL*)(void**);
+    using UuidNilFn = i32 (TRT_STDCALL*)(void*);
+    using StrFreeAFn = i32 (TRT_STDCALL*)(char**);
+    using StrFreeWFn = i32 (TRT_STDCALL*)(u16**);
+    using NdrClientFn = void* (TRT_GUEST_ABI*)(void*, u8*, ...);
+    using NdrServerFn = i32 (TRT_STDCALL*)(void*);
+    using MidlAllocFn = void* (TRT_GUEST_ABI*)(u64);
+    using MidlFreeFn = void (TRT_GUEST_ABI*)(void*);
+    auto ComposeA = resolve<ComposeAFn>("rpcrt4.dll",
+                                        "RpcStringBindingComposeA");
+    auto ComposeW = resolve<ComposeWFn>("rpcrt4.dll",
+                                        "RpcStringBindingComposeW");
+    auto ParseA = resolve<ParseAFn>("rpcrt4.dll", "RpcStringBindingParseA");
+    auto ParseW = resolve<ParseWFn>("rpcrt4.dll", "RpcStringBindingParseW");
+    auto FromStrA = resolve<FromStrAFn>("rpcrt4.dll",
+                                        "RpcBindingFromStringBindingA");
+    auto FromStrW = resolve<FromStrWFn>("rpcrt4.dll",
+                                        "RpcBindingFromStringBindingW");
+    auto ToStrA = resolve<ToStrAFn>("rpcrt4.dll",
+                                    "RpcBindingToStringBindingA");
+    auto BindFree = resolve<BindFreeFn>("rpcrt4.dll", "RpcBindingFree");
+    auto BindCopy = resolve<BindCopyFn>("rpcrt4.dll", "RpcBindingCopy");
+    auto BindReset = resolve<BindResetFn>("rpcrt4.dll", "RpcBindingReset");
+    auto InqObj = resolve<InqObjFn>("rpcrt4.dll", "RpcBindingInqObject");
+    auto SetObj = resolve<SetObjFn>("rpcrt4.dll", "RpcBindingSetObject");
+    auto SetAuthA = resolve<SetAuthAFn>("rpcrt4.dll",
+                                        "RpcBindingSetAuthInfoA");
+    auto InqAuthA = resolve<InqAuthAFn>("rpcrt4.dll",
+                                        "RpcBindingInqAuthInfoA");
+    auto EpResolve = resolve<EpResolveFn>("rpcrt4.dll",
+                                          "RpcEpResolveBinding");
+    auto IsProtseqA = resolve<IsProtseqAFn>("rpcrt4.dll",
+                                            "RpcNetworkIsProtseqValidA");
+    auto InqProtseqsA = resolve<InqProtseqsFn>("rpcrt4.dll",
+                                               "RpcNetworkInqProtseqsA");
+    auto ProtseqVecFreeA = resolve<VecFreeFn>("rpcrt4.dll",
+                                              "RpcProtseqVectorFreeA");
+    auto UuidCreateNil = resolve<UuidNilFn>("rpcrt4.dll", "UuidCreateNil");
+    auto RpcStringFreeA2 = resolve<StrFreeAFn>("rpcrt4.dll",
+                                               "RpcStringFreeA");
+    auto RpcStringFreeW2 = resolve<StrFreeWFn>("rpcrt4.dll",
+                                               "RpcStringFreeW");
+    auto NdrClientCall2 = resolve<NdrClientFn>("rpcrt4.dll",
+                                               "NdrClientCall2");
+    auto NdrServerCall2 = resolve<NdrServerFn>("rpcrt4.dll",
+                                               "NdrServerCall2");
+    auto NdrAsyncServerCall = resolve<NdrServerFn>("rpcrt4.dll",
+                                                   "NdrAsyncServerCall");
+    auto MidlAlloc = resolve<MidlAllocFn>("rpcrt4.dll",
+                                          "MIDL_user_allocate");
+    auto MidlFree = resolve<MidlFreeFn>("rpcrt4.dll", "MIDL_user_free");
+    CHECK(ComposeA && ComposeW && ParseA && ParseW && FromStrA && FromStrW &&
+              ToStrA && BindFree && BindCopy && BindReset && InqObj &&
+              SetObj && SetAuthA && InqAuthA && EpResolve && IsProtseqA &&
+              InqProtseqsA && ProtseqVecFreeA && UuidCreateNil &&
+              NdrClientCall2 && NdrServerCall2 && NdrAsyncServerCall &&
+              MidlAlloc && MidlFree,
+          "resolve rpcrt4 R8 fns");
+
+    // UuidCreateNil + StringToUuid alias round-trip.
+    u8 nilu[16];
+    memset(nilu, 0xFF, 16);
+    CHECK(UuidCreateNil(nilu) == 0 && nilu[0] == 0 && nilu[15] == 0,
+          "UuidCreateNil zeros");
+    CHECK(UuidCreateNil(nullptr) == 87, "UuidCreateNil null 87");
+    using FromStrUuidFn = i32 (TRT_STDCALL*)(const u8*, void*);
+    auto StringToUuidA = resolve<FromStrUuidFn>("rpcrt4.dll",
+                                                "StringToUuidA");
+    u8 stu[16] = {};
+    CHECK(StringToUuidA &&
+              StringToUuidA((const u8*)"12345678-1234-1234-1234-"
+                                       "123456789abc", stu) == 0 &&
+              stu[3] == 0x12 && stu[0] == 0x78,
+          "StringToUuidA parses struct order");
+
+    // Compose A: full, minimal, nil-uuid, errors.
+    u8 obj[16] = {};
+    CHECK(StringToUuidA((const u8*)"12345678-1234-1234-1234-123456789abc",
+                        obj) == 0,
+          "obj uuid parse");
+    char* composed = nullptr;
+    CHECK(ComposeA(obj, "ncacn_ip_tcp", "192.168.1.5", "135", "opt=1",
+                   &composed) == 0 &&
+              composed &&
+              strcmp(composed, "12345678-1234-1234-1234-123456789abc@"
+                               "ncacn_ip_tcp:192.168.1.5[135,opt=1]") == 0,
+          "ComposeA full exact");
+    // Parse(Compose(x)) == x components.
+    void* puuid = nullptr;
+    char *pproto = nullptr, *paddr = nullptr, *pend = nullptr,
+         *popts = nullptr;
+    CHECK(ParseA(composed, &puuid, &pproto, &paddr, &pend, &popts) == 0 &&
+              puuid && memcmp(puuid, obj, 16) == 0 &&
+              strcmp(pproto, "ncacn_ip_tcp") == 0 &&
+              strcmp(paddr, "192.168.1.5") == 0 &&
+              strcmp(pend, "135") == 0 && strcmp(popts, "opt=1") == 0,
+          "ParseA(ComposeA) components");
+    // Compose(Parse(s)) == s for canonical s.
+    char* recomposed = nullptr;
+    CHECK(ComposeA(puuid, pproto, paddr, pend, popts, &recomposed) == 0 &&
+              recomposed && strcmp(recomposed, composed) == 0,
+          "ComposeA(ParseA(s)) == s");
+    RpcStringFreeA2(&recomposed);
+    RpcStringFreeA2((char**)&puuid);
+    RpcStringFreeA2(&pproto); RpcStringFreeA2(&paddr);
+    RpcStringFreeA2(&pend); RpcStringFreeA2(&popts);
+    RpcStringFreeA2(&composed);
+    char* minimal = nullptr;
+    CHECK(ComposeA(nilu, "ncalrpc", nullptr, nullptr, nullptr,
+                   &minimal) == 0 &&
+              minimal && strcmp(minimal, "ncalrpc:") == 0,
+          "ComposeA minimal, nil uuid omits prefix");
+    RpcStringFreeA2(&minimal);
+    char* bad = (char*)1;
+    CHECK(ComposeA(nullptr, nullptr, nullptr, nullptr, nullptr, &bad) ==
+                  1700 &&
+              bad == nullptr,
+          "ComposeA null protseq 1700");
+    CHECK(ComposeA(nullptr, "ncalrpc", nullptr, nullptr, nullptr,
+                   nullptr) == 87,
+          "ComposeA null out 87");
+    // Compose W matches A content.
+    u16 wproto[16], waddr[16], wend[16];
+    wide_from_ascii("ncalrpc", wproto, 16);
+    wide_from_ascii("", waddr, 16);
+    wide_from_ascii("MyPipe", wend, 16);
+    u16* wcomposed = nullptr;
+    CHECK(ComposeW(nullptr, wproto, waddr, wend, nullptr, &wcomposed) ==
+                  0 &&
+              wcomposed && wide_eq_ascii(wcomposed, "ncalrpc:[MyPipe]"),
+          "ComposeW exact");
+    // Parse W spot-check.
+    void* wuuid = nullptr;
+    u16 *wp = nullptr, *wa = nullptr, *we = nullptr, *wo = nullptr;
+    CHECK(ParseW(wcomposed, &wuuid, &wp, &wa, &we, &wo) == 0 && wp &&
+              wide_eq_ascii(wp, "ncalrpc") && we &&
+              wide_eq_ascii(we, "MyPipe") && wo && wo[0] == 0,
+          "ParseW components");
+    RpcStringFreeW2(&wp); RpcStringFreeW2(&wa);
+    RpcStringFreeW2(&we); RpcStringFreeW2(&wo);
+    RpcStringFreeA2((char**)&wuuid);
+    RpcStringFreeW2(&wcomposed);
+    // Parse errors null the outs.
+    char *ep = (char*)1, *ea = (char*)1, *ee = (char*)1, *eo = (char*)1;
+    void* eu = (void*)1;
+    CHECK(ParseA("nocolon", &eu, &ep, &ea, &ee, &eo) == 1700 && !eu &&
+              !ep && !ea && !ee && !eo,
+          "ParseA no colon 1700 + nulls outs");
+    CHECK(ParseA("zzzz@ncacn_ip_tcp:host[135]", &eu, &ep, &ea, &ee,
+                 &eo) == 1705,
+          "ParseA bad uuid prefix 1705");
+    CHECK(ParseA("ncacn_ip_tcp:host[135", &eu, &ep, &ea, &ee, &eo) ==
+              1706,
+          "ParseA unterminated bracket 1706");
+    CHECK(ParseA(nullptr, &eu, &ep, &ea, &ee, &eo) == 1700,
+          "ParseA null 1700");
+    // No brackets -> empty endpoint/options; no uuid -> nil uuid.
+    CHECK(ParseA("ncacn_ip_tcp:host", &eu, &ep, &ea, &ee, &eo) == 0 &&
+              eu && ((u8*)eu)[0] == 0 && ee && ee[0] == 0 && eo &&
+              eo[0] == 0,
+          "ParseA no brackets empty endpoint/options, nil uuid");
+    RpcStringFreeA2((char**)&eu);
+    RpcStringFreeA2(&ep); RpcStringFreeA2(&ea);
+    RpcStringFreeA2(&ee); RpcStringFreeA2(&eo);
+
+    // Binding handle lifecycle.
+    void* binding = nullptr;
+    CHECK(FromStrA("ncacn_ip_tcp:192.168.1.5[135]", &binding) == 0 &&
+              binding != nullptr,
+          "FromStringBinding tcp handle");
+    char* roundtrip = nullptr;
+    CHECK(ToStrA(binding, &roundtrip) == 0 && roundtrip &&
+              strcmp(roundtrip, "ncacn_ip_tcp:192.168.1.5[135]") == 0,
+          "ToStringBinding round-trips");
+    RpcStringFreeA2(&roundtrip);
+    u8 inq[16];
+    memset(inq, 0xFF, 16);
+    CHECK(InqObj(binding, inq) == 0 && inq[0] == 0 && inq[15] == 0,
+          "InqObject nil initially");
+    CHECK(SetObj(binding, obj) == 0 && InqObj(binding, inq) == 0 &&
+              memcmp(inq, obj, 16) == 0,
+          "SetObject/InqObject reflected");
+    CHECK(ToStrA(binding, &roundtrip) == 0 && roundtrip &&
+              strstr(roundtrip, "@ncacn_ip_tcp:") != nullptr,
+          "SetObject reflected in ToStringBinding");
+    RpcStringFreeA2(&roundtrip);
+    void* copy = nullptr;
+    CHECK(BindCopy(binding, &copy) == 0 && copy && copy != binding,
+          "BindingCopy");
+    CHECK(BindReset(binding) == 0, "BindingReset valid 0");
+    CHECK(BindFree(&binding) == 0 && binding == nullptr,
+          "BindingFree nulls");
+    CHECK(BindFree(&binding) == 0, "BindingFree null handle 0");
+    CHECK(BindFree(nullptr) == 87, "BindingFree null ptr 87");
+    CHECK(ToStrA(copy, &roundtrip) == 0 && roundtrip &&
+              strstr(roundtrip, "192.168.1.5") != nullptr,
+          "copy independent after original freed");
+    RpcStringFreeA2(&roundtrip);
+    // Auth + endpoint resolution honesty.
+    CHECK(SetAuthA(copy, "host", 5, 10, nullptr, 0) == 1764,
+          "SetAuthInfo 1764 cannot support");
+    char* princ = (char*)1;
+    u32 lvl = 9, svc = 9, authz = 9;
+    void* ident = (void*)1;
+    CHECK(InqAuthA(copy, &princ, &lvl, &svc, &ident, &authz) == 1746 &&
+              !princ && lvl == 0 && !ident,
+          "InqAuthInfo 1746 no auth");
+    CHECK(EpResolve(copy, nullptr) == 1722,
+          "EpResolveBinding 1722 server unavailable");
+    BindFree(&copy);
+    // Bad handle / unknown protseq / malformed.
+    u8 garbage[64] = {};
+    char* gs = nullptr;
+    CHECK(ToStrA(garbage, &gs) == 1702 && gs == nullptr,
+          "ToStringBinding bad handle 1702");
+    CHECK(BindReset(garbage) == 1702, "BindingReset bad handle 1702");
+    CHECK(EpResolve(garbage, nullptr) == 1702,
+          "EpResolve bad handle 1702");
+    void* nb = (void*)1;
+    CHECK(FromStrA("bogus_proto:host[1]", &nb) == 1703 && nb == nullptr,
+          "FromStringBinding unknown protseq 1703");
+    CHECK(FromStrA("garbage", &nb) == 1700 && nb == nullptr,
+          "FromStringBinding malformed propagates 1700");
+    u16 wbind[32];
+    wide_from_ascii("ncalrpc:[Pipe]", wbind, 32);
+    void* wb = nullptr;
+    CHECK(FromStrW(wbind, &wb) == 0 && wb != nullptr,
+          "FromStringBindingW ncalrpc");
+    BindFree(&wb);
+
+    // Protseq probing.
+    CHECK(IsProtseqA("ncalrpc") == 0 && IsProtseqA("NCACN_IP_TCP") == 0,
+          "IsProtseqValid known (case-insensitive)");
+    CHECK(IsProtseqA("bogus_proto") == 1744 && IsProtseqA(nullptr) == 1744,
+          "IsProtseqValid unknown/null 1744");
+    void* vec = nullptr;
+    CHECK(InqProtseqsA(&vec) == 0 && vec != nullptr, "InqProtseqsA ok");
+    if (vec) {
+      u32 count = *(u32*)vec;
+      CHECK(count > 0, "InqProtseqs count > 0");
+      bool has_ncalrpc = false;
+      for (u32 i = 0; i < count; ++i) {
+        const char* s = ((char**)vec)[1 + i];
+        if (s && strcmp(s, "ncalrpc") == 0) has_ncalrpc = true;
+      }
+      CHECK(has_ncalrpc, "InqProtseqs contains ncalrpc");
+    }
+    CHECK(ProtseqVecFreeA(&vec) == 0 && vec == nullptr,
+          "ProtseqVectorFree nulls");
+    CHECK(ProtseqVecFreeA(&vec) == 0, "ProtseqVectorFree null 0");
+
+    // Server / mgmt honesty.
+    using UseEpAFn = i32 (TRT_STDCALL*)(const char*, u32, const char*,
+                                        void*);
+    using RegisterIfFn = i32 (TRT_STDCALL*)(void*, void*, void*);
+    using UnregisterIfFn = i32 (TRT_STDCALL*)(void*, void*, i32);
+    using ListenFn = i32 (TRT_STDCALL*)(u32, u32, i32);
+    using InqBindingsFn = i32 (TRT_STDCALL*)(void**);
+    using MgmtFn = i32 (TRT_STDCALL*)(void*);
+    using VoidRpcFn = i32 (TRT_STDCALL*)();
+    auto UseEpA = resolve<UseEpAFn>("rpcrt4.dll", "RpcServerUseProtseqEpA");
+    auto RegisterIf = resolve<RegisterIfFn>("rpcrt4.dll",
+                                            "RpcServerRegisterIf");
+    auto UnregisterIf = resolve<UnregisterIfFn>("rpcrt4.dll",
+                                                "RpcServerUnregisterIf");
+    auto Listen = resolve<ListenFn>("rpcrt4.dll", "RpcServerListen");
+    auto InqBindings = resolve<InqBindingsFn>("rpcrt4.dll",
+                                              "RpcServerInqBindings");
+    auto IsListening = resolve<MgmtFn>("rpcrt4.dll",
+                                      "RpcMgmtIsServerListening");
+    auto StopListening = resolve<MgmtFn>("rpcrt4.dll",
+                                        "RpcMgmtStopServerListening");
+    auto WaitListen = resolve<VoidRpcFn>("rpcrt4.dll",
+                                         "RpcMgmtWaitServerListen");
+    auto TestCancel = resolve<VoidRpcFn>("rpcrt4.dll", "RpcTestCancel");
+    auto RevertToSelf = resolve<VoidRpcFn>("rpcrt4.dll", "RpcRevertToSelf");
+    auto Impersonate = resolve<MgmtFn>("rpcrt4.dll", "RpcImpersonateClient");
+    auto BindVecFree = resolve<VecFreeFn>("rpcrt4.dll",
+                                          "RpcBindingVectorFree");
+    CHECK(UseEpA && RegisterIf && UnregisterIf && Listen && InqBindings &&
+              IsListening && StopListening && WaitListen && TestCancel &&
+              RevertToSelf && Impersonate && BindVecFree,
+          "resolve rpcrt4 server/mgmt fns");
+    CHECK(UseEpA("ncalrpc", 10, "Pipe", nullptr) == 1764,
+          "RpcServerUseProtseqEp 1764");
+    CHECK(RegisterIf(nullptr, nullptr, nullptr) == 1764,
+          "RpcServerRegisterIf 1764");
+    CHECK(Listen(1, 10, 0) == 1764, "RpcServerListen 1764");
+    CHECK(UnregisterIf(nullptr, nullptr, 0) == 1717,
+          "RpcServerUnregisterIf 1717 unknown if");
+    void* bvec = (void*)1;
+    CHECK(InqBindings(&bvec) == 1718 && bvec == nullptr,
+          "RpcServerInqBindings 1718 + null out");
+    CHECK(IsListening(nullptr) == 1715, "RpcMgmtIsServerListening 1715");
+    CHECK(StopListening(nullptr) == 1715,
+          "RpcMgmtStopServerListening 1715");
+    CHECK(WaitListen() == 1715, "RpcMgmtWaitServerListen 1715 no hang");
+    CHECK(TestCancel() == 1725, "RpcTestCancel 1725 no call active");
+    CHECK(RevertToSelf() == 0, "RpcRevertToSelf truthful no-op 0");
+    CHECK(Impersonate(nullptr) == 1764, "RpcImpersonateClient 1764");
+    void* nullvec = nullptr;
+    CHECK(BindVecFree(&nullvec) == 0 && BindVecFree(nullptr) == 87,
+          "RpcBindingVectorFree null cases");
+    CHECK(NdrServerCall2(nullptr) == 1722 &&
+              NdrAsyncServerCall(nullptr) == 1722,
+          "NdrServerCall2/AsyncServerCall 1722");
+
+    // MIDL allocator pair over heap.
+    void* midl = MidlAlloc(64);
+    CHECK(midl != nullptr, "MIDL_user_allocate");
+    if (midl) memset(midl, 0xAB, 64);
+    MidlFree(midl);
+    MidlFree(nullptr);
+    CHECK(true, "MIDL_user_free incl null");
+
+    // RpcRaiseException + NdrClientCall raise path via VEH.
+    using RaiseFn = void (TRT_STDCALL*)(i32);
+    auto RpcRaiseException = resolve<RaiseFn>("rpcrt4.dll",
+                                              "RpcRaiseException");
+    CHECK(RpcRaiseException != nullptr, "resolve RpcRaiseException");
+    void* veh = trt_AddVectoredExceptionHandler(1, (void*)&rpc_test_veh);
+    CHECK(veh != nullptr, "install rpc test VEH");
+    g_rpc_caught_code = 0;
+    RpcRaiseException(1764);
+    CHECK(g_rpc_caught_code == 1764,
+          "RpcRaiseException delivers status to VEH");
+    g_rpc_caught_code = 0;
+    void* ndr_ret = NdrClientCall2(nullptr, nullptr, 1, 2);
+    CHECK(g_rpc_caught_code == 1722 && ndr_ret == nullptr,
+          "NdrClientCall2 raises 1722, nullptr after catch");
+    trt_RemoveVectoredExceptionHandler(veh);
+  }
+
 
   // --- msvbvm60: __vbaLenBstr* ------------------------------------------------
   {
