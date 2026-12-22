@@ -17,6 +17,8 @@
 #include "../src/trt/x86_cpu.h"
 #include "../src/trt/x86_32.h"
 #include "../src/trt/pe_exports.h"
+#include "../src/trt/delay_load.h"
+extern "C" void* trt_pe32_trap_host_fn(int index);
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -503,6 +505,17 @@ int main(int argc, char** argv) {
   CHECK(find_trap("guest_delay32.dll", "Delay32Fn", &found_va) &&
             found_va == delay_slot,
         "trap registry names guest_delay32.dll!Delay32Fn");
+  {
+    const int delay_idx = (int)((delay_slot - TRT_PE32_TRAP_BASE) / 4u);
+    CHECK(trt_pe32_trap_is_delay(delay_idx) == 1,
+          "Delay32Fn trap armed lazy (is_delay)");
+    CHECK(trt_pe32_trap_host_fn(delay_idx) == nullptr,
+          "Delay32Fn trap unresolved at load (host_fn NULL, no eager bind)");
+    void* resolved = trt_pe32_delay_resolve(delay_idx);
+    CHECK(resolved == (void*)(uintptr_t)0x1000 &&
+              trt_pe32_trap_host_fn(delay_idx) == resolved,
+          "Delay32Fn resolves at first dispatch and patches trap host_fn");
+  }
 
   // ---- 4. seal + audit ----
   printf("case: seal + audit\n");
