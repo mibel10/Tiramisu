@@ -37,6 +37,11 @@ u32 TRT_STDCALL trt_GetCaretBlinkTime(void);
 int TRT_STDCALL trt_SetDoubleClickTime(u32 ms);
 u32 TRT_STDCALL trt_GetDoubleClickTime(void);
 int TRT_STDCALL trt_SetLayeredWindowAttributes(void* hwnd, u32 key, u8 alpha, u32 flags);
+u16 TRT_STDCALL trt_RegisterClassExW(const void*);
+void* TRT_STDCALL trt_CreateWindowExW(u32, const u16*, const u16*, u32,
+                                      i32, i32, i32, i32, void*, void*, void*,
+                                      const void*);
+int TRT_STDCALL trt_DestroyWindow(void*);
 int TRT_STDCALL trt_GetLayeredWindowAttributes(void* hwnd, u32* key, u8* alpha, u32* flags);
 
 int TRT_STDCALL trt_IsValidDpiAwarenessContext(void* v);
@@ -184,14 +189,29 @@ int main() {
   CHECK(trt_SetDoubleClickTime(300) == 1 && trt_GetDoubleClickTime() == 300);
   CHECK(trt_SetDoubleClickTime(0) == 1 && trt_GetDoubleClickTime() == 500);
 
-  // Layered windows
-  void* lw = (void*)(uintptr_t)0xABCD;
+  // Layered windows (R17: attributes attach to a real window record;
+  // an invented handle fails instead of fake-succeeding)
+  struct lane4_wcx {
+    u32 cbSize; u32 style; void* proc; i32 cls_x; i32 win_x;
+    void* inst; void* icon; void* cursor; void* brush;
+    const u16* menu; const u16* name; void* icon_sm;
+  };
+  lane4_wcx wc{};
+  wc.cbSize = sizeof(wc);
+  wc.name = (const u16*)u"Lane4Layered";
+  trt_RegisterClassExW(&wc);
+  void* lw = trt_CreateWindowExW(0, (const u16*)u"Lane4Layered", nullptr,
+                                 0x00CF0000u, 0, 0, 100, 100, nullptr,
+                                 nullptr, nullptr, nullptr);
+  CHECK(lw != nullptr);
+  CHECK(trt_SetLayeredWindowAttributes((void*)(uintptr_t)0xABCD, 0, 0, 0) == 0);
   u32 key = 0, flags = 0; u8 alpha = 0;
   CHECK(trt_GetLayeredWindowAttributes(lw, &key, &alpha, &flags) == 0);
   CHECK(trt_SetLayeredWindowAttributes(lw, 0x112233, 128, 2) == 1);
   CHECK(trt_GetLayeredWindowAttributes(lw, &key, &alpha, &flags) == 1);
   CHECK(key == 0x112233 && alpha == 128 && flags == 2);
   CHECK(trt_SetLayeredWindowAttributes(nullptr, 0, 0, 0) == 0);
+  trt_DestroyWindow(lw);
 
   // DPI awareness
   CHECK(trt_IsValidDpiAwarenessContext((void*)(intptr_t)-4) == 1);

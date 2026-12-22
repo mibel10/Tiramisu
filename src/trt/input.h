@@ -43,6 +43,10 @@ void trt_input_mouse_delta_raw(i32 dx, i32 dy);        // REAL mouse deltas (Mou
 // Returns true when the event changes the button state.
 bool trt_input_mouse_button(int btn /*0=L 1=R 2=M 3=X1 4=X2*/, bool down);
 void trt_input_wheel(i32 delta);
+void trt_input_wheel_h(i32 delta);  // WM_MOUSEHWHEEL
+// Tick (GetTickCount clock) of the last keyboard/mouse input event,
+// host-fed or guest-injected (SendInput). 0 = none yet this session.
+u32 trt_input_last_tick(void);
 void trt_input_pad_state(i16 lx, i16 ly, i16 rx, i16 ry,
                          u16 buttons /*XINPUT_GAMEPAD_* bits*/,
                          u8 trigger_l, u8 trigger_r);

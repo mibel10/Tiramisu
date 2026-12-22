@@ -635,9 +635,15 @@ static void test_handles_and_sync() {
   auto fn_pid = resolve_fn<u32(TRT_STDCALL*)(void)>(
       "kernel32.dll", "GetCurrentProcessId");
   if (fn_gwtpid && fn_pid) {
+    auto fn_desktop = resolve_fn<void*(TRT_STDCALL*)(void)>(
+        "user32.dll", "GetDesktopWindow");
     u32 pid = 0;
-    fn_gwtpid((void*)(uintptr_t)0x1234, &pid);
-    check(pid == fn_pid(), "GetWindowThreadProcessId returns guest PID");
+    const u32 tid = fn_desktop ? fn_gwtpid(fn_desktop(), &pid) : 0;
+    check(tid != 0 && pid == fn_pid(),
+          "GetWindowThreadProcessId returns guest PID");
+    pid = 0xFFFFFFFFu;
+    check(fn_gwtpid((void*)(uintptr_t)0x1234, &pid) == 0 && pid == 0,
+          "GetWindowThreadProcessId rejects invented handle");
   }
 
   check(trt_ucrt_open_osfhandle(0x70000001LL, 0) == -1,

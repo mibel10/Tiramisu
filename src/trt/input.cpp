@@ -7,6 +7,7 @@
 #include <math.h>
 #include <mutex>
 #include <string.h>
+#include <time.h>
 
 namespace {
 
@@ -69,6 +70,18 @@ struct input_state {
 };
 
 input_state g;
+u32 g_last_input_tick = 0;
+extern "C" u64 TRT_STDCALL trt_GetTickCount64(void);
+u32 input_now_tick() {
+#ifdef _WIN32
+  return (u32)trt_GetTickCount64();
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (u32)((u64)ts.tv_sec * 1000ULL + (u64)ts.tv_nsec / 1000000ULL);
+#endif
+}
+void note_input_locked() { g_last_input_tick = input_now_tick(); }
 // Host CoreWindow UI thread produces input while the guest runs on a worker
 // thread; recursive_mutex keeps internal trt_msg_post / trt_raw_post safe.
 std::recursive_mutex g_input_mu;
@@ -262,6 +275,7 @@ void trt_input_key_event(u16 vk, bool down) {
 void trt_input_key_event2(u16 vk, bool down, u16 scan, u8 extended, u8 repeat) {
   if (vk >= TRT_MAX_VK) return;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  note_input_locked();
   const bool previous = g.down[vk] != 0;
   if (down && !previous) {
     g.pressed[vk] = 1;
@@ -297,6 +311,7 @@ void trt_input_key_event2(u16 vk, bool down, u16 scan, u8 extended, u8 repeat) {
 
 void trt_input_char_event(u32 ch) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  note_input_locked();
   if (g.char_count < 64) g.char_q[g.char_count++] = ch;
   trt_msg_post(0x0102 /*WM_CHAR*/, ch, 0);
 }
@@ -311,6 +326,7 @@ int trt_input_take_chars(u32* out, int capacity) {
 
 void trt_input_mouse_delta_raw(i32 dx, i32 dy) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (dx || dy) note_input_locked();
   // real mouse (MouseDevice.MouseMoved): feed BOTH consumers
   g.rdx = dx;
   g.rdy = dy;
@@ -377,6 +393,7 @@ bool trt_input_get_clip_rect(i32* left, i32* top, i32* right, i32* bottom) {
 
 void trt_input_pointer_move(int x, int y, bool suppress_delta) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  note_input_locked();
   if (!suppress_delta) {
     if (!g.abs_init) {
       g.abs_init = true;
@@ -425,6 +442,7 @@ void trt_input_mouse_move(int x, int y) {
 bool trt_input_mouse_button(int btn, bool down) {
   if (btn < 0 || btn > 4) return false;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  note_input_locked();
   const u8 bit = (u8)(1u << btn);
   if (((g.mbtn & bit) != 0) == down) return false;
   static const u16 k_btn_vk[5] = {
@@ -464,8 +482,25 @@ bool trt_input_mouse_button(int btn, bool down) {
   return true;
 }
 
+u32 trt_input_last_tick(void) {
+  std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  return g_last_input_tick;
+}
+
+void trt_input_wheel_h(i32 delta) {
+  std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  note_input_locked();
+  const u64 wp = ((u64)(u16)(i16)delta << 16) | compute_mk_wparam();
+  const i64 lp = (i64)(((u32)g.my << 16) | ((u32)g.mx & 0xFFFFu));
+  trt_msg_post(0x020E /*WM_MOUSEHWHEEL*/, wp, lp);
+  if (g.raw_mouse_reg) {
+    trt_raw_post_mouse(0, 0, 0x0800u /*RI_MOUSE_HWHEEL*/, (u16)(i16)delta);
+  }
+}
+
 void trt_input_wheel(i32 delta) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  note_input_locked();
   g.wheel_acc += delta;
   const u64 wp = ((u64)(u16)(i16)delta << 16) | compute_mk_wparam();
   const i64 lp = (i64)(((u32)g.my << 16) | ((u32)g.mx & 0xFFFFu));

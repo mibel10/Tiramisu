@@ -297,18 +297,34 @@ int TRT_STDCALL trt_GetClassInfoA(void* inst, const void* cls, void* out) {
   return 1;
 }
 int TRT_STDCALL trt_GetClassNameW(void* hwnd, u16* buf, int max_cnt) {
-  (void)hwnd;
-  if (!buf || max_cnt <= 0) return 0;
-  static const char k_cls[] = "TiramisuWndClass";
+  if (!buf || max_cnt <= 0) { trt_SetLastError(87); return 0; }
+  trt_window_info info;
+  if ((u64)(uintptr_t)hwnd == 0x00010000ULL) {
+    static const char k_desk[] = "Desktop";
+    int i = 0;
+    for (; k_desk[i] && i < max_cnt - 1; ++i) buf[i] = (u16)k_desk[i];
+    buf[i] = 0;
+    return i;
+  }
+  if (!trt_user32_window_info((u64)(uintptr_t)hwnd, &info)) {
+    trt_SetLastError(1400);
+    return 0;
+  }
   int i = 0;
-  for (; k_cls[i] && i < max_cnt - 1; ++i) buf[i] = (u16)k_cls[i];
+  for (; info.class_name[i] && i < max_cnt - 1; ++i)
+    buf[i] = info.class_name[i];
   buf[i] = 0;
   return i;
 }
 int TRT_STDCALL trt_GetClassNameA(void* hwnd, char* buf, int max_cnt) {
-  (void)hwnd;
-  if (!buf || max_cnt <= 0) return 0;
-  return snprintf(buf, (size_t)max_cnt, "TiramisuWndClass");
+  if (!buf || max_cnt <= 0) { trt_SetLastError(87); return 0; }
+  u16 wide[64];
+  const int n = trt_GetClassNameW(hwnd, wide, 64);
+  if (!n) return 0;
+  int i = 0;
+  for (; i < n && i < max_cnt - 1; ++i) buf[i] = (char)(wide[i] & 0xFFu);
+  buf[i] = 0;
+  return i;
 }
 u64 TRT_STDCALL trt_GetClassLongPtrW(void* hwnd, int idx) {
   (void)hwnd; (void)idx;
@@ -964,156 +980,503 @@ int TRT_STDCALL trt_AdjustWindowRectExForDpi(void* lpRect, u32 dwStyle,
   (void)dwStyle; (void)bMenu; (void)dwExStyle; (void)dpi;
   return lpRect ? 1 : 0;
 }
+// R17 window hierarchy/state truthfulness. The previous bodies in this
+// section answered from constants: GetParent always NULL, EnumWindows
+// only the active window, ChildWindowFromPoint echoed its argument,
+// IsZoomed always TRUE, EnableWindow changed nothing, SetWindowRgn
+// discarded the region and returned TRUE. Everything below answers
+// from the real window records (trt_user32_window_snapshot) plus the
+// GWL style slots, and fails with ERROR_INVALID_WINDOW_HANDLE for
+// handles that are not windows. Desktop handle 0x10000 is the one
+// non-record window; there is no shell window (no explorer), so
+// GetShellWindow/GetProgmanWindow/GetTaskmanWindow answer NULL.
+namespace {
+constexpr u64 k_desktop_hwnd = 0x00010000ULL;
+constexpr u32 k_ws_child = 0x40000000u;
+constexpr u32 k_ws_visible = 0x10000000u;
+constexpr u32 k_ws_minimize = 0x20000000u;
+constexpr u32 k_ws_maximize = 0x01000000u;
+constexpr u32 k_ws_disabled = 0x08000000u;
+
+bool win_valid(u64 hwnd) {
+  return hwnd == k_desktop_hwnd || trt_user32_window_exists(hwnd) != 0;
+}
+bool win_info(u64 hwnd, trt_window_info* out) {
+  if (hwnd == k_desktop_hwnd) {
+    memset(out, 0, sizeof(*out));
+    out->handle = k_desktop_hwnd;
+    int w = 1920, h = 1080;
+    trt_display_size(&w, &h);
+    out->cx = w; out->cy = h;
+    return true;
+  }
+  return trt_user32_window_info(hwnd, out) != 0;
+}
+u32 win_style(u64 hwnd) {
+  if (hwnd == k_desktop_hwnd) return k_ws_visible;
+  return (u32)trt_GetWindowLongW(hwnd, -16 /*GWL_STYLE*/);
+}
+u32 win_exstyle(u64 hwnd) {
+  if (hwnd == k_desktop_hwnd) return 0;
+  return (u32)trt_GetWindowLongW(hwnd, -20 /*GWL_EXSTYLE*/);
+}
+static std::vector<trt_window_info> win_snapshot() {
+  const int total = trt_user32_window_snapshot(nullptr, 0);
+  std::vector<trt_window_info> wins(total > 0 ? (size_t)total : 0);
+  if (total > 0) trt_user32_window_snapshot(wins.data(), total);
+  return wins;
+}
+bool win_is_top_level(const trt_window_info& w) {
+  return !(win_style(w.handle) & k_ws_child);
+}
+bool win_descendant_of(u64 hwnd, u64 ancestor) {
+  for (u64 cur = hwnd; cur && cur != k_desktop_hwnd;) {
+    trt_window_info info;
+    if (!trt_user32_window_info(cur, &info)) return false;
+    if (info.parent == ancestor) return true;
+    cur = info.parent;
+  }
+  return false;
+}
+void win_invalid() { trt_SetLastError(1400); }  // ERROR_INVALID_WINDOW_HANDLE
+}  // namespace
+
 int TRT_STDCALL trt_ClientToScreen(void* hwnd, void* lpPoint) {
-  (void)hwnd;
-  return lpPoint ? 1 : 0;
+  if (!lpPoint) { trt_SetLastError(87); return 0; }
+  trt_window_info info;
+  if (!win_info((u64)(uintptr_t)hwnd, &info)) { win_invalid(); return 0; }
+  point_i32* pt = (point_i32*)lpPoint;
+  pt->x += info.x;
+  pt->y += info.y;
+  return 1;
 }
 int TRT_STDCALL trt_ScreenToClient(void* hwnd, void* lpPoint) {
-  (void)hwnd;
-  return lpPoint ? 1 : 0;
+  if (!lpPoint) { trt_SetLastError(87); return 0; }
+  trt_window_info info;
+  if (!win_info((u64)(uintptr_t)hwnd, &info)) { win_invalid(); return 0; }
+  point_i32* pt = (point_i32*)lpPoint;
+  pt->x -= info.x;
+  pt->y -= info.y;
+  return 1;
 }
 int TRT_STDCALL trt_MapWindowPoints(void* hWndFrom, void* hWndTo, void* lpPoints,
                                     u32 cPoints) {
-  (void)hWndFrom; (void)hWndTo; (void)lpPoints; (void)cPoints;
-  return 0;
+  if (!lpPoints && cPoints) { trt_SetLastError(87); return 0; }
+  trt_window_info from{}, to{};
+  const u64 fh = (u64)(uintptr_t)hWndFrom, th = (u64)(uintptr_t)hWndTo;
+  if (fh && !win_info(fh, &from)) { win_invalid(); return 0; }
+  if (th && !win_info(th, &to)) { win_invalid(); return 0; }
+  const i32 dx = from.x - to.x, dy = from.y - to.y;
+  point_i32* pts = (point_i32*)lpPoints;
+  for (u32 i = 0; i < cPoints; ++i) { pts[i].x += dx; pts[i].y += dy; }
+  return (int)(((u32)(u16)dy << 16) | (u32)(u16)dx);
 }
 int TRT_STDCALL trt_GetWindowRect(void* hwnd, void* lpRect) {
-  if (!lpRect) return 0;
-  if (!trt_user32_window_rect(hwnd, static_cast<i32*>(lpRect))) return 0;
+  if (!lpRect) { trt_SetLastError(87); return 0; }
+  if ((u64)(uintptr_t)hwnd == k_desktop_hwnd) {
+    trt_window_info info;
+    win_info(k_desktop_hwnd, &info);
+    rect_i32* r = (rect_i32*)lpRect;
+    *r = {0, 0, info.cx, info.cy};
+    return 1;
+  }
+  if (!trt_user32_window_rect(hwnd, static_cast<i32*>(lpRect))) {
+    win_invalid();
+    return 0;
+  }
   return 1;
 }
 int TRT_STDCALL trt_GetWindowInfo(void* hwnd,void* out) {
   if (!out || *(u32*)out!=60) { trt_SetLastError(87); return 0; }
   auto* info=(u32*)out;
   i32 rect[4];
-  if (!trt_user32_window_rect(hwnd,rect)) { trt_SetLastError(1400); return 0; }
+  if (!trt_GetWindowRect(hwnd,rect)) { trt_SetLastError(1400); return 0; }
   // Our windows have no non-client border. Report both in screen coordinates.
   memcpy(info+1,rect,16); memcpy(info+5,rect,16);
-  info[9]=trt_GetWindowLongW((uintptr_t)hwnd,-16);
-  info[10]=trt_GetWindowLongW((uintptr_t)hwnd,-20);
+  info[9]=win_style((u64)(uintptr_t)hwnd);
+  info[10]=win_exstyle((u64)(uintptr_t)hwnd);
   info[11]=info[12]=info[13]=info[14]=0;
   return 1;
 }
 int TRT_STDCALL trt_GetWindowPlacement(void* hwnd, void* lpwndpl) {
-  (void)hwnd;
-  if (!lpwndpl) return 0;
   struct wndpl {
     u32 length; u32 flags; u32 showCmd;
     point_i32 ptMin; point_i32 ptMax; rect_i32 rcNormal;
   };
   wndpl* p = (wndpl*)lpwndpl;
+  if (!p || p->length != sizeof(wndpl)) { trt_SetLastError(87); return 0; }
+  trt_window_info info;
+  if (!win_info((u64)(uintptr_t)hwnd, &info)) { win_invalid(); return 0; }
+  const u32 style = win_style(info.handle);
   p->flags = 0;
-  p->showCmd = 1;  // SW_SHOWNORMAL
-  p->ptMin = {0, 0};
+  p->showCmd = (style & k_ws_minimize) ? 2 /*SW_SHOWMINIMIZED*/
+               : (style & k_ws_maximize) ? 3 /*SW_SHOWMAXIMIZED*/
+               : (style & k_ws_visible) ? 1 /*SW_SHOWNORMAL*/ : 0 /*SW_HIDE*/;
+  p->ptMin = {-1, -1};
   p->ptMax = {0, 0};
-  p->rcNormal = {0, 0, 1920, 1080};
+  p->rcNormal = {info.x, info.y, info.x + info.cx, info.y + info.cy};
   return 1;
 }
+extern "C" int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd);
 int TRT_STDCALL trt_SetWindowPlacement(void* hwnd, const void* lpwndpl) {
-  (void)hwnd; (void)lpwndpl;
+  struct wndpl {
+    u32 length; u32 flags; u32 showCmd;
+    point_i32 ptMin; point_i32 ptMax; rect_i32 rcNormal;
+  };
+  const wndpl* p = (const wndpl*)lpwndpl;
+  if (!p || p->length != sizeof(wndpl)) { trt_SetLastError(87); return 0; }
+  trt_window_info info;
+  if (!win_info((u64)(uintptr_t)hwnd, &info) ||
+      info.handle == k_desktop_hwnd) { win_invalid(); return 0; }
+  const rect_i32& r = p->rcNormal;
+  if (r.r > r.l && r.b > r.t)
+    trt_SetWindowPos(hwnd, nullptr, r.l, r.t, r.r - r.l, r.b - r.t,
+                     0x0004 /*SWP_NOZORDER*/ | 0x0010 /*SWP_NOACTIVATE*/);
+  trt_ShowWindow(hwnd, (int)p->showCmd);
   return 1;
 }
-void* TRT_STDCALL trt_GetParent(void* hwnd) { (void)hwnd; return nullptr; }
+void* TRT_STDCALL trt_GetParent(void* hwnd) {
+  trt_window_info info;
+  if (!win_info((u64)(uintptr_t)hwnd, &info)) { win_invalid(); return nullptr; }
+  if (info.handle == k_desktop_hwnd) return nullptr;
+  // WS_CHILD: parent. Top-level: owner (NULL when unowned). A parent of
+  // the desktop handle reads back as NULL, as on Windows.
+  if (!info.parent || info.parent == k_desktop_hwnd) return nullptr;
+  return (void*)(uintptr_t)info.parent;
+}
 void* TRT_STDCALL trt_SetParent(void* child, void* newParent) {
-  (void)child; (void)newParent;
-  return nullptr;
+  const u64 ch = (u64)(uintptr_t)child;
+  const u64 np = (u64)(uintptr_t)newParent;
+  trt_window_info info;
+  if (!win_info(ch, &info) || ch == k_desktop_hwnd) {
+    win_invalid();
+    return nullptr;
+  }
+  if (np && !win_valid(np)) { win_invalid(); return nullptr; }
+  void* prev = trt_GetParent(child);
+  if (!trt_user32_window_set_parent(ch, np)) {
+    trt_SetLastError(87);  // cycle / self-parent
+    return nullptr;
+  }
+  // Windows does not rewrite WS_CHILD/WS_POPUP for the caller; the
+  // style stays as the guest set it. WM_PARENTNOTIFY is not sent
+  // (no parent-notification model); the tree itself is real.
+  trt_SetLastError(0);
+  return prev;
 }
 void* TRT_STDCALL trt_GetAncestor(void* hwnd, u32 gaFlags) {
-  (void)gaFlags;
-  return hwnd;
+  trt_window_info info;
+  if (!win_info((u64)(uintptr_t)hwnd, &info)) { win_invalid(); return nullptr; }
+  if (gaFlags == 1 /*GA_PARENT*/) return trt_GetParent(hwnd);
+  if (gaFlags != 2 /*GA_ROOT*/ && gaFlags != 3 /*GA_ROOTOWNER*/) {
+    trt_SetLastError(87);
+    return nullptr;
+  }
+  u64 cur = info.handle;
+  for (;;) {
+    trt_window_info ci;
+    if (!win_info(cur, &ci) || !ci.parent || ci.parent == k_desktop_hwnd)
+      break;
+    if (gaFlags == 2 && !(win_style(cur) & k_ws_child)) break;
+    cur = ci.parent;
+  }
+  return (void*)(uintptr_t)cur;
 }
 void* TRT_STDCALL trt_GetDesktopWindow(void) {
-  return (void*)(uintptr_t)0x00010000ULL;
+  return (void*)(uintptr_t)k_desktop_hwnd;
 }
 void* TRT_STDCALL trt_GetShellWindow(void) {
-  return (void*)(uintptr_t)0x00010000ULL;
+  return nullptr;  // no explorer shell on console; never fake one
 }
-int TRT_STDCALL trt_IsIconic(void* hwnd) { (void)hwnd; return 0; }
-int TRT_STDCALL trt_IsZoomed(void* hwnd) { (void)hwnd; return 1; }
-int TRT_STDCALL trt_IsWindowUnicode(void* hwnd) { (void)hwnd; return 1; }
-int TRT_STDCALL trt_IsWindowEnabled(void* hwnd) { (void)hwnd; return 1; }
+int TRT_STDCALL trt_IsIconic(void* hwnd) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  return (win_style(hv) & k_ws_minimize) ? 1 : 0;
+}
+int TRT_STDCALL trt_IsZoomed(void* hwnd) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  return (win_style(hv) & k_ws_maximize) ? 1 : 0;
+}
+int TRT_STDCALL trt_IsWindowUnicode(void* hwnd) {
+  // Window records are created through the W path (A entry points
+  // convert), so a real record is a Unicode window; anything else is
+  // not a window at all.
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  return 1;
+}
+int TRT_STDCALL trt_IsWindowEnabled(void* hwnd) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  return (win_style(hv) & k_ws_disabled) ? 0 : 1;
+}
 int TRT_STDCALL trt_EnableWindow(void* hwnd, int bEnable) {
-  (void)hwnd; (void)bEnable;
-  return 0;  // previously enabled
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv) || hv == k_desktop_hwnd) { win_invalid(); return 0; }
+  const u32 style = win_style(hv);
+  const int was_disabled = (style & k_ws_disabled) ? 1 : 0;
+  const u32 next = bEnable ? (style & ~k_ws_disabled)
+                           : (style | k_ws_disabled);
+  if (next != style) {
+    trt_SetWindowLongW(hv, -16 /*GWL_STYLE*/, (i32)next);
+    trt_PostMessageW(hwnd, 0x000A /*WM_ENABLE*/, bEnable ? 1 : 0, 0);
+  }
+  return was_disabled;  // nonzero if previously disabled
 }
 int TRT_STDCALL trt_IsChild(void* parent, void* hwnd) {
-  (void)parent; (void)hwnd;
-  return 0;
+  const u64 ph = (u64)(uintptr_t)parent, hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(ph) || !win_valid(hv)) { win_invalid(); return 0; }
+  if (ph == k_desktop_hwnd) return hv != k_desktop_hwnd ? 1 : 0;
+  return win_descendant_of(hv, ph) ? 1 : 0;
 }
+namespace {
+// Topmost (last in z order) window whose rect contains the point.
+// Children are stored in parent coordinates only when the guest
+// created them that way; our records keep the creation x/y verbatim,
+// so hit-testing uses the same coordinates GetWindowRect reports.
+bool win_contains(const trt_window_info& w, i32 px, i32 py) {
+  return px >= w.x && px < w.x + w.cx && py >= w.y && py < w.y + w.cy;
+}
+}  // namespace
 void* TRT_STDCALL trt_WindowFromPoint(u64 pt) {
-  (void)pt;
-  return trt_GetActiveWindow();
+  const i32 px = (i32)(i16)(pt & 0xFFFFu);
+  const i32 py = (i32)(i16)((pt >> 16) & 0xFFFFu);
+  const auto wins = win_snapshot();
+  for (size_t i = wins.size(); i > 0; --i) {
+    const trt_window_info& w = wins[i - 1];
+    if (!win_is_top_level(w)) continue;
+    if (!(win_style(w.handle) & k_ws_visible)) continue;
+    if (win_contains(w, px, py)) return (void*)(uintptr_t)w.handle;
+  }
+  trt_window_info desk;
+  win_info(k_desktop_hwnd, &desk);
+  if (px >= 0 && py >= 0 && px < desk.cx && py < desk.cy)
+    return (void*)(uintptr_t)k_desktop_hwnd;
+  return nullptr;
 }
+namespace {
+void* child_from_point(void* hwnd, u64 pt, u32 flags, bool real) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  trt_window_info parent;
+  if (!win_info(hv, &parent)) { win_invalid(); return nullptr; }
+  const i32 px = (i32)(i16)(pt & 0xFFFFu);
+  const i32 py = (i32)(i16)((pt >> 16) & 0xFFFFu);
+  const auto wins = win_snapshot();
+  for (size_t i = wins.size(); i > 0; --i) {
+    const trt_window_info& w = wins[i - 1];
+    if (w.parent != hv) continue;
+    const u32 style = win_style(w.handle);
+    if (!real) {
+      if ((flags & 0x0001 /*CWP_SKIPINVISIBLE*/) &&
+          !(style & k_ws_visible)) continue;
+      if ((flags & 0x0002 /*CWP_SKIPDISABLED*/) &&
+          (style & k_ws_disabled)) continue;
+      if ((flags & 0x0004 /*CWP_SKIPTRANSPARENT*/) &&
+          (win_exstyle(w.handle) & 0x00000020u /*WS_EX_TRANSPARENT*/))
+        continue;
+    }
+    if (win_contains(w, px, py)) return (void*)(uintptr_t)w.handle;
+  }
+  // No child contains the point: Windows returns the parent itself
+  // when the point is inside it, NULL when it is not.
+  return win_contains(parent, px, py) ? hwnd : nullptr;
+}
+}  // namespace
 void* TRT_STDCALL trt_ChildWindowFromPoint(void* hwnd, u64 pt) {
-  (void)pt;
-  return hwnd;
+  return child_from_point(hwnd, pt, 0, false);
 }
 void* TRT_STDCALL trt_ChildWindowFromPointEx(void* hwnd, u64 pt, u32 flags) {
-  (void)pt; (void)flags;
-  return hwnd;
+  return child_from_point(hwnd, pt, flags, false);
+}
+void* TRT_STDCALL trt_RealChildWindowFromPoint(void* hwnd, u64 pt) {
+  return child_from_point(hwnd, pt, 0, true);
 }
 
 using wnd_enum_proc_t = int(TRT_GUEST_ABI*)(void* hwnd, i64 lParam);
 int TRT_STDCALL trt_EnumWindows(void* lpEnumFunc, i64 lParam) {
-  if (!lpEnumFunc) return 0;
-  void* active = trt_GetActiveWindow();
-  if (active) ((wnd_enum_proc_t)lpEnumFunc)(active, lParam);
+  if (!lpEnumFunc) { trt_SetLastError(87); return 0; }
+  const auto wins = win_snapshot();
+  for (const trt_window_info& w : wins) {
+    if (!win_is_top_level(w)) continue;
+    if (!((wnd_enum_proc_t)lpEnumFunc)((void*)(uintptr_t)w.handle, lParam))
+      return 0;  // callback asked to stop; last error is the guest's
+  }
   return 1;
 }
 int TRT_STDCALL trt_EnumChildWindows(void* parent, void* lpEnumFunc, i64 lParam) {
-  (void)parent; (void)lpEnumFunc; (void)lParam;
+  if (!lpEnumFunc) { trt_SetLastError(87); return 0; }
+  const u64 ph = (u64)(uintptr_t)parent;
+  if (ph && !win_valid(ph)) { win_invalid(); return 0; }
+  const auto wins = win_snapshot();
+  for (const trt_window_info& w : wins) {
+    const bool member = !ph || ph == k_desktop_hwnd
+                            ? win_is_top_level(w)
+                            : win_descendant_of(w.handle, ph);
+    if (!member) continue;
+    if (!((wnd_enum_proc_t)lpEnumFunc)((void*)(uintptr_t)w.handle, lParam))
+      return 0;
+  }
   return 1;
 }
 int TRT_STDCALL trt_EnumThreadWindows(u32 dwThreadId, void* lpfn, i64 lParam) {
-  (void)dwThreadId;
-  return trt_EnumWindows(lpfn, lParam);
+  if (!lpfn) { trt_SetLastError(87); return 0; }
+  const auto wins = win_snapshot();
+  for (const trt_window_info& w : wins) {
+    if (w.thread_id != dwThreadId) continue;
+    if (!win_is_top_level(w)) continue;
+    if (!((wnd_enum_proc_t)lpfn)((void*)(uintptr_t)w.handle, lParam))
+      return 0;
+  }
+  return 1;
 }
+extern "C" u32 TRT_STDCALL trt_GetCurrentThreadId(void);
 u32 TRT_STDCALL trt_GetWindowThreadProcessId(void* hwnd, u32* lpdwProcessId) {
-  (void)hwnd;
+  trt_window_info info;
+  if (!win_info((u64)(uintptr_t)hwnd, &info)) {
+    win_invalid();
+    if (lpdwProcessId) *lpdwProcessId = 0;
+    return 0;
+  }
   if (lpdwProcessId) *lpdwProcessId = trt_GetCurrentProcessId();
-  return 1u;
+  return info.handle == k_desktop_hwnd ? trt_GetCurrentThreadId()
+                                       : info.thread_id;
 }
 void* TRT_STDCALL trt_GetWindow(void* hwnd, u32 uCmd) {
-  (void)hwnd; (void)uCmd;
-  return nullptr;
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  trt_window_info info;
+  if (!win_info(hv, &info)) { win_invalid(); return nullptr; }
+  const auto wins = win_snapshot();
+  // Sibling set: same parent (top-level windows are siblings under the
+  // desktop). Snapshot order is z order, first = bottom.
+  auto sibling = [&](const trt_window_info& w) {
+    return (w.parent == info.parent) ||
+           (win_is_top_level(w) && win_is_top_level(info) &&
+            (!w.parent || w.parent == k_desktop_hwnd) &&
+            (!info.parent || info.parent == k_desktop_hwnd));
+  };
+  switch (uCmd) {
+    case 0 /*GW_HWNDFIRST*/:
+    case 1 /*GW_HWNDLAST*/: {
+      const trt_window_info* found = nullptr;
+      for (const trt_window_info& w : wins) {
+        if (!sibling(w)) continue;
+        found = &w;
+        if (uCmd == 0) break;
+      }
+      return found ? (void*)(uintptr_t)found->handle : nullptr;
+    }
+    case 2 /*GW_HWNDNEXT*/:
+    case 3 /*GW_HWNDPREV*/: {
+      for (size_t i = 0; i < wins.size(); ++i) {
+        if (wins[i].handle != hv) continue;
+        if (uCmd == 2) {
+          for (size_t j = i + 1; j < wins.size(); ++j)
+            if (sibling(wins[j])) return (void*)(uintptr_t)wins[j].handle;
+        } else {
+          for (size_t j = i; j > 0; --j)
+            if (sibling(wins[j - 1])) return (void*)(uintptr_t)wins[j - 1].handle;
+        }
+        return nullptr;
+      }
+      return nullptr;
+    }
+    case 4 /*GW_OWNER*/:
+      return win_is_top_level(info) ? trt_GetParent(hwnd) : nullptr;
+    case 5 /*GW_CHILD*/: {
+      const trt_window_info* found = nullptr;
+      for (const trt_window_info& w : wins)
+        if (w.parent == hv) found = &w;  // topmost child
+      return found ? (void*)(uintptr_t)found->handle : nullptr;
+    }
+    default:
+      trt_SetLastError(87);
+      return nullptr;
+  }
 }
 void* TRT_STDCALL trt_GetTopWindow(void* hwnd) {
-  (void)hwnd;
-  return trt_GetActiveWindow();
+  if (!hwnd) {
+    const auto wins = win_snapshot();
+    const trt_window_info* found = nullptr;
+    for (const trt_window_info& w : wins)
+      if (win_is_top_level(w)) found = &w;
+    return found ? (void*)(uintptr_t)found->handle : nullptr;
+  }
+  return trt_GetWindow(hwnd, 5 /*GW_CHILD*/);
 }
-int TRT_STDCALL trt_BringWindowToTop(void* hwnd) { (void)hwnd; return 1; }
-void* TRT_STDCALL trt_SetActiveWindow(void* hwnd) { return hwnd; }
-int TRT_STDCALL trt_AllowSetForegroundWindow(u32 dwProcessId) {
-  (void)dwProcessId;
+extern "C" void* TRT_STDCALL trt_SetFocus(void* hwnd);
+int TRT_STDCALL trt_BringWindowToTop(void* hwnd) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv) || hv == k_desktop_hwnd) { win_invalid(); return 0; }
+  if (!trt_user32_window_raise(hv)) { win_invalid(); return 0; }
   return 1;
+}
+void* TRT_STDCALL trt_SetActiveWindow(void* hwnd) {
+  void* prev = trt_GetActiveWindow();
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv) || hv == k_desktop_hwnd) { win_invalid(); return nullptr; }
+  trt_user32_window_raise(hv);
+  trt_SetFocus(hwnd);
+  return prev;
+}
+int TRT_STDCALL trt_AllowSetForegroundWindow(u32 dwProcessId) {
+  // Single guest process: granting foreground rights to itself (or
+  // ASFW_ANY=-1) is real; any other pid does not exist here.
+  if (dwProcessId == 0xFFFFFFFFu ||
+      dwProcessId == trt_GetCurrentProcessId())
+    return 1;
+  trt_SetLastError(87);
+  return 0;
+}
+namespace {
+std::atomic<int> g_foreground_locked{0};
 }
 int TRT_STDCALL trt_LockSetForegroundWindow(u32 uLockCode) {
-  (void)uLockCode;
-  return 1;
+  if (uLockCode == 1 /*LSFW_LOCK*/) { g_foreground_locked = 1; return 1; }
+  if (uLockCode == 2 /*LSFW_UNLOCK*/) { g_foreground_locked = 0; return 1; }
+  trt_SetLastError(87);
+  return 0;
 }
-int TRT_STDCALL trt_FlashWindowEx(void* pfwi) { (void)pfwi; return 1; }
+int TRT_STDCALL trt_FlashWindowEx(void* pfwi) {
+  // No taskbar/caption to flash on console. Validate the struct and
+  // report the documented return (was the window active?) without
+  // claiming a visual flash happened.
+  struct flashwinfo { u32 cbSize; void* hwnd; u32 dwFlags; u32 uCount; u32 dwTimeout; };
+  const flashwinfo* f = (const flashwinfo*)pfwi;
+  if (!f || f->cbSize < 20) { trt_SetLastError(87); return 0; }  // PE32=20, PE64=24
+  if (!win_valid((u64)(uintptr_t)f->hwnd)) { win_invalid(); return 0; }
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: FlashWindowEx -> no taskbar on console (not flashed)");
+  return trt_GetActiveWindow() == f->hwnd ? 1 : 0;
+}
 int TRT_STDCALL trt_FlashWindow(void* hwnd, int bInvert) {
-  (void)hwnd; (void)bInvert;
-  return 1;
+  (void)bInvert;
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: FlashWindow -> no taskbar on console (not flashed)");
+  return trt_GetActiveWindow() == hwnd ? 1 : 0;
 }
-extern "C" int TRT_STDCALL trt_ShowWindow(void* hwnd, int cmd);
 int TRT_STDCALL trt_ShowWindowAsync(void* hwnd, int nCmdShow) {
+  // Same guest thread owns every window, so async show is a direct
+  // show; the state change itself is real either way.
   return trt_ShowWindow(hwnd, nCmdShow);
 }
 struct layered_attr_rec { u32 key; u8 alpha; u32 flags; };
 static std::mutex g_lwa_mu;
 static std::unordered_map<uintptr_t, layered_attr_rec> g_lwa_map;
 int TRT_STDCALL trt_SetLayeredWindowAttributes(void* hwnd, u32 crKey, u8 bAlpha, u32 dwFlags) {
-  if (!hwnd) { trt_SetLastError(1400); return 0; }
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
   std::lock_guard<std::mutex> lk(g_lwa_mu);
   g_lwa_map[(uintptr_t)hwnd] = {crKey, bAlpha, dwFlags};
   return 1;
 }
 int TRT_STDCALL trt_GetLayeredWindowAttributes(void* hwnd, u32* pcrKey, u8* pbAlpha, u32* pdwFlags) {
-  if (!hwnd) { trt_SetLastError(1400); return 0; }
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
   std::lock_guard<std::mutex> lk(g_lwa_mu);
   const auto it = g_lwa_map.find((uintptr_t)hwnd);
-  if (it == g_lwa_map.end()) return 0;
+  if (it == g_lwa_map.end()) { trt_SetLastError(87); return 0; }
   if (pcrKey) *pcrKey = it->second.key;
   if (pbAlpha) *pbAlpha = it->second.alpha;
   if (pdwFlags) *pdwFlags = it->second.flags;
@@ -1122,17 +1485,62 @@ int TRT_STDCALL trt_GetLayeredWindowAttributes(void* hwnd, u32* pcrKey, u8* pbAl
 int TRT_STDCALL trt_UpdateLayeredWindow(void* hwnd, void* hdcDst, void* pptDst,
                                         void* psize, void* hdcSrc, void* pptSrc,
                                         u32 crKey, void* pblend, u32 dwFlags) {
-  (void)hwnd; (void)hdcDst; (void)pptDst; (void)psize; (void)hdcSrc;
+  (void)hdcDst; (void)pptDst; (void)psize; (void)hdcSrc;
   (void)pptSrc; (void)crKey; (void)pblend; (void)dwFlags;
-  return 1;
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
+  // No layered compositor uploads a guest DC to the swapchain, so the
+  // pixels would never reach the screen. Named failure, never TRUE.
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: UpdateLayeredWindow -> ERROR_NOT_SUPPORTED (no layered compositor)");
+  trt_SetLastError(50);  // ERROR_NOT_SUPPORTED
+  return 0;
 }
+// Window regions are real GDI region objects kept per window.
+// SetWindowRgn takes ownership (Windows deletes the region when the
+// window is destroyed or the region replaced); GetWindowRgn copies.
+namespace {
+std::mutex g_win_rgn_mu;
+std::unordered_map<u64, void*> g_win_rgn;
+extern "C" int TRT_GUEST_ABI trt_CombineRgn(void* dst, void* s1, void* s2, int mode);
+extern "C" int TRT_GUEST_ABI trt_GetRgnBox(void* hrgn, void* lprc);
+extern "C" int TRT_GUEST_ABI trt_DeleteObject(void* hobj);
+}  // namespace
 int TRT_STDCALL trt_SetWindowRgn(void* hwnd, void* hRgn, int bRedraw) {
-  (void)hwnd; (void)hRgn; (void)bRedraw;
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv) || hv == k_desktop_hwnd) { win_invalid(); return 0; }
+  void* old = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_win_rgn_mu);
+    const auto it = g_win_rgn.find(hv);
+    if (it != g_win_rgn.end()) old = it->second;
+    if (hRgn) g_win_rgn[hv] = hRgn;
+    else g_win_rgn.erase(hv);
+  }
+  if (old && old != hRgn) trt_DeleteObject(old);
+  if (bRedraw) trt_user32_invalidate(hwnd, nullptr);
   return 1;
 }
 int TRT_STDCALL trt_GetWindowRgn(void* hwnd, void* hRgn) {
-  (void)hwnd; (void)hRgn;
-  return 0;  // ERROR
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }  // ERROR
+  if (!hRgn) { trt_SetLastError(87); return 0; }
+  std::lock_guard<std::mutex> lk(g_win_rgn_mu);
+  const auto it = g_win_rgn.find(hv);
+  if (it == g_win_rgn.end()) return 0;  // ERROR: no window region set
+  return trt_CombineRgn(hRgn, it->second, nullptr, 5 /*RGN_COPY*/);
+}
+int TRT_STDCALL trt_GetWindowRgnBox(void* hwnd, void* lprc) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  if (!lprc) { trt_SetLastError(87); return 0; }
+  std::lock_guard<std::mutex> lk(g_win_rgn_mu);
+  const auto it = g_win_rgn.find(hv);
+  if (it == g_win_rgn.end()) {
+    // No region: the box is the window rect, type SIMPLEREGION.
+    return trt_GetWindowRect(hwnd, lprc) ? 2 /*SIMPLEREGION*/ : 0;
+  }
+  return trt_GetRgnBox(it->second, lprc);
 }
 
 // Scroll values are per window and bar. Track position follows the
@@ -1786,14 +2194,24 @@ u32 TRT_STDCALL trt_RegisterWindowMessageA(const char* lpString) {
   for (int i = 0; lpString[i]; ++i) h = (h ^ (u8)lpString[i]) * 0x01000193u;
   return 0xC000u + (h & 0x3FFFu);
 }
-i64 TRT_STDCALL trt_GetMessageExtraInfo(void) { return 0; }
-i64 TRT_STDCALL trt_SetMessageExtraInfo(i64 lParam) { (void)lParam; return 0; }
+namespace {
+thread_local i64 t_msg_extra_info = 0;
+thread_local i32 t_msg_time = 0;
+}  // namespace
+i64 TRT_STDCALL trt_GetMessageExtraInfo(void) { return t_msg_extra_info; }
+i64 TRT_STDCALL trt_SetMessageExtraInfo(i64 lParam) {
+  const i64 prev = t_msg_extra_info;
+  t_msg_extra_info = lParam;
+  return prev;
+}
+// Called by the pump (bridge_user32 fill_msg) via weak-free direct link.
+extern "C" void trt_user32_note_message_time(i32 t) { t_msg_time = t; }
 u32 TRT_STDCALL trt_GetMessagePos(void) {
   int x = 0, y = 0;
   trt_mouse_pos(&x, &y);
   return ((u32)(u16)y << 16) | (u32)(u16)x;
 }
-i32 TRT_STDCALL trt_GetMessageTime(void) { return 0; }
+i32 TRT_STDCALL trt_GetMessageTime(void) { return t_msg_time; }
 int TRT_STDCALL trt_GetInputState(void) { return trt_msg_input_pending() ? 1 : 0; }
 u32 TRT_STDCALL trt_GetQueueStatus(u32 flags) {
   (void)flags;
@@ -2929,9 +3347,75 @@ int TRT_STDCALL trt_SystemParametersInfoForDpi(u32 uiAction, u32 uiParam,
   (void)dpi;
   return trt_SystemParametersInfoW(uiAction, uiParam, pvParam, fWinIni);
 }
+namespace {
+// COLOR_* indices 0..30. Defaults are a dark console theme; the point
+// is that Get/Set round-trip per index instead of one constant for
+// every index (games theme UI from COLOR_WINDOW/COLOR_BTNFACE).
+std::mutex g_sys_color_mu;
+u32 g_sys_colors[31] = {
+  0x00202020u,  // 0 SCROLLBAR
+  0x00282828u,  // 1 BACKGROUND/DESKTOP
+  0x00404040u,  // 2 ACTIVECAPTION
+  0x00282828u,  // 3 INACTIVECAPTION
+  0x00303030u,  // 4 MENU
+  0x001E1E1Eu,  // 5 WINDOW
+  0x00000000u,  // 6 WINDOWFRAME
+  0x00F0F0F0u,  // 7 MENUTEXT
+  0x00F0F0F0u,  // 8 WINDOWTEXT
+  0x00FFFFFFu,  // 9 CAPTIONTEXT
+  0x00383838u,  // 10 ACTIVEBORDER
+  0x00282828u,  // 11 INACTIVEBORDER
+  0x00404040u,  // 12 APPWORKSPACE
+  0x00D77800u,  // 13 HIGHLIGHT (COLORREF BGR)
+  0x00FFFFFFu,  // 14 HIGHLIGHTTEXT
+  0x00303030u,  // 15 BTNFACE
+  0x00505050u,  // 16 BTNSHADOW
+  0x00808080u,  // 17 GRAYTEXT
+  0x00F0F0F0u,  // 18 BTNTEXT
+  0x00A0A0A0u,  // 19 INACTIVECAPTIONTEXT
+  0x00FFFFFFu,  // 20 BTNHIGHLIGHT
+  0x00606060u,  // 21 3DDKSHADOW
+  0x00484848u,  // 22 3DLIGHT
+  0x00F0F0F0u,  // 23 INFOTEXT
+  0x00E1FFFFu,  // 24 INFOBK
+  0x00303030u,  // 25 HOTLIGHT
+  0x00404040u,  // 26 GRADIENTACTIVECAPTION
+  0x00282828u,  // 27 GRADIENTINACTIVECAPTION
+  0x00D77800u,  // 28 MENUHILIGHT
+  0x00303030u,  // 29 MENUBAR
+  0x001E1E1Eu,  // 30 (reserved slot kept for index safety)
+};
+}  // namespace
 u32 TRT_STDCALL trt_GetSysColor(int nIndex) {
-  (void)nIndex;
-  return 0x00202020u;
+  if (nIndex < 0 || nIndex > 30) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  std::lock_guard<std::mutex> lk(g_sys_color_mu);
+  return g_sys_colors[nIndex];
+}
+int TRT_STDCALL trt_SetSysColors(int cElements, const int* lpaElements,
+                                 const u32* lpaRgbValues) {
+  if (cElements < 0 || (cElements && (!lpaElements || !lpaRgbValues))) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_sys_color_mu);
+    for (int i = 0; i < cElements; ++i) {
+      if (lpaElements[i] < 0 || lpaElements[i] > 30) {
+        trt_SetLastError(87);
+        return 0;
+      }
+    }
+    for (int i = 0; i < cElements; ++i)
+      g_sys_colors[lpaElements[i]] = lpaRgbValues[i] & 0x00FFFFFFu;
+  }
+  // WM_SYSCOLORCHANGE to every top-level window, as Windows does.
+  for (const trt_window_info& w : win_snapshot())
+    if (win_is_top_level(w))
+      trt_PostMessageW((void*)(uintptr_t)w.handle, 0x0015, 0, 0);
+  return 1;
 }
 void* TRT_STDCALL trt_GetSysColorBrush(int nIndex) {
   (void)nIndex;
@@ -3385,12 +3869,15 @@ i64 TRT_STDCALL trt_SendDlgItemMessageW(void* hDlg, int nIDDlgItem, u32 Msg,
   return 0;
 }
 int TRT_STDCALL trt_IsDialogMessageW(void* hDlg, void* lpMsg) {
-  (void)hDlg; (void)lpMsg;
+  // R17: no dialog host exists (DialogBox* fail, CreateDialog* makes a
+  // plain record), so no message is consumed as a dialog message.
+  // FALSE lets the guest loop process Tab/Enter/Escape itself.
+  if (!lpMsg) { trt_SetLastError(87); return 0; }
+  if (!trt_IsWindow(hDlg)) { trt_SetLastError(1400); return 0; }
   return 0;
 }
 int TRT_STDCALL trt_IsDialogMessageA(void* hDlg, void* lpMsg) {
-  (void)hDlg; (void)lpMsg;
-  return 0;
+  return trt_IsDialogMessageW(hDlg, lpMsg);
 }
 
 int TRT_STDCALL trt_ShutdownBlockReasonCreate(u64 hwnd, const u16* reason) {
@@ -3836,27 +4323,116 @@ int TRT_STDCALL trt_wvsprintfW(u16* out, const u16* fmt, void* arglist) {
 }
 
 // ---- Hooks & HotKeys ----
+// R17: WH_MSGFILTER/WH_SYSMSGFILTER hooks are stored and really
+// invoked by CallMsgFilter. Every other hook type used to return a
+// fake handle and never fire, so a guest that disabled its own input
+// path in favour of WH_KEYBOARD_LL silently got no input at all;
+// those now fail named (ERROR_NOT_SUPPORTED) so the guest falls back.
+// Hot keys are a real registry: duplicate (hwnd,id) fails with
+// ERROR_HOTKEY_ALREADY_REGISTERED; WM_HOTKEY delivery on a real key
+// press is not wired (host input has no hotkey dispatch), so
+// registration is bookkeeping only and says so in the log once.
+namespace {
+struct hook_rec { void* handle; int type; void* proc; u32 tid; };
+std::mutex g_hook_mu;
+std::vector<hook_rec> g_hooks;
+std::atomic<uintptr_t> g_next_hook{0x000A1000ULL};
+struct hotkey_rec { u64 hwnd; int id; u32 mods; u32 vk; };
+std::vector<hotkey_rec> g_hotkeys;
+}  // namespace
 int TRT_STDCALL trt_RegisterHotKey(void* hWnd, int id, u32 fsModifiers, u32 vk) {
-  (void)hWnd; (void)id; (void)fsModifiers; (void)vk;
+  const u64 hv = (u64)(uintptr_t)hWnd;
+  if (hv && !win_valid(hv)) { win_invalid(); return 0; }
+  if (!vk || vk > 0xFF) { trt_SetLastError(87); return 0; }
+  std::lock_guard<std::mutex> lk(g_hook_mu);
+  for (const hotkey_rec& h : g_hotkeys) {
+    if (h.hwnd == hv && h.id == id) {
+      trt_SetLastError(1409);  // ERROR_HOTKEY_ALREADY_REGISTERED
+      return 0;
+    }
+  }
+  g_hotkeys.push_back({hv, id, fsModifiers, vk});
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: RegisterHotKey recorded; WM_HOTKEY dispatch not wired");
   return 1;
 }
 int TRT_STDCALL trt_UnregisterHotKey(void* hWnd, int id) {
-  (void)hWnd; (void)id;
-  return 1;
-}
-void* TRT_STDCALL trt_SetWindowsHookExW(int idHook, void* lpfn, void* hmod, u32 dwThreadId) {
-  (void)idHook; (void)lpfn; (void)hmod; (void)dwThreadId;
-  return (void*)(uintptr_t)0x000A0001ULL;
-}
-void* TRT_STDCALL trt_SetWindowsHookExA(int idHook, void* lpfn, void* hmod, u32 dwThreadId) {
-  (void)idHook; (void)lpfn; (void)hmod; (void)dwThreadId;
-  return (void*)(uintptr_t)0x000A0001ULL;
-}
-int TRT_STDCALL trt_UnhookWindowsHookEx(void* hhk) { (void)hhk; return 1; }
-i64 TRT_STDCALL trt_CallNextHookEx(void* hhk, int nCode, u64 wParam, i64 lParam) {
-  (void)hhk; (void)nCode; (void)wParam; (void)lParam;
+  const u64 hv = (u64)(uintptr_t)hWnd;
+  std::lock_guard<std::mutex> lk(g_hook_mu);
+  for (size_t i = 0; i < g_hotkeys.size(); ++i) {
+    if (g_hotkeys[i].hwnd == hv && g_hotkeys[i].id == id) {
+      g_hotkeys.erase(g_hotkeys.begin() + (long)i);
+      return 1;
+    }
+  }
+  trt_SetLastError(87);
   return 0;
 }
+void* TRT_STDCALL trt_SetWindowsHookExW(int idHook, void* lpfn, void* hmod, u32 dwThreadId) {
+  (void)hmod;
+  if (!lpfn) { trt_SetLastError(87); return nullptr; }
+  if (idHook != -1 /*WH_MSGFILTER*/ && idHook != 6 /*WH_SYSMSGFILTER*/) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "user32: SetWindowsHookEx(type=%d) -> ERROR_NOT_SUPPORTED "
+             "(only WH_MSGFILTER/WH_SYSMSGFILTER are invoked)", idHook);
+    LOG(line);
+    trt_SetLastError(50);  // ERROR_NOT_SUPPORTED
+    return nullptr;
+  }
+  void* handle = (void*)g_next_hook.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lk(g_hook_mu);
+  g_hooks.push_back({handle, idHook, lpfn, dwThreadId});
+  return handle;
+}
+void* TRT_STDCALL trt_SetWindowsHookExA(int idHook, void* lpfn, void* hmod, u32 dwThreadId) {
+  return trt_SetWindowsHookExW(idHook, lpfn, hmod, dwThreadId);
+}
+int TRT_STDCALL trt_UnhookWindowsHookEx(void* hhk) {
+  std::lock_guard<std::mutex> lk(g_hook_mu);
+  for (size_t i = 0; i < g_hooks.size(); ++i) {
+    if (g_hooks[i].handle == hhk) {
+      g_hooks.erase(g_hooks.begin() + (long)i);
+      return 1;
+    }
+  }
+  trt_SetLastError(87);
+  return 0;
+}
+i64 TRT_STDCALL trt_CallNextHookEx(void* hhk, int nCode, u64 wParam, i64 lParam) {
+  // Invoke the next older hook of the same type, as Windows does.
+  void* next_proc = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    for (size_t i = 0; i < g_hooks.size(); ++i) {
+      if (g_hooks[i].handle == hhk && i > 0 &&
+          g_hooks[i - 1].type == g_hooks[i].type)
+        next_proc = g_hooks[i - 1].proc;
+    }
+  }
+  if (!next_proc) return 0;
+  using hook_proc_t = i64(TRT_GUEST_ABI*)(int, u64, i64);
+  return ((hook_proc_t)next_proc)(nCode, wParam, lParam);
+}
+namespace {
+// Returns TRUE when a msgfilter hook consumed the message.
+bool call_msg_filter_hooks(const void* msg, int code) {
+  std::vector<void*> procs;
+  {
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    for (size_t i = g_hooks.size(); i > 0; --i)
+      if (g_hooks[i - 1].type == -1 || g_hooks[i - 1].type == 6)
+        procs.push_back(g_hooks[i - 1].proc);
+  }
+  using hook_proc_t = i64(TRT_GUEST_ABI*)(int, u64, i64);
+  for (void* proc : procs) {
+    if (((hook_proc_t)proc)(code, 0, (i64)(uintptr_t)msg) != 0)
+      return true;
+  }
+  return false;
+}
+}  // namespace
 static std::atomic<u32> g_winevent_hook_count{0};
 static std::atomic<uintptr_t> g_next_winevent_hook{0x000A0002ULL};
 void* TRT_STDCALL trt_SetWinEventHook(u32 eventMin, u32 eventMax, void* hmodWinEventProc,
@@ -3944,18 +4520,123 @@ int TRT_STDCALL trt_CloseWindowStation(void* h) {
   return 1;
 }
 void TRT_STDCALL trt_keybd_event(u8 vk, u8 scan, u32 flags, u64 extra);
+// R17: SendInput really injects through the same input state/messages
+// host input feeds (key state, WM_KEYDOWN/UP, WM_MOUSE*, raw input,
+// last-input tick). It used to return cInputs and inject nothing, so
+// keybd_event/mouse_event/SendInput guests silently lost their input.
+// INPUT layout: type u32, then MOUSEINPUT/KEYBDINPUT/HARDWAREINPUT.
+// cbSize is 40 for a PE64 guest, 28 for PE32; field offsets differ
+// only in dwExtraInfo width, which is read but only stored.
 u32 TRT_STDCALL trt_SendInput(u32 cInputs, void* pInputs, int cbSize) {
-  if (!pInputs || cbSize <= 0) {
+  if (!pInputs || (cbSize != 40 && cbSize != 28)) {
     trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
     return 0;
   }
-  return cInputs;
+  const bool wide = cbSize == 40;
+  const u8* base = (const u8*)pInputs;
+  auto rd32 = [](const u8* p) {
+    u32 v; memcpy(&v, p, 4); return v;
+  };
+  auto rd16 = [](const u8* p) {
+    u16 v; memcpy(&v, p, 2); return v;
+  };
+  u32 inserted = 0;
+  for (u32 i = 0; i < cInputs; ++i) {
+    const u8* in = base + (size_t)i * (size_t)cbSize;
+    const u32 type = rd32(in);
+    const u8* u = in + (wide ? 8 : 4);  // union offset
+    if (type == 1 /*INPUT_KEYBOARD*/) {
+      const u16 vk = rd16(u), scan = rd16(u + 2);
+      const u32 flags = rd32(u + 4);
+      const u64 extra = wide ? (u64)rd32(u + 16) | ((u64)rd32(u + 20) << 32)
+                             : rd32(u + 12);
+      trt_SetMessageExtraInfo((i64)extra);
+      const bool up = (flags & 0x0002 /*KEYEVENTF_KEYUP*/) != 0;
+      if (flags & 0x0004 /*KEYEVENTF_UNICODE*/) {
+        if (!up && scan) trt_input_char_event(scan);
+      } else {
+        u16 real_vk = vk;
+        u16 real_scan = scan;
+        if (flags & 0x0008 /*KEYEVENTF_SCANCODE*/) {
+          real_vk = (u16)trt_MapVirtualKeyW(
+              scan, (flags & 0x0001) ? 3 /*MAPVK_VSC_TO_VK_EX*/
+                                     : 1 /*MAPVK_VSC_TO_VK*/);
+          if (!real_vk) { trt_SetLastError(87); break; }
+        }
+        if (!real_vk || real_vk > 0xFF) { trt_SetLastError(87); break; }
+        trt_input_key_event2(real_vk, !up, real_scan,
+                             (flags & 0x0001 /*KEYEVENTF_EXTENDEDKEY*/) ? 1 : 0,
+                             0);
+      }
+      ++inserted;
+    } else if (type == 0 /*INPUT_MOUSE*/) {
+      const i32 dx = (i32)rd32(u), dy = (i32)rd32(u + 4);
+      const u32 data = rd32(u + 8), flags = rd32(u + 12);
+      const u64 extra = wide ? (u64)rd32(u + 24) | ((u64)rd32(u + 28) << 32)
+                             : rd32(u + 20);
+      trt_SetMessageExtraInfo((i64)extra);
+      if (flags & 0x0001 /*MOUSEEVENTF_MOVE*/) {
+        if (flags & 0x8000 /*MOUSEEVENTF_ABSOLUTE*/) {
+          int w = 1920, h = 1080;
+          trt_display_size(&w, &h);
+          const i32 ax = (i32)((i64)dx * (w > 0 ? w - 1 : 0) / 65535);
+          const i32 ay = (i32)((i64)dy * (h > 0 ? h - 1 : 0) / 65535);
+          trt_input_mouse_move(ax, ay);
+        } else if (dx || dy) {
+          trt_input_mouse_delta_raw(dx, dy);
+        }
+      }
+      struct btn_flag { u32 flag; int btn; bool down; };
+      static const btn_flag k_btns[] = {
+          {0x0002, 0, true},  {0x0004, 0, false},   // LEFT
+          {0x0008, 1, true},  {0x0010, 1, false},   // RIGHT
+          {0x0020, 2, true},  {0x0040, 2, false},   // MIDDLE
+      };
+      for (const btn_flag& b : k_btns)
+        if (flags & b.flag) trt_input_mouse_button(b.btn, b.down);
+      if (flags & 0x0080 /*MOUSEEVENTF_XDOWN*/)
+        trt_input_mouse_button(data == 2 ? 4 : 3, true);
+      if (flags & 0x0100 /*MOUSEEVENTF_XUP*/)
+        trt_input_mouse_button(data == 2 ? 4 : 3, false);
+      if (flags & 0x0800 /*MOUSEEVENTF_WHEEL*/)
+        trt_input_wheel((i32)data);
+      if (flags & 0x1000 /*MOUSEEVENTF_HWHEEL*/)
+        trt_input_wheel_h((i32)data);
+      ++inserted;
+    } else {
+      // INPUT_HARDWARE has no device behind it here; stop and report
+      // how many events were really inserted before it.
+      char line[112];
+      snprintf(line, sizeof(line),
+               "user32: SendInput type=%u -> ERROR_NOT_SUPPORTED "
+               "(inserted %u of %u)", type, inserted, cInputs);
+      LOG(line);
+      trt_SetLastError(50);  // ERROR_NOT_SUPPORTED
+      break;
+    }
+  }
+  return inserted;
+}
+void TRT_STDCALL trt_mouse_event(u32 dwFlags, u32 dx, u32 dy, u32 dwData,
+                                u64 dwExtraInfo) {
+  // Legacy spelling of one mouse INPUT (same flag values).
+  struct { u32 type; u32 pad; i32 dx; i32 dy; u32 data; u32 flags;
+           u32 time; u32 pad2; u64 extra; } input{};
+  input.type = 0;
+  input.dx = (i32)dx;
+  input.dy = (i32)dy;
+  input.data = dwData;
+  input.flags = dwFlags;
+  input.extra = dwExtraInfo;
+  trt_SendInput(1, &input, (int)sizeof(input));
 }
 
 void TRT_STDCALL trt_keybd_event(u8 vk, u8 scan, u32 flags, u64 extra) {
   // INPUT {type=INPUT_KEYBOARD(1), ki{wVk,wScan,dwFlags,time,dwExtraInfo}}
+  // 40-byte PE64 INPUT: union at +8, dwExtraInfo at +24.
   struct { u32 type; u32 pad; u16 vk; u16 scan; u32 flags; u32 time;
-           u64 extra; } input{};
+           u32 pad2; u64 extra; u32 pad3; u32 pad4; } input{};
+  static_assert(sizeof(input) == 40, "INPUT layout");
   input.type = 1;
   input.vk = vk;
   input.scan = scan;
@@ -4421,7 +5102,16 @@ int TRT_GUEST_ABI trt_DdePostAdvise(u32 idInst, void* /*hszTopic*/,
   return 0;
 }
 
-int TRT_GUEST_ABI trt_ChangeWindowMessageFilter(u32 /*msg*/, u32 /*dwFlag*/) {
+namespace {
+std::mutex g_msg_filter_mu;
+std::unordered_map<u64, std::unordered_map<u32, u32>> g_msg_filters;
+}  // namespace
+int TRT_GUEST_ABI trt_ChangeWindowMessageFilter(u32 msg, u32 dwFlag) {
+  // Process-wide filter (hwnd key 0). MSGFLT_ADD=1, MSGFLT_REMOVE=2.
+  if (dwFlag != 1 && dwFlag != 2) { trt_SetLastError(87); return 0; }
+  std::lock_guard<std::mutex> lk(g_msg_filter_mu);
+  if (dwFlag == 1) g_msg_filters[0][msg] = 1;
+  else g_msg_filters[0].erase(msg);
   return 1;
 }
 
@@ -4439,7 +5129,9 @@ int TRT_GUEST_ABI trt_SkipPointerFrameMessages(u32 /*pointerId*/) {
 
 int TRT_GUEST_ABI trt_UpdateLayeredWindowIndirect(void* hwnd,
                                                   const void* pULWInfo) {
-  return (hwnd && pULWInfo) ? 1 : 0;
+  if (!hwnd || !pULWInfo) { trt_SetLastError(87); return 0; }
+  return trt_UpdateLayeredWindow(hwnd, nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, 0, nullptr, 0);
 }
 
 int TRT_GUEST_ABI trt_IsWindowArranged(void* /*hwnd*/) {
@@ -4681,6 +5373,710 @@ int TRT_STDCALL trt_KillSystemTimer(void* hwnd, u64 id) { return trt_KillTimer(h
 void* TRT_STDCALL trt_SetWindowsHookA(int t, void* fn) { return trt_SetWindowsHookExA(t, fn, nullptr, 0); }
 void* TRT_STDCALL trt_SetWindowsHookW(int t, void* fn) { return trt_SetWindowsHookExW(t, fn, nullptr, 0); }
 int TRT_STDCALL trt_UnhookWindowsHook(int nCode, void* fn) { (void)nCode; (void)fn; return 1; }
+
+
+// ============================================================================
+// R17 core slice: user32 window/message/input completeness.
+// Missing-from-Wine-spec exports implemented over the real window
+// records, message queue, prop store and input state above; surfaces
+// with no host behind them (shell, help, workstation lock, input
+// blocking) fail named instead of fake-succeeding.
+// ============================================================================
+namespace {
+bool msg_is_dialog_key(u32 msg) {
+  return msg == 0x0100 /*WM_KEYDOWN*/ || msg == 0x0101 /*WM_KEYUP*/ ||
+         msg == 0x0102 /*WM_CHAR*/ || msg == 0x0104 /*WM_SYSKEYDOWN*/ ||
+         msg == 0x0105 /*WM_SYSKEYUP*/ || msg == 0x0106 /*WM_SYSCHAR*/;
+}
+struct guest_msg_layout {
+  u64 hwnd; u32 message; u32 pad; u64 wParam; i64 lParam; u32 time;
+  i32 pt[2];
+};
+}  // namespace
+
+int TRT_STDCALL trt_SendMessageCallbackW(void* hwnd, u32 msg, u64 wp, i64 lp,
+                                         void* callback, u64 data) {
+  if (!callback) { trt_SetLastError(87); return 0; }
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
+  // Every window lives on the guest thread, so delivery is the
+  // same-thread case: wndproc runs now, then the callback with its
+  // result, exactly as Windows orders them.
+  const i64 result = trt_SendMessageW(hwnd, msg, wp, lp);
+  using send_async_proc_t = void(TRT_GUEST_ABI*)(void*, u32, u64, i64);
+  ((send_async_proc_t)callback)(hwnd, msg, data, result);
+  return 1;
+}
+int TRT_STDCALL trt_SendMessageCallbackA(void* hwnd, u32 msg, u64 wp, i64 lp,
+                                         void* callback, u64 data) {
+  return trt_SendMessageCallbackW(hwnd, msg, wp, lp, callback, data);
+}
+int TRT_STDCALL trt_CallMsgFilterW(const void* lpMsg, int nCode) {
+  if (!lpMsg) { trt_SetLastError(87); return 0; }
+  return call_msg_filter_hooks(lpMsg, nCode) ? 1 : 0;
+}
+int TRT_STDCALL trt_CallMsgFilterA(const void* lpMsg, int nCode) {
+  return trt_CallMsgFilterW(lpMsg, nCode);
+}
+namespace {
+i64 broadcast_system_message(u32 flags, u32* recipients, u32 msg, u64 wp,
+                             i64 lp) {
+  // BSM_APPLICATIONS=0x8 is the only recipient class that exists in a
+  // single guest process; desktop/all-components bits are accepted
+  // and mean the same top-level set here.
+  if (recipients && (*recipients & ~0x1Fu)) {
+    trt_SetLastError(87);
+    return -1;
+  }
+  const bool post = (flags & 0x0010 /*BSF_POSTMESSAGE*/) != 0;
+  i64 delivered = 0;
+  for (const trt_window_info& w : win_snapshot()) {
+    if (!win_is_top_level(w)) continue;
+    void* hwnd = (void*)(uintptr_t)w.handle;
+    if (post) {
+      if (trt_PostMessageW(hwnd, msg, wp, lp)) ++delivered;
+    } else {
+      trt_SendMessageW(hwnd, msg, wp, lp);
+      ++delivered;
+      if (flags & 0x0002 /*BSF_IGNORECURRENTTASK*/) break;
+    }
+  }
+  if (recipients) *recipients = 0x8 /*BSM_APPLICATIONS*/;
+  return delivered;
+}
+}  // namespace
+i64 TRT_STDCALL trt_BroadcastSystemMessageW(u32 flags, u32* recipients,
+                                            u32 msg, u64 wp, i64 lp) {
+  return broadcast_system_message(flags, recipients, msg, wp, lp);
+}
+i64 TRT_STDCALL trt_BroadcastSystemMessageA(u32 flags, u32* recipients,
+                                            u32 msg, u64 wp, i64 lp) {
+  return broadcast_system_message(flags, recipients, msg, wp, lp);
+}
+i64 TRT_STDCALL trt_BroadcastSystemMessageExW(u32 flags, u32* recipients,
+                                              u32 msg, u64 wp, i64 lp,
+                                              void* info) {
+  (void)info;  // BSMINFO out-params are not modelled; delivery is real
+  return broadcast_system_message(flags, recipients, msg, wp, lp);
+}
+i64 TRT_STDCALL trt_BroadcastSystemMessageExA(u32 flags, u32* recipients,
+                                              u32 msg, u64 wp, i64 lp,
+                                              void* info) {
+  (void)info;
+  return broadcast_system_message(flags, recipients, msg, wp, lp);
+}
+int TRT_STDCALL trt_ChangeWindowMessageFilterEx(void* hwnd, u32 msg,
+                                                u32 action, void* filter) {
+  // MSGFLT_ALLOW=1, MSGFLT_DISALLOW=2, MSGFLT_RESET=0. The store is
+  // real and round-trips; there is no cross-process UIPI boundary on
+  // console for it to gate, which the log says once.
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  if (action > 2) { trt_SetLastError(87); return 0; }
+  if (filter) {
+    struct changefilter { u32 cbSize; u32 extStatus; };
+    changefilter* f = (changefilter*)filter;
+    if (f->cbSize < sizeof(changefilter)) { trt_SetLastError(87); return 0; }
+    f->extStatus = 0;  // MSGFLTINFO_NONE
+  }
+  std::lock_guard<std::mutex> lk(g_msg_filter_mu);
+  if (action == 0) g_msg_filters[hv].erase(msg);
+  else g_msg_filters[hv][msg] = action;
+  return 1;
+}
+i16 TRT_STDCALL trt_VkKeyScanExW(u16 ch, void* hkl) {
+  (void)hkl;  // one layout exists (en-US 0x04090409)
+  return trt_VkKeyScanW(ch);
+}
+i16 TRT_STDCALL trt_VkKeyScanExA(char ch, void* hkl) {
+  (void)hkl;
+  return trt_VkKeyScanA(ch);
+}
+u32 TRT_STDCALL trt_GetKeyboardType(int nTypeFlag) {
+  // The console keyboard model is a 101/102-key enhanced board.
+  switch (nTypeFlag) {
+    case 0: return 4;    // keyboard type: enhanced 101/102
+    case 1: return 0;    // subtype
+    case 2: return 12;   // function keys
+    default: trt_SetLastError(87); return 0;
+  }
+}
+u32 TRT_STDCALL trt_GetKBCodePage(void) { return 437; }  // OEM US
+int TRT_STDCALL trt_GetLastInputInfo(void* plii) {
+  struct lastinputinfo { u32 cbSize; u32 dwTime; };
+  lastinputinfo* p = (lastinputinfo*)plii;
+  if (!p || p->cbSize != sizeof(lastinputinfo)) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  p->dwTime = trt_input_last_tick();
+  return 1;
+}
+// ---- Char/OEM conversion (single-byte OEM 437 / ANSI 1252 model) ----
+namespace {
+// CP437 high half -> Unicode, for OemToChar; CharToOem inverts it and
+// falls back to '?' for unrepresentable characters, as Windows does.
+const u16 k_cp437_high[128] = {
+  0x00C7,0x00FC,0x00E9,0x00E2,0x00E4,0x00E0,0x00E5,0x00E7,
+  0x00EA,0x00EB,0x00E8,0x00EF,0x00EE,0x00EC,0x00C4,0x00C5,
+  0x00C9,0x00E6,0x00C6,0x00F4,0x00F6,0x00F2,0x00FB,0x00F9,
+  0x00FF,0x00D6,0x00DC,0x00A2,0x00A3,0x00A5,0x20A7,0x0192,
+  0x00E1,0x00ED,0x00F3,0x00FA,0x00F1,0x00D1,0x00AA,0x00BA,
+  0x00BF,0x2310,0x00AC,0x00BD,0x00BC,0x00A1,0x00AB,0x00BB,
+  0x2591,0x2592,0x2593,0x2502,0x2524,0x2561,0x2562,0x2556,
+  0x2555,0x2563,0x2551,0x2557,0x255D,0x255C,0x255B,0x2510,
+  0x2514,0x2534,0x252C,0x251C,0x2500,0x253C,0x255E,0x255F,
+  0x255A,0x2554,0x2569,0x2566,0x2560,0x2550,0x256C,0x2567,
+  0x2568,0x2564,0x2565,0x2559,0x2558,0x2552,0x2553,0x256B,
+  0x256A,0x2518,0x250C,0x2588,0x2584,0x258C,0x2590,0x2580,
+  0x03B1,0x00DF,0x0393,0x03C0,0x03A3,0x03C3,0x00B5,0x03C4,
+  0x03A6,0x0398,0x03A9,0x03B4,0x221E,0x03C6,0x03B5,0x2229,
+  0x2261,0x00B1,0x2265,0x2264,0x2320,0x2321,0x00F7,0x2248,
+  0x00B0,0x2219,0x00B7,0x221A,0x207F,0x00B2,0x25A0,0x00A0,
+};
+u16 oem_to_unicode(u8 c) { return c < 0x80 ? c : k_cp437_high[c - 0x80]; }
+u8 unicode_to_oem(u16 c) {
+  if (c < 0x80) return (u8)c;
+  for (int i = 0; i < 128; ++i)
+    if (k_cp437_high[i] == c) return (u8)(0x80 + i);
+  return '?';
+}
+bool is_alpha_u16(u16 c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= 0xC0 && c <= 0xFF && c != 0xD7 && c != 0xF7);
+}
+}  // namespace
+int TRT_STDCALL trt_IsCharAlphaA(char ch) {
+  return is_alpha_u16((u8)ch) ? 1 : 0;
+}
+int TRT_STDCALL trt_IsCharAlphaNumericA(char ch) {
+  return (is_alpha_u16((u8)ch) || (ch >= '0' && ch <= '9')) ? 1 : 0;
+}
+int TRT_STDCALL trt_IsCharLowerA(char ch) {
+  const u8 c = (u8)ch;
+  return ((c >= 'a' && c <= 'z') || (c >= 0xE0 && c <= 0xFE && c != 0xF7)) ? 1 : 0;
+}
+int TRT_STDCALL trt_IsCharLowerW(u16 ch) {
+  return ((ch >= 'a' && ch <= 'z') ||
+          (ch >= 0xE0 && ch <= 0xFE && ch != 0xF7)) ? 1 : 0;
+}
+int TRT_STDCALL trt_IsCharUpperA(char ch) {
+  const u8 c = (u8)ch;
+  return ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7)) ? 1 : 0;
+}
+int TRT_STDCALL trt_IsCharUpperW(u16 ch) {
+  return ((ch >= 'A' && ch <= 'Z') ||
+          (ch >= 0xC0 && ch <= 0xDE && ch != 0xD7)) ? 1 : 0;
+}
+char* TRT_STDCALL trt_CharNextExA(u16 /*codepage*/, const char* lpsz,
+                                  u32 /*flags*/) {
+  if (!lpsz) return nullptr;
+  return (char*)(lpsz + (*lpsz ? 1 : 0));
+}
+u16* TRT_STDCALL trt_CharNextExW(u16 /*codepage*/, const u16* lpsz,
+                                 u32 /*flags*/) {
+  if (!lpsz) return nullptr;
+  return (u16*)(lpsz + (*lpsz ? 1 : 0));
+}
+char* TRT_STDCALL trt_CharPrevExA(u16 /*codepage*/, const char* start,
+                                  const char* current, u32 /*flags*/) {
+  if (!start || !current) return nullptr;
+  return (char*)(current > start ? current - 1 : start);
+}
+u16* TRT_STDCALL trt_CharPrevExW(u16 /*codepage*/, const u16* start,
+                                 const u16* current, u32 /*flags*/) {
+  if (!start || !current) return nullptr;
+  return (u16*)(current > start ? current - 1 : start);
+}
+int TRT_STDCALL trt_CharToOemBuffA(const char* src, char* dst, u32 len) {
+  if (!src || !dst) { trt_SetLastError(87); return 0; }
+  for (u32 i = 0; i < len; ++i) dst[i] = (char)unicode_to_oem((u8)src[i]);
+  return 1;
+}
+int TRT_STDCALL trt_CharToOemBuffW(const u16* src, char* dst, u32 len) {
+  if (!src || !dst) { trt_SetLastError(87); return 0; }
+  for (u32 i = 0; i < len; ++i) dst[i] = (char)unicode_to_oem(src[i]);
+  return 1;
+}
+int TRT_STDCALL trt_CharToOemA(const char* src, char* dst) {
+  if (!src || !dst) { trt_SetLastError(87); return 0; }
+  u32 len = 0;
+  while (src[len]) ++len;
+  trt_CharToOemBuffA(src, dst, len);
+  dst[len] = 0;
+  return 1;
+}
+int TRT_STDCALL trt_CharToOemW(const u16* src, char* dst) {
+  if (!src || !dst) { trt_SetLastError(87); return 0; }
+  u32 len = 0;
+  while (src[len]) ++len;
+  trt_CharToOemBuffW(src, dst, len);
+  dst[len] = 0;
+  return 1;
+}
+int TRT_STDCALL trt_OemToCharBuffA(const char* src, char* dst, u32 len) {
+  if (!src || !dst) { trt_SetLastError(87); return 0; }
+  for (u32 i = 0; i < len; ++i) {
+    const u16 u = oem_to_unicode((u8)src[i]);
+    dst[i] = u < 0x100 ? (char)u : '?';
+  }
+  return 1;
+}
+int TRT_STDCALL trt_OemToCharBuffW(const char* src, u16* dst, u32 len) {
+  if (!src || !dst) { trt_SetLastError(87); return 0; }
+  for (u32 i = 0; i < len; ++i) dst[i] = oem_to_unicode((u8)src[i]);
+  return 1;
+}
+int TRT_STDCALL trt_OemToCharW(const char* src, u16* dst) {
+  if (!src || !dst) { trt_SetLastError(87); return 0; }
+  u32 len = 0;
+  while (src[len]) ++len;
+  trt_OemToCharBuffW(src, dst, len);
+  dst[len] = 0;
+  return 1;
+}
+// ---- Window properties enumeration over the real prop store ----
+namespace {
+struct prop_snapshot { char name[64]; void* data; };
+static std::vector<prop_snapshot> props_for(u64 hwnd) {
+  std::vector<prop_snapshot> out;
+  for (int i = 0; i < 64; ++i) {
+    if (g_props[i].used && g_props[i].hwnd == hwnd) {
+      out.push_back({{0}, g_props[i].data});
+      memcpy(out.back().name, g_props[i].name, 64);
+    }
+  }
+  return out;
+}
+}  // namespace
+int TRT_STDCALL trt_EnumPropsExW(void* hwnd, void* proc, i64 lParam) {
+  if (!proc) { trt_SetLastError(87); return -1; }
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return -1; }
+  using prop_enum_ex_t = int(TRT_GUEST_ABI*)(void*, const u16*, void*, i64);
+  for (const prop_snapshot& p : props_for(hv)) {
+    u16 wide[64];
+    int i = 0;
+    if (p.name[0] == '#') {
+      // Atom prop: pass MAKEINTRESOURCE form, as Windows does.
+      const u32 atom = (u32)strtoul(p.name + 1, nullptr, 10);
+      const int rc = ((prop_enum_ex_t)proc)(
+          hwnd, (const u16*)(uintptr_t)atom, p.data, lParam);
+      if (!rc) return 0;
+      continue;
+    }
+    for (; p.name[i] && i < 63; ++i) wide[i] = (u8)p.name[i];
+    wide[i] = 0;
+    if (!((prop_enum_ex_t)proc)(hwnd, wide, p.data, lParam)) return 0;
+  }
+  return 1;
+}
+int TRT_STDCALL trt_EnumPropsExA(void* hwnd, void* proc, i64 lParam) {
+  if (!proc) { trt_SetLastError(87); return -1; }
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return -1; }
+  using prop_enum_ex_a_t = int(TRT_GUEST_ABI*)(void*, const char*, void*, i64);
+  for (const prop_snapshot& p : props_for(hv)) {
+    if (p.name[0] == '#') {
+      const u32 atom = (u32)strtoul(p.name + 1, nullptr, 10);
+      if (!((prop_enum_ex_a_t)proc)(hwnd, (const char*)(uintptr_t)atom,
+                                    p.data, lParam))
+        return 0;
+      continue;
+    }
+    if (!((prop_enum_ex_a_t)proc)(hwnd, p.name, p.data, lParam)) return 0;
+  }
+  return 1;
+}
+int TRT_STDCALL trt_EnumPropsW(void* hwnd, void* proc) {
+  if (!proc) { trt_SetLastError(87); return -1; }
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return -1; }
+  using prop_enum_t = int(TRT_GUEST_ABI*)(void*, const u16*, void*);
+  for (const prop_snapshot& p : props_for(hv)) {
+    u16 wide[64];
+    int i = 0;
+    if (p.name[0] == '#') {
+      const u32 atom = (u32)strtoul(p.name + 1, nullptr, 10);
+      if (!((prop_enum_t)proc)(hwnd, (const u16*)(uintptr_t)atom, p.data))
+        return 0;
+      continue;
+    }
+    for (; p.name[i] && i < 63; ++i) wide[i] = (u8)p.name[i];
+    wide[i] = 0;
+    if (!((prop_enum_t)proc)(hwnd, wide, p.data)) return 0;
+  }
+  return 1;
+}
+int TRT_STDCALL trt_EnumPropsA(void* hwnd, void* proc) {
+  if (!proc) { trt_SetLastError(87); return -1; }
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return -1; }
+  using prop_enum_a_t = int(TRT_GUEST_ABI*)(void*, const char*, void*);
+  for (const prop_snapshot& p : props_for(hv)) {
+    if (p.name[0] == '#') {
+      const u32 atom = (u32)strtoul(p.name + 1, nullptr, 10);
+      if (!((prop_enum_a_t)proc)(hwnd, (const char*)(uintptr_t)atom, p.data))
+        return 0;
+      continue;
+    }
+    if (!((prop_enum_a_t)proc)(hwnd, p.name, p.data)) return 0;
+  }
+  return 1;
+}
+// ---- Context help id / legacy words: real per-window stores ----
+namespace {
+std::mutex g_help_id_mu;
+std::unordered_map<u64, u32> g_help_ids;
+std::unordered_map<u64, u16> g_window_words;  // key hwnd<<32 | (u32)idx
+std::unordered_map<u64, u16> g_class_words;
+}  // namespace
+u32 TRT_STDCALL trt_GetWindowContextHelpId(void* hwnd) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  std::lock_guard<std::mutex> lk(g_help_id_mu);
+  const auto it = g_help_ids.find(hv);
+  return it == g_help_ids.end() ? 0 : it->second;
+}
+int TRT_STDCALL trt_SetWindowContextHelpId(void* hwnd, u32 helpId) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  std::lock_guard<std::mutex> lk(g_help_id_mu);
+  g_help_ids[hv] = helpId;
+  return 1;
+}
+u16 TRT_STDCALL trt_GetWindowWord(void* hwnd, int idx) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  if (idx < 0) return (u16)trt_GetWindowLongW(hv, idx);
+  std::lock_guard<std::mutex> lk(g_help_id_mu);
+  const auto it = g_window_words.find((hv << 32) | (u32)idx);
+  return it == g_window_words.end() ? 0 : it->second;
+}
+u16 TRT_STDCALL trt_SetWindowWord(void* hwnd, int idx, u16 value) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  if (idx < 0) {
+    const i32 old = trt_GetWindowLongW(hv, idx);
+    trt_SetWindowLongW(hv, idx, (old & ~0xFFFF) | value);
+    return (u16)old;
+  }
+  std::lock_guard<std::mutex> lk(g_help_id_mu);
+  u16& slot = g_window_words[(hv << 32) | (u32)idx];
+  const u16 old = slot;
+  slot = value;
+  return old;
+}
+u16 TRT_STDCALL trt_GetClassWord(void* hwnd, int idx) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  std::lock_guard<std::mutex> lk(g_help_id_mu);
+  const auto it = g_class_words.find((hv << 32) | (u32)idx);
+  return it == g_class_words.end() ? 0 : it->second;
+}
+u16 TRT_STDCALL trt_SetClassWord(void* hwnd, int idx, u16 value) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  std::lock_guard<std::mutex> lk(g_help_id_mu);
+  u16& slot = g_class_words[(hv << 32) | (u32)idx];
+  const u16 old = slot;
+  slot = value;
+  return old;
+}
+// ---- Window show/arrange operations over real records ----
+int TRT_STDCALL trt_CloseWindow(void* hwnd) {
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
+  return trt_ShowWindow(hwnd, 6 /*SW_MINIMIZE*/);
+}
+int TRT_STDCALL trt_OpenIcon(void* hwnd) {
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
+  return trt_ShowWindow(hwnd, 9 /*SW_RESTORE*/);
+}
+int TRT_STDCALL trt_ShowOwnedPopups(void* hwnd, int fShow) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  for (const trt_window_info& w : win_snapshot()) {
+    if (w.parent != hv || win_is_top_level(w) == false) continue;
+    if (!(win_style(w.handle) & k_ws_visible) && !fShow) continue;
+    trt_ShowWindow((void*)(uintptr_t)w.handle,
+                   fShow ? 8 /*SW_SHOWNA*/ : 0 /*SW_HIDE*/);
+  }
+  return 1;
+}
+int TRT_STDCALL trt_AnimateWindow(void* hwnd, u32 dwTime, u32 dwFlags) {
+  (void)dwTime;
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
+  if (dwFlags & ~0x000EFFFFu) { trt_SetLastError(87); return 0; }
+  // No compositor animation; the end state is applied for real and
+  // the skipped animation is named, never claimed.
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: AnimateWindow -> end state applied, animation skipped");
+  if (dwFlags & 0x00010000u /*AW_HIDE*/)
+    return trt_ShowWindow(hwnd, 0 /*SW_HIDE*/), 1;
+  trt_ShowWindow(hwnd, 5 /*SW_SHOW*/);
+  return 1;
+}
+namespace {
+static std::vector<trt_window_info> arrange_set(void* parent, const void* kids,
+                                         u32 cKids) {
+  std::vector<trt_window_info> out;
+  if (kids && cKids) {
+    const u64* handles = (const u64*)kids;
+    for (u32 i = 0; i < cKids; ++i) {
+      trt_window_info info;
+      if (win_info(handles[i], &info)) out.push_back(info);
+    }
+    return out;
+  }
+  const u64 ph = (u64)(uintptr_t)parent;
+  for (const trt_window_info& w : win_snapshot()) {
+    if (ph && ph != k_desktop_hwnd) {
+      if (w.parent == ph) out.push_back(w);
+    } else if (win_is_top_level(w)) {
+      out.push_back(w);
+    }
+  }
+  return out;
+}
+}  // namespace
+u16 TRT_STDCALL trt_CascadeWindows(void* hwndParent, u32 wHow,
+                                   const void* lpRect, u32 cKids,
+                                   const void* ahKids) {
+  (void)wHow;
+  const auto wins = arrange_set(hwndParent, ahKids, cKids);
+  if (wins.empty()) return 0;
+  rect_i32 area{0, 0, 1920, 1080};
+  if (lpRect) area = *(const rect_i32*)lpRect;
+  else if (hwndParent && (u64)(uintptr_t)hwndParent != k_desktop_hwnd) {
+    trt_window_info pi;
+    if (win_info((u64)(uintptr_t)hwndParent, &pi))
+      area = {pi.x, pi.y, pi.x + pi.cx, pi.y + pi.cy};
+  }
+  const i32 step = 24;
+  const i32 w = (area.r - area.l) * 3 / 4, h = (area.b - area.t) * 3 / 4;
+  for (size_t i = 0; i < wins.size(); ++i) {
+    if (win_style(wins[i].handle) & k_ws_minimize) continue;
+    const i32 off = step * (i32)(i % 8);
+    trt_SetWindowPos((void*)(uintptr_t)wins[i].handle, nullptr,
+                     area.l + off, area.t + off, w, h,
+                     0x0010 /*SWP_NOACTIVATE*/);
+    trt_user32_window_raise(wins[i].handle);
+  }
+  return (u16)wins.size();
+}
+u16 TRT_STDCALL trt_TileWindows(void* hwndParent, u32 wHow,
+                                const void* lpRect, u32 cKids,
+                                const void* ahKids) {
+  const auto wins = arrange_set(hwndParent, ahKids, cKids);
+  if (wins.empty()) return 0;
+  rect_i32 area{0, 0, 1920, 1080};
+  if (lpRect) area = *(const rect_i32*)lpRect;
+  else if (hwndParent && (u64)(uintptr_t)hwndParent != k_desktop_hwnd) {
+    trt_window_info pi;
+    if (win_info((u64)(uintptr_t)hwndParent, &pi))
+      area = {pi.x, pi.y, pi.x + pi.cx, pi.y + pi.cy};
+  }
+  const bool vertical = (wHow & 0x0001 /*MDITILE_VERTICAL*/) != 0;
+  const i32 n = (i32)wins.size();
+  const i32 aw = area.r - area.l, ah = area.b - area.t;
+  for (i32 i = 0; i < n; ++i) {
+    if (win_style(wins[(size_t)i].handle) & k_ws_minimize) continue;
+    if (vertical)
+      trt_SetWindowPos((void*)(uintptr_t)wins[(size_t)i].handle, nullptr,
+                       area.l + aw * i / n, area.t, aw / n, ah,
+                       0x0010 /*SWP_NOACTIVATE*/);
+    else
+      trt_SetWindowPos((void*)(uintptr_t)wins[(size_t)i].handle, nullptr,
+                       area.l, area.t + ah * i / n, aw, ah / n,
+                       0x0010 /*SWP_NOACTIVATE*/);
+  }
+  return (u16)wins.size();
+}
+u32 TRT_STDCALL trt_ArrangeIconicWindows(void* hwnd) {
+  // Minimized windows have no desktop icons to arrange here; the
+  // documented return is the height of one icon row, 0 when there
+  // are no icons. That is the truthful answer, named in the log.
+  if (hwnd && !win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: ArrangeIconicWindows -> 0 (no desktop icons on console)");
+  return 0;
+}
+// ---- Thread/window info queries ----
+int TRT_STDCALL trt_IsHungAppWindow(void* hwnd) {
+  const u64 hv = (u64)(uintptr_t)hwnd;
+  if (!win_valid(hv)) { win_invalid(); return 0; }
+  // WndProcs run synchronously on the guest thread; a window that
+  // exists is by construction not hung behind another thread.
+  return 0;
+}
+namespace {
+std::mutex g_gui_thread_mu;
+std::vector<u32> g_gui_threads;
+}  // namespace
+int TRT_STDCALL trt_IsGUIThread(int bConvert) {
+  const u32 tid = trt_GetCurrentThreadId();
+  std::lock_guard<std::mutex> lk(g_gui_thread_mu);
+  for (u32 t : g_gui_threads)
+    if (t == tid) return 1;
+  if (!bConvert) return 0;
+  g_gui_threads.push_back(tid);
+  return 1;
+}
+int TRT_STDCALL trt_GetGUIThreadInfo(u32 idThread, void* pgui) {
+  // GUITHREADINFO: cbSize, flags, 6 HWNDs, rcCaret. PE64=72, PE32=48.
+  if (!pgui) { trt_SetLastError(87); return 0; }
+  const u32 cb = *(const u32*)pgui;
+  if (cb != 72 && cb != 48) { trt_SetLastError(87); return 0; }
+  (void)idThread;  // one guest GUI thread owns every window
+  extern void* TRT_STDCALL trt_GetFocus(void);
+  extern void* TRT_STDCALL trt_GetCapture(void);
+  u8* b = (u8*)pgui;
+  const size_t pw = cb == 72 ? 8 : 4;
+  auto put_ptr = [&](int slot, void* v) {
+    if (pw == 8) memcpy(b + 8 + slot * 8, &v, 8);
+    else { u32 v32 = (u32)(uintptr_t)v; memcpy(b + 8 + slot * 4, &v32, 4); }
+  };
+  u32 flags = 0;
+  rect_i32 rc_caret;
+  void* caret_hwnd = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_caret_mu);
+    caret_hwnd = g_caret_hwnd;
+    rc_caret = {g_caret_x, g_caret_y, g_caret_x + g_caret_w,
+                g_caret_y + g_caret_h};
+    if (g_caret_visible) flags |= 0x00000001u;  // GUI_CARETBLINKING
+  }
+  memcpy(b + 4, &flags, 4);
+  put_ptr(0, trt_GetActiveWindow());
+  put_ptr(1, trt_GetFocus());
+  put_ptr(2, trt_GetCapture());
+  put_ptr(3, nullptr);  // hwndMenuOwner
+  put_ptr(4, nullptr);  // hwndMoveSize
+  put_ptr(5, caret_hwnd);
+  memcpy(b + 8 + 6 * pw, &rc_caret, sizeof(rc_caret));
+  return 1;
+}
+int TRT_STDCALL trt_GetComboBoxInfo(void* hwndCombo, void* pcbi) {
+  (void)pcbi;
+  // No combo-box control state exists (builtin class windows are
+  // plain records); named failure instead of invented item rects.
+  if (!win_valid((u64)(uintptr_t)hwndCombo)) { win_invalid(); return 0; }
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: GetComboBoxInfo -> ERROR_NOT_SUPPORTED (no combo control)");
+  trt_SetLastError(50);
+  return 0;
+}
+int TRT_STDCALL trt_GetListBoxInfo(void* hwnd) {
+  if (!win_valid((u64)(uintptr_t)hwnd)) { win_invalid(); return 0; }
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: GetListBoxInfo -> ERROR_NOT_SUPPORTED (no listbox control)");
+  trt_SetLastError(50);
+  return 0;
+}
+int TRT_STDCALL trt_GetTitleBarInfo(void* hwnd, void* pti) {
+  struct titlebarinfo {
+    u32 cbSize; rect_i32 rcTitleBar; u32 rgstate[6];
+  };
+  titlebarinfo* p = (titlebarinfo*)pti;
+  if (!p || p->cbSize != sizeof(titlebarinfo)) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  trt_window_info info;
+  if (!win_info((u64)(uintptr_t)hwnd, &info)) { win_invalid(); return 0; }
+  const u32 style = win_style(info.handle);
+  const bool has_caption = (style & 0x00C00000u /*WS_CAPTION*/) == 0x00C00000u;
+  p->rcTitleBar = {info.x, info.y, info.x + info.cx,
+                   info.y + (has_caption ? 32 : 0)};
+  for (int i = 0; i < 6; ++i) p->rgstate[i] = 0;
+  if (!has_caption) p->rgstate[0] = 0x00008000u;  // STATE_SYSTEM_INVISIBLE
+  if (style & k_ws_disabled) p->rgstate[0] |= 0x00000001u;  // UNAVAILABLE
+  return 1;
+}
+void* TRT_STDCALL trt_GetNextDlgGroupItem(void* hDlg, void* hCtl,
+                                          int bPrevious) {
+  // No dialog controls exist to step through; Windows returns the
+  // dialog itself when there is no next group item.
+  (void)hCtl; (void)bPrevious;
+  if (!win_valid((u64)(uintptr_t)hDlg)) { win_invalid(); return nullptr; }
+  return hDlg;
+}
+void* TRT_STDCALL trt_GetNextDlgTabItem(void* hDlg, void* hCtl,
+                                        int bPrevious) {
+  (void)hCtl; (void)bPrevious;
+  if (!win_valid((u64)(uintptr_t)hDlg)) { win_invalid(); return nullptr; }
+  return hDlg;
+}
+u32 TRT_STDCALL trt_RealGetWindowClassW(void* hwnd, u16* buf, u32 max_cnt) {
+  return (u32)trt_GetClassNameW(hwnd, buf, (int)max_cnt);
+}
+u32 TRT_STDCALL trt_RealGetWindowClassA(void* hwnd, char* buf, u32 max_cnt) {
+  return (u32)trt_GetClassNameA(hwnd, buf, (int)max_cnt);
+}
+// ---- Honest named failures: no host behind these on console ----
+int TRT_STDCALL trt_BlockInput(int fBlockIt) {
+  (void)fBlockIt;
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: BlockInput -> ERROR_NOT_SUPPORTED (host input cannot be blocked)");
+  trt_SetLastError(50);
+  return 0;
+}
+int TRT_STDCALL trt_WinHelpW(void* hwnd, const u16* helpFile, u32 command,
+                             u64 data) {
+  (void)hwnd; (void)helpFile; (void)command; (void)data;
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: WinHelp -> ERROR_NOT_SUPPORTED (no help host)");
+  trt_SetLastError(50);
+  return 0;
+}
+int TRT_STDCALL trt_WinHelpA(void* hwnd, const char* helpFile, u32 command,
+                             u64 data) {
+  (void)hwnd; (void)helpFile; (void)command; (void)data;
+  return trt_WinHelpW(nullptr, nullptr, 0, 0);
+}
+int TRT_STDCALL trt_LockWorkStation(void) {
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: LockWorkStation -> ERROR_NOT_SUPPORTED (no workstation session)");
+  trt_SetLastError(50);
+  return 0;
+}
+int TRT_STDCALL trt_RegisterShellHookWindow(void* hwnd) {
+  (void)hwnd;
+  static std::atomic<int> logged{0};
+  if (logged.exchange(1) == 0)
+    LOG("user32: RegisterShellHookWindow -> FALSE (no shell)");
+  trt_SetLastError(50);
+  return 0;
+}
+int TRT_STDCALL trt_DeregisterShellHookWindow(void* hwnd) {
+  (void)hwnd;
+  trt_SetLastError(50);
+  return 0;
+}
+void* TRT_STDCALL trt_GetProgmanWindow(void) { return nullptr; }
+void* TRT_STDCALL trt_GetTaskmanWindow(void) { return nullptr; }
+int TRT_STDCALL trt_MessageBoxTimeoutW(void* parent, const u16* text,
+                                       const u16* cap, u32 type,
+                                       u16 lang, u32 timeout_ms) {
+  (void)lang; (void)timeout_ms;
+  // Same no-modal-UI model as MessageBoxW (logged, ID_OK); the
+  // timeout never elapses because no box is shown to time out.
+  extern int TRT_STDCALL trt_MessageBoxW(void*, const u16*, const u16*, u32);
+  return trt_MessageBoxW(parent, text, cap, type);
+}
+int TRT_STDCALL trt_MessageBoxTimeoutA(void* parent, const char* text,
+                                       const char* cap, u32 type,
+                                       u16 lang, u32 timeout_ms) {
+  (void)lang; (void)timeout_ms;
+  extern int TRT_STDCALL trt_MessageBoxA(void*, const char*, const char*, u32);
+  return trt_MessageBoxA(parent, text, cap, type);
+}
 
 static const trt_named_fn k_u32_gap_fns[] = {
   {"RegisterClassW", (void*)&trt_RegisterClassW},
@@ -5180,6 +6576,79 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"SetWindowsHookA", (void*)&trt_SetWindowsHookA},
   {"SetWindowsHookW", (void*)&trt_SetWindowsHookW},
   {"UnhookWindowsHook", (void*)&trt_UnhookWindowsHook},
+  // R17 core slice
+  {"RealChildWindowFromPoint", (void*)&trt_RealChildWindowFromPoint},
+  {"GetWindowRgnBox", (void*)&trt_GetWindowRgnBox},
+  {"SetSysColors", (void*)&trt_SetSysColors},
+  {"mouse_event", (void*)&trt_mouse_event},
+  {"SendMessageCallbackA", (void*)&trt_SendMessageCallbackA},
+  {"SendMessageCallbackW", (void*)&trt_SendMessageCallbackW},
+  {"CallMsgFilterA", (void*)&trt_CallMsgFilterA},
+  {"CallMsgFilterW", (void*)&trt_CallMsgFilterW},
+  {"BroadcastSystemMessageA", (void*)&trt_BroadcastSystemMessageA},
+  {"BroadcastSystemMessageW", (void*)&trt_BroadcastSystemMessageW},
+  {"BroadcastSystemMessageExA", (void*)&trt_BroadcastSystemMessageExA},
+  {"BroadcastSystemMessageExW", (void*)&trt_BroadcastSystemMessageExW},
+  {"ChangeWindowMessageFilterEx", (void*)&trt_ChangeWindowMessageFilterEx},
+  {"VkKeyScanExA", (void*)&trt_VkKeyScanExA},
+  {"VkKeyScanExW", (void*)&trt_VkKeyScanExW},
+  {"GetKeyboardType", (void*)&trt_GetKeyboardType},
+  {"GetKBCodePage", (void*)&trt_GetKBCodePage},
+  {"GetLastInputInfo", (void*)&trt_GetLastInputInfo},
+  {"CharNextExA", (void*)&trt_CharNextExA},
+  {"CharNextExW", (void*)&trt_CharNextExW},
+  {"CharPrevExA", (void*)&trt_CharPrevExA},
+  {"CharPrevExW", (void*)&trt_CharPrevExW},
+  {"IsCharAlphaA", (void*)&trt_IsCharAlphaA},
+  {"IsCharAlphaNumericA", (void*)&trt_IsCharAlphaNumericA},
+  {"IsCharLowerA", (void*)&trt_IsCharLowerA},
+  {"IsCharLowerW", (void*)&trt_IsCharLowerW},
+  {"IsCharUpperA", (void*)&trt_IsCharUpperA},
+  {"IsCharUpperW", (void*)&trt_IsCharUpperW},
+  {"CharToOemA", (void*)&trt_CharToOemA},
+  {"CharToOemW", (void*)&trt_CharToOemW},
+  {"CharToOemBuffA", (void*)&trt_CharToOemBuffA},
+  {"CharToOemBuffW", (void*)&trt_CharToOemBuffW},
+  {"OemToCharW", (void*)&trt_OemToCharW},
+  {"OemToCharBuffA", (void*)&trt_OemToCharBuffA},
+  {"OemToCharBuffW", (void*)&trt_OemToCharBuffW},
+  {"EnumPropsA", (void*)&trt_EnumPropsA},
+  {"EnumPropsW", (void*)&trt_EnumPropsW},
+  {"EnumPropsExA", (void*)&trt_EnumPropsExA},
+  {"EnumPropsExW", (void*)&trt_EnumPropsExW},
+  {"GetWindowContextHelpId", (void*)&trt_GetWindowContextHelpId},
+  {"SetWindowContextHelpId", (void*)&trt_SetWindowContextHelpId},
+  {"GetWindowWord", (void*)&trt_GetWindowWord},
+  {"SetWindowWord", (void*)&trt_SetWindowWord},
+  {"GetClassWord", (void*)&trt_GetClassWord},
+  {"SetClassWord", (void*)&trt_SetClassWord},
+  {"CloseWindow", (void*)&trt_CloseWindow},
+  {"OpenIcon", (void*)&trt_OpenIcon},
+  {"ShowOwnedPopups", (void*)&trt_ShowOwnedPopups},
+  {"AnimateWindow", (void*)&trt_AnimateWindow},
+  {"CascadeWindows", (void*)&trt_CascadeWindows},
+  {"TileWindows", (void*)&trt_TileWindows},
+  {"ArrangeIconicWindows", (void*)&trt_ArrangeIconicWindows},
+  {"IsHungAppWindow", (void*)&trt_IsHungAppWindow},
+  {"IsGUIThread", (void*)&trt_IsGUIThread},
+  {"GetGUIThreadInfo", (void*)&trt_GetGUIThreadInfo},
+  {"GetComboBoxInfo", (void*)&trt_GetComboBoxInfo},
+  {"GetListBoxInfo", (void*)&trt_GetListBoxInfo},
+  {"GetTitleBarInfo", (void*)&trt_GetTitleBarInfo},
+  {"GetNextDlgGroupItem", (void*)&trt_GetNextDlgGroupItem},
+  {"GetNextDlgTabItem", (void*)&trt_GetNextDlgTabItem},
+  {"RealGetWindowClassA", (void*)&trt_RealGetWindowClassA},
+  {"RealGetWindowClassW", (void*)&trt_RealGetWindowClassW},
+  {"BlockInput", (void*)&trt_BlockInput},
+  {"WinHelpA", (void*)&trt_WinHelpA},
+  {"WinHelpW", (void*)&trt_WinHelpW},
+  {"LockWorkStation", (void*)&trt_LockWorkStation},
+  {"RegisterShellHookWindow", (void*)&trt_RegisterShellHookWindow},
+  {"DeregisterShellHookWindow", (void*)&trt_DeregisterShellHookWindow},
+  {"GetProgmanWindow", (void*)&trt_GetProgmanWindow},
+  {"GetTaskmanWindow", (void*)&trt_GetTaskmanWindow},
+  {"MessageBoxTimeoutA", (void*)&trt_MessageBoxTimeoutA},
+  {"MessageBoxTimeoutW", (void*)&trt_MessageBoxTimeoutW},
 };
 
 void trt_u32_gap_register(void) {
