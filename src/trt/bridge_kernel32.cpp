@@ -2214,7 +2214,7 @@ void trt_bridge_boot(const trt_backend* be) {
   trt_bridge_register_wwise();
   // bink: RAD Game Tools Bink video (stubs, skip)
   trt_bridge_register_bink();
-  // criware: CRI Middleware (ADX2/CriAtom/CriMana) (stubs)
+  // criware: CRI Middleware (ADX2/CriAtom/CriMana) honest shell (real handles/status, silent)
   trt_bridge_register_criware();
   // miles: Miles Sound System (stubs)
   trt_bridge_register_miles();

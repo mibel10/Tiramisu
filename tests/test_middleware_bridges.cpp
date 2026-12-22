@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <chrono>
 #include <thread>
+#include <vector>
 
 #define CHECK(cond, msg) \
   do { \
@@ -130,11 +131,43 @@ int TRT_GUEST_ABI miles_AIL_register_EOB_callback(void* sam, void* cb);
 
 int TRT_GUEST_ABI cri_CriAtom_Initialize(const void* config);
 int TRT_GUEST_ABI cri_CriAtom_Finalize(void);
-void* TRT_GUEST_ABI cri_criAtomExPlayer_Create(const void* config, void* work, unsigned work_size);
-int TRT_GUEST_ABI cri_criAtomExPlayer_Destroy(void* player);
+int TRT_GUEST_ABI cri_criAtomEx_Initialize(const void* config, void* work, int work_size);
+void TRT_GUEST_ABI cri_criAtomEx_Finalize(void);
+int TRT_GUEST_ABI cri_criAtomEx_IsInitialized(void);
+int TRT_GUEST_ABI cri_criAtomEx_RegisterAcfFile(void* binder, const char* path, void* work, int work_size);
+void* TRT_GUEST_ABI cri_criAtomExPlayer_Create(const void* config, void* work, int work_size);
+void TRT_GUEST_ABI cri_criAtomExPlayer_Destroy(void* player);
+void TRT_GUEST_ABI cri_criAtomExPlayer_SetCueId(void* player, void* acb, unsigned cue_id);
+void TRT_GUEST_ABI cri_criAtomExPlayer_SetCueName(void* player, void* acb, const char* name);
+void TRT_GUEST_ABI cri_criAtomExPlayer_SetFile(void* player, void* binder, const char* path);
+unsigned TRT_GUEST_ABI cri_criAtomExPlayer_Start(void* player);
+void TRT_GUEST_ABI cri_criAtomExPlayer_Stop(void* player);
+void TRT_GUEST_ABI cri_criAtomExPlayer_Pause(void* player, int sw);
+int TRT_GUEST_ABI cri_criAtomExPlayer_IsPaused(void* player);
+int TRT_GUEST_ABI cri_criAtomExPlayer_GetStatus(void* player);
+void TRT_GUEST_ABI cri_criAtomExPlayer_SetVolume(void* player, float vol);
+float TRT_GUEST_ABI cri_criAtomExPlayer_GetVolume(void* player);
+int TRT_GUEST_ABI cri_criAtomExPlayback_GetStatus(unsigned id);
+void TRT_GUEST_ABI cri_criAtomExPlayback_Stop(unsigned id);
+void* TRT_GUEST_ABI cri_criAtomExAcb_LoadAcbFile(void* acb_binder, const char* acb_path, void* awb_binder, const char* awb_path, void* work, int work_size);
+void TRT_GUEST_ABI cri_criAtomExAcb_Release(void* acb);
+int TRT_GUEST_ABI cri_criAtomExAcb_GetNumCues(void* acb);
 int TRT_GUEST_ABI cri_CriMana_Initialize(const void* config);
 int TRT_GUEST_ABI cri_CriMana_Finalize(void);
-void* TRT_GUEST_ABI cri_criManaPlayer_Create(const void* config, void* work, unsigned work_size);
+int TRT_GUEST_ABI cri_criMana_Initialize(const void* config, void* work, int work_size);
+void TRT_GUEST_ABI cri_criMana_Finalize(void);
+void* TRT_GUEST_ABI cri_criManaPlayer_Create(const void* config, void* work, int work_size);
+void TRT_GUEST_ABI cri_criManaPlayer_Destroy(void* player);
+void TRT_GUEST_ABI cri_criManaPlayer_SetFile(void* player, void* binder, const char* path);
+void TRT_GUEST_ABI cri_criManaPlayer_Start(void* player);
+void TRT_GUEST_ABI cri_criManaPlayer_Stop(void* player);
+int TRT_GUEST_ABI cri_criManaPlayer_GetStatus(void* player);
+void TRT_GUEST_ABI cri_criFs_Initialize(const void* config, void* work, int work_size);
+void TRT_GUEST_ABI cri_criFs_Finalize(void);
+void* TRT_GUEST_ABI cri_criFsBinder_Create(const void* config, void* work, int work_size);
+void TRT_GUEST_ABI cri_criFsBinder_Destroy(void* binder);
+int TRT_GUEST_ABI cri_criFsBinder_BindFile(void* binder, void* src, const char* path, void* work, int work_size, unsigned* bind_id);
+int TRT_GUEST_ABI cri_criFsBinder_GetStatus(void* binder, int* status);
 
 // DirectStorage
 int trt_bridge_register_dstorage(void);
@@ -501,19 +534,348 @@ int main() {
   CHECK(stream != nullptr, "AIL_open_stream returns valid non-null handle");
   CHECK(miles_AIL_shutdown() == 1, "AIL_shutdown returns success (1)");
 
-  // 4. CriWare tests
-  printf("-- CriWare (Atom + Mana)\n");
+  // 4. CriWare honest shell (Atom + Mana + Fs)
+  // Status values: Atom STOP0 PREP1 PLAYING2 PLAYEND3 ERROR4;
+  // Playback PREP1 PLAYING2 REMOVED3; Mana STOP0 DECHDR1 WAIT_PREP2
+  // PREP3 PLAYING4 PLAYEND5 ERROR6.
+  printf("-- CriWare honest shell (Atom + Mana + Fs)\n");
   CHECK(trt_bridge_register_criware() == 0, "trt_bridge_register_criware succeeds");
-  CHECK(cri_CriAtom_Initialize(nullptr) == 0, "CriAtom_Initialize succeeds");
-  void* atom_player = cri_criAtomExPlayer_Create(nullptr, nullptr, 0);
-  CHECK(atom_player != nullptr, "criAtomExPlayer_Create returns valid non-null handle");
-  CHECK(cri_criAtomExPlayer_Destroy(atom_player) == 0, "criAtomExPlayer_Destroy succeeds");
-  CHECK(cri_CriAtom_Finalize() == 0, "CriAtom_Finalize succeeds");
+  // CriBool: CRI_TRUE is 1. The old stub returned 0 (= CRI_FALSE).
+  CHECK(cri_criAtomEx_Initialize(nullptr, nullptr, 0) == 1,
+        "criAtomEx_Initialize returns CRI_TRUE");
+  CHECK(cri_criAtomEx_IsInitialized() == 1, "criAtomEx_IsInitialized true");
+  CHECK(cri_CriAtom_Initialize(nullptr) == 1,
+        "legacy CriAtom_Initialize alias returns CRI_TRUE");
+  CHECK(cri_CriAtom_Finalize() == 0, "legacy CriAtom_Finalize balances refcount");
 
-  CHECK(cri_CriMana_Initialize(nullptr) == 0, "CriMana_Initialize succeeds");
-  void* mana_player = cri_criManaPlayer_Create(nullptr, nullptr, 0);
-  CHECK(mana_player != nullptr, "criManaPlayer_Create returns valid non-null handle");
-  CHECK(cri_CriMana_Finalize() == 0, "CriMana_Finalize succeeds");
+  // Synthetic ACB: a real @UTF table whose row holds nested CueNameTable
+  // (se_click, bgm_title), CueTable (ids 7, 42) and WaveformTable blobs.
+  auto utf_be16 = [](std::vector<unsigned char>* v, unsigned x) {
+    v->push_back((unsigned char)(x >> 8));
+    v->push_back((unsigned char)x);
+  };
+  auto utf_be32 = [](std::vector<unsigned char>* v, unsigned x) {
+    v->push_back((unsigned char)(x >> 24));
+    v->push_back((unsigned char)(x >> 16));
+    v->push_back((unsigned char)(x >> 8));
+    v->push_back((unsigned char)x);
+  };
+  struct CriTestCol { const char* name; int type; };
+  struct CriTestVal {
+    unsigned num = 0;
+    const char* str = nullptr;
+    std::vector<unsigned char> blob;
+  };
+  auto build_utf = [&](const std::vector<CriTestCol>& cols,
+                       const std::vector<std::vector<CriTestVal>>& rows) {
+    auto type_size = [](int t) -> size_t {
+      return t == 2 ? 2 : t == 11 ? 8 : 4;  // u16 / data / u32|string
+    };
+    // Strings: "" then column names then row strings.
+    std::vector<unsigned char> strings(1, 0);
+    std::vector<unsigned> col_name_off;
+    for (const CriTestCol& c : cols) {
+      col_name_off.push_back((unsigned)strings.size());
+      for (const char* p = c.name; *p; ++p) strings.push_back((unsigned char)*p);
+      strings.push_back(0);
+    }
+    std::vector<std::vector<unsigned>> str_off(rows.size());
+    for (size_t r = 0; r < rows.size(); ++r) {
+      str_off[r].assign(cols.size(), 0);
+      for (size_t c = 0; c < cols.size(); ++c) {
+        if (cols[c].type != 10) continue;
+        str_off[r][c] = (unsigned)strings.size();
+        for (const char* p = rows[r][c].str; *p; ++p)
+          strings.push_back((unsigned char)*p);
+        strings.push_back(0);
+      }
+    }
+    // Data section: row blobs.
+    std::vector<unsigned char> data;
+    std::vector<std::vector<unsigned>> blob_off(rows.size());
+    for (size_t r = 0; r < rows.size(); ++r) {
+      blob_off[r].assign(cols.size(), 0);
+      for (size_t c = 0; c < cols.size(); ++c) {
+        if (cols[c].type != 11) continue;
+        blob_off[r][c] = (unsigned)data.size();
+        data.insert(data.end(), rows[r][c].blob.begin(), rows[r][c].blob.end());
+      }
+    }
+    size_t row_width = 0;
+    for (const CriTestCol& c : cols) row_width += type_size(c.type);
+    size_t coldefs = cols.size() * 5;
+    size_t rows_at = 32 + coldefs;
+    size_t strings_at = rows_at + rows.size() * row_width;
+    size_t data_at = strings_at + strings.size();
+    size_t total = data_at + data.size();
+    std::vector<unsigned char> out;
+    out.insert(out.end(), {'@', 'U', 'T', 'F'});
+    utf_be32(&out, (unsigned)(total - 8));
+    utf_be16(&out, 0);                              // version
+    utf_be16(&out, (unsigned)(rows_at - 8));        // rows offset
+    utf_be32(&out, (unsigned)(strings_at - 8));     // strings offset
+    utf_be32(&out, (unsigned)(data_at - 8));        // data offset
+    utf_be32(&out, 0);                              // table name offset
+    utf_be16(&out, (unsigned)cols.size());
+    utf_be16(&out, (unsigned)row_width);
+    utf_be32(&out, (unsigned)rows.size());
+    for (size_t c = 0; c < cols.size(); ++c) {
+      out.push_back((unsigned char)(0x20 | cols[c].type));
+      utf_be32(&out, col_name_off[c]);
+    }
+    for (size_t r = 0; r < rows.size(); ++r) {
+      for (size_t c = 0; c < cols.size(); ++c) {
+        if (cols[c].type == 10) {
+          utf_be32(&out, str_off[r][c]);
+        } else if (cols[c].type == 11) {
+          utf_be32(&out, blob_off[r][c]);
+          utf_be32(&out, (unsigned)rows[r][c].blob.size());
+        } else if (cols[c].type == 2) {
+          utf_be16(&out, rows[r][c].num);
+        } else {
+          utf_be32(&out, rows[r][c].num);
+        }
+      }
+    }
+    out.insert(out.end(), strings.begin(), strings.end());
+    out.insert(out.end(), data.begin(), data.end());
+    return out;
+  };
+  CriTestVal name1; name1.str = "se_click";
+  CriTestVal name2; name2.str = "bgm_title";
+  std::vector<unsigned char> cue_names = build_utf(
+      {{"CueName", 10}}, {{name1}, {name2}});
+  CriTestVal id1; id1.num = 7;
+  CriTestVal id2; id2.num = 42;
+  std::vector<unsigned char> cue_table = build_utf(
+      {{"CueId", 4}}, {{id1}, {id2}});
+  CriTestVal wave_id; wave_id.num = 0;
+  std::vector<unsigned char> wave_table = build_utf(
+      {{"Id", 4}}, {{wave_id}});
+  CriTestVal blob_names; blob_names.blob = cue_names;
+  CriTestVal blob_cues; blob_cues.blob = cue_table;
+  CriTestVal blob_wave; blob_wave.blob = wave_table;
+  std::vector<unsigned char> acb_image = build_utf(
+      {{"CueNameTable", 11}, {"CueTable", 11}, {"WaveformTable", 11}},
+      {{blob_names, blob_cues, blob_wave}});
+  const char* acb_path = "/tmp/trt_cri_test.acb";
+  {
+    FILE* f = fopen(acb_path, "wb");
+    CHECK(f != nullptr, "write synthetic ACB");
+    fwrite(acb_image.data(), 1, acb_image.size(), f);
+    fclose(f);
+    FILE* bad = fopen("/tmp/trt_cri_bad.acb", "wb");
+    fputs("NOPE not an acb at all........", bad);
+    fclose(bad);
+    FILE* awb = fopen("/tmp/trt_cri_test.awb", "wb");
+    fwrite("AFS2", 1, 4, awb);
+    for (int i = 0; i < 60; ++i) fputc(0, awb);
+    fclose(awb);
+  }
+  // LoadAcbFile honesty: missing / bad-magic / missing-AWB all NULL.
+  CHECK(cri_criAtomExAcb_LoadAcbFile(nullptr, "/tmp/trt_cri_missing.acb",
+                                     nullptr, nullptr, nullptr, 0) == nullptr,
+        "LoadAcbFile missing file returns NULL");
+  CHECK(cri_criAtomExAcb_LoadAcbFile(nullptr, "/tmp/trt_cri_bad.acb",
+                                     nullptr, nullptr, nullptr, 0) == nullptr,
+        "LoadAcbFile bad magic returns NULL");
+  CHECK(cri_criAtomExAcb_LoadAcbFile(nullptr, acb_path, nullptr,
+                                     "/tmp/trt_cri_missing.awb", nullptr,
+                                     0) == nullptr,
+        "LoadAcbFile named-but-missing AWB returns NULL");
+  void* acb = cri_criAtomExAcb_LoadAcbFile(nullptr, acb_path, nullptr,
+                                           "/tmp/trt_cri_test.awb", nullptr, 0);
+  CHECK(acb != nullptr, "LoadAcbFile parses synthetic @UTF ACB");
+  CHECK(cri_criAtomExAcb_GetNumCues(acb) == 2, "ACB cue count parsed (2)");
+  CHECK(cri_criAtomEx_RegisterAcfFile(nullptr, "/tmp/trt_cri_missing.acf",
+                                      nullptr, 0) == 0,
+        "RegisterAcfFile missing file returns CRI_FALSE");
+  CHECK(cri_criAtomEx_RegisterAcfFile(nullptr, acb_path, nullptr, 0) == 1,
+        "RegisterAcfFile valid @UTF returns CRI_TRUE");
+
+  // Player lifecycle: distinct handles, independent state.
+  void* p1 = cri_criAtomExPlayer_Create(nullptr, nullptr, 0);
+  void* p2 = cri_criAtomExPlayer_Create(nullptr, nullptr, 0);
+  CHECK(p1 != nullptr && p2 != nullptr && p1 != p2,
+        "two Atom players are distinct handles");
+  CHECK(cri_criAtomExPlayer_GetStatus(p1) == 0, "new player status STOP");
+  CHECK(cri_criAtomExPlayer_GetStatus(nullptr) == 4,
+        "GetStatus(null) is ERROR");
+  // Start with nothing set: invalid id + ERROR, never fake success.
+  CHECK(cri_criAtomExPlayer_Start(p1) == 0, "Start with no source returns invalid id");
+  CHECK(cri_criAtomExPlayer_GetStatus(p1) == 4, "Start with no source lands in ERROR");
+  // Unknown cue name/id (cue table was parsed): ERROR at Start.
+  cri_criAtomExPlayer_SetCueName(p1, acb, "no_such_cue");
+  CHECK(cri_criAtomExPlayer_Start(p1) == 0, "Start unknown cue name returns invalid id");
+  CHECK(cri_criAtomExPlayer_GetStatus(p1) == 4, "unknown cue name lands in ERROR");
+  cri_criAtomExPlayer_SetCueId(p1, acb, 999);
+  CHECK(cri_criAtomExPlayer_Start(p1) == 0, "Start unknown cue id returns invalid id");
+  CHECK(cri_criAtomExPlayer_GetStatus(p1) == 4, "unknown cue id lands in ERROR");
+  // Known cue: PREP/PLAYING progression, playback id tracks it, Stop is
+  // per-player (p2 unaffected).
+  cri_criAtomExPlayer_SetCueName(p1, acb, "se_click");
+  unsigned pb1 = cri_criAtomExPlayer_Start(p1);
+  CHECK(pb1 != 0, "Start known cue returns playback id");
+  int st = cri_criAtomExPlayer_GetStatus(p1);
+  CHECK(st == 1 || st == 2, "known cue is PREP or PLAYING after Start");
+  int pst = cri_criAtomExPlayback_GetStatus(pb1);
+  CHECK(pst == 1 || pst == 2, "playback status PREP or PLAYING");
+  cri_criAtomExPlayer_SetCueId(p2, acb, 42);
+  unsigned pb2 = cri_criAtomExPlayer_Start(p2);
+  CHECK(pb2 != 0 && pb2 != pb1, "second player gets its own playback id");
+  cri_criAtomExPlayer_Stop(p1);
+  CHECK(cri_criAtomExPlayer_GetStatus(p1) == 0, "stopped player is STOP");
+  CHECK(cri_criAtomExPlayback_GetStatus(pb1) == 3,
+        "stopped playback is REMOVED");
+  st = cri_criAtomExPlayer_GetStatus(p2);
+  CHECK(st == 1 || st == 2, "stopping p1 does not stop p2");
+  cri_criAtomExPlayback_Stop(pb2);
+  CHECK(cri_criAtomExPlayer_GetStatus(p2) == 0, "Playback_Stop stops its player");
+  // Volume round-trips per player.
+  cri_criAtomExPlayer_SetVolume(p1, 0.25f);
+  CHECK(cri_criAtomExPlayer_GetVolume(p1) > 0.24f &&
+            cri_criAtomExPlayer_GetVolume(p1) < 0.26f,
+        "player volume round-trips");
+
+  // File playback with a real WAV duration (200 ms) reaches PLAYEND.
+  const char* wav_path = "/tmp/trt_cri_test.wav";
+  {
+    FILE* f = fopen(wav_path, "wb");
+    CHECK(f != nullptr, "write synthetic WAV");
+    auto le32 = [&f](unsigned x) {
+      fputc((int)(x & 0xff), f); fputc((int)((x >> 8) & 0xff), f);
+      fputc((int)((x >> 16) & 0xff), f); fputc((int)((x >> 24) & 0xff), f);
+    };
+    auto le16 = [&f](unsigned x) {
+      fputc((int)(x & 0xff), f); fputc((int)((x >> 8) & 0xff), f);
+    };
+    unsigned data_bytes = 3200;  // 8000 Hz mono s16: 16000 B/s -> 200 ms
+    fwrite("RIFF", 1, 4, f); le32(36 + data_bytes); fwrite("WAVE", 1, 4, f);
+    fwrite("fmt ", 1, 4, f); le32(16); le16(1); le16(1); le32(8000);
+    le32(16000); le16(2); le16(16);
+    fwrite("data", 1, 4, f); le32(data_bytes);
+    for (unsigned i = 0; i < data_bytes; ++i) fputc(0, f);
+    fclose(f);
+  }
+  cri_criAtomExPlayer_SetFile(p1, nullptr, wav_path);
+  CHECK(cri_criAtomExPlayer_Start(p1) != 0, "Start WAV file returns playback id");
+  bool saw_playing = false;
+  for (int i = 0; i < 300; ++i) {
+    st = cri_criAtomExPlayer_GetStatus(p1);
+    if (st == 2) saw_playing = true;
+    if (st == 3) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(st == 3, "WAV playback reaches PLAYEND (polling terminates)");
+  CHECK(saw_playing, "WAV playback passed through PLAYING");
+  // Missing audio file: ERROR, not fake PLAYEND.
+  cri_criAtomExPlayer_SetFile(p1, nullptr, "/tmp/trt_cri_missing.wav");
+  CHECK(cri_criAtomExPlayer_Start(p1) == 0, "Start missing file returns invalid id");
+  CHECK(cri_criAtomExPlayer_GetStatus(p1) == 4, "missing file lands in ERROR");
+  // Pause freezes progression.
+  cri_criAtomExPlayer_SetFile(p1, nullptr, wav_path);
+  CHECK(cri_criAtomExPlayer_Start(p1) != 0, "restart WAV for pause test");
+  cri_criAtomExPlayer_Pause(p1, 1);
+  CHECK(cri_criAtomExPlayer_IsPaused(p1) == 1, "player reports paused");
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  st = cri_criAtomExPlayer_GetStatus(p1);
+  CHECK(st == 1 || st == 2, "paused player does not reach PLAYEND");
+  cri_criAtomExPlayer_Pause(p1, 0);
+  for (int i = 0; i < 300; ++i) {
+    st = cri_criAtomExPlayer_GetStatus(p1);
+    if (st == 3) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(st == 3, "resumed player reaches PLAYEND");
+  // Destroy is per-handle; double-destroy is a safe no-op.
+  cri_criAtomExPlayer_Destroy(p1);
+  cri_criAtomExPlayer_Destroy(p1);
+  CHECK(cri_criAtomExPlayer_GetStatus(p2) == 0, "p2 survives p1 destroy");
+  cri_criAtomExPlayer_Destroy(p2);
+  cri_criAtomExAcb_Release(acb);
+  cri_criAtomExAcb_Release(acb);
+  // After Finalize, Create fails honestly; re-Initialize restores it.
+  cri_criAtomEx_Finalize();
+  CHECK(cri_criAtomEx_IsInitialized() == 0, "IsInitialized false after Finalize");
+  CHECK(cri_criAtomExPlayer_Create(nullptr, nullptr, 0) == nullptr,
+        "Create after Finalize returns NULL");
+  CHECK(cri_criAtomEx_Initialize(nullptr, nullptr, 0) == 1,
+        "re-Initialize returns CRI_TRUE");
+  void* p3 = cri_criAtomExPlayer_Create(nullptr, nullptr, 0);
+  CHECK(p3 != nullptr, "Create works after re-Initialize");
+  cri_criAtomExPlayer_Destroy(p3);
+  cri_criAtomEx_Finalize();
+
+  // Mana: missing/bad movie -> ERROR; real CRID container progresses to
+  // PLAYEND so cutscene polling terminates.
+  CHECK(cri_criMana_Initialize(nullptr, nullptr, 0) == 1,
+        "criMana_Initialize returns CRI_TRUE");
+  void* m1 = cri_criManaPlayer_Create(nullptr, nullptr, 0);
+  void* m2 = cri_criManaPlayer_Create(nullptr, nullptr, 0);
+  CHECK(m1 != nullptr && m2 != nullptr && m1 != m2,
+        "two Mana players are distinct handles");
+  CHECK(cri_criManaPlayer_GetStatus(m1) == 0, "new Mana player status STOP");
+  CHECK(cri_criManaPlayer_GetStatus(nullptr) == 6, "Mana GetStatus(null) is ERROR");
+  cri_criManaPlayer_SetFile(m1, nullptr, "/tmp/trt_cri_missing.usm");
+  cri_criManaPlayer_Start(m1);
+  CHECK(cri_criManaPlayer_GetStatus(m1) == 6, "missing movie lands in ERROR");
+  cri_criManaPlayer_SetFile(m1, nullptr, "/tmp/trt_cri_bad.acb");
+  cri_criManaPlayer_Start(m1);
+  CHECK(cri_criManaPlayer_GetStatus(m1) == 6, "bad-magic movie lands in ERROR");
+  const char* usm_path = "/tmp/trt_cri_test.usm";
+  {
+    FILE* f = fopen(usm_path, "wb");
+    CHECK(f != nullptr, "write synthetic USM");
+    fwrite("CRID", 1, 4, f);
+    for (int i = 0; i < 125000; ++i) fputc(0, f);  // ~500 ms estimate
+    fclose(f);
+  }
+  cri_criManaPlayer_SetFile(m1, nullptr, usm_path);
+  cri_criManaPlayer_Start(m1);
+  st = cri_criManaPlayer_GetStatus(m1);
+  CHECK(st == 1 || st == 3 || st == 4, "movie is DECHDR/PREP/PLAYING after Start");
+  bool saw_mana_playing = false;
+  for (int i = 0; i < 400; ++i) {
+    st = cri_criManaPlayer_GetStatus(m1);
+    if (st == 4) saw_mana_playing = true;
+    if (st == 5) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(st == 5, "movie reaches PLAYEND (cutscene polling terminates)");
+  CHECK(saw_mana_playing, "movie passed through PLAYING");
+  cri_criManaPlayer_Destroy(m1);
+  cri_criManaPlayer_Destroy(m1);
+  CHECK(cri_criManaPlayer_GetStatus(m2) == 0, "m2 survives m1 destroy");
+  cri_criManaPlayer_Destroy(m2);
+  cri_criMana_Finalize();
+  CHECK(cri_criManaPlayer_Create(nullptr, nullptr, 0) == nullptr,
+        "Mana Create after Finalize returns NULL");
+
+  // CriFs binder: missing file is an error status, real file completes.
+  cri_criFs_Initialize(nullptr, nullptr, 0);
+  void* binder = cri_criFsBinder_Create(nullptr, nullptr, 0);
+  CHECK(binder != nullptr, "criFsBinder_Create returns handle");
+  unsigned bind_id = 0;
+  int binder_status = -1;
+  CHECK(cri_criFsBinder_BindFile(binder, nullptr, "/tmp/trt_cri_missing.bin",
+                                 nullptr, 0, &bind_id) != 0,
+        "BindFile missing file returns CriError");
+  CHECK(cri_criFsBinder_GetStatus(binder, &binder_status) == 0 &&
+            binder_status == 6,
+        "binder status ERROR after failed bind");
+  CHECK(cri_criFsBinder_BindFile(binder, nullptr, acb_path, nullptr, 0,
+                                 &bind_id) == 0 && bind_id != 0,
+        "BindFile real file succeeds with bind id");
+  CHECK(cri_criFsBinder_GetStatus(binder, &binder_status) == 0 &&
+            binder_status == 2,
+        "binder status COMPLETE after real bind");
+  cri_criFsBinder_Destroy(binder);
+  cri_criFs_Finalize();
+  unlink(acb_path);
+  unlink("/tmp/trt_cri_bad.acb");
+  unlink("/tmp/trt_cri_test.awb");
+  unlink(wav_path);
+  unlink(usm_path);
 
   // 5. DirectStorage (real async IDStorageFactory / File / Queue / StatusArray)
   printf("-- DirectStorage\n");
