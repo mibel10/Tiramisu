@@ -221,7 +221,7 @@ int main(int argc, char** argv) {
   CHECK(trt_seal_image(&be, img) == TRT_OK, "image sealed (W^X)");
 
   const u64 ret = win64_call(img->base + img->entry_rva, 0, 0, 0);
-  printf("  guest returned 0x%llx (want 0xfff)\n", (unsigned long long)ret);
+  printf("  guest returned 0x%llx (want 0x1fff)\n", (unsigned long long)ret);
 
   CHECK(ret & 0x001u, "Direct3DCreate8 -> object");
   CHECK(ret & 0x002u, "GetAdapterCount >= 1");
@@ -235,6 +235,8 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x200u, "GetDeviceCaps sane (D3DCAPS8 layout)");
   CHECK(ret & 0x400u, "CreateVertexShader -> DWORD handle");
   CHECK(ret & 0x800u, "CopyRects (D3D8-only) OK");
+  CHECK(ret & 0x1000u,
+        "caps detail: VS1.1/PS1.4/streams1/aniso16/no overrun");
 
   // host-side observation: the hooks actually fired
   CHECK(g_tex_created == 1, "hook: 1 texture created");

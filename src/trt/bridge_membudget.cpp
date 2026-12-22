@@ -342,6 +342,22 @@ void trt_mem_budget_discharge_va(u64 bytes) {
 }
 
 u64 trt_mem_budget_bytes(void) { return get_active_budget_bytes(); }
+
+// Adapter memory advertisement, tied to the governor. The console package
+// budget (default 5120MB) is ONE unified pool for guest CPU commit + GPU
+// resources; advertising 8GB dedicated + 4GB shared (the old DXGI desc)
+// made engines size texture/streaming pools past the governor and die by
+// refusal/platform kill instead of self-limiting. Report dedicated = 70%
+// of the budget (3584MB at 5120MB) and shared = 20% (1024MB): the sum
+// stays under the budget, leaving ~10% unadvertised for CPU-side commit
+// the adapter numbers never account for. Both track TRT_MEM_BUDGET_MB /
+// trt_mem_budget_set_mb because they derive from the active budget.
+u64 trt_adapter_dedicated_bytes(void) {
+  return get_active_budget_bytes() / 10 * 7;
+}
+u64 trt_adapter_shared_bytes(void) {
+  return get_active_budget_bytes() / 5;
+}
 void trt_mem_budget_set_mb(u32 mb) {
   if (mb < 1) mb = 1;
   if (mb > 16384) mb = 16384;

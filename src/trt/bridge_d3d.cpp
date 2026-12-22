@@ -2365,6 +2365,72 @@ int TRT_GUEST_ABI adp_enum_outputs(void*, u32 idx, void** out) {
   *out = nullptr;
   return (int)0x887A0002u;  // DXGI_ERROR_NOT_FOUND
 }
+// --- Adapter memory honesty -------------------------------------------------
+// The package governor (default 5120MB, bridge_membudget.cpp) is one unified
+// pool for guest CPU commit + GPU resources. The adapter used to advertise
+// 8GB dedicated + 4GB shared and an 8GB QueryVideoMemoryInfo budget, so
+// engines sized texture/streaming pools past the governor and died by
+// refusal or platform kill instead of self-limiting. Every desc/query path
+// below (offline fake adapter AND the real-adapter proxy, whose host desc
+// reports the console's full memory) now reports the governor-derived
+// dedicated/shared split from trt_adapter_*_bytes(). CurrentUsage comes
+// from the governor ledger (offline) or max(host-reported, ledger) on the
+// proxy path, capped at the segment budget so an over-budget title reads
+// as full pressure rather than a negative headroom.
+static std::atomic<u64> g_vram_reservation[2] = {};  // LOCAL, NON_LOCAL
+
+static u64 adapter_segment_budget(u32 seg) {
+  return seg == 0 ? trt_adapter_dedicated_bytes()
+                  : trt_adapter_shared_bytes();
+}
+
+// DXGI_ADAPTER_DESC memory fields live at fixed offsets in DESC/DESC1/2/3:
+// DedicatedVideoMemory 272, DedicatedSystemMemory 280, SharedSystemMemory
+// 288. UMA console: no dedicated system memory.
+static void clamp_adapter_desc_memory(void* desc) {
+  u8* b = (u8*)desc;
+  *(u64*)(b + 272) = trt_adapter_dedicated_bytes();
+  *(u64*)(b + 280) = 0;
+  *(u64*)(b + 288) = trt_adapter_shared_bytes();
+}
+
+static int fill_vram_info(u32 node, u32 seg, void* info, u64 real_usage,
+                          bool have_real_usage) {
+  if (!info) return TRT_E_INVALIDARG;
+  if (node != 0 || seg > 1) return (int)0x887A0001u;  // DXGI_ERROR_INVALID_CALL
+  const u64 budget = adapter_segment_budget(seg);
+  // Ledger estimate: guest commit fills the local segment first, spills
+  // into the non-local segment only past the dedicated budget.
+  const u64 committed = trt_mem_budget_committed();
+  const u64 dedicated = trt_adapter_dedicated_bytes();
+  u64 usage = seg == 0
+                  ? (committed < dedicated ? committed : dedicated)
+                  : (committed > dedicated ? committed - dedicated : 0);
+  if (have_real_usage && real_usage > usage) usage = real_usage;
+  if (usage > budget) usage = budget;
+  const u64 reservation = g_vram_reservation[seg].load(
+      std::memory_order_relaxed);
+  const u64 held = usage > reservation ? usage : reservation;
+  u64* q = (u64*)info;  // DXGI_QUERY_VIDEO_MEMORY_INFO
+  q[0] = budget;                             // Budget
+  q[1] = usage;                              // CurrentUsage
+  q[2] = budget > held ? budget - held : 0;  // AvailableForReservation
+  q[3] = reservation;                        // CurrentReservation
+  return 0;
+}
+
+// Validate + clamp + record a SetVideoMemoryReservation. Returns the
+// clamped amount in *clamped_out (for forwarding to the real adapter).
+static int adapter_set_reservation(u32 node, u32 seg, u64 amount,
+                                   u64* clamped_out) {
+  if (node != 0 || seg > 1) return (int)0x887A0001u;  // DXGI_ERROR_INVALID_CALL
+  const u64 budget = adapter_segment_budget(seg);
+  const u64 clamped = amount < budget ? amount : budget;
+  g_vram_reservation[seg].store(clamped, std::memory_order_relaxed);
+  if (clamped_out) *clamped_out = clamped;
+  return 0;
+}
+
 static void fill_adapter_desc(void* out, size_t total_sz) {
   memset(out, 0, total_sz);
   u16* name = (u16*)out;
@@ -2373,8 +2439,7 @@ static void fill_adapter_desc(void* out, size_t total_sz) {
   u8* b = (u8*)out;
   *(u32*)(b + 256) = 0x1002u;  // VendorId (AMD RDNA2 Xbox SoC class)
   *(u32*)(b + 260) = 0x13FFu;  // DeviceId
-  *(u64*)(b + 272) = 8ULL * 1024 * 1024 * 1024;  // DedicatedVideoMemory
-  *(u64*)(b + 288) = 4ULL * 1024 * 1024 * 1024;  // SharedSystemMemory
+  clamp_adapter_desc_memory(out);  // governor-derived, not 8GB + 4GB
   *(u32*)(b + 296) = 0x1337u;                    // AdapterLuid.LowPart
 }
 int TRT_GUEST_ABI adp_get_desc(void*, void* desc) {
@@ -2398,16 +2463,12 @@ int TRT_GUEST_ABI adp_get_desc23(void*, void* desc2) {
 }
 int TRT_GUEST_ABI adp_reg_noop(void*, void*, u32*) { return 0; }
 void TRT_GUEST_ABI adp_unreg_noop(void*, u32) {}
-int TRT_GUEST_ABI adp_query_vram(void*, u32, u32, void* info) {
-  if (!info) return TRT_E_INVALIDARG;
-  u64* q = (u64*)info;
-  q[0] = 8ULL * 1024 * 1024 * 1024;  // Budget
-  q[1] = 0;
-  q[2] = 4ULL * 1024 * 1024 * 1024;  // AvailableForReservation
-  q[3] = 0;
-  return 0;
+int TRT_GUEST_ABI adp_query_vram(void*, u32 node, u32 seg, void* info) {
+  return fill_vram_info(node, seg, info, 0, false);
 }
-int TRT_GUEST_ABI adp_set_res(void*, u32, u32, u64) { return 0; }
+int TRT_GUEST_ABI adp_set_res(void*, u32 node, u32 seg, u64 amount) {
+  return adapter_set_reservation(node, seg, amount, nullptr);
+}
 
 const void* g_offline_adapter_vtbl[19] = {
     (const void*)&adp_qi,          // 0
@@ -2617,7 +2678,9 @@ int TRT_GUEST_ABI adp_proxy_get_desc(void* self, void* desc) {
   void* fn = adp_proxy_slot(p->real_adapter, 8);
   if (!fn) return adp_get_desc(self, desc);
   using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
-  return ((fn_t)fn)(p->real_adapter, desc);
+  const int hr = ((fn_t)fn)(p->real_adapter, desc);
+  if (hr == 0 && desc) clamp_adapter_desc_memory(desc);
+  return hr;
 }
 int TRT_GUEST_ABI adp_proxy_check_if(void* self, const void* g, i64* ver) {
   auto* p = (real_adapter_proxy*)self;
@@ -2631,35 +2694,51 @@ int TRT_GUEST_ABI adp_proxy_get_desc1(void* self, void* desc1) {
   void* fn = adp_proxy_slot(p->real_adapter, 10);
   if (!fn) return adp_get_desc1(self, desc1);
   using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
-  return ((fn_t)fn)(p->real_adapter, desc1);
+  const int hr = ((fn_t)fn)(p->real_adapter, desc1);
+  if (hr == 0 && desc1) clamp_adapter_desc_memory(desc1);
+  return hr;
 }
 int TRT_GUEST_ABI adp_proxy_get_desc2(void* self, void* desc2) {
   auto* p = (real_adapter_proxy*)self;
   void* fn = adp_proxy_slot(p->real_adapter, 11);
   if (!fn) return adp_get_desc23(self, desc2);
   using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
-  return ((fn_t)fn)(p->real_adapter, desc2);
+  const int hr = ((fn_t)fn)(p->real_adapter, desc2);
+  if (hr == 0 && desc2) clamp_adapter_desc_memory(desc2);
+  return hr;
 }
 int TRT_GUEST_ABI adp_proxy_query_vram(void* self, u32 node, u32 seg, void* info) {
   auto* p = (real_adapter_proxy*)self;
   void* fn = adp_proxy_slot(p->real_adapter, 14);
   if (!fn) return adp_query_vram(self, node, seg, info);
+  if (!info) return TRT_E_INVALIDARG;
+  if (node != 0 || seg > 1) return (int)0x887A0001u;  // DXGI_ERROR_INVALID_CALL
+  // Keep the host's real CurrentUsage, replace its budget with the
+  // governor segment budget (fill_vram_info caps usage at the budget).
+  u64 real[4] = {};
   using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, void*);
-  return ((fn_t)fn)(p->real_adapter, node, seg, info);
+  const int hr = ((fn_t)fn)(p->real_adapter, node, seg, real);
+  return fill_vram_info(node, seg, info, real[1], hr == 0);
 }
 int TRT_GUEST_ABI adp_proxy_set_res(void* self, u32 node, u32 seg, u64 res) {
   auto* p = (real_adapter_proxy*)self;
-  void* fn = adp_proxy_slot(p->real_adapter, 15);
-  if (!fn) return 0;
-  using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u64);
-  return ((fn_t)fn)(p->real_adapter, node, seg, res);
+  u64 clamped = 0;
+  const int hr = adapter_set_reservation(node, seg, res, &clamped);
+  if (hr != 0) return hr;
+  if (void* fn = adp_proxy_slot(p->real_adapter, 15)) {
+    using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u64);
+    ((fn_t)fn)(p->real_adapter, node, seg, clamped);  // host result advisory
+  }
+  return 0;
 }
 int TRT_GUEST_ABI adp_proxy_get_desc3(void* self, void* desc3) {
   auto* p = (real_adapter_proxy*)self;
   void* fn = adp_proxy_slot(p->real_adapter, 18);
   if (!fn) return adp_get_desc23(self, desc3);
   using fn_t = int (TRT_GUEST_ABI *)(void*, void*);
-  return ((fn_t)fn)(p->real_adapter, desc3);
+  const int hr = ((fn_t)fn)(p->real_adapter, desc3);
+  if (hr == 0 && desc3) clamp_adapter_desc_memory(desc3);
+  return hr;
 }
 
 const void* g_real_adapter_proxy_vtbl[19] = {

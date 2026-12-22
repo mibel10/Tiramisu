@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
   CHECK(trt_seal_image(&be, img) == TRT_OK, "image sealed (W^X)");
 
   const u64 ret = win64_call(img->base + img->entry_rva, 0, 0, 0);
-  printf("  guest returned 0x%llx (want 0x3fff)\n", (unsigned long long)ret);
+  printf("  guest returned 0x%llx (want 0x7fff)\n", (unsigned long long)ret);
 
   CHECK(ret & 0x001u, "Direct3DCreate9 -> device");
   CHECK(ret & 0x002u, "GetAdapterCount >= 1");
@@ -297,6 +297,8 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x800u, "render target: create + set/get + backbuffer restore");
   CHECK(ret & 0x1000u, "shaders + vertex declaration (XNA SpriteBatch path)");
   CHECK(ret & 0x2000u, "sampler state + scissor rect round-trip");
+  CHECK(ret & 0x4000u,
+        "caps detail: MRT4/streams8/SM3.0/aniso16/honest zeros/no overrun");
 
   // host-side observation: the hooks actually fired
   CHECK(g_tex_created == 2, "hook: 2 textures created (tex + render target)");
