@@ -511,10 +511,14 @@ void test_steam() {
   // ---- a callback that really runs, and really stops ---------------------
   fake_callback cb = {g_cb_vtable, 0};
   if (p_reg && p_run) {
-    p_reg(&cb, 0);
+    // 1101 = UserStatsReceived_t, the one callback RunCallbacks delivers on
+    // every pump (init-time waiters rely on it). Every other id fires only
+    // for an event that was actually queued; registering id 0 here encoded
+    // the old fabricated-param dispatch that wave 2 removed on purpose.
+    p_reg(&cb, 1101);
     p_run();
     CHECK(cb.hits == 1, "RunCallbacks invokes a registered CCallbackBase");
-    p_reg(&cb, 0);  // a duplicate registration must not double-dispatch
+    p_reg(&cb, 1101);  // a duplicate registration must not double-dispatch
     p_run();
     CHECK(cb.hits == 2, "registering the same callback twice dispatches once");
     CHECK(trt_steam_callback_count() == 1, "callback table holds exactly one entry");
@@ -524,6 +528,12 @@ void test_steam() {
       CHECK(cb.hits == 2, "an unregistered callback is no longer called");
       CHECK(trt_steam_callback_count() == 0, "unregister empties the callback table");
     }
+    // A non-1101 callback with no queued event must stay silent: RunCallbacks
+    // no longer hands every registered callback a zeroed param each pump.
+    p_reg(&cb, 1102);
+    p_run();
+    CHECK(cb.hits == 2, "a callback with no queued event is not invoked by RunCallbacks");
+    if (p_unreg) p_unreg(&cb);
   }
 
   // ---- call results: a real table ---------------------------------------
