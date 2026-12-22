@@ -598,15 +598,28 @@ struct bcrypt_key_obj {
   u32 magic = k_bcrypt_key_magic;
   std::vector<u8> key;  // AES secret (empty for asymmetric public keys)
   std::string mode = "ChainingModeCBC";
-  // Asymmetric public keys only (R12): no private key material is ever
-  // held, so SignHash / RSA Decrypt / secret agreement are named
-  // STATUS_NOT_SUPPORTED rather than fake-succeeded.
-  std::string alg_name = "AES";  // AES / RSA / ECDSA_P256 / _P384 / _P521
+  // RSA keys are public-only (no RSA private material is held, so RSA
+  // SignHash/Decrypt stay named STATUS_NOT_SUPPORTED). EC keys may hold
+  // a real private scalar (generated via the CSPRNG or imported from an
+  // ECCPRIVATEBLOB): ECDSA SignHash and ECDH SecretAgreement run on it.
+  std::string alg_name = "AES";  // AES / RSA / ECDSA_P256 / ECDH_P256 ...
   std::vector<u8> modulus;       // RSA, big-endian
   std::vector<u8> exponent;      // RSA, big-endian
-  std::vector<u8> ec_x, ec_y;    // ECDSA point, big-endian, cbKey each
+  std::vector<u8> ec_x, ec_y;    // EC point, big-endian, cbKey each
+  std::vector<u8> ec_d;          // EC private scalar, big-endian (or empty)
+  bool ec_finalized = true;      // false between GenerateKeyPair/Finalize
   u32 key_bits = 0;
 };
+constexpr u32 k_bcrypt_secret_magic = 0xBC534543u;
+struct bcrypt_secret_obj {
+  u32 magic = k_bcrypt_secret_magic;
+  std::vector<u8> secret;  // ECDH shared secret (X coordinate, big-endian)
+};
+bcrypt_secret_obj* bcrypt_secret_from(void* p) {
+  if (!p || (uintptr_t)p < 0x10000u) return nullptr;
+  auto* sec = (bcrypt_secret_obj*)p;
+  return sec->magic == k_bcrypt_secret_magic ? sec : nullptr;
+}
 bcrypt_alg_obj* bcrypt_alg_from(void* p) {
   if (!p || (uintptr_t)p < 0x10000u ||
       ((uintptr_t)p <= 0xFFFFFFFFu && (((uintptr_t)p >> 16) == 0xBC01u || ((uintptr_t)p >> 16) == 0xBC02u)))
@@ -1011,12 +1024,15 @@ u32 TRT_GUEST_ABI trt_BCryptOpenAlgorithmProvider(void** out_alg,
   else if (utf16_ieq_ascii(alg_id, "SHA1")) hash = TRT_HASH_SHA1;
   else if (utf16_ieq_ascii(alg_id, "MD5")) hash = TRT_HASH_MD5;
   // AES, RSA, ECDSA (mutable / key-carrying) and HMAC hashes are heap
-  // objects. RSA/ECDSA are public-key verify + RSA encrypt only: no
-  // private key is generated or stored (SignHash named-fails).
+  // objects. RSA is public-key verify + encrypt only; EC private
+  // keys are real (generated/imported), RSA private ops named-fail.
   const bool asym = utf16_ieq_ascii(alg_id, "RSA") ||
                     utf16_ieq_ascii(alg_id, "ECDSA_P256") ||
                     utf16_ieq_ascii(alg_id, "ECDSA_P384") ||
-                    utf16_ieq_ascii(alg_id, "ECDSA_P521");
+                    utf16_ieq_ascii(alg_id, "ECDSA_P521") ||
+                    utf16_ieq_ascii(alg_id, "ECDH_P256") ||
+                    utf16_ieq_ascii(alg_id, "ECDH_P384") ||
+                    utf16_ieq_ascii(alg_id, "ECDH_P521");
   if (utf16_ieq_ascii(alg_id, "AES") || asym || (hash && (flags & 8u))) {
     auto* a = new bcrypt_alg_obj();
     a->name = name;
@@ -1090,6 +1106,19 @@ u32 TRT_GUEST_ABI trt_BCryptGetProperty(void* obj, const u16* prop, u8* out,
       const u16 c = i < v.size() ? (u16)(u8)v[i] : 0;
       memcpy(out + i * 2, &c, 2);
     }
+    return 0;
+  }
+  if (utf16_ieq_ascii(prop, "AuthTagLength")) {
+    // BCRYPT_AUTH_TAG_LENGTH {dwMinLength, dwMaxLength, dwIncrement}:
+    // AES-GCM tags this bridge produces/verifies are 12..16 bytes.
+    if (!((kobj && kobj->alg_name == "AES") ||
+          (aobj && aobj->name == "AES")))
+      return 0xC00000BBu;
+    const u32 tag_len[3] = {12u, 16u, 1u};
+    if (cb_res) *cb_res = 12;
+    if (!out) return 0;
+    if (cb_out < 12) return 0xC0000023u;
+    memcpy(out, tag_len, 12);
     return 0;
   }
   u32 val = 0;
@@ -1228,8 +1257,9 @@ u32 TRT_GUEST_ABI trt_BCryptSetProperty(void* obj, const u16* prop,
   if (!utf16_ieq_ascii(prop, "ChainingMode")) return 0xC00000BBu;
   char mode[64];
   trt_utf16_to_utf8((const u16*)in, mode, sizeof(mode));
-  if (strcmp(mode, "ChainingModeECB") && strcmp(mode, "ChainingModeCBC"))
-    return 0xC00000BBu;  // CFB/CCM/GCM: honest STATUS_NOT_SUPPORTED
+  if (strcmp(mode, "ChainingModeECB") && strcmp(mode, "ChainingModeCBC") &&
+      strcmp(mode, "ChainingModeGCM"))
+    return 0xC00000BBu;  // CFB/CCM: honest STATUS_NOT_SUPPORTED
   if (bcrypt_alg_obj* a = bcrypt_alg_from(obj)) {
     if (a->name != "AES") return 0xC00000BBu;
     a->mode = mode; return 0;
@@ -1261,6 +1291,7 @@ u32 TRT_GUEST_ABI trt_BCryptDestroyKey(void* key) {
   bcrypt_key_obj* k = bcrypt_key_from(key);
   if (!k) return 0xC0000008u;
   if (!k->key.empty()) memset(k->key.data(), 0, k->key.size());
+  if (!k->ec_d.empty()) memset(k->ec_d.data(), 0, k->ec_d.size());
   delete k;
   return 0;
 }
@@ -1314,20 +1345,29 @@ u32 TRT_GUEST_ABI trt_BCryptExportKey(void* key, void* export_key,
     memcpy(out + 24 + k->exponent.size(), k->modulus.data(), k->modulus.size());
     return 0;
   }
-  if (k->alg_name.rfind("ECDSA_", 0) == 0 &&
-      utf16_ieq_ascii(blob_type, "ECCPUBLICBLOB")) {
+  const bool is_ec = k->alg_name.rfind("ECDSA_", 0) == 0 ||
+                     k->alg_name.rfind("ECDH_", 0) == 0;
+  if (is_ec && (utf16_ieq_ascii(blob_type, "ECCPUBLICBLOB") ||
+                utf16_ieq_ascii(blob_type, "ECCPRIVATEBLOB"))) {
+    const bool priv = utf16_ieq_ascii(blob_type, "ECCPRIVATEBLOB");
+    if (priv && k->ec_d.empty()) return 0xC00000BBu;  // no private held
+    if (k->ec_x.empty() || k->ec_y.empty()) return 0xC000000Du;
     const u32 cb_key = (u32)k->ec_x.size();
-    const u32 need = 8 + 2 * cb_key;
+    const u32 need = 8 + (priv ? 3 : 2) * cb_key;
     *cb_res = need;
     if (!out) return 0;
     if (cb_out < need) return 0xC0000023u;
-    const u32 magic = k->alg_name == "ECDSA_P256" ? 0x314B4345u
-                      : k->alg_name == "ECDSA_P384" ? 0x334B4345u
-                                                    : 0x354B4345u;
+    // BCRYPT_ECCKEY_BLOB magic: 'ECK1'/'ECK2' (ECDH P-256 pub/priv),
+    // 'ECS1'/'ECS2' (ECDSA), digits 3/4 = P-384, 5/6 = P-521.
+    const bool ecdh = k->alg_name.rfind("ECDH_", 0) == 0;
+    const u32 digit = (k->key_bits == 256 ? 1u : k->key_bits == 384 ? 3u : 5u) +
+                      (priv ? 1u : 0u);
+    const u32 magic = (ecdh ? 0x004B4345u : 0x00534345u) | (('0' + digit) << 24);
     store_le32(out, magic);
     store_le32(out + 4, cb_key);
     memcpy(out + 8, k->ec_x.data(), cb_key);
     memcpy(out + 8 + cb_key, k->ec_y.data(), cb_key);
+    if (priv) memcpy(out + 8 + 2 * cb_key, k->ec_d.data(), cb_key);
     return 0;
   }
   if (k->alg_name != "AES" || !utf16_ieq_ascii(blob_type, "KeyDataBlob"))
@@ -1340,6 +1380,123 @@ u32 TRT_GUEST_ABI trt_BCryptExportKey(void* key, void* export_key,
   store_le32(out + 4, 1);
   store_le32(out + 8, (u32)k->key.size());
   memcpy(out + 12, k->key.data(), k->key.size());
+  return 0;
+}
+
+// ---- AES-GCM (NIST SP 800-38D) ----
+// The padding argument is BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO in host
+// layout (same convention as the PKCS1/PSS padding structs). Chained or
+// partial calls (dwFlags != 0, mac-context chaining) are named
+// STATUS_NOT_SUPPORTED rather than half-applied; a tampered tag, AAD or
+// ciphertext fails decrypt with STATUS_AUTH_TAG_MISMATCH and no
+// plaintext is written.
+struct bcrypt_auth_info {
+  u32 cb_size; u32 dw_info_version;
+  const u8* pb_nonce; u32 cb_nonce; u32 pad0_;
+  const u8* pb_auth_data; u32 cb_auth_data; u32 pad1_;
+  u8* pb_tag; u32 cb_tag; u32 pad2_;
+  u8* pb_mac_context; u32 cb_mac_context; u32 cb_aad;
+  u64 cb_data; u32 dw_flags; u32 pad3_;
+};
+static_assert(sizeof(bcrypt_auth_info) == 88, "AUTHENTICATED_CIPHER_MODE_INFO");
+static_assert(offsetof(bcrypt_auth_info, pb_nonce) == 8, "auth info layout");
+static_assert(offsetof(bcrypt_auth_info, pb_tag) == 40, "auth info layout");
+static_assert(offsetof(bcrypt_auth_info, dw_flags) == 80, "auth info layout");
+
+void ghash_mul(u8 x[16], const u8 h[16]) {
+  u8 z[16] = {};
+  u8 v[16];
+  memcpy(v, h, 16);
+  for (int i = 0; i < 128; ++i) {
+    if ((x[i / 8] >> (7 - i % 8)) & 1)
+      for (int j = 0; j < 16; ++j) z[j] ^= v[j];
+    const u8 carry = v[15] & 1;
+    for (int j = 15; j > 0; --j) v[j] = (u8)((v[j] >> 1) | (v[j - 1] << 7));
+    v[0] >>= 1;
+    if (carry) v[0] ^= 0xE1;
+  }
+  memcpy(x, z, 16);
+}
+void ghash_absorb(u8 state[16], const u8 h[16], const u8* data, u32 len) {
+  for (u32 off = 0; off < len; off += 16) {
+    const u32 take = len - off < 16 ? len - off : 16;
+    for (u32 i = 0; i < take; ++i) state[i] ^= data[off + i];
+    ghash_mul(state, h);
+  }
+}
+u32 bcrypt_aes_gcm(void* key, const u8* in, u32 cb_in, void* padding,
+                   u8* out, u32 cb_out, u32* cb_res, u32 flags,
+                   bool encrypt) {
+  bcrypt_key_obj* k = bcrypt_key_from(key);
+  if (!k || !cb_res || (!in && cb_in) || !padding) return 0xC000000Du;
+  if (flags) return 0xC000000Du;  // no BLOCK_PADDING etc. for GCM
+  const auto* info = (const bcrypt_auth_info*)padding;
+  if (info->dw_info_version != 1 || info->cb_size < 88) return 0xC000000Du;
+  if (info->dw_flags != 0 || info->cb_mac_context != 0) {
+    log_line("bcrypt: AES-GCM chained/partial call -> "
+             "STATUS_NOT_SUPPORTED");
+    return 0xC00000BBu;
+  }
+  if (!info->pb_nonce || info->cb_nonce == 0 || !info->pb_tag ||
+      info->cb_tag < 12 || info->cb_tag > 16 ||
+      (!info->pb_auth_data && info->cb_auth_data))
+    return 0xC000000Du;
+  *cb_res = cb_in;
+  if (!out) return 0;  // size query
+  if (cb_out < cb_in) return 0xC0000023u;
+  const aes_key ek = aes_expand(k->key.data(), (u32)k->key.size());
+  if (!ek.ok) return 0xC000000Du;
+  u8 h[16] = {};
+  aes_encrypt_block(ek, h, h);  // H = AES_K(0^128)
+  u8 j0[16] = {};
+  if (info->cb_nonce == 12) {
+    memcpy(j0, info->pb_nonce, 12);
+    j0[15] = 1;
+  } else {
+    ghash_absorb(j0, h, info->pb_nonce, info->cb_nonce);
+    u8 lenblk[16] = {};
+    const u64 nbits = (u64)info->cb_nonce * 8;
+    for (int i = 0; i < 8; ++i) lenblk[15 - i] = (u8)(nbits >> (8 * i));
+    for (int i = 0; i < 16; ++i) j0[i] ^= lenblk[i];
+    ghash_mul(j0, h);
+  }
+  std::vector<u8> buf(cb_in);
+  u8 counter[16];
+  memcpy(counter, j0, 16);
+  for (u32 off = 0; off < cb_in; off += 16) {
+    // inc32: increment the rightmost 32 bits modulo 2^32.
+    u32 ctr = load_be32(counter + 12) + 1;
+    store_be32(counter + 12, ctr);
+    u8 stream[16];
+    aes_encrypt_block(ek, counter, stream);
+    const u32 take = cb_in - off < 16 ? cb_in - off : 16;
+    for (u32 i = 0; i < take; ++i) buf[off + i] = in[off + i] ^ stream[i];
+  }
+  const u8* ct = encrypt ? buf.data() : in;
+  u8 state[16] = {};
+  ghash_absorb(state, h, info->pb_auth_data, info->cb_auth_data);
+  ghash_absorb(state, h, ct, cb_in);
+  u8 lenblk[16] = {};
+  const u64 aad_bits = (u64)info->cb_auth_data * 8;
+  const u64 ct_bits = (u64)cb_in * 8;
+  for (int i = 0; i < 8; ++i) {
+    lenblk[7 - i] = (u8)(aad_bits >> (8 * i));
+    lenblk[15 - i] = (u8)(ct_bits >> (8 * i));
+  }
+  for (int i = 0; i < 16; ++i) state[i] ^= lenblk[i];
+  ghash_mul(state, h);
+  u8 s[16];
+  aes_encrypt_block(ek, j0, s);
+  u8 tag[16];
+  for (int i = 0; i < 16; ++i) tag[i] = state[i] ^ s[i];
+  if (encrypt) {
+    memcpy(info->pb_tag, tag, info->cb_tag);
+  } else {
+    u8 diff = 0;
+    for (u32 i = 0; i < info->cb_tag; ++i) diff |= tag[i] ^ info->pb_tag[i];
+    if (diff != 0) return 0xC000A002u;  // STATUS_AUTH_TAG_MISMATCH
+  }
+  if (cb_in) memcpy(out, buf.data(), cb_in);
   return 0;
 }
 
@@ -1415,6 +1572,9 @@ u32 TRT_GUEST_ABI trt_BCryptEncrypt(void* key, const u8* in, u32 cb_in,
     return bcrypt_rsa_encrypt(key, in, cb_in, padding, out, cb_out, cb_res,
                               flags);
   if (k && k->alg_name != "AES") return 0xC00000BBu;
+  if (k && k->mode == "ChainingModeGCM")
+    return bcrypt_aes_gcm(key, in, cb_in, padding, out, cb_out, cb_res,
+                          flags, true);
   (void)padding;
   return bcrypt_aes_crypt(key, in, cb_in, iv, cb_iv, out, cb_out, cb_res,
                           flags, true);
@@ -1424,12 +1584,15 @@ u32 TRT_GUEST_ABI trt_BCryptDecrypt(void* key, const u8* in, u32 cb_in,
                                     u32 cb_out, u32* cb_res, u32 flags) {
   bcrypt_key_obj* k = bcrypt_key_from(key);
   if (k && k->alg_name != "AES") {
-    // Public keys only: RSA/ECDSA decryption needs a private key we do
-    // not hold. Named, never fake-decrypted.
-    log_line("bcrypt: BCryptDecrypt(asymmetric public key) -> "
-             "STATUS_NOT_SUPPORTED (no private key held)");
+    // RSA/EC decryption needs an RSA private key we do not hold (EC keys
+    // do not decrypt at all). Named, never fake-decrypted.
+    log_line("bcrypt: BCryptDecrypt(asymmetric key) -> "
+             "STATUS_NOT_SUPPORTED (no RSA private key held)");
     return 0xC00000BBu;
   }
+  if (k && k->mode == "ChainingModeGCM")
+    return bcrypt_aes_gcm(key, in, cb_in, padding, out, cb_out, cb_res,
+                          flags, false);
   (void)padding;
   return bcrypt_aes_crypt(key, in, cb_in, iv, cb_iv, out, cb_out, cb_res,
                           flags, false);
@@ -1506,6 +1669,9 @@ u32 TRT_GUEST_ABI trt_BCryptEnumAlgorithms(u32 alg_ops, u32* alg_count,
       {"ECDSA_P256", 0x00000010u, 5u},
       {"ECDSA_P384", 0x00000010u, 5u},
       {"ECDSA_P521", 0x00000010u, 5u},
+      {"ECDH_P256",  0x00000008u, 4u},  // secret agreement
+      {"ECDH_P384",  0x00000008u, 4u},
+      {"ECDH_P521",  0x00000008u, 4u},
       {"RNG",        0x00000020u, 6u},
   };
   std::vector<const alg_desc*> matched;
@@ -1549,7 +1715,11 @@ u32 TRT_GUEST_ABI trt_BCryptDuplicateKey(void* key, void** new_key,
 }
 
 u32 TRT_GUEST_ABI trt_BCryptDestroySecret(void* secret) {
-  if (!secret) return 0xC0000008u;
+  bcrypt_secret_obj* sec = bcrypt_secret_from(secret);
+  if (!sec) return 0xC0000008u;
+  if (!sec->secret.empty())
+    memset(sec->secret.data(), 0, sec->secret.size());
+  delete sec;
   return 0;
 }
 
@@ -2248,7 +2418,11 @@ struct ec_curve {
   u32 cb_key;
   bn_limbs p, a, b, gx, gy, n;
 };
-const ec_curve* ec_curve_by_name(const std::string& name) {
+const ec_curve* ec_curve_by_name(const std::string& name_in) {
+  // ECDH_P256 and ECDSA_P256 are the same curve; normalize to the
+  // ECDSA spelling the table below uses.
+  std::string name = name_in;
+  if (name.rfind("ECDH_", 0) == 0) name = "ECDSA_" + name.substr(5);
   static const ec_curve* curves[3] = {nullptr, nullptr, nullptr};
   struct def { const char* name; u32 bits, cb; const char *p,*a,*b,*gx,*gy,*n; };
   static const def defs[3] = {
@@ -2385,6 +2559,44 @@ bool ecdsa_verify_digest(const ec_curve& c, const u8* qx, const u8* qy,
   const bn_limbs zinv = bn_invmod_prime(pt.z, c.p);
   const bn_limbs x = bn_mulmod(pt.x, bn_mulmod(zinv, zinv, c.p), c.p);
   return bn_cmp(bn_mod(x, c.n), r) == 0;
+}
+
+// ---- EC private-key operations (ECDSA sign / ECDH agreement) ----
+// Scalar multiplication reuses the Jacobian ec_mul above; it is not
+// constant-time (same posture as the existing verify path), which is
+// parked hardening, not a correctness claim.
+bool ec_to_affine(const ec_curve& c, const ec_jacobian& pt, bn_limbs* x,
+                  bn_limbs* y) {
+  if (pt.inf || pt.z.empty()) return false;
+  const bn_limbs zinv = bn_invmod_prime(pt.z, c.p);
+  const bn_limbs zinv2 = bn_mulmod(zinv, zinv, c.p);
+  *x = bn_mulmod(pt.x, zinv2, c.p);
+  *y = bn_mulmod(pt.y, bn_mulmod(zinv2, zinv, c.p), c.p);
+  return true;
+}
+bool ec_pub_from_private(const ec_curve& c, const bn_limbs& d,
+                         std::vector<u8>* x, std::vector<u8>* y) {
+  bn_limbs ax, ay;
+  if (!ec_to_affine(c, ec_mul(c, c.gx, c.gy, d), &ax, &ay)) return false;
+  *x = bn_to_be(ax, c.cb_key);
+  *y = bn_to_be(ay, c.cb_key);
+  return true;
+}
+// Uniform scalar in [1, n-1] from the real CSPRNG (rand_s on console,
+// /dev/urandom on host) with rejection sampling; excess bits above the
+// curve order (P-521: 66-byte field) are masked before the range check.
+bn_limbs ec_random_scalar(const ec_curve& c, std::vector<u8>* bytes_out) {
+  for (;;) {
+    std::vector<u8> buf(c.cb_key);
+    trt_csprng_fill(buf.data(), c.cb_key);
+    const u32 excess = c.cb_key * 8 - c.bits;
+    if (excess) buf[0] &= (u8)(0xFFu >> excess);
+    const bn_limbs d = bn_from_be(buf.data(), c.cb_key);
+    if (!d.empty() && bn_cmp(d, c.n) < 0) {
+      if (bytes_out) *bytes_out = bn_to_be(d, c.cb_key);
+      return d;
+    }
+  }
 }
 
 u32 hash_alg_from_name(const u16* name) {
@@ -3175,11 +3387,11 @@ u32 TRT_GUEST_ABI trt_BCryptImportKeyPair(void* alg, void* import_key,
     return 0xC00000BBu;
   }
   if (utf16_ieq_ascii(blob_type, "RSAPRIVATEBLOB") ||
-      utf16_ieq_ascii(blob_type, "RSAFULLPRIVATEBLOB") ||
-      utf16_ieq_ascii(blob_type, "ECCPRIVATEBLOB")) {
-    // No private key material is held (no key storage on console).
-    log_line("bcrypt: BCryptImportKeyPair(private blob) -> "
-             "STATUS_NOT_SUPPORTED (public keys only)");
+      utf16_ieq_ascii(blob_type, "RSAFULLPRIVATEBLOB")) {
+    // RSA private material is not held (parked: no RSA key generation
+    // or CRT private ops in this bridge yet).
+    log_line("bcrypt: BCryptImportKeyPair(RSA private blob) -> "
+             "STATUS_NOT_SUPPORTED (RSA public keys only)");
     return 0xC00000BBu;
   }
   if (a->name == "RSA" && utf16_ieq_ascii(blob_type, "RSAPUBLICBLOB")) {
@@ -3206,20 +3418,50 @@ u32 TRT_GUEST_ABI trt_BCryptImportKeyPair(void* alg, void* import_key,
     return 0;
   }
   const ec_curve* curve = ec_curve_by_name(a->name);
-  if (curve && utf16_ieq_ascii(blob_type, "ECCPUBLICBLOB")) {
-    const u32 magic = a->name == "ECDSA_P256" ? 0x314B4345u
-                      : a->name == "ECDSA_P384" ? 0x334B4345u : 0x354B4345u;
-    if (cb_in < 8 || load_le32(in) != magic ||
-        load_le32(in + 4) != curve->cb_key ||
-        cb_in < 8 + 2 * curve->cb_key)
+  if (curve && (utf16_ieq_ascii(blob_type, "ECCPUBLICBLOB") ||
+                utf16_ieq_ascii(blob_type, "ECCPRIVATEBLOB"))) {
+    const bool priv = utf16_ieq_ascii(blob_type, "ECCPRIVATEBLOB");
+    // Accept both family magics ('ECKn' ECDH / 'ECSn' ECDSA) for the
+    // curve: earlier bridge versions exported ECDSA keys with the ECK
+    // magic, and those blobs must keep importing.
+    const u32 digit = (curve->bits == 256 ? 1u : curve->bits == 384 ? 3u : 5u) +
+                      (priv ? 1u : 0u);
+    const u32 magic_eck = 0x004B4345u | (('0' + digit) << 24);
+    const u32 magic_ecs = 0x00534345u | (('0' + digit) << 24);
+    const u32 need = 8 + (priv ? 3 : 2) * curve->cb_key;
+    if (cb_in < need ||
+        (load_le32(in) != magic_eck && load_le32(in) != magic_ecs) ||
+        load_le32(in + 4) != curve->cb_key)
       return 0xC000000Du;
     auto* k = new bcrypt_key_obj();
     k->alg_name = a->name;
     k->key_bits = curve->bits;
     k->ec_x.assign(in + 8, in + 8 + curve->cb_key);
     k->ec_y.assign(in + 8 + curve->cb_key, in + 8 + 2 * curve->cb_key);
-    if (!ec_on_curve(*curve, bn_from_be(k->ec_x.data(), curve->cb_key),
-                     bn_from_be(k->ec_y.data(), curve->cb_key))) {
+    if (priv) {
+      k->ec_d.assign(in + 8 + 2 * curve->cb_key,
+                     in + 8 + 3 * curve->cb_key);
+      const bn_limbs d = bn_from_be(k->ec_d.data(), curve->cb_key);
+      std::vector<u8> px, py;
+      const bool pub_zero =
+          std::all_of(k->ec_x.begin(), k->ec_x.end(),
+                      [](u8 b) { return b == 0; }) &&
+          std::all_of(k->ec_y.begin(), k->ec_y.end(),
+                      [](u8 b) { return b == 0; });
+      if (d.empty() || bn_cmp(d, curve->n) >= 0 ||
+          !ec_pub_from_private(*curve, d, &px, &py) ||
+          (!pub_zero && (px != k->ec_x || py != k->ec_y))) {
+        // Scalar out of range, or public point does not match the
+        // private scalar: reject, never import a mismatched pair.
+        if (!k->ec_d.empty())
+          memset(k->ec_d.data(), 0, k->ec_d.size());
+        delete k;
+        return 0xC000000Du;
+      }
+      if (pub_zero) { k->ec_x = px; k->ec_y = py; }
+    } else if (!ec_on_curve(*curve,
+                            bn_from_be(k->ec_x.data(), curve->cb_key),
+                            bn_from_be(k->ec_y.data(), curve->cb_key))) {
       delete k;
       return 0xC000000Du;
     }
@@ -3269,47 +3511,187 @@ u32 TRT_GUEST_ABI trt_BCryptVerifySignature(void* key, void* padding,
 u32 TRT_GUEST_ABI trt_BCryptSignHash(void* key, void* padding,
                                      const u8* hash, u32 cb_hash, u8* out,
                                      u32 cb_out, u32* cb_res, u32 flags) {
-  (void)padding; (void)hash; (void)cb_hash; (void)out; (void)cb_out;
-  (void)flags;
+  (void)padding;
+  bcrypt_key_obj* k = bcrypt_key_from(key);
+  if (!k) return 0xC0000008u;
   if (cb_res) *cb_res = 0;
-  if (!bcrypt_key_from(key)) return 0xC0000008u;
-  log_line("bcrypt: BCryptSignHash -> STATUS_NOT_SUPPORTED "
-           "(no private key held)");
-  return 0xC00000BBu;
+  const ec_curve* curve = ec_curve_by_name(k->alg_name);
+  if (!curve || k->alg_name.rfind("ECDSA_", 0) != 0 || k->ec_d.empty()) {
+    // RSA signing (no RSA private key held) and ECDH keys cannot sign.
+    log_line("bcrypt: BCryptSignHash -> STATUS_NOT_SUPPORTED "
+             "(no signing private key held)");
+    return 0xC00000BBu;
+  }
+  if (!hash || !cb_hash || flags != 0 || !cb_res) return 0xC000000Du;
+  const u32 need = 2 * curve->cb_key;
+  *cb_res = need;
+  if (!out) return 0;  // size query
+  if (cb_out < need) return 0xC0000023u;
+  const bn_limbs d = bn_from_be(k->ec_d.data(), curve->cb_key);
+  bn_limbs e = bn_from_be(hash, cb_hash);
+  const u32 ebits = bn_bits(e);
+  if (ebits > curve->bits) e = bn_shr(e, ebits - curve->bits);
+  for (;;) {
+    const bn_limbs nonce = ec_random_scalar(*curve, nullptr);
+    bn_limbs rx, ry;
+    if (!ec_to_affine(*curve, ec_mul(*curve, curve->gx, curve->gy, nonce),
+                      &rx, &ry))
+      continue;
+    const bn_limbs r = bn_mod(rx, curve->n);
+    if (r.empty()) continue;
+    const bn_limbs s_val = bn_mulmod(
+        bn_invmod_prime(nonce, curve->n),
+        bn_addmod(e, bn_mulmod(r, d, curve->n), curve->n), curve->n);
+    if (s_val.empty()) continue;
+    const std::vector<u8> rb = bn_to_be(r, curve->cb_key);
+    const std::vector<u8> sb = bn_to_be(s_val, curve->cb_key);
+    memcpy(out, rb.data(), curve->cb_key);
+    memcpy(out + curve->cb_key, sb.data(), curve->cb_key);
+    return 0;
+  }
 }
 u32 TRT_GUEST_ABI trt_BCryptGenerateKeyPair(void* alg, void** out_key,
                                             u32 key_length, u32 flags) {
-  (void)key_length; (void)flags;
+  (void)flags;
   if (out_key) *out_key = nullptr;
   bcrypt_alg_obj* a = bcrypt_alg_from(alg);
   if (!a || !out_key) return 0xC000000Du;
-  log_line("bcrypt: BCryptGenerateKeyPair -> STATUS_NOT_SUPPORTED "
-           "(no key generation/storage)");
-  return 0xC00000BBu;
+  const ec_curve* curve = ec_curve_by_name(a->name);
+  if (!curve) {
+    // RSA key generation (prime search) is parked; named, not faked.
+    log_line("bcrypt: BCryptGenerateKeyPair(non-EC) -> "
+             "STATUS_NOT_SUPPORTED (RSA key generation parked)");
+    return 0xC00000BBu;
+  }
+  if (key_length != 0 && key_length != curve->bits) return 0xC000000Du;
+  auto* k = new bcrypt_key_obj();
+  k->alg_name = a->name;
+  k->key_bits = curve->bits;
+  k->ec_finalized = false;  // material appears at FinalizeKeyPair
+  *out_key = k;
+  return 0;
 }
 u32 TRT_GUEST_ABI trt_BCryptFinalizeKeyPair(void* key, u32 flags) {
   (void)flags;
-  if (!bcrypt_key_from(key)) return 0xC0000008u;
-  log_line("bcrypt: BCryptFinalizeKeyPair -> STATUS_NOT_SUPPORTED "
-           "(no private key held)");
-  return 0xC00000BBu;
+  bcrypt_key_obj* k = bcrypt_key_from(key);
+  if (!k) return 0xC0000008u;
+  const ec_curve* curve = ec_curve_by_name(k->alg_name);
+  if (!curve) {
+    log_line("bcrypt: BCryptFinalizeKeyPair(non-EC) -> "
+             "STATUS_NOT_SUPPORTED (no RSA private key held)");
+    return 0xC00000BBu;
+  }
+  if (k->ec_finalized) return 0;  // imported/generated pair already whole
+  const bn_limbs d = ec_random_scalar(*curve, &k->ec_d);
+  if (!ec_pub_from_private(*curve, d, &k->ec_x, &k->ec_y)) {
+    memset(k->ec_d.data(), 0, k->ec_d.size());
+    k->ec_d.clear();
+    return 0xC000000Du;
+  }
+  k->ec_finalized = true;
+  return 0;
 }
 u32 TRT_GUEST_ABI trt_BCryptSecretAgreement(void* priv, void* pub,
                                             void** out_secret, u32 flags) {
-  (void)priv; (void)pub; (void)flags;
   if (out_secret) *out_secret = nullptr;
-  log_line("bcrypt: BCryptSecretAgreement -> STATUS_NOT_SUPPORTED "
-           "(no private key held)");
-  return 0xC00000BBu;
+  bcrypt_key_obj* kp = bcrypt_key_from(priv);
+  bcrypt_key_obj* kq = bcrypt_key_from(pub);
+  if (!kp || !kq || !out_secret) return 0xC0000008u;
+  if (flags != 0) return 0xC000000Du;
+  const ec_curve* curve = ec_curve_by_name(kp->alg_name);
+  if (!curve || kp->alg_name.rfind("ECDH_", 0) != 0 ||
+      kq->alg_name != kp->alg_name || kp->ec_d.empty() ||
+      kq->ec_x.size() != curve->cb_key) {
+    log_line("bcrypt: BCryptSecretAgreement -> STATUS_NOT_SUPPORTED "
+             "(needs ECDH private + same-curve ECDH public)");
+    return 0xC00000BBu;
+  }
+  const bn_limbs qx = bn_from_be(kq->ec_x.data(), curve->cb_key);
+  const bn_limbs qy = bn_from_be(kq->ec_y.data(), curve->cb_key);
+  if (!ec_on_curve(*curve, qx, qy)) return 0xC000000Du;
+  const bn_limbs d = bn_from_be(kp->ec_d.data(), curve->cb_key);
+  bn_limbs sx, sy;
+  if (!ec_to_affine(*curve, ec_mul(*curve, qx, qy, d), &sx, &sy))
+    return 0xC000000Du;  // shared point at infinity: invalid peer key
+  auto* sec = new bcrypt_secret_obj();
+  sec->secret = bn_to_be(sx, curve->cb_key);
+  *out_secret = sec;
+  return 0;
 }
 u32 TRT_GUEST_ABI trt_BCryptDeriveKey(void* secret, const u16* kdf,
                                       void* params, u8* out, u32 cb_out,
                                       u32* cb_res, u32 flags) {
-  (void)secret; (void)kdf; (void)params; (void)out; (void)cb_out;
   (void)flags;
   if (cb_res) *cb_res = 0;
-  log_line("bcrypt: BCryptDeriveKey -> STATUS_NOT_SUPPORTED");
-  return 0xC00000BBu;
+  bcrypt_secret_obj* sec = bcrypt_secret_from(secret);
+  if (!sec || !kdf || !cb_res) return 0xC0000008u;
+  const bool use_hash = utf16_ieq_ascii(kdf, "HASH");
+  const bool use_hmac = utf16_ieq_ascii(kdf, "HMAC");
+  if (!use_hash && !use_hmac) {
+    // TLS_PRF / SP800_56A_CONCAT / HKDF etc. are parked named.
+    log_line("bcrypt: BCryptDeriveKey(unsupported KDF) -> "
+             "STATUS_NOT_SUPPORTED (HASH/HMAC only)");
+    return 0xC00000BBu;
+  }
+  // BCryptBufferDesc {ULONG ulVersion; ULONG cBuffers; BCryptBuffer*}
+  // BCryptBuffer {ULONG cbBuffer; ULONG BufferType; PVOID pvBuffer}
+  struct kdf_buffer { u32 cb; u32 type; const void* pv; };
+  struct kdf_desc { u32 version; u32 count; const kdf_buffer* buffers; };
+  u32 hash_alg = TRT_HASH_SHA256;
+  const u8* prepend = nullptr; u32 cb_prepend = 0;
+  const u8* append = nullptr; u32 cb_append = 0;
+  const u8* hmac_key = nullptr; u32 cb_hmac_key = 0;
+  if (params) {
+    const auto* desc = (const kdf_desc*)params;
+    if (desc->version != 0 || (desc->count && !desc->buffers))
+      return 0xC000000Du;
+    for (u32 i = 0; i < desc->count; ++i) {
+      const kdf_buffer& b = desc->buffers[i];
+      switch (b.type) {
+        case 0:  // KDF_HASH_ALGORITHM: wide hash name
+          hash_alg = hash_alg_from_name((const u16*)b.pv);
+          if (!hash_alg) return 0xC000000Du;
+          break;
+        case 1: prepend = (const u8*)b.pv; cb_prepend = b.cb; break;
+        case 2: append = (const u8*)b.pv; cb_append = b.cb; break;
+        case 3: hmac_key = (const u8*)b.pv; cb_hmac_key = b.cb; break;
+        default:
+          log_line("bcrypt: BCryptDeriveKey(unsupported KDF buffer) -> "
+                   "STATUS_NOT_SUPPORTED");
+          return 0xC00000BBu;
+      }
+    }
+  }
+  if (use_hmac && !hmac_key) return 0xC000000Du;  // KDF_HMAC_KEY required
+  const u32 digest_len = trt_hash_digest_len(hash_alg);
+  if (!digest_len) return 0xC000000Du;
+  *cb_res = digest_len;
+  if (!out) return 0;  // size query: one digest of key material
+  if (cb_out > digest_len) {
+    // HASH/HMAC KDFs yield exactly one digest; asking for more is
+    // refused rather than stretched with an invented counter mode.
+    log_line("bcrypt: BCryptDeriveKey(cb_out > digest) -> "
+             "STATUS_INVALID_PARAMETER");
+    return 0xC000000Du;
+  }
+  std::vector<u8> material;
+  if (cb_prepend) material.insert(material.end(), prepend, prepend + cb_prepend);
+  material.insert(material.end(), sec->secret.begin(), sec->secret.end());
+  if (cb_append) material.insert(material.end(), append, append + cb_append);
+  u8 digest[64];
+  if (use_hmac) {
+    if (!hmac_hash(hash_alg, hmac_key, cb_hmac_key, material.data(),
+                   (u32)material.size(), digest))
+      return 0xC000000Du;
+  } else {
+    trt_hash_ctx ctx;
+    trt_hash_init(&ctx, hash_alg);
+    trt_hash_update(&ctx, material.data(), (u32)material.size());
+    trt_hash_final(&ctx, digest);
+  }
+  memcpy(out, digest, cb_out);
+  *cb_res = cb_out;
+  return 0;
 }
 u32 TRT_GUEST_ABI trt_BCryptKeyDerivation(void* key, void* params, u8* out,
                                           u32 cb_out, u32* cb_res, u32 flags) {

@@ -730,6 +730,455 @@ int main() {
     CHECK(NCryptFreeObj(prov) == 0, "NCryptFreeObject");
   }
 
+
+  // ---- AES-GCM known-answer vectors (NIST SP 800-38D / McGrew-Viega,
+  // cross-checked against OpenSSL) + tamper must fail ----
+  {
+    struct AuthInfo {
+      u32 cb_size; u32 dw_info_version;
+      const u8* pb_nonce; u32 cb_nonce; u32 pad0;
+      const u8* pb_auth_data; u32 cb_auth_data; u32 pad1;
+      u8* pb_tag; u32 cb_tag; u32 pad2;
+      u8* pb_mac_context; u32 cb_mac_context; u32 cb_aad;
+      u64 cb_data; u32 dw_flags; u32 pad3;
+    };
+    auto unhex = [](const char* hex, u8* out) {
+      auto nib = [](char c) {
+        return c <= '9' ? c - '0' : c <= 'f' ? c - 'a' + 10 : c - 'A' + 10;
+      };
+      u32 n = 0;
+      for (; hex[2 * n]; ++n)
+        out[n] = (u8)((nib(hex[2 * n]) << 4) | nib(hex[2 * n + 1]));
+      return n;
+    };
+    void* alg = nullptr;
+    CHECK(OpenAlg(&alg, Wide("AES"), nullptr, 0) == 0, "open AES (GCM)");
+    CHECK(SetProp(alg, Wide("ChainingMode"),
+                  (const u8*)Wide("ChainingModeGCM").buf, 32, 0) == 0,
+          "SetProperty ChainingModeGCM");
+    CHECK(SetProp(alg, Wide("ChainingMode"),
+                  (const u8*)Wide("ChainingModeCCM").buf, 32, 0) ==
+              0xC00000BBu,
+          "ChainingModeCCM named NOT_SUPPORTED");
+    u32 tag_len[3] = {}; u32 res = 0;
+    CHECK(GetProp(alg, Wide("AuthTagLength"), (u8*)tag_len, 12, &res, 0) ==
+                  0 &&
+              tag_len[0] == 12 && tag_len[1] == 16,
+          "AuthTagLength property 12..16");
+    // Vector 1: AES-128, zero key/nonce/plaintext block.
+    {
+      u8 zero_key[16] = {}, zero_iv[12] = {}, zero_pt[16] = {};
+      void* key = nullptr;
+      CHECK(GenSymKey(alg, &key, nullptr, 0, zero_key, 16, 0) == 0,
+            "GCM zero key");
+      u8 ct[16] = {}, tag[16] = {};
+      AuthInfo info{};
+      info.cb_size = sizeof(info); info.dw_info_version = 1;
+      info.pb_nonce = zero_iv; info.cb_nonce = 12;
+      info.pb_tag = tag; info.cb_tag = 16;
+      CHECK(Encrypt(key, zero_pt, 16, &info, nullptr, 0, ct, 16, &res,
+                    0) == 0 &&
+                res == 16 &&
+                hex_eq(ct, 16, "0388dace60b6a392f328c2b971b2fe78") &&
+                hex_eq(tag, 16, "ab6e47d42cec13bdf53a67b21257bddf"),
+            "AES-128-GCM zero vector ct+tag");
+      u8 back[16] = {};
+      CHECK(Decrypt(key, ct, 16, &info, nullptr, 0, back, 16, &res, 0) ==
+                    0 &&
+                memcmp(back, zero_pt, 16) == 0,
+            "AES-128-GCM decrypt round-trip");
+      u8 bad_tag[16]; memcpy(bad_tag, tag, 16); bad_tag[0] ^= 1;
+      info.pb_tag = bad_tag;
+      memset(back, 0xA5, 16);
+      CHECK(Decrypt(key, ct, 16, &info, nullptr, 0, back, 16, &res, 0) ==
+                    0xC000A002u &&
+                back[0] == 0xA5,
+            "GCM tampered tag -> STATUS_AUTH_TAG_MISMATCH, no plaintext");
+      info.pb_tag = tag;
+      u8 bad_ct[16]; memcpy(bad_ct, ct, 16); bad_ct[15] ^= 1;
+      CHECK(Decrypt(key, bad_ct, 16, &info, nullptr, 0, back, 16, &res,
+                    0) == 0xC000A002u,
+            "GCM tampered ciphertext fails");
+      // Truncated 12-byte tag: encrypt + verify + tamper.
+      info.cb_tag = 12;
+      memset(tag, 0, 16);
+      CHECK(Encrypt(key, zero_pt, 16, &info, nullptr, 0, ct, 16, &res,
+                    0) == 0 &&
+                hex_eq(tag, 12, "ab6e47d42cec13bdf53a67b2"),
+            "GCM 12-byte tag");
+      CHECK(Decrypt(key, ct, 16, &info, nullptr, 0, back, 16, &res, 0) ==
+                0,
+            "GCM 12-byte tag decrypt");
+      tag[11] ^= 1;
+      CHECK(Decrypt(key, ct, 16, &info, nullptr, 0, back, 16, &res, 0) ==
+                0xC000A002u,
+            "GCM tampered truncated tag fails");
+      // Chained/partial calls named-fail; missing auth info invalid.
+      info.cb_tag = 16; info.dw_flags = 1;
+      CHECK(Encrypt(key, zero_pt, 16, &info, nullptr, 0, ct, 16, &res,
+                    0) == 0xC00000BBu,
+            "GCM chained call named NOT_SUPPORTED");
+      info.dw_flags = 0;
+      CHECK(Encrypt(key, zero_pt, 16, nullptr, nullptr, 0, ct, 16, &res,
+                    0) == 0xC000000Du,
+            "GCM without auth info invalid");
+      DestroyKey(key);
+    }
+    // Vector 2: AES-128 with AAD (McGrew-Viega test case 4 shape).
+    {
+      u8 k[16], iv[12], pt[60], aad[20];
+      unhex("feffe9928665731c6d6a8f9467308308", k);
+      unhex("cafebabefacedbaddecaf888", iv);
+      const u32 pt_len = unhex(
+          "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+          "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39", pt);
+      unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad);
+      void* key = nullptr;
+      CHECK(GenSymKey(alg, &key, nullptr, 0, k, 16, 0) == 0, "GCM AAD key");
+      u8 ct[60] = {}, tag[16] = {};
+      AuthInfo info{};
+      info.cb_size = sizeof(info); info.dw_info_version = 1;
+      info.pb_nonce = iv; info.cb_nonce = 12;
+      info.pb_auth_data = aad; info.cb_auth_data = 20;
+      info.pb_tag = tag; info.cb_tag = 16;
+      CHECK(Encrypt(key, pt, pt_len, &info, nullptr, 0, ct, 60, &res, 0) ==
+                    0 &&
+                hex_eq(ct, pt_len,
+                       "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e"
+                       "2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0"
+                       "aac973d58e091") &&
+                hex_eq(tag, 16, "5bc94fbc3221a5db94fae95ae7121a47"),
+            "AES-128-GCM AAD vector ct+tag");
+      u8 back[60] = {};
+      CHECK(Decrypt(key, ct, pt_len, &info, nullptr, 0, back, 60, &res,
+                    0) == 0 &&
+                memcmp(back, pt, pt_len) == 0,
+            "AES-GCM AAD decrypt round-trip");
+      aad[0] ^= 1;
+      CHECK(Decrypt(key, ct, pt_len, &info, nullptr, 0, back, 60, &res,
+                    0) == 0xC000A002u,
+            "GCM tampered AAD fails");
+      DestroyKey(key);
+    }
+    // Vector 3: AES-256, empty plaintext (GMAC tag only).
+    {
+      u8 zero_key[32] = {}, zero_iv[12] = {};
+      void* key = nullptr;
+      CHECK(GenSymKey(alg, &key, nullptr, 0, zero_key, 32, 0) == 0,
+            "GCM AES-256 key");
+      u8 tag[16] = {}, dummy = 0;
+      AuthInfo info{};
+      info.cb_size = sizeof(info); info.dw_info_version = 1;
+      info.pb_nonce = zero_iv; info.cb_nonce = 12;
+      info.pb_tag = tag; info.cb_tag = 16;
+      CHECK(Encrypt(key, &dummy, 0, &info, nullptr, 0, &dummy, 0, &res,
+                    0) == 0 &&
+                hex_eq(tag, 16, "530f8afbc74536b9a963b4f1c4cb738b"),
+            "AES-256-GCM empty-plaintext tag");
+      CHECK(Decrypt(key, &dummy, 0, &info, nullptr, 0, &dummy, 0, &res,
+                    0) == 0,
+            "AES-256-GCM empty decrypt verifies");
+      tag[15] ^= 1;
+      CHECK(Decrypt(key, &dummy, 0, &info, nullptr, 0, &dummy, 0, &res,
+                    0) == 0xC000A002u,
+            "AES-256-GCM empty tampered tag fails");
+      DestroyKey(key);
+    }
+    CloseAlg(alg, 0);
+  }
+
+  // ---- EC private keys: ECDH agreement + DeriveKey, ECDSA sign ----
+  {
+    typedef u32 (TRT_GUEST_ABI* pfn_Finalize)(void*, u32);
+    typedef u32 (TRT_GUEST_ABI* pfn_SecretAgreement)(void*, void*, void**,
+                                                     u32);
+    typedef u32 (TRT_GUEST_ABI* pfn_DeriveKey)(void*, const u16*, void*,
+                                               u8*, u32, u32*, u32);
+    typedef u32 (TRT_GUEST_ABI* pfn_DestroySecret)(void*);
+    typedef u32 (TRT_GUEST_ABI* pfn_EnumAlgs)(u32, u32*, void**, u32);
+    typedef void (TRT_GUEST_ABI* pfn_FreeBuffer)(void*);
+    auto Finalize = fn<pfn_Finalize>("bcrypt.dll", "BCryptFinalizeKeyPair");
+    auto SecretAgreement =
+        fn<pfn_SecretAgreement>("bcrypt.dll", "BCryptSecretAgreement");
+    auto DeriveKey = fn<pfn_DeriveKey>("bcrypt.dll", "BCryptDeriveKey");
+    auto DestroySecret =
+        fn<pfn_DestroySecret>("bcrypt.dll", "BCryptDestroySecret");
+    auto EnumAlgs = fn<pfn_EnumAlgs>("bcrypt.dll", "BCryptEnumAlgorithms");
+    auto FreeBuffer = fn<pfn_FreeBuffer>("bcrypt.dll", "BCryptFreeBuffer");
+    CHECK(Finalize && SecretAgreement && DeriveKey && DestroySecret &&
+              EnumAlgs,
+          "EC private-key exports resolve");
+    auto unhex = [](const char* hex, u8* out) {
+      auto nib = [](char c) {
+        return c <= '9' ? c - '0' : c <= 'f' ? c - 'a' + 10 : c - 'A' + 10;
+      };
+      u32 n = 0;
+      for (; hex[2 * n]; ++n)
+        out[n] = (u8)((nib(hex[2 * n]) << 4) | nib(hex[2 * n + 1]));
+      return n;
+    };
+    struct KdfBuffer { u32 cb; u32 type; const void* pv; };
+    struct KdfDesc { u32 version; u32 count; const KdfBuffer* buffers; };
+
+    // Enumeration truthfulness: secret-agreement ops list ECDH curves.
+    {
+      u32 count = 0; void* list = nullptr;
+      CHECK(EnumAlgs(0x8 /*SECRET_AGREEMENT*/, &count, &list, 0) == 0 &&
+                count == 3 && list,
+            "EnumAlgorithms(secret agreement) = ECDH P-256/384/521");
+      if (list && FreeBuffer) FreeBuffer(list);
+    }
+
+    // Known-answer ECDH P-256: private d=1 (pub = G), peer pub = 2G, so
+    // the shared secret X is 2G.x; DeriveKey HASH/HMAC over it are
+    // pinned to independently computed digests.
+    {
+      void* alg = nullptr;
+      CHECK(OpenAlg(&alg, Wide("ECDH_P256"), nullptr, 0) == 0,
+            "open ECDH_P256");
+      u8 blob[8 + 96] = {};
+      const u32 magic_priv = 0x324B4345u;  // ECK2
+      memcpy(blob, &magic_priv, 4);
+      const u32 cb = 32; memcpy(blob + 4, &cb, 4);
+      unhex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c"
+            "296", blob + 8);
+      unhex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf"
+            "51f5", blob + 8 + 32);
+      blob[8 + 96 - 1] = 1;  // d = 1
+      void* priv = nullptr;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPRIVATEBLOB"), &priv, blob,
+                          sizeof(blob), 0) == 0 && priv,
+            "import ECDH private blob d=1");
+      u8 peer[8 + 64] = {};
+      const u32 magic_pub = 0x314B4345u;  // ECK1
+      memcpy(peer, &magic_pub, 4); memcpy(peer + 4, &cb, 4);
+      unhex("7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669"
+            "978", peer + 8);
+      unhex("07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d22787"
+            "3d1", peer + 8 + 32);
+      void* pub = nullptr;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPUBLICBLOB"), &pub, peer,
+                          sizeof(peer), 0) == 0 && pub,
+            "import ECDH public blob 2G");
+      void* secret = nullptr;
+      CHECK(SecretAgreement(priv, pub, &secret, 0) == 0 && secret,
+            "ECDH secret agreement d=1 x 2G");
+      u8 derived[32] = {}; u32 res = 0;
+      CHECK(DeriveKey(secret, Wide("HASH"), nullptr, derived, 32, &res,
+                      0) == 0 &&
+                hex_eq(derived, 32,
+                       "23775201799b2234a18e8071e409cec80d42632fe77534180afd"
+                       "c533c9b76f81"),
+            "DeriveKey HASH SHA256(shared X) vector");
+      u8 hmac_key[20]; memset(hmac_key, 0x0B, 20);
+      KdfBuffer bufs[2] = {{20, 3 /*KDF_HMAC_KEY*/, hmac_key},
+                           {0, 0 /*KDF_HASH_ALGORITHM*/, nullptr}};
+      // Wide temporaries die at end of full expression; keep one alive.
+      Wide sha256_name("SHA256");
+      bufs[1].pv = sha256_name.buf;
+      KdfDesc desc{0, 2, bufs};
+      CHECK(DeriveKey(secret, Wide("HMAC"), &desc, derived, 32, &res, 0) ==
+                    0 &&
+                hex_eq(derived, 32,
+                       "be9575f3b504242b7ae65be9a1aa05a3af0ff3abd0468bdce856"
+                       "4f9a0380e38e"),
+            "DeriveKey HMAC vector");
+      CHECK(DeriveKey(secret, Wide("TLS_PRF"), nullptr, derived, 32, &res,
+                      0) == 0xC00000BBu,
+            "DeriveKey TLS_PRF named NOT_SUPPORTED");
+      CHECK(DeriveKey(secret, Wide("HASH"), nullptr, derived, 33, &res,
+                      0) == 0xC000000Du,
+            "DeriveKey beyond one digest refused");
+      CHECK(DestroySecret(secret) == 0, "DestroySecret");
+      CHECK(DestroySecret(secret) == 0xC0000008u,
+            "double DestroySecret invalid handle");
+      // Public-only key cannot agree; ECDH key cannot sign.
+      void* bad_secret = (void*)1;
+      CHECK(SecretAgreement(pub, pub, &bad_secret, 0) == 0xC00000BBu &&
+                bad_secret == nullptr,
+            "SecretAgreement public-only named NOT_SUPPORTED");
+      u8 sig[64]; u32 sig_res = 0;
+      u8 digest[32] = {};
+      CHECK(SignHash(priv, nullptr, digest, 32, sig, 64, &sig_res, 0) ==
+                0xC00000BBu,
+            "ECDH SignHash named NOT_SUPPORTED");
+      // Private blob export round-trips byte-for-byte.
+      u8 exported[8 + 96] = {}; u32 exp_res = 0;
+      CHECK(ExportKey(priv, nullptr, Wide("ECCPRIVATEBLOB"), exported,
+                      sizeof(exported), &exp_res, 0) == 0 &&
+                exp_res == sizeof(blob) &&
+                memcmp(exported, blob, sizeof(blob)) == 0,
+            "ECCPRIVATEBLOB export round-trip");
+      CHECK(ExportKey(pub, nullptr, Wide("ECCPRIVATEBLOB"), exported,
+                      sizeof(exported), &exp_res, 0) == 0xC00000BBu,
+            "export private from public-only named NOT_SUPPORTED");
+      // Mismatched / out-of-range private blobs are rejected.
+      u8 bad[8 + 96]; memcpy(bad, blob, sizeof(bad));
+      bad[8 + 96 - 1] = 2;  // d=2 but pub still G
+      void* bad_key = (void*)1;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPRIVATEBLOB"), &bad_key,
+                          bad, sizeof(bad), 0) == 0xC000000Du &&
+                bad_key == nullptr,
+            "private blob pub/d mismatch rejected");
+      memcpy(bad, blob, sizeof(bad));
+      memset(bad + 8 + 64, 0, 32);  // d=0
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPRIVATEBLOB"), &bad_key,
+                          bad, sizeof(bad), 0) == 0xC000000Du,
+            "private blob d=0 rejected");
+      DestroyKey(priv); DestroyKey(pub); CloseAlg(alg, 0);
+    }
+
+    // Known-answer ECDH P-384: d=1 x 2G, HASH KDF pinned.
+    {
+      void* alg = nullptr;
+      CHECK(OpenAlg(&alg, Wide("ECDH_P384"), nullptr, 0) == 0,
+            "open ECDH_P384");
+      u8 blob[8 + 144] = {};
+      const u32 magic_priv = 0x344B4345u;  // ECK4
+      memcpy(blob, &magic_priv, 4);
+      const u32 cb = 48; memcpy(blob + 4, &cb, 4);
+      unhex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542"
+            "a385502f25dbf55296c3a545e3872760ab7", blob + 8);
+      unhex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0"
+            "b8c00a60b1ce1d7e819d7a431d7c90ea0e5f", blob + 8 + 48);
+      blob[8 + 144 - 1] = 1;
+      void* priv = nullptr;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPRIVATEBLOB"), &priv, blob,
+                          sizeof(blob), 0) == 0 && priv,
+            "import ECDH P-384 private d=1");
+      u8 peer[8 + 96] = {};
+      const u32 magic_pub = 0x334B4345u;  // ECK3
+      memcpy(peer, &magic_pub, 4); memcpy(peer + 4, &cb, 4);
+      unhex("08d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96"
+            "e9e4fe0e86ebe0e64f85b96a9c75295df61", peer + 8);
+      unhex("8e80f1fa5b1b3cedb7bfe8dffd6dba74b275d875bc6cc43e904e505f256a"
+            "b4255ffd43e94d39e22d61501e700a940e80", peer + 8 + 48);
+      void* pub = nullptr;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPUBLICBLOB"), &pub, peer,
+                          sizeof(peer), 0) == 0 && pub,
+            "import ECDH P-384 public 2G");
+      void* secret = nullptr;
+      CHECK(SecretAgreement(priv, pub, &secret, 0) == 0 && secret,
+            "ECDH P-384 agreement");
+      u8 derived[32] = {}; u32 res = 0;
+      CHECK(DeriveKey(secret, Wide("HASH"), nullptr, derived, 32, &res,
+                      0) == 0 &&
+                hex_eq(derived, 32,
+                       "dcd0450bdd77be6fd640b942fa005876503577a05a940c875bd8"
+                       "deae661d4351"),
+            "ECDH P-384 DeriveKey HASH vector");
+      DestroySecret(secret);
+      DestroyKey(priv); DestroyKey(pub); CloseAlg(alg, 0);
+    }
+
+    // Generated ECDH pair: agreement is symmetric, exported public and
+    // private blobs re-import to the same agreement.
+    {
+      void* alg = nullptr;
+      CHECK(OpenAlg(&alg, Wide("ECDH_P256"), nullptr, 0) == 0,
+            "open ECDH_P256 (gen)");
+      void* a = nullptr; void* b = nullptr;
+      CHECK(GenKeyPair(alg, &a, 256, 0) == 0 && a, "GenerateKeyPair ECDH A");
+      CHECK(GenKeyPair(alg, &b, 255, 0) == 0xC000000Du,
+            "GenerateKeyPair wrong length invalid");
+      CHECK(GenKeyPair(alg, &b, 256, 0) == 0 && b, "GenerateKeyPair ECDH B");
+      CHECK(Finalize(a, 0) == 0 && Finalize(b, 0) == 0, "FinalizeKeyPair");
+      u8 pub_a[8 + 64] = {}, pub_b[8 + 64] = {}; u32 res = 0;
+      CHECK(ExportKey(a, nullptr, Wide("ECCPUBLICBLOB"), pub_a,
+                      sizeof(pub_a), &res, 0) == 0 &&
+                ExportKey(b, nullptr, Wide("ECCPUBLICBLOB"), pub_b,
+                          sizeof(pub_b), &res, 0) == 0 &&
+                memcmp(pub_a, pub_b, sizeof(pub_a)) != 0,
+            "generated ECDH publics differ");
+      void* a_pub = nullptr; void* b_pub = nullptr;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPUBLICBLOB"), &a_pub,
+                          pub_a, sizeof(pub_a), 0) == 0 &&
+                ImportKeyPair(alg, nullptr, Wide("ECCPUBLICBLOB"), &b_pub,
+                              pub_b, sizeof(pub_b), 0) == 0,
+            "re-import generated publics");
+      void* s1 = nullptr; void* s2 = nullptr;
+      CHECK(SecretAgreement(a, b_pub, &s1, 0) == 0 &&
+                SecretAgreement(b, a_pub, &s2, 0) == 0,
+            "generated ECDH agreements");
+      u8 d1[32] = {}, d2[32] = {};
+      CHECK(DeriveKey(s1, Wide("HASH"), nullptr, d1, 32, &res, 0) == 0 &&
+                DeriveKey(s2, Wide("HASH"), nullptr, d2, 32, &res, 0) == 0 &&
+                memcmp(d1, d2, 32) == 0,
+            "ECDH agreement symmetric");
+      DestroySecret(s1); DestroySecret(s2);
+      DestroyKey(a); DestroyKey(b); DestroyKey(a_pub); DestroyKey(b_pub);
+      CloseAlg(alg, 0);
+    }
+
+    // Generated ECDSA P-256: sign/verify round-trip, tamper fails;
+    // imported ECS2 private (d=1) signs and verifies against G.
+    {
+      void* alg = nullptr;
+      CHECK(OpenAlg(&alg, Wide("ECDSA_P256"), nullptr, 0) == 0,
+            "open ECDSA_P256 (sign)");
+      void* key = nullptr;
+      CHECK(GenKeyPair(alg, &key, 256, 0) == 0 && key &&
+                Finalize(key, 0) == 0,
+            "Generate+Finalize ECDSA P-256");
+      u8 digest[32];
+      unhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f200"
+            "15ad", digest);  // SHA256("abc")
+      u8 sig[64] = {}; u32 res = 0;
+      CHECK(SignHash(key, nullptr, digest, 32, nullptr, 0, &res, 0) == 0 &&
+                res == 64,
+            "ECDSA SignHash size query");
+      CHECK(SignHash(key, nullptr, digest, 32, sig, 64, &res, 0) == 0 &&
+                res == 64,
+            "ECDSA SignHash");
+      u8 pub_blob[8 + 64] = {};
+      CHECK(ExportKey(key, nullptr, Wide("ECCPUBLICBLOB"), pub_blob,
+                      sizeof(pub_blob), &res, 0) == 0,
+            "export generated ECDSA public");
+      void* pub = nullptr;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPUBLICBLOB"), &pub,
+                          pub_blob, sizeof(pub_blob), 0) == 0 && pub,
+            "re-import generated ECDSA public");
+      CHECK(VerifySig(pub, nullptr, digest, 32, sig, 64, 0) == 0,
+            "ECDSA generated signature verifies");
+      u8 bad_sig[64]; memcpy(bad_sig, sig, 64); bad_sig[63] ^= 1;
+      CHECK(VerifySig(pub, nullptr, digest, 32, bad_sig, 64, 0) ==
+                0xC000A000u,
+            "ECDSA tampered signature fails");
+      u8 bad_digest[32]; memcpy(bad_digest, digest, 32); bad_digest[0] ^= 1;
+      CHECK(VerifySig(pub, nullptr, bad_digest, 32, sig, 64, 0) ==
+                0xC000A000u,
+            "ECDSA signature over other digest fails");
+      DestroyKey(key); DestroyKey(pub);
+      // ECS2 (ECDSA family magic) private import, d=1.
+      u8 blob[8 + 96] = {};
+      const u32 magic_priv = 0x32534345u;  // ECS2
+      memcpy(blob, &magic_priv, 4);
+      const u32 cb = 32; memcpy(blob + 4, &cb, 4);
+      unhex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c"
+            "296", blob + 8);
+      unhex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf"
+            "51f5", blob + 8 + 32);
+      blob[8 + 96 - 1] = 1;
+      void* priv = nullptr;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPRIVATEBLOB"), &priv, blob,
+                          sizeof(blob), 0) == 0 && priv,
+            "import ECDSA ECS2 private d=1");
+      CHECK(SignHash(priv, nullptr, digest, 32, sig, 64, &res, 0) == 0,
+            "ECDSA imported-private SignHash");
+      u8 g_blob[8 + 64] = {};
+      const u32 magic_pub = 0x31534345u;  // ECS1
+      memcpy(g_blob, &magic_pub, 4); memcpy(g_blob + 4, &cb, 4);
+      memcpy(g_blob + 8, blob + 8, 64);
+      void* g_pub = nullptr;
+      CHECK(ImportKeyPair(alg, nullptr, Wide("ECCPUBLICBLOB"), &g_pub,
+                          g_blob, sizeof(g_blob), 0) == 0 && g_pub,
+            "import ECDSA ECS1 public G");
+      CHECK(VerifySig(g_pub, nullptr, digest, 32, sig, 64, 0) == 0,
+            "ECDSA d=1 signature verifies against G");
+      DestroyKey(priv); DestroyKey(g_pub); CloseAlg(alg, 0);
+    }
+  }
+
   printf("test_crypt: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
