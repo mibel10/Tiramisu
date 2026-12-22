@@ -12,6 +12,7 @@
 // D3DXMatrixPerspectiveFovLH etc. take (out, ...) and write 16 floats.
 #include "bridge_d3dx9.h"
 #include "bridge_d3d9.h"
+#include "bridge_img.h"
 #include "trt.h"
 #include "thunk.h"
 
@@ -558,9 +559,8 @@ void TRT_GUEST_ABI dx_QuatSlerp(vec4 out, const vec4 a, const vec4 b,
 // containers fail visibly.
 struct tex_peek { u32 w, h, bpp; const u8* px; };
 
-// forward (bridge_img.cpp): PNG + DDS -> RGBA8
-typedef struct trt_img { u32 w, h; u8* rgba; } trt_img_;
-int trt_img_parse(const void* data, u32 bytes, trt_img_* out);
+// bridge_img.cpp: PNG + DDS -> RGBA8, plus the BC DDS header parser
+// used for native pass-through below.
 
 // forward: sprite-batch texture-size registry (defined with the sprite)
 constexpr u32 k_sprite_max = 1024;
@@ -610,6 +610,51 @@ static int tex_upload_rgba(u32 w, u32 h, const u8* rgba, void** out_tex) {
   return 0;
 }
 
+// Native BC pass-through for a 2D DDS: create the texture in the
+// file's own format (DXT1-5/ATI1/ATI2 fourcc; DX10 BC1-5 mapped to
+// the fourcc) and upload every mip level's blocks verbatim. The
+// host backend maps ATI1->BC4 / ATI2->BC5 / DXT2->BC2 / DXT4->BC3,
+// so normal maps keep their channels instead of CPU-expanding.
+// Returns false to fall back to the RGBA8 decode path (not BC, cube
+// or volume, SNORM/BC6H/BC7 with no D3DFORMAT, truncated mips, or
+// no host hooks).
+static bool tex_upload_native_bc(const u8* d, u32 bytes, void** out_tex) {
+  trt_dds_bc_info info;
+  if (trt_dds_parse_bc(d, bytes, &info) != 0) return false;
+  if (info.cube || info.volume || info.array_size != 1) return false;
+  const u32 fmt = trt_texfmt_d3d9_block_bytes(info.fourcc)
+                      ? info.fourcc
+                      : trt_texfmt_dxgi_to_d3d9(info.dxgi_format);
+  if (!fmt) return false;
+  const d3d9_hooks* hk = trt_d3d9_hooks_get();
+  if (!hk || !hk->create_tex || !hk->lock || !hk->unlock) return false;
+  // Largest mip count fully present in the file.
+  u32 usable = 0;
+  u64 chain = 0;
+  for (u32 l = 0; l < info.mips; ++l) {
+    chain += trt_texfmt_bc_mip_bytes(info.block_bytes, info.w, info.h, l);
+    if (info.data_offset + chain <= bytes) usable = l + 1;
+    else break;
+  }
+  if (!usable) return false;
+  const d3d9_handle th =
+      hk->create_tex(info.w, info.h, usable, 0, fmt, hk->user);
+  if (th == D3D9_HANDLE_NULL) return false;
+  const u8* src = d + info.data_offset;
+  for (u32 l = 0; l < usable; ++l) {
+    const u64 mip_bytes =
+        trt_texfmt_bc_mip_bytes(info.block_bytes, info.w, info.h, l);
+    void* bits = hk->lock(th, l, 0, (u32)mip_bytes, hk->user);
+    if (!bits) return false;
+    memcpy(bits, src, (size_t)mip_bytes);
+    hk->unlock(th, hk->user);
+    src += mip_bytes;
+  }
+  dx_record_tex_size(th, info.w, info.h);
+  *out_tex = (void*)(uintptr_t)th;
+  return true;
+}
+
 int TRT_GUEST_ABI dx_CreateTextureFromFileInMemory(void* dev,
                                                    const void* data,
                                                    u32 bytes,
@@ -618,8 +663,14 @@ int TRT_GUEST_ABI dx_CreateTextureFromFileInMemory(void* dev,
   if (!data || !bytes || !out_tex) return E_NOTIMPL_DX;
   const u8* d = (const u8*)data;
 
+  // Block-compressed DDS uploads natively (full mip chain, BC4/BC5
+  // normal maps intact); everything else decodes to RGBA8.
+  if (bytes >= 4 && memcmp(d, "DDS ", 4) == 0 &&
+      tex_upload_native_bc(d, bytes, out_tex))
+    return 0;
+
   // PNG + DDS first (the two containers every commercial engine ships)
-  trt_img_ img{};
+  trt_img img{};
   if (bytes >= 8 && (memcmp(d, "\x89PNG", 4) == 0 || memcmp(d, "DDS ", 4) == 0)) {
     const int rc = trt_img_parse(d, bytes, &img);
     if (rc == 0) {
@@ -663,7 +714,7 @@ int TRT_GUEST_ABI dx_CreateTextureFromFileInMemory(void* dev,
   if (!t.w || !t.h || !t.bpp || !t.px) {
     // not BMP/TGA/PNG/DDS: stb fallback inside trt_img_parse covers JPG,
     // GIF, PSD and exotic variants — try it before failing
-    trt_img_ img{};
+    trt_img img{};
     const int rc = trt_img_parse(d, bytes, &img);
     if (rc == 0) {
       const int up = tex_upload_rgba(img.w, img.h, img.rgba, out_tex);

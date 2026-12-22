@@ -178,9 +178,17 @@ inline DXGI_FORMAT map_dxgi_fmt(uint32_t d3dfmt, bool* needs_expand) {
     case 22: return DXGI_FORMAT_B8G8R8X8_UNORM;  // X8R8G8B8
     case 32: return DXGI_FORMAT_R8G8B8A8_UNORM;  // A8B8G8R8
     case 33: return DXGI_FORMAT_R8G8B8A8_UNORM;  // X8B8G8R8
-    case 0x31545844u: return DXGI_FORMAT_BC1_UNORM;  // DXT1
-    case 0x33545844u: return DXGI_FORMAT_BC2_UNORM;  // DXT3
-    case 0x35545844u: return DXGI_FORMAT_BC3_UNORM;  // DXT5
+    // Block-compressed fourccs upload natively: DXT1/3/5 -> BC1/2/3,
+    // DXT2/DXT4 -> BC2/BC3 (same blocks, premultiplied alpha),
+    // ATI1 -> BC4_UNORM, ATI2 -> BC5_UNORM (the normal-map formats
+    // that used to fall into the CPU-expand path and render white).
+    case TRT_FOURCC_DXT1: return DXGI_FORMAT_BC1_UNORM;
+    case TRT_FOURCC_DXT2: return DXGI_FORMAT_BC2_UNORM;
+    case TRT_FOURCC_DXT3: return DXGI_FORMAT_BC2_UNORM;
+    case TRT_FOURCC_DXT4: return DXGI_FORMAT_BC3_UNORM;
+    case TRT_FOURCC_DXT5: return DXGI_FORMAT_BC3_UNORM;
+    case TRT_FOURCC_ATI1: return DXGI_FORMAT_BC4_UNORM;
+    case TRT_FOURCC_ATI2: return DXGI_FORMAT_BC5_UNORM;
     default:
       *needs_expand = true;
       return DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1121,7 +1129,7 @@ inline d3d9_handle w2b_create_tex_common(uint32_t kind, uint32_t w, uint32_t h,
   ti.expand = expand;
   ti.dxgi_fmt = dfmt;
 
-  const bool is_bcn = (fmt == 0x31545844u || fmt == 0x33545844u || fmt == 0x35545844u);
+  const bool is_bcn = trt_texfmt_d3d9_block_bytes(fmt) != 0u;
   UINT bind_flags = D3D11_BIND_SHADER_RESOURCE;
   if (is_depth) bind_flags |= D3D11_BIND_DEPTH_STENCIL;
   else if (ti.is_rt && !is_bcn) bind_flags |= D3D11_BIND_RENDER_TARGET;
@@ -1433,8 +1441,7 @@ inline void* hk_lock(d3d9_handle h, u32 level, u32 offset, u32 bytes, void*) {
     r->lock_level = level;
     const i32 pitch = trt_d3d9_row_pitch(lw, r->fmt);
     uint32_t rows = lh;
-    if (r->fmt == 0x31545844u || r->fmt == 0x33545844u || r->fmt == 0x35545844u)
-      rows = (lh + 3u) / 4u;
+    if (trt_texfmt_d3d9_block_bytes(r->fmt)) rows = (lh + 3u) / 4u;
     r->cpu_data.resize((size_t)pitch * rows);
     return r->cpu_data.data();
   }

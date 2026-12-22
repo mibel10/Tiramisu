@@ -116,11 +116,13 @@ constexpr u32 k_filter_srgb_out = 0x00400000u;
 constexpr u32 k_filter_invalid_bits = 0xff80fff8u;
 
 // D3DFORMAT values used below (d3d9types.h)
-constexpr u32 k_fmt_dxt1 = 0x31545844u;
-constexpr u32 k_fmt_dxt2 = 0x32545844u;
-constexpr u32 k_fmt_dxt3 = 0x33545844u;
-constexpr u32 k_fmt_dxt4 = 0x34545844u;
-constexpr u32 k_fmt_dxt5 = 0x35545844u;
+constexpr u32 k_fmt_dxt1 = TRT_FOURCC_DXT1;
+constexpr u32 k_fmt_dxt2 = TRT_FOURCC_DXT2;
+constexpr u32 k_fmt_dxt3 = TRT_FOURCC_DXT3;
+constexpr u32 k_fmt_dxt4 = TRT_FOURCC_DXT4;
+constexpr u32 k_fmt_dxt5 = TRT_FOURCC_DXT5;
+constexpr u32 k_fmt_ati1 = TRT_FOURCC_ATI1;  // BC4_UNORM
+constexpr u32 k_fmt_ati2 = TRT_FOURCC_ATI2;  // BC5_UNORM
 
 struct rect_i {
   i32 l, t, r, b;
@@ -211,11 +213,16 @@ u32 mip_filter_value(u32 mip_filter, u32* skip_levels) {
 // [0,1], float formats unclamped, signed bump formats (V8U8 family)
 // in [-1,1] on R/G(/B).  Palettes are PALETTEENTRY arrays (R,G,B,flags).
 // ---------------------------------------------------------------------------
-bool is_dxt(u32 fmt) {
-  return fmt == k_fmt_dxt1 || fmt == k_fmt_dxt2 || fmt == k_fmt_dxt3 ||
-         fmt == k_fmt_dxt4 || fmt == k_fmt_dxt5;
+// Any block-compressed D3DFORMAT fourcc: DXT1-5 (BC1/2/3) and
+// ATI1/ATI2 (BC4/BC5). Same-format blits copy these blocks verbatim,
+// which is the native pass-through into the D3D9 backend's BC4/BC5
+// host textures; format conversions decode/encode below.
+bool is_compressed(u32 fmt) {
+  return trt_texfmt_d3d9_block_bytes(fmt) != 0u;
 }
-u32 dxt_block_bytes(u32 fmt) { return fmt == k_fmt_dxt1 ? 8 : 16; }
+u32 compressed_block_bytes(u32 fmt) {
+  return trt_texfmt_d3d9_block_bytes(fmt);
+}
 u32 format_bpp(u32 fmt) {  // 0 = compressed or unsupported
   switch (fmt) {
     case 27: case 28: case 41: case 50: case 52: return 1;
@@ -231,9 +238,10 @@ u32 format_bpp(u32 fmt) {  // 0 = compressed or unsupported
     default: return 0;
   }
 }
-bool format_known(u32 fmt) { return is_dxt(fmt) || format_bpp(fmt) != 0; }
+bool format_known(u32 fmt) { return is_compressed(fmt) || format_bpp(fmt) != 0; }
 bool format_has_alpha(u32 fmt) {
   switch (fmt) {
+    case k_fmt_ati1: case k_fmt_ati2:  // BC4/BC5 carry no alpha
     case 20: case 22: case 23: case 24: case 27: case 30: case 33:
     case 34: case 41: case 50: case 60: case 61: case 62: case 64:
     case 81: case 111: case 112: case 114: case 115:
@@ -244,7 +252,7 @@ bool format_has_alpha(u32 fmt) {
 }
 bool format_is_index(u32 fmt) { return fmt == 40 || fmt == 41; }
 u32 format_row_bytes(u32 fmt, u32 w) {
-  if (is_dxt(fmt)) return ((w + 3) / 4) * dxt_block_bytes(fmt);
+  if (is_compressed(fmt)) return ((w + 3) / 4) * compressed_block_bytes(fmt);
   return w * format_bpp(fmt);
 }
 
@@ -610,13 +618,82 @@ bool write_texel(u32 fmt, u8* p, const u8* palette, const float c[4]) {
   }
 }
 
-// ---- DXT1-5 (BC1/2/3) blocks ----
+// ---- BC blocks: DXT1-5 (BC1/2/3) and ATI1/ATI2 (BC4/BC5) ----
+// BC4/BC5 texels use the hardware channel layout (R,0,0,1) /
+// (R,G,0,1) so a conversion and a native sample agree.
 void bc_color(u16 v, float c[3]) {
   c[0] = ((v >> 11) & 31u) / 31.0f;
   c[1] = ((v >> 5) & 63u) / 63.0f;
   c[2] = (v & 31u) / 31.0f;
 }
-void decode_dxt_block(u32 fmt, const u8* b, float out[16][4]) {
+// One 8-byte BC channel block -> 16 values in [0,1] (BC4, each half
+// of BC5, BC3 alpha).
+void decode_bc_channel(const u8* b, float out[16]) {
+  float lut[8];
+  lut[0] = b[0] / 255.0f;
+  lut[1] = b[1] / 255.0f;
+  if (b[0] > b[1]) {
+    for (int i = 1; i <= 6; ++i) lut[1 + i] = ((7 - i) * lut[0] + i * lut[1]) / 7.0f;
+  } else {
+    for (int i = 1; i <= 4; ++i) lut[1 + i] = ((5 - i) * lut[0] + i * lut[1]) / 5.0f;
+    lut[6] = 0.0f;
+    lut[7] = 1.0f;
+  }
+  u64 bits = 0;
+  for (int i = 0; i < 6; ++i) bits |= (u64)b[2 + i] << (8 * i);
+  for (int i = 0; i < 16; ++i) out[i] = lut[(bits >> (3 * i)) & 7u];
+}
+void encode_bc_channel(const float in[16], u8* b) {
+  float lo = in[0], hi = in[0];
+  for (int i = 1; i < 16; ++i) {
+    lo = in[i] < lo ? in[i] : lo;
+    hi = in[i] > hi ? in[i] : hi;
+  }
+  // a0 > a1 selects the 8-step interpolation (no forced 0/1 entries).
+  b[0] = (u8)quant(hi, 255);
+  b[1] = (u8)quant(lo, 255);
+  if (b[0] == b[1]) {
+    memset(b + 2, 0, 6);
+    return;
+  }
+  if (b[0] < b[1]) {
+    const u8 t = b[0];
+    b[0] = b[1];
+    b[1] = t;
+  }
+  float lut[8];
+  lut[0] = b[0] / 255.0f;
+  lut[1] = b[1] / 255.0f;
+  for (int i = 1; i <= 6; ++i) lut[1 + i] = ((7 - i) * lut[0] + i * lut[1]) / 7.0f;
+  u64 bits = 0;
+  for (int i = 0; i < 16; ++i) {
+    int best = 0;
+    float best_err = 1e30f;
+    for (int k = 0; k < 8; ++k) {
+      const float e = fabsf(in[i] - lut[k]);
+      if (e < best_err) {
+        best_err = e;
+        best = k;
+      }
+    }
+    bits |= (u64)best << (3 * i);
+  }
+  for (int i = 0; i < 6; ++i) b[2 + i] = (u8)(bits >> (8 * i));
+}
+
+void decode_bc_block(u32 fmt, const u8* b, float out[16][4]) {
+  if (fmt == k_fmt_ati1 || fmt == k_fmt_ati2) {
+    float r[16], g[16] = {0};
+    decode_bc_channel(b, r);
+    if (fmt == k_fmt_ati2) decode_bc_channel(b + 8, g);
+    for (int i = 0; i < 16; ++i) {
+      out[i][0] = r[i];
+      out[i][1] = g[i];
+      out[i][2] = 0.0f;
+      out[i][3] = 1.0f;
+    }
+    return;
+  }
   const u8* color = b + (fmt == k_fmt_dxt1 ? 0 : 8);
   const u16 e0 = rd16(color), e1 = rd16(color + 2);
   float pal[4][4];
@@ -668,7 +745,17 @@ u16 bc_pack565(const float c[3]) {
   return (u16)((quant(c[0], 31) << 11) | (quant(c[1], 63) << 5) |
                quant(c[2], 31));
 }
-void encode_dxt_block(u32 fmt, const float in[16][4], u8* b) {
+void encode_bc_block(u32 fmt, const float in[16][4], u8* b) {
+  if (fmt == k_fmt_ati1 || fmt == k_fmt_ati2) {
+    float r[16], g[16];
+    for (int i = 0; i < 16; ++i) {
+      r[i] = clampf(in[i][0], 0.0f, 1.0f);
+      g[i] = clampf(in[i][1], 0.0f, 1.0f);
+    }
+    encode_bc_channel(r, b);
+    if (fmt == k_fmt_ati2) encode_bc_channel(g, b + 8);
+    return;
+  }
   float px[16][4];
   memcpy(px, in, sizeof(px));
   if (fmt == k_fmt_dxt2 || fmt == k_fmt_dxt4)
@@ -691,7 +778,7 @@ void encode_dxt_block(u32 fmt, const float in[16][4], u8* b) {
     }
   }
   if (!any) {
-    memset(b, 0, dxt_block_bytes(fmt));
+    memset(b, 0, compressed_block_bytes(fmt));
     if (fmt == k_fmt_dxt1) wr32(b + 4, 0xffffffffu);
     return;
   }
@@ -789,11 +876,11 @@ struct pix_view {
 void view_read(const pix_view& v, u32 x, u32 y, u32 z, float out[4]) {
   const u32 ax = v.ox + x, ay = v.oy + y;
   u8* slice = v.data + v.slice_pitch * (i64)(v.oz + z);
-  if (is_dxt(v.fmt)) {
+  if (is_compressed(v.fmt)) {
     const u8* block = slice + v.row_pitch * (i64)(ay / 4) +
-                      (i64)(ax / 4) * dxt_block_bytes(v.fmt);
+                      (i64)(ax / 4) * compressed_block_bytes(v.fmt);
     float px[16][4];
-    decode_dxt_block(v.fmt, block, px);
+    decode_bc_block(v.fmt, block, px);
     memcpy(out, px[(ay % 4) * 4 + (ax % 4)], sizeof(float) * 4);
     return;
   }
@@ -907,22 +994,22 @@ int blit_pixels(const pix_view& src, const pix_view& dst, u32 filter_flags,
   const bool srgb_out = (filter_flags & k_filter_srgb_out) &&
                         !(filter_flags & k_filter_srgb_in);
   const bool block_aligned =
-      !is_dxt(src.fmt) || ((src.ox % 4) == 0 && (src.oy % 4) == 0 &&
+      !is_compressed(src.fmt) || ((src.ox % 4) == 0 && (src.oy % 4) == 0 &&
                            (dst.ox % 4) == 0 && (dst.oy % 4) == 0);
   if (src.fmt == dst.fmt && src.w == dst.w && src.h == dst.h &&
       src.d == dst.d && !color_key && !srgb_in && !srgb_out &&
       block_aligned && src.palette == dst.palette) {
-    const u32 rows = is_dxt(src.fmt) ? (src.h + 3) / 4 : src.h;
+    const u32 rows = is_compressed(src.fmt) ? (src.h + 3) / 4 : src.h;
     const u32 row_bytes = format_row_bytes(src.fmt, src.w);
     for (u32 z = 0; z < src.d; ++z) {
       for (u32 y = 0; y < rows; ++y) {
-        const u32 sy = is_dxt(src.fmt) ? src.oy / 4 + y : src.oy + y;
-        const u32 dy = is_dxt(dst.fmt) ? dst.oy / 4 + y : dst.oy + y;
-        const i64 sx = is_dxt(src.fmt)
-                           ? (i64)(src.ox / 4) * dxt_block_bytes(src.fmt)
+        const u32 sy = is_compressed(src.fmt) ? src.oy / 4 + y : src.oy + y;
+        const u32 dy = is_compressed(dst.fmt) ? dst.oy / 4 + y : dst.oy + y;
+        const i64 sx = is_compressed(src.fmt)
+                           ? (i64)(src.ox / 4) * compressed_block_bytes(src.fmt)
                            : (i64)src.ox * format_bpp(src.fmt);
-        const i64 dx = is_dxt(dst.fmt)
-                           ? (i64)(dst.ox / 4) * dxt_block_bytes(dst.fmt)
+        const i64 dx = is_compressed(dst.fmt)
+                           ? (i64)(dst.ox / 4) * compressed_block_bytes(dst.fmt)
                            : (i64)dst.ox * format_bpp(dst.fmt);
         memcpy(dst.data + dst.slice_pitch * (i64)(dst.oz + z) +
                    dst.row_pitch * (i64)dy + dx,
@@ -971,7 +1058,7 @@ int blit_pixels(const pix_view& src, const pix_view& dst, u32 filter_flags,
   const u32 ew = filter == k_filter_none ? (src.w < dst.w ? src.w : dst.w) : dst.w;
   const u32 eh = filter == k_filter_none ? (src.h < dst.h ? src.h : dst.h) : dst.h;
   const u32 ed = filter == k_filter_none ? (src.d < dst.d ? src.d : dst.d) : dst.d;
-  if (!is_dxt(dst.fmt)) {
+  if (!is_compressed(dst.fmt)) {
     for (u32 z = 0; z < ed; ++z)
       for (u32 y = 0; y < eh; ++y)
         for (u32 x = 0; x < ew; ++x) {
@@ -990,9 +1077,9 @@ int blit_pixels(const pix_view& src, const pix_view& dst, u32 filter_flags,
       for (u32 bx = bx0; bx < bx1; ++bx) {
         u8* block = dst.data + dst.slice_pitch * (i64)(dst.oz + z) +
                     dst.row_pitch * (i64)by +
-                    (i64)bx * dxt_block_bytes(dst.fmt);
+                    (i64)bx * compressed_block_bytes(dst.fmt);
         float px[16][4];
-        decode_dxt_block(dst.fmt, block, px);
+        decode_bc_block(dst.fmt, block, px);
         for (u32 j = 0; j < 4; ++j) {
           for (u32 i = 0; i < 4; ++i) {
             const u32 ax = bx * 4 + i, ay = by * 4 + j;
@@ -1001,7 +1088,7 @@ int blit_pixels(const pix_view& src, const pix_view& dst, u32 filter_flags,
               sample(ax - dst.ox, ay - dst.oy, z, px[j * 4 + i]);
           }
         }
-        encode_dxt_block(dst.fmt, px, block);
+        encode_bc_block(dst.fmt, px, block);
       }
     }
   }
@@ -1112,9 +1199,14 @@ int decode_dds(const u8* d, u32 bytes, decoded_image* img) {
       case 56: fmt = 81; break;    // R16_UNORM
       case 61: fmt = 50; break;    // R8_UNORM
       case 65: fmt = 28; break;    // A8_UNORM
-      case 71: case 72: fmt = k_fmt_dxt1; break;
-      case 74: case 75: fmt = k_fmt_dxt3; break;
-      case 77: case 78: fmt = k_fmt_dxt5; break;
+      case 70: case 71: case 72: fmt = k_fmt_dxt1; break;
+      case 73: case 74: case 75: fmt = k_fmt_dxt3; break;
+      case 76: case 77: case 78: fmt = k_fmt_dxt5; break;
+      case 79: case 80: fmt = k_fmt_ati1; break;  // BC4 typeless/UNORM
+      case 82: case 83: fmt = k_fmt_ati2; break;  // BC5 typeless/UNORM
+      // 81/84 (BC4/BC5 SNORM) and 94-99 (BC6H/BC7) have no D3DFORMAT
+      // equivalent and fall through to E_NOTIMPL below; the D3DX10/11
+      // lane passes those through natively.
       case 85: fmt = 23; break;    // B5G6R5_UNORM
       case 86: fmt = 25; break;    // B5G5R5A1_UNORM
       case 87: case 91: fmt = 21; break;  // B8G8R8A8_UNORM(_SRGB)
@@ -1123,7 +1215,7 @@ int decode_dds(const u8* d, u32 bytes, decoded_image* img) {
       default: return k_e_notimpl;
     }
   } else if (pf_flags & 0x4u) {  // DDPF_FOURCC
-    if (is_dxt(fourcc))
+    if (is_compressed(fourcc))
       fmt = fourcc;
     else if (fourcc == 34 || fourcc == 36 || fourcc == 64 || fourcc == 110 ||
              (fourcc >= 111 && fourcc <= 116))
@@ -1175,10 +1267,10 @@ int decode_dds(const u8* d, u32 bytes, decoded_image* img) {
       s.h = mip_dim(img->h, m);
       s.d = volume ? mip_dim(img->depth, m) : 1;
       s.row_pitch = format_row_bytes(fmt, s.w);
-      if (m == 0 && (header_flags & 0x8u) && !is_dxt(fmt) &&
+      if (m == 0 && (header_flags & 0x8u) && !is_compressed(fmt) &&
           pitch_or_linear >= s.row_pitch)
         s.row_pitch = pitch_or_linear;  // DDSD_PITCH
-      const u32 rows = is_dxt(fmt) ? (s.h + 3) / 4 : s.h;
+      const u32 rows = is_compressed(fmt) ? (s.h + 3) / 4 : s.h;
       s.slice_pitch = s.row_pitch * rows;
       const u64 size = (u64)s.slice_pitch * s.d;
       if (at + size > bytes) return k_d3dxerr_invaliddata;
@@ -1687,7 +1779,7 @@ int encode_image(const pix_view& v, u32 file_format, bool volume,
     auto name_format = [&]() {
       pf_flags = fourcc = bits = 0;
       masks[0] = masks[1] = masks[2] = masks[3] = 0;
-      if (is_dxt(fmt) || fmt == 34 || fmt == 36 || fmt == 64 || fmt == 110 ||
+      if (is_compressed(fmt) || fmt == 34 || fmt == 36 || fmt == 64 || fmt == 110 ||
           (fmt >= 111 && fmt <= 116)) {
         pf_flags = 0x4u;
         fourcc = fmt;
@@ -1730,16 +1822,16 @@ int encode_image(const pix_view& v, u32 file_format, bool volume,
     }
     const u32 depth = volume ? v.d : 1;
     const u32 row = format_row_bytes(fmt, v.w);
-    const u32 rows = is_dxt(fmt) ? (v.h + 3) / 4 : v.h;
+    const u32 rows = is_compressed(fmt) ? (v.h + 3) / 4 : v.h;
     u8 hdr[128] = {};
     memcpy(hdr, "DDS ", 4);
     wr32(hdr + 4, 124);
     wr32(hdr + 8, 0x1u | 0x2u | 0x4u | 0x1000u |
-                      (is_dxt(fmt) ? 0x80000u : 0x8u) |
+                      (is_compressed(fmt) ? 0x80000u : 0x8u) |
                       (volume && depth > 1 ? 0x800000u : 0u));
     wr32(hdr + 12, v.h);
     wr32(hdr + 16, v.w);
-    wr32(hdr + 20, is_dxt(fmt) ? row * rows : row);
+    wr32(hdr + 20, is_compressed(fmt) ? row * rows : row);
     wr32(hdr + 24, volume ? depth : 0);
     wr32(hdr + 28, 1);
     wr32(hdr + 76, 32);
@@ -2169,7 +2261,7 @@ int create_cube_from_memory(void* dev, const u8* data, u32 bytes,
       if (img.cube && !img.face_present[f]) {
         // A face the file does not carry stays transparent black.
         memset(lr.bits, 0, (size_t)(lr.pitch > 0 ? lr.pitch : 0) *
-                                (is_dxt(desc.format) ? (desc.height + 3) / 4
+                                (is_compressed(desc.format) ? (desc.height + 3) / 4
                                                      : desc.height));
         hr = k_ok;
       } else {
@@ -3077,7 +3169,7 @@ int TRT_GUEST_ABI dx_ComputeNormalMap(void* texture, void* src_texture,
         slot<int (TRT_GUEST_ABI*)(void*, u32, surface_desc*)>(src_texture, 17)(
             src_texture, slevel, &sdesc) != k_ok)
       return k_d3derr_invalidcall;
-    if (is_dxt(ddesc.format) || !format_known(ddesc.format) ||
+    if (is_compressed(ddesc.format) || !format_known(ddesc.format) ||
         !format_known(sdesc.format))
       return k_e_notimpl;
     locked_rect slr{}, dlr{};
@@ -3720,7 +3812,7 @@ int TRT_GUEST_ABI dx_SHProjectCubeMap(u32 order, void* texture, float* red,
       texture, 0, &desc);
   if (hr != k_ok) return hr;
   if (!format_known(desc.format) || format_is_index(desc.format) ||
-      is_dxt(desc.format))
+      is_compressed(desc.format))
     return k_d3derr_invalidcall;
   std::vector<float> temp(order_square);
   const float B = -1.0f + 1.0f / (float)desc.width;

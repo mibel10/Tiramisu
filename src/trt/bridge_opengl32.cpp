@@ -9,6 +9,8 @@
 #include "thunk.h"
 
 #include <algorithm>
+#include <atomic>
+#include <initializer_list>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,6 +35,19 @@ namespace {
 static std::mutex g_gl_mu;
 static trt_gl_hooks g_gl_hooks = {};
 static bool g_gl_hooks_set = false;
+// Host BC-format support (trt_gl_hooks.tex_fmt_caps), read lock-free
+// by the extension/format queries. Zero until the host binds: RGTC,
+// BPTC and sRGB S3TC are then honestly unsupported.
+static std::atomic<u32> g_gl_tex_caps{0};
+
+static bool gl_bc_fmt_supported(u32 trt_fmt) {
+  if (trt_fmt == TRT_GL_TEX_BC1 || trt_fmt == TRT_GL_TEX_BC2 ||
+      trt_fmt == TRT_GL_TEX_BC3)
+    return true;  // baseline S3TC, as before
+  if (!trt_gl_tex_fmt_block_bytes(trt_fmt)) return false;
+  return (g_gl_tex_caps.load(std::memory_order_relaxed) &
+          (1u << trt_fmt)) != 0u;
+}
 
 static void opengl_log(const char* msg) {
   trt_core_log(msg);
@@ -171,10 +186,8 @@ static constexpr u32 GL_TEXTURE_1D_V = 0x0DE0;
 [[maybe_unused]] static constexpr u32 GL_DEPTH24_STENCIL8_V = 0x88F0;
 [[maybe_unused]] static constexpr u32 GL_DEPTH_COMPONENT24_V = 0x81A6;
 [[maybe_unused]] static constexpr u32 GL_DEPTH_COMPONENT32F_V = 0x8CAC;
-[[maybe_unused]] static constexpr u32 GL_COMPRESSED_RGB_S3TC_DXT1_V = 0x83F0;
-[[maybe_unused]] static constexpr u32 GL_COMPRESSED_RGBA_S3TC_DXT1_V = 0x83F1;
-[[maybe_unused]] static constexpr u32 GL_COMPRESSED_RGBA_S3TC_DXT3_V = 0x83F2;
-[[maybe_unused]] static constexpr u32 GL_COMPRESSED_RGBA_S3TC_DXT5_V = 0x83F3;
+// Compressed internal-format values live in texture_formats.h
+// (S3TC / RGTC / BPTC -> DXGI table shared with DDS and D3D9).
 
 [[maybe_unused]] static constexpr u32 GL_TEXTURE_MAG_FILTER_V = 0x2800;
 [[maybe_unused]] static constexpr u32 GL_TEXTURE_MIN_FILTER_V = 0x2801;
@@ -345,11 +358,57 @@ static const char* k_gl_exts[] = {
     "GL_KHR_debug",
 };
 
+static std::vector<const char*> gl_ext_list() {
+  std::vector<const char*> exts(k_gl_exts,
+                                k_gl_exts + sizeof(k_gl_exts) /
+                                                sizeof(k_gl_exts[0]));
+  auto all = [](std::initializer_list<u32> fmts) {
+    for (u32 f : fmts)
+      if (!gl_bc_fmt_supported(f)) return false;
+    return true;
+  };
+  if (all({TRT_GL_TEX_BC1_SRGB, TRT_GL_TEX_BC2_SRGB, TRT_GL_TEX_BC3_SRGB}))
+    exts.push_back("GL_EXT_texture_sRGB");
+  if (all({TRT_GL_TEX_BC4, TRT_GL_TEX_BC4_SNORM, TRT_GL_TEX_BC5,
+           TRT_GL_TEX_BC5_SNORM}))
+    exts.push_back("GL_ARB_texture_compression_rgtc");
+  if (all({TRT_GL_TEX_BC6H_UF16, TRT_GL_TEX_BC6H_SF16, TRT_GL_TEX_BC7,
+           TRT_GL_TEX_BC7_SRGB}))
+    exts.push_back("GL_ARB_texture_compression_bptc");
+  return exts;
+}
+
+// GL compressed internal formats a title may use right now, for
+// GL_NUM_COMPRESSED_TEXTURE_FORMATS / GL_COMPRESSED_TEXTURE_FORMATS.
+static std::vector<u32> gl_compressed_formats() {
+  std::vector<u32> fmts = {TRT_GL_COMPRESSED_RGB_S3TC_DXT1,
+                           TRT_GL_COMPRESSED_RGBA_S3TC_DXT1,
+                           TRT_GL_COMPRESSED_RGBA_S3TC_DXT3,
+                           TRT_GL_COMPRESSED_RGBA_S3TC_DXT5};
+  const struct { u32 gl; u32 trt; } gated[] = {
+      {TRT_GL_COMPRESSED_SRGB_S3TC_DXT1, TRT_GL_TEX_BC1_SRGB},
+      {TRT_GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1, TRT_GL_TEX_BC1_SRGB},
+      {TRT_GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3, TRT_GL_TEX_BC2_SRGB},
+      {TRT_GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5, TRT_GL_TEX_BC3_SRGB},
+      {TRT_GL_COMPRESSED_RED_RGTC1, TRT_GL_TEX_BC4},
+      {TRT_GL_COMPRESSED_SIGNED_RED_RGTC1, TRT_GL_TEX_BC4_SNORM},
+      {TRT_GL_COMPRESSED_RG_RGTC2, TRT_GL_TEX_BC5},
+      {TRT_GL_COMPRESSED_SIGNED_RG_RGTC2, TRT_GL_TEX_BC5_SNORM},
+      {TRT_GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, TRT_GL_TEX_BC6H_UF16},
+      {TRT_GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, TRT_GL_TEX_BC6H_SF16},
+      {TRT_GL_COMPRESSED_RGBA_BPTC_UNORM, TRT_GL_TEX_BC7},
+      {TRT_GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, TRT_GL_TEX_BC7_SRGB},
+  };
+  for (const auto& g : gated)
+    if (gl_bc_fmt_supported(g.trt)) fmts.push_back(g.gl);
+  return fmts;
+}
+
 static std::string build_ext_string() {
   std::string s;
-  for (size_t i = 0; i < sizeof(k_gl_exts) / sizeof(k_gl_exts[0]); ++i) {
-    if (i) s.push_back(' ');
-    s += k_gl_exts[i];
+  for (const char* ext : gl_ext_list()) {
+    if (!s.empty()) s.push_back(' ');
+    s += ext;
   }
   return s;
 }
@@ -450,6 +509,7 @@ struct gl_tex_obj {
   bool alive = false;
   u32 target = TRT_GL_TARGET_2D;
   u32 fmt = TRT_GL_TEX_RGBA8;
+  u32 gl_internal_fmt = 0;  // as passed by the guest, for level queries
   u32 w = 0, h = 0, depth = 1;
   u32 mip_levels = 1;
   u32 min_filter = GL_NEAREST_MIPMAP_LINEAR_V;
@@ -868,12 +928,18 @@ static u32 bound_tex_for_target(wgl_ctx* c, u32 target, u32 unit) {
   return c->bound_tex_2d[unit];
 }
 
+// TRT_GL_TEX_INVALID for compressed formats the host cannot sample
+// (RGTC/BPTC without caps, ASTC/ETC/EAC/PVRTC/ATC always): callers
+// answer GL_INVALID_ENUM instead of uploading compressed bytes as
+// if they were uncompressed pixels.
 static u32 gl_fmt_to_trt(u32 internal_fmt, u32 fmt, u32 type) {
+  if (const u32 dxgi = trt_texfmt_gl_to_dxgi(internal_fmt)) {
+    const u32 trt = trt_gl_dxgi_to_tex_fmt(dxgi);
+    return gl_bc_fmt_supported(trt) ? trt : TRT_GL_TEX_INVALID;
+  }
+  if (trt_texfmt_gl_is_unsupported_compressed(internal_fmt))
+    return TRT_GL_TEX_INVALID;
   switch (internal_fmt) {
-    case GL_COMPRESSED_RGB_S3TC_DXT1_V:
-    case GL_COMPRESSED_RGBA_S3TC_DXT1_V: return TRT_GL_TEX_BC1;
-    case GL_COMPRESSED_RGBA_S3TC_DXT3_V: return TRT_GL_TEX_BC2;
-    case GL_COMPRESSED_RGBA_S3TC_DXT5_V: return TRT_GL_TEX_BC3;
     case GL_SRGB8_V:
     case GL_SRGB8_ALPHA8_V: return TRT_GL_TEX_SRGBA8;
     case GL_RGBA16F_V: return TRT_GL_TEX_RGBA16F;
@@ -1984,8 +2050,8 @@ const u8* TRT_GUEST_ABI trt_glGetString(u32 name) {
 
 const u8* TRT_GUEST_ABI trt_glGetStringi(u32 name, u32 index) {
   if (name == GL_EXTENSIONS_V) {
-    const u32 n = (u32)(sizeof(k_gl_exts) / sizeof(k_gl_exts[0]));
-    if (index < n) return (const u8*)k_gl_exts[index];
+    const auto exts = gl_ext_list();
+    if (index < exts.size()) return (const u8*)exts[index];
   }
   return nullptr;
 }
@@ -1994,7 +2060,7 @@ static int gl_scalar_integer(wgl_ctx* c, u32 pname) {
   switch (pname) {
     case GL_MAJOR_VERSION_V: return 4;
     case GL_MINOR_VERSION_V: return 3;
-    case GL_NUM_EXTENSIONS_V: return (int)(sizeof(k_gl_exts) / sizeof(k_gl_exts[0]));
+    case GL_NUM_EXTENSIONS_V: return (int)gl_ext_list().size();
     case GL_MAX_TEXTURE_SIZE_V: return 16384;
     case GL_MAX_TEXTURE_IMAGE_UNITS_V: return 16;
     case GL_MAX_VERTEX_ATTRIBS_V: return 16;
@@ -2054,6 +2120,15 @@ template<typename T> static void gl_query_state(u32 pname, T* data) {
       case GL_FOG_START_V: *data=gl_query_convert<T>(c->fog_start); return;
       case GL_FOG_END_V: *data=gl_query_convert<T>(c->fog_end); return;
       case GL_FOG_DENSITY_V: *data=gl_query_convert<T>(c->fog_density); return;
+      case 0x86A2:  // GL_NUM_COMPRESSED_TEXTURE_FORMATS
+        *data = gl_query_convert<T>((double)gl_compressed_formats().size());
+        return;
+      case 0x86A3: {  // GL_COMPRESSED_TEXTURE_FORMATS
+        const auto fmts = gl_compressed_formats();
+        for (size_t i = 0; i < fmts.size(); ++i)
+          data[i] = gl_query_convert<T>((double)fmts[i]);
+        return;
+      }
       case GL_VIEWPORT_V: copy(c->rs.vp); return;
       case GL_SCISSOR_BOX_V: copy(c->rs.sc); return;
       case 0x0ba6: copy(c->mv_stack.back().m); return; // GL_MODELVIEW_MATRIX
@@ -3238,7 +3313,8 @@ void TRT_GUEST_ABI trt_glBindTexture(u32 target, u32 texture) {
 
 static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer,
                            u32 internal_fmt, int w, int h, int depth, u32 fmt,
-                           u32 type, const void* pixels, bool is_sub, int xoff, int yoff) {
+                           u32 type, const void* pixels, bool is_sub, int xoff,
+                           int yoff, i64 img_size = -1) {
   gl_tex_obj& tx = c->share->texs[tid];
   tx.alive = true;
   if (target >= GL_TEXTURE_CUBE_MAP_POS_X && target <= GL_TEXTURE_CUBE_MAP_NEG_Z) {
@@ -3251,11 +3327,31 @@ static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer
   } else {
     tx.target = TRT_GL_TARGET_2D;
   }
-  if (!is_sub && level == 0) {
-    tx.fmt = gl_fmt_to_trt(internal_fmt, fmt, type);
-    tx.w = (u32)std::max(1, w);
-    tx.h = (u32)std::max(1, h);
-    tx.depth = (u32)std::max(1, depth);
+  if (!is_sub) {
+    const u32 want = gl_fmt_to_trt(internal_fmt, fmt, type);
+    if (want == TRT_GL_TEX_INVALID) {
+      set_gl_err(c, GL_INVALID_ENUM_V);
+      return;
+    }
+    if (level == 0) {
+      tx.fmt = want;
+      tx.gl_internal_fmt = internal_fmt;
+      tx.w = (u32)std::max(1, w);
+      tx.h = (u32)std::max(1, h);
+      tx.depth = (u32)std::max(1, depth);
+    } else if (trt_gl_tex_fmt_block_bytes(want)) {
+      // Mip levels may arrive before/without a level-0 definition;
+      // the compressed format still has to stick to the texture.
+      tx.fmt = want;
+      tx.gl_internal_fmt = internal_fmt;
+    }
+  } else if (internal_fmt != 0) {
+    // Compressed sub-image: the format must be the texture's own.
+    const u32 want = gl_fmt_to_trt(internal_fmt, fmt, type);
+    if (want == TRT_GL_TEX_INVALID || want != tx.fmt) {
+      set_gl_err(c, GL_INVALID_OPERATION_V);
+      return;
+    }
   }
   const u8* raw_ptr = (const u8*)pixels;
   size_t pbo_avail = SIZE_MAX;
@@ -3284,11 +3380,9 @@ static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer
   if (raw_ptr && pbo_avail != SIZE_MAX) {
     // Make sure the unpack PBO holds every byte the upload will read.
     u64 need = 0;
-    const bool compressed = tx.fmt == TRT_GL_TEX_BC1 || tx.fmt == TRT_GL_TEX_BC2 ||
-                            tx.fmt == TRT_GL_TEX_BC3;
-    if (compressed) {
-      const u64 bx = (u64)((w + 3) / 4), by = (u64)((h + 3) / 4);
-      need = bx * by * (tx.fmt == TRT_GL_TEX_BC1 ? 8u : 16u);
+    const u32 bc_bb = trt_gl_tex_fmt_block_bytes(tx.fmt);
+    if (bc_bb) {
+      need = trt_texfmt_bc_mip_bytes(bc_bb, (u32)w, (u32)h, 0);
     } else if (tx.fmt == TRT_GL_TEX_RGBA16F) {
       need = (u64)w * (u64)h * 8u;
     } else if (tx.fmt == TRT_GL_TEX_RGBA32F) {
@@ -3320,21 +3414,35 @@ static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer
       return;
     }
   }
+  const u32 bc_bb = trt_gl_tex_fmt_block_bytes(tx.fmt);
+  if (bc_bb && img_size >= 0 &&
+      (u64)img_size <
+          trt_texfmt_bc_mip_bytes(bc_bb, (u32)std::max(0, w),
+                                  (u32)std::max(0, h), 0)) {
+    // imageSize smaller than the block data: reading the rest would
+    // walk off the guest buffer.
+    set_gl_err(c, GL_INVALID_VALUE_V);
+    return;
+  }
+  bool upload_subrect = false;
   if (raw_ptr) {
-    if (tx.fmt == TRT_GL_TEX_BC1 || tx.fmt == TRT_GL_TEX_BC2 || tx.fmt == TRT_GL_TEX_BC3) {
-      u32 bx = (u32)((w + 3) / 4), by = (u32)((h + 3) / 4);
-      u32 bsz = (tx.fmt == TRT_GL_TEX_BC1) ? 8u : 16u;
-      upload_bytes = bx * by * bsz;
+    if (bc_bb) {
+      upload_bytes =
+          (u32)trt_texfmt_bc_mip_bytes(bc_bb, (u32)w, (u32)h, 0);
       upload_ptr = raw_ptr;
+      upload_subrect = is_sub;
     } else if (tx.fmt == TRT_GL_TEX_RGBA16F) {
       upload_bytes = (u32)w * (u32)h * 8u;
       upload_ptr = raw_ptr;
+      upload_subrect = is_sub;
     } else if (tx.fmt == TRT_GL_TEX_RGBA32F) {
       upload_bytes = (u32)w * (u32)h * 16u;
       upload_ptr = raw_ptr;
+      upload_subrect = is_sub;
     } else if (tx.fmt == TRT_GL_TEX_R32F || tx.fmt == TRT_GL_TEX_D24S8) {
       upload_bytes = (u32)w * (u32)h * 4u;
       upload_ptr = raw_ptr;
+      upload_subrect = is_sub;
     } else {
       convert_pixels_to_tex8(raw_ptr, w, h, fmt, type, c->unpack_row_len,
                              c->unpack_skip_rows, c->unpack_skip_pixels,
@@ -3357,6 +3465,7 @@ static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer
         if (!is_sub && level == 0) tx.level0_rgba = c->scratch_tex;
         upload_ptr = c->scratch_tex.data();
         upload_bytes = (u32)c->scratch_tex.size();
+        upload_subrect = is_sub;
       }
     }
   }
@@ -3368,6 +3477,12 @@ static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer
   desc.min_filter = tx.min_filter; desc.mag_filter = tx.mag_filter;
   desc.wrap_s = tx.wrap_s; desc.wrap_t = tx.wrap_t; desc.wrap_r = tx.wrap_r;
   desc.compare_mode = tx.compare_mode;
+  if (upload_subrect) {
+    desc.upload_x = (u32)std::max(0, xoff);
+    desc.upload_y = (u32)std::max(0, yoff);
+    desc.upload_w = (u32)std::max(0, w);
+    desc.upload_h = (u32)std::max(0, h);
+  }
   if (g_gl_hooks_set && g_gl_hooks.sync_texture) {
     g_gl_hooks.sync_texture(tid, &desc, upload_ptr, upload_bytes,
                             (u32)std::max(0, level), (u32)std::max(0, layer),
@@ -3395,8 +3510,8 @@ void TRT_GUEST_ABI trt_glTexSubImage2D(u32 target, int level, int xoff, int yoff
   if (!c) return;
   u32 tid = bound_tex_for_target(c, target, c->active_tex_unit);
   if (!tid) return;
-  upload_tex_sub(c, tid, target, level, 0, GL_RGBA8_V, w, h, 1, fmt, type,
-                 pixels, true, xoff, yoff);
+  upload_tex_sub(c, tid, target, level, 0, 0, w, h, 1, fmt, type, pixels,
+                 true, xoff, yoff);
 }
 void TRT_GUEST_ABI trt_glTexSubImage1D(u32 target, int level, int xoff, int w,
                                        u32 fmt, u32 type, const void* pixels) {
@@ -3422,14 +3537,25 @@ void TRT_GUEST_ABI trt_glTexStorage2D(u32 target, int levels, u32 internalfmt,
 void TRT_GUEST_ABI trt_glCompressedTexImage2D(u32 target, int level, u32 internalfmt,
                                               int w, int h, int, int img_size,
                                               const void* data) {
-  (void)img_size;
   std::lock_guard<std::mutex> lk(g_gl_mu);
   wgl_ctx* c = cur_ctx();
   if (!c) return;
   u32 tid = bound_tex_for_target(c, target, c->active_tex_unit);
   if (!tid) return;
   upload_tex_sub(c, tid, target, level, 0, internalfmt, w, h, 1, GL_RGBA_V,
-                 GL_UNSIGNED_BYTE_V, data, false, 0, 0);
+                 GL_UNSIGNED_BYTE_V, data, false, 0, 0, img_size);
+}
+void TRT_GUEST_ABI trt_glCompressedTexSubImage2D(u32 target, int level, int xoff,
+                                                 int yoff, int w, int h,
+                                                 u32 internalfmt, int img_size,
+                                                 const void* data) {
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  u32 tid = bound_tex_for_target(c, target, c->active_tex_unit);
+  if (!tid) return;
+  upload_tex_sub(c, tid, target, level, 0, internalfmt, w, h, 1, GL_RGBA_V,
+                 GL_UNSIGNED_BYTE_V, data, true, xoff, yoff, img_size);
 }
 void TRT_GUEST_ABI trt_glGenerateMipmap(u32 target) {
   std::lock_guard<std::mutex> lk(g_gl_mu);
@@ -3525,16 +3651,26 @@ void TRT_GUEST_ABI trt_glGetTexParameteriv(u32 target, u32 pname, int* params) {
   }();
   memcpy(params, &value, sizeof(value));
 }
-void TRT_GUEST_ABI trt_glGetTexLevelParameteriv(u32 target, int, u32 pname, int* params) {
+void TRT_GUEST_ABI trt_glGetTexLevelParameteriv(u32 target, int level,
+                                                u32 pname, int* params) {
   if (!params) return;
   std::lock_guard<std::mutex> lk(g_gl_mu);
   wgl_ctx* c = cur_ctx();
   u32 tid = c ? bound_tex_for_target(c, target, c->active_tex_unit) : 0;
   if (!tid) { *params = 0; return; }
   const auto& tx = c->share->texs[tid];
-  if (pname == 0x1000) *params = (int)tx.w;
-  else if (pname == 0x1001) *params = (int)tx.h;
-  else *params = 0;
+  const u32 lv = (u32)std::max(0, level);
+  const u32 bb = trt_gl_tex_fmt_block_bytes(tx.fmt);
+  switch (pname) {
+    case 0x1000: *params = (int)trt_texfmt_mip_dim(tx.w, lv); break;
+    case 0x1001: *params = (int)trt_texfmt_mip_dim(tx.h, lv); break;
+    case 0x1003: *params = (int)tx.gl_internal_fmt; break;  // INTERNAL_FORMAT
+    case 0x86A1: *params = bb ? 1 : 0; break;  // TEXTURE_COMPRESSED
+    case 0x86A0:  // TEXTURE_COMPRESSED_IMAGE_SIZE
+      *params = bb ? (int)trt_texfmt_bc_mip_bytes(bb, tx.w, tx.h, lv) : 0;
+      break;
+    default: *params = 0; break;
+  }
 }
 
 // Integer texture parameters (WEBFISHING GL3 surface): border color is
@@ -4695,8 +4831,14 @@ void TRT_GUEST_ABI trt_glRenderbufferStorage(u32, u32 internalfmt, int w, int h)
   if (!c || !c->cur_rbo) return;
   auto it = c->share->rbos.find(c->cur_rbo);
   if (it == c->share->rbos.end()) return;
+  const u32 want = gl_fmt_to_trt(internalfmt, GL_RGBA_V, GL_UNSIGNED_BYTE_V);
+  if (want == TRT_GL_TEX_INVALID || trt_gl_tex_fmt_block_bytes(want)) {
+    // Compressed formats cannot be renderbuffer storage.
+    set_gl_err(c, GL_INVALID_ENUM_V);
+    return;
+  }
   it->second.w = (u32)w; it->second.h = (u32)h;
-  it->second.fmt = gl_fmt_to_trt(internalfmt, GL_RGBA_V, GL_UNSIGNED_BYTE_V);
+  it->second.fmt = want;
   upload_tex_sub(c, it->second.backing_tex, GL_TEXTURE_2D_V, 0, 0, internalfmt,
                  w, h, 1, GL_RGBA_V, GL_UNSIGNED_BYTE_V, nullptr, false, 0, 0);
 }
@@ -5399,6 +5541,8 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glTexStorage2D", (void*)&trt_glTexStorage2D},
     {"glCompressedTexImage2D", (void*)&trt_glCompressedTexImage2D},
     {"glCompressedTexImage2DARB", (void*)&trt_glCompressedTexImage2D},
+    {"glCompressedTexSubImage2D", (void*)&trt_glCompressedTexSubImage2D},
+    {"glCompressedTexSubImage2DARB", (void*)&trt_glCompressedTexSubImage2D},
     {"glGenerateMipmap", (void*)&trt_glGenerateMipmap},
     {"glGenerateMipmapEXT", (void*)&trt_glGenerateMipmap},
     {"glTexParameteri", (void*)&trt_glTexParameteri},
@@ -5661,10 +5805,13 @@ void trt_gl_set_hooks(const trt_gl_hooks* hooks) {
   if (hooks) {
     g_gl_hooks = *hooks;
     g_gl_hooks_set = true;
+    g_gl_tex_caps.store(hooks->tex_fmt_caps, std::memory_order_relaxed);
   } else {
     memset(&g_gl_hooks, 0, sizeof(g_gl_hooks));
     g_gl_hooks_set = false;
+    g_gl_tex_caps.store(0, std::memory_order_relaxed);
   }
+  g_ext_string_cache.clear();
 }
 
 int trt_gl_render_hooks_present(void) {

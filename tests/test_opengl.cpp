@@ -127,6 +127,9 @@ struct gl_obs {
   int bgra_syncs = 0;
   u8 bgra_px[4] = {};
   u32 last_tex_fmt = 0;
+  u32 last_tex_bytes = 0;
+  u32 last_upload_x = 0, last_upload_y = 0;
+  u32 last_upload_w = 0, last_upload_h = 0;
   int fbo_syncs = 0;
   int draws = 0;
   u32 last_prim = 0;
@@ -165,6 +168,11 @@ u32 ob_sync_tex(u32, const trt_gl_tex_desc* d, const void* data, u32 bytes,
     g_obs.last_tex_w = d->w;
     g_obs.last_tex_h = d->h;
     g_obs.last_tex_fmt = d->fmt;
+    g_obs.last_tex_bytes = bytes;
+    g_obs.last_upload_x = d->upload_x;
+    g_obs.last_upload_y = d->upload_y;
+    g_obs.last_upload_w = d->upload_w;
+    g_obs.last_upload_h = d->upload_h;
     // Sonic 3D Blast: record the BGRA texture's uploaded bytes — the
     // old code swizzled them to RGBA before uploading into a BGRA
     // texture, turning blue into red.
@@ -1297,6 +1305,92 @@ int main(int argc, char** argv) {
         CHECK(!memcmp(got, pbo_px + 12, 4) && get_err() == 0,
               "glTexImage2D from an in-range PBO offset still uploads");
         bind_buf(0x88ECu, 0);
+      }
+
+      // RGTC/BPTC are host-gated: no caps, no extension, no upload.
+      {
+        auto comp_img = (void(TRT_GUEST_ABI*)(u32, int, u32, int, int, int,
+                                               int, const void*))
+            gpa("glCompressedTexImage2D");
+        auto comp_sub = (void(TRT_GUEST_ABI*)(u32, int, int, int, int, int,
+                                               u32, int, const void*))
+            gpa("glCompressedTexSubImage2D");
+        auto get_str2 = (const u8*(TRT_GUEST_ABI*)(u32))gpa("glGetString");
+        auto get_int = (void(TRT_GUEST_ABI*)(u32, int*))gpa("glGetIntegerv");
+        auto get_level = (void(TRT_GUEST_ABI*)(u32, int, u32, int*))
+            gpa("glGetTexLevelParameteriv");
+        CHECK(comp_img && comp_sub && get_str2 && get_int && get_level,
+              "compressed texture procs resolve");
+        u32 bc_tid = 0;
+        gen_tex(1, &bc_tid);
+        bind_tex(0x0DE1u, bc_tid);
+        u8 block[16] = {};
+        const u8* exts0 = get_str2(0x1F03u);
+        CHECK(exts0 && !strstr((const char*)exts0, "texture_compression_rgtc") &&
+                  !strstr((const char*)exts0, "texture_compression_bptc"),
+              "RGTC/BPTC not advertised without host caps");
+        int ncomp = -1;
+        get_int(0x86A2u, &ncomp);  // GL_NUM_COMPRESSED_TEXTURE_FORMATS
+        CHECK(ncomp == 4, "only S3TC formats listed without host caps");
+        get_err();
+        comp_img(0x0DE1u, 0, TRT_GL_COMPRESSED_RG_RGTC2, 4, 4, 0, 16, block);
+        CHECK(get_err() == 0x500,
+              "RGTC upload without host caps -> GL_INVALID_ENUM");
+        comp_img(0x0DE1u, 0, 0x93B0u /*ASTC 4x4*/, 4, 4, 0, 16, block);
+        CHECK(get_err() == 0x500, "ASTC upload -> GL_INVALID_ENUM, not pixels");
+
+        // Host reports every BC format sampleable.
+        trt_gl_hooks hk_caps = hk;
+        hk_caps.tex_fmt_caps = 0;
+        for (u32 f = TRT_GL_TEX_BC1_SRGB; f <= TRT_GL_TEX_BC7_SRGB; ++f)
+          hk_caps.tex_fmt_caps |= (1u << f);
+        trt_gl_set_hooks(&hk_caps);
+        const u8* exts1 = get_str2(0x1F03u);
+        CHECK(exts1 && strstr((const char*)exts1, "GL_ARB_texture_compression_rgtc") &&
+                  strstr((const char*)exts1, "GL_ARB_texture_compression_bptc"),
+              "RGTC/BPTC advertised with host caps");
+        get_int(0x86A2u, &ncomp);
+        int fmts[16] = {};
+        get_int(0x86A3u, fmts);  // GL_COMPRESSED_TEXTURE_FORMATS
+        bool has_rgtc2 = false, has_bptc = false;
+        for (int i = 0; i < ncomp && i < 16; ++i) {
+          has_rgtc2 = has_rgtc2 || fmts[i] == (int)TRT_GL_COMPRESSED_RG_RGTC2;
+          has_bptc = has_bptc || fmts[i] == (int)TRT_GL_COMPRESSED_RGBA_BPTC_UNORM;
+        }
+        CHECK(ncomp == 16 && has_rgtc2 && has_bptc,
+              "compressed format list includes RGTC2 and BPTC with caps");
+
+        get_err();
+        comp_img(0x0DE1u, 0, TRT_GL_COMPRESSED_RG_RGTC2, 4, 4, 0, 16, block);
+        CHECK(get_err() == 0 && g_obs.last_tex_fmt == TRT_GL_TEX_BC5 &&
+                  g_obs.last_tex_bytes == 16,
+              "RGTC2 uploads natively as BC5");
+        int internal = 0, comp_size = 0, compressed = 0;
+        get_level(0x0DE1u, 0, 0x1003u, &internal);
+        get_level(0x0DE1u, 0, 0x86A0u, &comp_size);
+        get_level(0x0DE1u, 0, 0x86A1u, &compressed);
+        CHECK(internal == (int)TRT_GL_COMPRESSED_RG_RGTC2 &&
+                  comp_size == 16 && compressed == 1,
+              "level query reports RGTC2 internal format and size");
+        comp_img(0x0DE1u, 0, TRT_GL_COMPRESSED_RGBA_BPTC_UNORM, 8, 4, 0, 8,
+                 block);
+        CHECK(get_err() == 0x501,
+              "BPTC imageSize below block data -> GL_INVALID_VALUE");
+        comp_img(0x0DE1u, 0, TRT_GL_COMPRESSED_RGBA_BPTC_UNORM, 8, 4, 0, 32,
+                 block);
+        CHECK(get_err() == 0 && g_obs.last_tex_fmt == TRT_GL_TEX_BC7 &&
+                  g_obs.last_tex_bytes == 32,
+              "BPTC uploads natively as BC7");
+        comp_sub(0x0DE1u, 0, 4, 0, 4, 4, TRT_GL_COMPRESSED_RGBA_BPTC_UNORM,
+                 16, block);
+        CHECK(get_err() == 0 && g_obs.last_upload_x == 4 &&
+                  g_obs.last_upload_w == 4 && g_obs.last_tex_bytes == 16,
+              "compressed sub-image carries its rect to the host");
+        comp_sub(0x0DE1u, 0, 0, 0, 4, 4, TRT_GL_COMPRESSED_RG_RGTC2, 16,
+                 block);
+        CHECK(get_err() == 0x502,
+              "compressed sub-image format mismatch -> GL_INVALID_OPERATION");
+        trt_gl_set_hooks(&hk);  // restore caps-less hooks
       }
     }
     mkcur(nullptr, nullptr);

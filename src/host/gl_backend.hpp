@@ -97,6 +97,9 @@ inline uint64_t fnv64_mix(uint64_t h, uint64_t v) {
 }
 
 inline DXGI_FORMAT gl_to_dxgi_fmt(uint32_t f, bool typeless_depth = false) {
+  // Every BC format (S3TC/RGTC/BPTC, UNORM/SRGB/SNORM/float) uploads
+  // natively; the shared table owns the DXGI value.
+  if (const uint32_t bc = trt_gl_tex_fmt_dxgi(f)) return (DXGI_FORMAT)bc;
   switch (f) {
     case TRT_GL_TEX_BGRA8: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case TRT_GL_TEX_SRGBA8: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -105,9 +108,6 @@ inline DXGI_FORMAT gl_to_dxgi_fmt(uint32_t f, bool typeless_depth = false) {
     case TRT_GL_TEX_R32F: return DXGI_FORMAT_R32_FLOAT;
     case TRT_GL_TEX_D24S8:
       return typeless_depth ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_D24_UNORM_S8_UINT;
-    case TRT_GL_TEX_BC1: return DXGI_FORMAT_BC1_UNORM;
-    case TRT_GL_TEX_BC2: return DXGI_FORMAT_BC2_UNORM;
-    case TRT_GL_TEX_BC3: return DXGI_FORMAT_BC3_UNORM;
     case TRT_GL_TEX_R8: return DXGI_FORMAT_R8_UNORM;
     default: return DXGI_FORMAT_R8G8B8A8_UNORM;
   }
@@ -429,8 +429,7 @@ inline u32 hk_sync_texture(u32 gl_tex, const trt_gl_tex_desc* desc, const void* 
     free_tex_rec(tr);
     tr.desc = *desc;
     const bool is_ds = (desc->fmt == TRT_GL_TEX_D24S8);
-    const bool is_bc = (desc->fmt == TRT_GL_TEX_BC1 || desc->fmt == TRT_GL_TEX_BC2 ||
-                        desc->fmt == TRT_GL_TEX_BC3);
+    const bool is_bc = trt_gl_tex_fmt_block_bytes(desc->fmt) != 0u;
     DXGI_FORMAT fmt = gl_to_dxgi_fmt(desc->fmt, is_ds);
     if (desc->target == TRT_GL_TARGET_3D) {
       D3D11_TEXTURE3D_DESC td{};
@@ -490,21 +489,41 @@ inline u32 hk_sync_texture(u32 gl_tex, const trt_gl_tex_desc* desc, const void* 
     }
   }
   if (data && bytes > 0 && tr.tex2d) {
-    UINT mw = std::max(1u, desc->w >> mip);
-    UINT pitch = mw * dxgi_bpp(desc->fmt);
-    if (desc->fmt == TRT_GL_TEX_BC1) pitch = std::max(1u, (mw + 3u) / 4u) * 8u;
-    else if (desc->fmt == TRT_GL_TEX_BC2 || desc->fmt == TRT_GL_TEX_BC3) {
-      pitch = std::max(1u, (mw + 3u) / 4u) * 16u;
+    const uint32_t bb = trt_gl_tex_fmt_block_bytes(desc->fmt);
+    const bool sub_rect = desc->upload_w && desc->upload_h;
+    const UINT uw = sub_rect ? desc->upload_w
+                             : std::max(1u, desc->w >> mip);
+    const UINT uh = sub_rect ? desc->upload_h
+                             : std::max(1u, desc->h >> mip);
+    const UINT pitch = bb ? trt_texfmt_bc_row_pitch(bb, uw)
+                          : uw * dxgi_bpp(desc->fmt);
+    const UINT rows = bb ? (uh + 3u) / 4u : uh;
+    // Never let the driver read past what the bridge handed us.
+    if ((uint64_t)pitch * rows <= bytes) {
+      const UINT sub =
+          D3D11CalcSubresource(mip, layer, std::max(1u, tr.desc.mip_count));
+      if (sub_rect) {
+        // Compressed sub-rectangles arrive block-aligned from GL;
+        // D3D11 requires the same alignment for BC boxes.
+        const D3D11_BOX box{desc->upload_x, desc->upload_y, 0u,
+                            desc->upload_x + desc->upload_w,
+                            desc->upload_y + desc->upload_h, 1u};
+        g_glrt.ctx->UpdateSubresource(tr.tex2d, sub, &box, data, pitch, 0);
+      } else {
+        g_glrt.ctx->UpdateSubresource(tr.tex2d, sub, nullptr, data, pitch, 0);
+      }
     }
-    const UINT sub = D3D11CalcSubresource(mip, layer, std::max(1u, tr.desc.mip_count));
-    g_glrt.ctx->UpdateSubresource(tr.tex2d, sub, nullptr, data, pitch, 0);
   }
   return 1;
 }
 
 inline void hk_gen_mipmaps(u32 gl_tex, void*) {
   auto it = g_glrt.texs.find(gl_tex);
-  if (it != g_glrt.texs.end() && it->second.srv) {
+  // GenerateMips needs a render-target + GENERATE_MIPS texture; BC
+  // textures are shader-resource only, so generating into one is a
+  // D3D11 error. Compressed mip chains arrive from the guest.
+  if (it != g_glrt.texs.end() && it->second.srv &&
+      !trt_gl_tex_fmt_block_bytes(it->second.desc.fmt)) {
     g_glrt.ctx->GenerateMips(it->second.srv);
   }
 }
@@ -984,6 +1003,20 @@ inline void bind(ID3D11Device1* dev, ID3D11DeviceContext1* ctx,
   hk.write_pixels = &hk_write_pixels;
   hk.draw = &hk_draw;
   hk.dispatch_compute = &hk_dispatch_compute;
+  // Report which BC formats this device can actually sample, so the
+  // GL bridge advertises RGTC/BPTC only where the host supports them.
+  hk.tex_fmt_caps = 0;
+  if (dev) {
+    for (uint32_t f = TRT_GL_TEX_BC1_SRGB; f <= TRT_GL_TEX_BC7_SRGB; ++f) {
+      UINT support = 0;
+      const DXGI_FORMAT dxgi = (DXGI_FORMAT)trt_gl_tex_fmt_dxgi(f);
+      if (dxgi && SUCCEEDED(dev->CheckFormatSupport(dxgi, &support)) &&
+          (support & D3D11_FORMAT_SUPPORT_TEXTURE2D) &&
+          (support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
+        hk.tex_fmt_caps |= (1u << f);
+      }
+    }
+  }
   trt_gl_set_hooks(g_glrt.initialized && swap ? &hk : nullptr);
 }
 

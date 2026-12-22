@@ -540,6 +540,25 @@ int main(int argc, char** argv) {
             "LaneB: CheckDeviceFormat A8R8G8B8 texture OK");
       CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, 0x31545844u) == 0,
             "LaneB: CheckDeviceFormat DXT1 texture OK");
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, TRT_FOURCC_DXT2) == 0 &&
+            ((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, TRT_FOURCC_DXT4) == 0 &&
+            ((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, TRT_FOURCC_ATI1) == 0 &&
+            ((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, TRT_FOURCC_ATI2) == 0,
+            "CheckDeviceFormat DXT2/DXT4/ATI1/ATI2 textures OK");
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0x00020000u, 3,
+                                TRT_FOURCC_DXT4) == 0 &&
+            ((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0x00020000u, 3,
+                                TRT_FOURCC_ATI2) == NA,
+            "QUERY_SRGBREAD: DXT4 yes, ATI2 (BC5, no sRGB view) no");
+      CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 1, 3, TRT_FOURCC_ATI2) == NA &&
+            ((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 1, 3, TRT_FOURCC_DXT1) == NA,
+            "compressed formats are not render targets");
+      CHECK(trt_d3d9_row_pitch(64, TRT_FOURCC_ATI1) == 128 &&
+            trt_d3d9_row_pitch(64, TRT_FOURCC_ATI2) == 256 &&
+            trt_d3d9_row_pitch(64, TRT_FOURCC_DXT2) == 256 &&
+            trt_d3d9_row_pitch(5, TRT_FOURCC_ATI1) == 16 &&
+            trt_d3d9_row_pitch(5, TRT_FOURCC_DXT4) == 32,
+            "row pitch is whole BC blocks for ATI/DXT2/DXT4");
       CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 0, 3, 0x777) == NA,
             "LaneB: CheckDeviceFormat unknown format NOTAVAILABLE");
       CHECK(((chkfmt_fn)vt[10])(d3d, 0, 1, 22, 2, 1, 21) == NA,
