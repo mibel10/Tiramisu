@@ -274,7 +274,11 @@ static inline void sse_store64(x86_context* ctx, uint8_t modrm, int use_mmx, con
     int rm = modrm_rm(modrm);
     if (modrm_mod(modrm) == 3) {
         if (use_mmx) memcpy(&ctx->regs.mm[rm], in16, 8);
-        else memcpy(ctx->regs.xmm[rm], in16, 8);
+        else {
+            // Writing a 64-bit value to an XMM register clears bits 127:64.
+            memset(ctx->regs.xmm[rm], 0, 16);
+            memcpy(ctx->regs.xmm[rm], in16, 8);
+        }
     } else {
         int c = 0;
         uint32_t a = calc_ea(ctx, modrm, &c);
@@ -285,7 +289,7 @@ static inline void sse_store64(x86_context* ctx, uint8_t modrm, int use_mmx, con
 
 
 // ---- Vector element helpers for MMX/SSE integer ops ----
-enum { VADD, VSUB, VAND, VOR, VXOR, VEQ, VGT, VMAXU, VMINU, VAVG };
+enum { VADD, VSUB, VAND, VOR, VXOR, VEQ, VGT, VMAXU, VMINU, VAVG, VMINS, VMAXS };
 static inline void vec_op8(int op, uint8_t* d, const uint8_t* s, int n) {
     for (int i = 0; i < n; i++) {
         uint8_t a = d[i], b = s[i];
@@ -318,6 +322,8 @@ static inline void vec_op16(int op, uint8_t* d, const uint8_t* s, int n) {
             case VMAXU: r = a > b ? a : b; break;
             case VMINU: r = a < b ? a : b; break;
             case VAVG: r = (uint16_t)((a + b + 1) >> 1); break;
+            case VMINS: r = (int16_t)a < (int16_t)b ? a : b; break;
+            case VMAXS: r = (int16_t)a > (int16_t)b ? a : b; break;
             default: r = 0; break;
         }
         memcpy(d + i * 2, &r, 2);
@@ -360,7 +366,7 @@ static inline void sse_store_n(x86_context* ctx, uint8_t modrm, const uint8_t* i
 }
 
 // ---- Floating-point vector arithmetic helpers ----
-enum { VA_ADD, VA_MUL, VA_SUB, VA_DIV, VA_SQRT, VA_MIN, VA_MAX };
+enum { VA_ADD, VA_MUL, VA_SUB, VA_DIV, VA_SQRT, VA_MIN, VA_MAX, VA_RCP, VA_RSQRT };
 static inline void sse_arith_f32(int op, uint8_t* d, const uint8_t* s, int n) {
     float a[4]; memcpy(a, d, 16);
     float b[4]; memcpy(b, s, 16);
@@ -373,11 +379,12 @@ static inline void sse_arith_f32(int op, uint8_t* d, const uint8_t* s, int n) {
             case VA_SQRT: a[i] = sqrtf(a[i]); break;
             case VA_MIN: a[i] = a[i] < b[i] ? a[i] : b[i]; break;
             case VA_MAX: a[i] = a[i] > b[i] ? a[i] : b[i]; break;
+            case VA_RCP: a[i] = 1.0f / a[i]; break;
+            case VA_RSQRT: a[i] = 1.0f / sqrtf(a[i]); break;
         }
     }
-    memset(d, 0, 16);
-    memcpy(d, a, sizeof(float) * (n < 4 ? n : 4));
-    (void)b;
+    // Scalar SSE operations (n == 1) must preserve the upper lanes.
+    memcpy(d, a, 16);
 }
 static inline void sse_arith_f64(int op, uint8_t* d, const uint8_t* s, int n) {
     double a[2]; memcpy(a, d, 16);
@@ -393,18 +400,21 @@ static inline void sse_arith_f64(int op, uint8_t* d, const uint8_t* s, int n) {
             case VA_MAX: a[i] = a[i] > b[i] ? a[i] : b[i]; break;
         }
     }
-    memset(d, 0, 16);
-    memcpy(d, a, sizeof(double) * (n < 2 ? n : 2));
-    (void)b;
+    // Scalar SSE2 operations (n == 1) must preserve the upper lane.
+    memcpy(d, a, 16);
 }
-// Integer shift helpers
+// Integer shift helpers. Counts >= the element width produce zero (or the
+// sign fill for arithmetic right shifts), matching the SIMD shift semantics.
 static inline void sse_shift16(uint8_t* d, int count, int left, int arithmetic, int n) {
     for (int i = 0; i < n; i++) {
         uint16_t v; memcpy(&v, d + i * 2, 2);
         uint16_t r;
-        if (left) r = (uint16_t)(v << (count & 15));
-        else if (arithmetic) r = (uint16_t)((int16_t)v >> (count & 15));
-        else r = (uint16_t)(v >> (count & 15));
+        if (count >= 16) {
+            if (arithmetic && !left) r = (uint16_t)((int16_t)v >> 15);
+            else r = 0;
+        } else if (left) r = (uint16_t)(v << count);
+        else if (arithmetic) r = (uint16_t)((int16_t)v >> count);
+        else r = (uint16_t)(v >> count);
         memcpy(d + i * 2, &r, 2);
     }
 }
@@ -412,16 +422,31 @@ static inline void sse_shift32(uint8_t* d, int count, int left, int arithmetic, 
     for (int i = 0; i < n; i++) {
         uint32_t v; memcpy(&v, d + i * 4, 4);
         uint32_t r;
-        if (left) r = (uint32_t)(v << (count & 31));
-        else if (arithmetic) r = (uint32_t)((int32_t)v >> (count & 31));
-        else r = (uint32_t)(v >> (count & 31));
+        if (count >= 32) {
+            if (arithmetic && !left) r = (uint32_t)((int32_t)v >> 31);
+            else r = 0;
+        } else if (left) r = (uint32_t)(v << count);
+        else if (arithmetic) r = (uint32_t)((int32_t)v >> count);
+        else r = (uint32_t)(v >> count);
         memcpy(d + i * 4, &r, 4);
     }
 }
-static inline void sse_shift64(uint8_t* d, int count, int left) {
-    uint64_t v; memcpy(&v, d, 8);
-    uint64_t r = left ? (v << (count & 63)) : (v >> (count & 63));
-    memcpy(d, &r, 8);
+static inline void sse_shift64(uint8_t* d, int count, int left, int nq) {
+    for (int i = 0; i < nq; i++) {
+        uint64_t v; memcpy(&v, d + i * 8, 8);
+        uint64_t r;
+        if (count >= 64) r = 0;
+        else r = left ? (v << count) : (v >> count);
+        memcpy(d + i * 8, &r, 8);
+    }
+}
+static inline void sse_shift_bytes128(uint8_t* d, int count, int left) {
+    uint8_t out[16] = {0};
+    if (count < 16) {
+        if (left) memcpy(out + count, d, (size_t)(16 - count));
+        else memcpy(out, d + count, (size_t)(16 - count));
+    }
+    memcpy(d, out, 16);
 }
 
 
@@ -464,6 +489,34 @@ static inline void flag_sub8(x86_context* ctx, uint8_t a, uint8_t b, unsigned bo
 static inline void flag_logic8(x86_context* ctx, uint8_t r) {
     ctx->regs.eflags &= ~(X86_CF | X86_OF | X86_AF);
     flag_szp8(ctx, r);
+}
+// Width-aware ADD/SUB flag updates (bits = 8, 16 or 32).
+static inline void flag_add_width(x86_context* ctx, uint32_t a, uint32_t b,
+                                  uint32_t r, int bits) {
+    const uint32_t mask = bits == 32 ? 0xFFFFFFFFu : ((1u << bits) - 1);
+    const uint32_t sign = 1u << (bits - 1);
+    const uint64_t limit = uint64_t{1} << bits;
+    a &= mask; b &= mask; r &= mask;
+    ctx->regs.eflags &= ~(X86_CF | X86_ZF | X86_SF | X86_OF | X86_PF | X86_AF);
+    if (r == 0) ctx->regs.eflags |= X86_ZF;
+    if (r & sign) ctx->regs.eflags |= X86_SF;
+    if (uint64_t(a) + uint64_t(b) >= limit) ctx->regs.eflags |= X86_CF;
+    if ((~(a ^ b) & (a ^ r) & sign) != 0) ctx->regs.eflags |= X86_OF;
+    if (((a ^ b ^ r) & 0x10u) != 0) ctx->regs.eflags |= X86_AF;
+    if ((__builtin_popcount(r & 0xFFu) & 1) == 0) ctx->regs.eflags |= X86_PF;
+}
+static inline void flag_sub_width(x86_context* ctx, uint32_t a, uint32_t b,
+                                  uint32_t r, int bits) {
+    const uint32_t mask = bits == 32 ? 0xFFFFFFFFu : ((1u << bits) - 1);
+    const uint32_t sign = 1u << (bits - 1);
+    a &= mask; b &= mask; r &= mask;
+    ctx->regs.eflags &= ~(X86_CF | X86_ZF | X86_SF | X86_OF | X86_PF | X86_AF);
+    if (r == 0) ctx->regs.eflags |= X86_ZF;
+    if (r & sign) ctx->regs.eflags |= X86_SF;
+    if (a < b) ctx->regs.eflags |= X86_CF;
+    if (((a ^ b) & (a ^ r) & sign) != 0) ctx->regs.eflags |= X86_OF;
+    if (((a ^ b ^ r) & 0x10u) != 0) ctx->regs.eflags |= X86_AF;
+    if ((__builtin_popcount(r & 0xFFu) & 1) == 0) ctx->regs.eflags |= X86_PF;
 }
 
 // Low byte addressed by an 8-bit register operand: rm 0-3 are AL/CL/DL/BL and
@@ -1151,6 +1204,25 @@ int x86_step(x86_context* ctx) {
     // ---- 0x0F prefixed instructions ----
     if (op == 0x0F) {
         uint8_t op2 = x86_mem_read8(ctx, ctx->regs.eip++);
+        // UD2 (0x0F 0x0B) is an architectural trap; 0x0C is reserved.
+        if (op2 == 0x0B || op2 == 0x0C) {
+            char buf[96];
+            snprintf(buf, sizeof(buf), "x86: illegal instruction 0x0F 0x%02X at EIP=0x%08X", op2, eip_start);
+            if (ctx->log) ctx->log(buf);
+            ctx->running = 0;
+            ctx->execution = X86_EXEC_BAD_INSTRUCTION;
+            return -1;
+        }
+        // PREFETCHW (AMD 0x0F 0x0D) / prefetch hints: consume ModRM, no-op.
+        if (op2 == 0x0D) {
+            uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+            if (modrm_mod(modrm) != 3) {
+                int c = 0;
+                (void)calc_ea(ctx, modrm, &c);
+                ctx->regs.eip += c - 1;
+            }
+            return 0;
+        }
         // Conditional jumps (0x80-0x8F)
         if (op2 >= 0x80 && op2 <= 0x8F) {
             int32_t rel = (int32_t)read_imm32(ctx);
@@ -1246,7 +1318,7 @@ int x86_step(x86_context* ctx) {
             uint32_t sub = ctx->regs.ecx;
             uint32_t a = 0, b = 0, c = 0, d = 0;
             if (leaf == 0) {
-                a = 0x0000000D; // max basic leaf
+                a = 0x0000000A; // max basic leaf (no SSE3/SSSE3/SSE4/xsave leaves)
                 b = 0x756E6547; // "Genu"
                 d = 0x49656E69; // "ineI"
                 c = 0x6C65746E; // "ntel"
@@ -1257,10 +1329,10 @@ int x86_step(x86_context* ctx) {
                 //      PAT(16) PSE36(17) CLFSH(19) MMX(23) FXSR(24) SSE(25) SSE2(26) SS(27)
                 d = (1u<<0)|(1u<<3)|(1u<<4)|(1u<<5)|(1u<<6)|(1u<<8)|(1u<<11)|(1u<<13)|
                     (1u<<15)|(1u<<19)|(1u<<23)|(1u<<24)|(1u<<25)|(1u<<26)|(1u<<27);
-                // ECX: SSE3(0) PCLMUL(1) DTES64(2) MONITOR(3) DS-CPL(4) VMX(5) SMX(6)
-                //      EIST(7) TM2(8) SSSE3(9) CNXT-ID(10) FMA(12) CX16(13) SSE4.1(19)
-                //      SSE4.2(20) x2APIC(21) MOVBE(22) POPCNT(23) AES(25) XSAVE(26)
-                c = (1u<<0)|(1u<<9)|(1u<<13)|(1u<<19)|(1u<<22)|(1u<<23)|(1u<<26);
+                // ECX: report no SSE3/SSSE3/SSE4.1/SSE4.2/POPCNT/MOVBE/AES/XSAVE.
+                // Those encodings are not implemented by the interpreter; letting
+                // the CRT or Steam choose them based on CPUID would fault later.
+                c = 0;
                 b = 0x00000800; // logical processors
             } else if (leaf == 0x80000000) {
                 a = 0x80000008;
@@ -1416,10 +1488,10 @@ int x86_step(x86_context* ctx) {
             if (op2 == 0x6E) {
                 uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
                 int dst = modrm_reg(modrm);
-                if (rep == 1) { // MOVQ xmm, r/m64
+                if (rep == 1) { // MOVQ xmm, r/m64 (upper 64 bits cleared)
                     uint8_t buf[16] = {0};
                     sse_fetch64(ctx, modrm, 0, buf);
-                    memcpy(ctx->regs.xmm[dst], buf, 8);
+                    memcpy(ctx->regs.xmm[dst], buf, 16);
                 } else if (p66) { // MOVD xmm, r/m32
                     uint32_t v;
                     if (modrm_mod(modrm) == 3) v = *x86_reg_ptr(ctx, modrm_rm(modrm));
@@ -1452,6 +1524,19 @@ int x86_step(x86_context* ctx) {
                 }
                 return 0;
             }
+            // ---- MOVQ2DQ (F3 0F D6) / MOVDQ2Q (F2 0F D6) ----
+            if (op2 == 0xD6 && (rep == 1 || rep == 2)) {
+                uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+                if (rep == 1) { // MOVQ2DQ xmm(reg), mm(rm): zero-extend low 64
+                    int dst = modrm_reg(modrm), src = modrm_rm(modrm);
+                    memset(ctx->regs.xmm[dst], 0, 16);
+                    memcpy(ctx->regs.xmm[dst], &ctx->regs.mm[src], 8);
+                } else { // MOVDQ2Q mm(rm), xmm(reg)
+                    int src = modrm_reg(modrm), dst = modrm_rm(modrm);
+                    memcpy(&ctx->regs.mm[dst], ctx->regs.xmm[src], 8);
+                }
+                return 0;
+            }
             // ---- MOVQ r/m64, xmm (0xD6 with 66) ----
             if (op2 == 0xD6 && p66) {
                 uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
@@ -1466,6 +1551,58 @@ int x86_step(x86_context* ctx) {
                 uint8_t buf[16];
                 memcpy(buf, ctx->regs.xmm[modrm_reg(modrm)], 16);
                 sse_store(ctx, modrm, buf);
+                return 0;
+            }
+            // ---- MOVNTQ (0xE7 without 66): MMX non-temporal store ----
+            if (op2 == 0xE7 && !p66 && !rep) {
+                uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+                uint8_t buf[16] = {0};
+                memcpy(buf, &ctx->regs.mm[modrm_reg(modrm)], 8);
+                sse_store64(ctx, modrm, 1, buf);
+                return 0;
+            }
+            // ---- LDDQU (F2 0x0F 0xF0): unaligned 128-bit load ----
+            if (op2 == 0xF0) {
+                uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+                int dst = modrm_reg(modrm);
+                uint8_t buf[16] = {0};
+                sse_fetch(ctx, modrm, buf);
+                memcpy(ctx->regs.xmm[dst], buf, 16);
+                return 0;
+            }
+            // ---- PINSRW (0x0F 0xC4) / PEXTRW (0x0F 0xC5) ----
+            if (op2 == 0xC4) {
+                uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+                int imm = x86_mem_read8(ctx, ctx->regs.eip++);
+                int dst = modrm_reg(modrm);
+                int use_xmm = p66 ? 1 : 0;
+                uint16_t val;
+                if (modrm_mod(modrm) == 3) val = (uint16_t)(*x86_reg_ptr(ctx, modrm_rm(modrm)) & 0xFFFFu);
+                else {
+                    int c = 0; uint32_t a = calc_ea(ctx, modrm, &c);
+                    ctx->regs.eip += c - 1;
+                    val = x86_mem_read16(ctx, a);
+                }
+                int idx = imm & (use_xmm ? 7 : 3);
+                if (use_xmm) memcpy(ctx->regs.xmm[dst] + idx * 2, &val, 2);
+                else {
+                    uint64_t v = ctx->regs.mm[dst];
+                    uint8_t b[8]; memcpy(b, &v, 8); memcpy(b + idx * 2, &val, 2);
+                    memcpy(&v, b, 8); ctx->regs.mm[dst] = v;
+                }
+                return 0;
+            }
+            if (op2 == 0xC5) {
+                uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+                int imm = x86_mem_read8(ctx, ctx->regs.eip++);
+                int src = modrm_rm(modrm);
+                uint16_t val = 0;
+                if (p66) memcpy(&val, ctx->regs.xmm[src] + (imm & 7) * 2, 2);
+                else {
+                    uint64_t v = ctx->regs.mm[src]; uint8_t b[8]; memcpy(b, &v, 8);
+                    memcpy(&val, b + (imm & 3) * 2, 2);
+                }
+                *x86_reg_ptr(ctx, modrm_reg(modrm)) = val;
                 return 0;
             }
             // ---- Bitwise packed single/double: 0x54 AND, 0x55 ANDN,
@@ -1485,17 +1622,23 @@ int x86_step(x86_context* ctx) {
                 }
                 return 0;
             }
-            // ---- Packed/scalar arithmetic: 0x51 sqrt, 0x58 add, 0x59 mul,
-            //      0x5C sub, 0x5D min, 0x5E div, 0x5F max ----
-            if (op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C ||
-                op2 == 0x5D || op2 == 0x5E || op2 == 0x5F) {
+            // ---- Packed/scalar arithmetic: 0x51 sqrt, 0x52 rsqrt, 0x53 rcp,
+            //      0x58 add, 0x59 mul, 0x5C sub, 0x5D min, 0x5E div, 0x5F max ----
+            if (op2 == 0x51 || op2 == 0x52 || op2 == 0x53 || op2 == 0x58 ||
+                op2 == 0x59 || op2 == 0x5C || op2 == 0x5D || op2 == 0x5E || op2 == 0x5F) {
                 uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
                 int dst = modrm_reg(modrm);
                 uint8_t src[16] = {0};
                 sse_fetch(ctx, modrm, src);
                 int aop = (op2 == 0x58) ? VA_ADD : (op2 == 0x59) ? VA_MUL :
                           (op2 == 0x5C) ? VA_SUB : (op2 == 0x5E) ? VA_DIV :
-                          (op2 == 0x51) ? VA_SQRT : (op2 == 0x5D) ? VA_MIN : VA_MAX;
+                          (op2 == 0x51) ? VA_SQRT : (op2 == 0x5D) ? VA_MIN :
+                          (op2 == 0x5F) ? VA_MAX : (op2 == 0x52) ? VA_RSQRT : VA_RCP;
+                if (op2 == 0x52 || op2 == 0x53) {
+                    // RCPPS/RCPSS and RSQRTPS/RSQRTSS are single precision only.
+                    sse_arith_f32(aop, ctx->regs.xmm[dst], src, rep == 1 ? 1 : 4);
+                    return 0;
+                }
                 if (rep == 2) sse_arith_f64(aop, ctx->regs.xmm[dst], src, 1);      // scalar double
                 else if (p66) sse_arith_f64(aop, ctx->regs.xmm[dst], src, 2);      // packed double
                 else if (rep == 1) sse_arith_f32(aop, ctx->regs.xmm[dst], src, 1); // scalar single
@@ -1654,34 +1797,43 @@ int x86_step(x86_context* ctx) {
                 memcpy(ctx->regs.xmm[dst], out, 16);
                 return 0;
             }
-            // ---- MOVLPS / MOVHPS / MOVLPD / MOVHPD (0x12 load, 0x13 store) ----
-            if (op2 == 0x12 || op2 == 0x13) {
+            // ---- MOVLPS / MOVHPS / MOVHLPS / MOVLHPS (0x12/0x13/0x16/0x17) ----
+            // 0F 12: load low 64 (MOVLPS/MOVLPD) or MOVHLPS (reg,reg)
+            // 0F 13: store low 64 (MOVLPS/MOVLPD)
+            // 0F 16: load high 64 (MOVHPS/MOVHPD) or MOVLHPS (reg,reg)
+            // 0F 17: store high 64 (MOVHPS/MOVHPD)
+            if (op2 == 0x12 || op2 == 0x13 || op2 == 0x16 || op2 == 0x17) {
                 uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
                 int dst = modrm_reg(modrm);
-                int high = (op2 == 0x13) ? 1 : 0;
                 if (modrm_mod(modrm) == 3) {
-                    // MOVHLPS/MOVLHPS register form
-                    uint8_t src[16];
-                    memcpy(src, ctx->regs.xmm[modrm_rm(modrm)], 16);
-                    uint8_t out[16];
-                    memcpy(out, ctx->regs.xmm[dst], 16);
-                    if (op2 == 0x12) memcpy(out, src + 8, 8);      // MOVHLPS
-                    else memcpy(out + 8, src, 8);                    // MOVLHPS
-                    memcpy(ctx->regs.xmm[dst], out, 16);
+                    if (op2 == 0x12) { // MOVHLPS dst.low = src.high
+                        uint8_t src[16];
+                        memcpy(src, ctx->regs.xmm[modrm_rm(modrm)], 16);
+                        memcpy(ctx->regs.xmm[dst], src + 8, 8);
+                    } else if (op2 == 0x16) { // MOVLHPS dst.high = src.low
+                        uint8_t src[16];
+                        memcpy(src, ctx->regs.xmm[modrm_rm(modrm)], 16);
+                        memcpy(ctx->regs.xmm[dst] + 8, src, 8);
+                    }
                     return 0;
                 }
                 int c = 0;
                 uint32_t addr = calc_ea(ctx, modrm, &c);
                 ctx->regs.eip += c - 1;
-                uint8_t buf[16] = {0};
+                uint8_t buf[8] = {0};
                 if (op2 == 0x12) {
                     xg_read(ctx, addr, buf, 8);
-                    memcpy(ctx->regs.xmm[dst], buf, 8);
+                    memcpy(ctx->regs.xmm[dst], buf, 8);          // preserve high 64
+                } else if (op2 == 0x16) {
+                    xg_read(ctx, addr, buf, 8);
+                    memcpy(ctx->regs.xmm[dst] + 8, buf, 8);      // preserve low 64
+                } else if (op2 == 0x13) {
+                    memcpy(buf, ctx->regs.xmm[dst], 8);          // store low 64
+                    xg_write(ctx, addr, buf, 8);
                 } else {
-                    memcpy(buf, ctx->regs.xmm[dst] + 8, 8);
+                    memcpy(buf, ctx->regs.xmm[dst] + 8, 8);      // store high 64
                     xg_write(ctx, addr, buf, 8);
                 }
-                (void)high;
                 return 0;
             }
             // ---- PUNPCKLQDQ / PUNPCKHQDQ (0x0F 0x6C/0x6D with 66) ----
@@ -1729,9 +1881,9 @@ int x86_step(x86_context* ctx) {
                 return 0;
             }
 
-            // ---- Integer SIMD (MMX when no prefix, XMM with 66) ----
+            // ---- Integer SIMD (MMX when no 66/F2/F3 prefix, XMM with 66) ----
             {
-                int use_mmx = !p66;
+                int use_mmx = !p66 && !rep;
                 int elems8 = use_mmx ? 8 : 16;
                 int elems16 = use_mmx ? 4 : 8;
                 int elems32 = use_mmx ? 2 : 4;
@@ -1756,6 +1908,9 @@ int x86_step(x86_context* ctx) {
                     case 0xDA: op = VMINU; esz = 1; break;
                     case 0xDE: op = VMAXU; esz = 1; break;
                     case 0xE0: op = VAVG;  esz = 1; break;
+                    case 0xE3: op = VAVG;  esz = 2; break;
+                    case 0xEA: op = VMINS; esz = 2; break;
+                    case 0xEE: op = VMAXS; esz = 2; break;
                     default: break;
                 }
                 if (op >= 0) {
@@ -1768,12 +1923,134 @@ int x86_step(x86_context* ctx) {
                     if (esz == 1) vec_op8(op, d, src, elems8);
                     else if (esz == 2) vec_op16(op, d, src, elems16);
                     else if (esz == 4) vec_op32(op, d, src, elems32);
-                    else { // 64-bit logical
-                        uint64_t a, b; memcpy(&a, d, 8); memcpy(&b, src, 8);
-                        uint64_t r = (op == VAND) ? (a & b) : (op == VOR) ? (a | b) : (a ^ b);
-                        memcpy(d, &r, 8);
+                    else { // 64-bit logical: all 128 bits for XMM, 64 for MMX
+                        int nb = use_mmx ? 8 : 16;
+                        for (int i = 0; i < nb; i++) {
+                            d[i] = (op == VAND) ? (uint8_t)(d[i] & src[i])
+                                 : (op == VOR)  ? (uint8_t)(d[i] | src[i])
+                                                : (uint8_t)(d[i] ^ src[i]);
+                        }
                     }
                     if (use_mmx) memcpy(&ctx->regs.mm[dst], d, 8); else memcpy(ctx->regs.xmm[dst], d, 16);
+                    return 0;
+                }
+                // ---- Saturating adds/subtracts, widening multiplies and
+                //      external parallel dot/SAD (SSE2 boxed: 66 prefix) ----
+                if (op2 == 0xD4 || op2 == 0xFB || op2 == 0xD5 || op2 == 0xE5 ||
+                    op2 == 0xE4 || op2 == 0xF4 || op2 == 0xF5 || op2 == 0xF6 ||
+                    op2 == 0xD8 || op2 == 0xD9 || op2 == 0xDC || op2 == 0xDD ||
+                    op2 == 0xE8 || op2 == 0xE9 || op2 == 0xEC || op2 == 0xED) {
+                    uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+                    int dst = modrm_reg(modrm);
+                    uint8_t src[16] = {0};
+                    sse_fetch_ivec(ctx, modrm, use_mmx, src);
+                    uint8_t d[16] = {0};
+                    if (use_mmx) memcpy(d, &ctx->regs.mm[dst], 8); else memcpy(d, ctx->regs.xmm[dst], 16);
+                    uint8_t out[16] = {0};
+                    const int nb = use_mmx ? 8 : 16;
+                    switch (op2) {
+                        case 0xD4: case 0xFB: { // PADDQ / PSUBQ
+                            for (int i = 0; i < nb / 8; i++) {
+                                uint64_t a, b;
+                                memcpy(&a, d + i * 8, 8); memcpy(&b, src + i * 8, 8);
+                                uint64_t r = (op2 == 0xD4) ? (a + b) : (a - b);
+                                memcpy(out + i * 8, &r, 8);
+                            }
+                            break;
+                        }
+                        case 0xD5: { // PMULLW
+                            for (int i = 0; i < nb / 2; i++) {
+                                uint16_t a, b; memcpy(&a, d + i * 2, 2); memcpy(&b, src + i * 2, 2);
+                                uint16_t r = (uint16_t)(a * b); memcpy(out + i * 2, &r, 2);
+                            }
+                            break;
+                        }
+                        case 0xE5: case 0xE4: { // PMULHW / PMULHUW
+                            for (int i = 0; i < nb / 2; i++) {
+                                uint16_t a, b; memcpy(&a, d + i * 2, 2); memcpy(&b, src + i * 2, 2);
+                                uint16_t r;
+                                if (op2 == 0xE5) {
+                                    int32_t p = (int32_t)(int16_t)a * (int32_t)(int16_t)b;
+                                    r = (uint16_t)(p >> 16);
+                                } else {
+                                    r = (uint16_t)(((uint32_t)a * (uint32_t)b) >> 16);
+                                }
+                                memcpy(out + i * 2, &r, 2);
+                            }
+                            break;
+                        }
+                        case 0xF4: { // PMULUDQ
+                            for (int i = 0; i < nb / 8; i++) {
+                                uint32_t a, b;
+                                memcpy(&a, d + i * 8, 4); memcpy(&b, src + i * 8, 4);
+                                uint64_t r = (uint64_t)a * (uint64_t)b;
+                                memcpy(out + i * 8, &r, 8);
+                            }
+                            break;
+                        }
+                        case 0xF5: { // PMADDWD
+                            for (int i = 0; i < nb / 8; i++) {
+                                for (int j = 0; j < 2; j++) {
+                                    int16_t a0, a1, b0, b1;
+                                    memcpy(&a0, d + i * 8 + j * 4, 2);
+                                    memcpy(&a1, d + i * 8 + j * 4 + 2, 2);
+                                    memcpy(&b0, src + i * 8 + j * 4, 2);
+                                    memcpy(&b1, src + i * 8 + j * 4 + 2, 2);
+                                    int32_t r = (int32_t)a0 * b0 + (int32_t)a1 * b1;
+                                    memcpy(out + i * 8 + j * 4, &r, 4);
+                                }
+                            }
+                            break;
+                        }
+                        case 0xF6: { // PSADBW
+                            for (int i = 0; i < nb / 8; i++) {
+                                uint32_t sum = 0;
+                                for (int j = 0; j < 8; j++) {
+                                    int diff = (int)d[i * 8 + j] - (int)src[i * 8 + j];
+                                    sum += (uint32_t)(diff < 0 ? -diff : diff);
+                                }
+                                uint16_t r = (uint16_t)sum;
+                                memcpy(out + i * 8, &r, 2);
+                            }
+                            break;
+                        }
+                        case 0xD8: case 0xDC: { // PSUBUSB / PADDUSB
+                            for (int i = 0; i < nb; i++) {
+                                if (op2 == 0xDC) out[i] = (uint8_t)(d[i] + src[i] > 255 ? 255 : d[i] + src[i]);
+                                else out[i] = (uint8_t)(d[i] > src[i] ? d[i] - src[i] : 0);
+                            }
+                            break;
+                        }
+                        case 0xD9: case 0xDD: { // PSUBUSW / PADDUSW
+                            for (int i = 0; i < nb / 2; i++) {
+                                uint16_t a, b; memcpy(&a, d + i * 2, 2); memcpy(&b, src + i * 2, 2);
+                                uint32_t r;
+                                if (op2 == 0xDD) { uint32_t s = (uint32_t)a + b; r = s > 0xFFFF ? 0xFFFFu : s; }
+                                else r = a > b ? (uint32_t)(a - b) : 0u;
+                                uint16_t rr = (uint16_t)r; memcpy(out + i * 2, &rr, 2);
+                            }
+                            break;
+                        }
+                        case 0xE8: case 0xEC: { // PSUBSB / PADDSB
+                            for (int i = 0; i < nb; i++) {
+                                int v = (op2 == 0xEC) ? (int)(int8_t)d[i] + (int)(int8_t)src[i]
+                                                      : (int)(int8_t)d[i] - (int)(int8_t)src[i];
+                                if (v < -128) v = -128; else if (v > 127) v = 127;
+                                out[i] = (uint8_t)(int8_t)v;
+                            }
+                            break;
+                        }
+                        case 0xE9: case 0xED: { // PSUBSW / PADDSW
+                            for (int i = 0; i < nb / 2; i++) {
+                                int16_t a, b; memcpy(&a, d + i * 2, 2); memcpy(&b, src + i * 2, 2);
+                                int v = (op2 == 0xED) ? (int)a + (int)b : (int)a - (int)b;
+                                if (v < -32768) v = -32768; else if (v > 32767) v = 32767;
+                                int16_t r = (int16_t)v; memcpy(out + i * 2, &r, 2);
+                            }
+                            break;
+                        }
+                    }
+                    if (use_mmx) memcpy(&ctx->regs.mm[dst], out, 8); else memcpy(ctx->regs.xmm[dst], out, 16);
                     return 0;
                 }
                 // PANDN (0xDF): d = (~d) & src
@@ -1859,7 +2136,7 @@ int x86_step(x86_context* ctx) {
                     if (use_mmx) memcpy(d, &ctx->regs.mm[dst], 8); else memcpy(d, ctx->regs.xmm[dst], 16);
                     if (op2 == 0xD1 || op2 == 0xE1 || op2 == 0xF1) sse_shift16(d, count, op2 == 0xF1, op2 == 0xE1, elems16);
                     else if (op2 == 0xD2 || op2 == 0xE2 || op2 == 0xF2) sse_shift32(d, count, op2 == 0xF2, op2 == 0xE2, elems32);
-                    else sse_shift64(d, count, op2 == 0xF3);
+                    else sse_shift64(d, count, op2 == 0xF3, use_mmx ? 1 : 2);
                     if (use_mmx) memcpy(&ctx->regs.mm[dst], d, 8); else memcpy(ctx->regs.xmm[dst], d, 16);
                     return 0;
                 }
@@ -1880,8 +2157,10 @@ int x86_step(x86_context* ctx) {
                         else if (ext == 4) sse_shift32(d, count, 0, 1, elems32);
                         else if (ext == 6) sse_shift32(d, count, 1, 0, elems32);
                     } else {
-                        if (ext == 2) sse_shift64(d, count, 0);
-                        else if (ext == 6) sse_shift64(d, count, 1);
+                        if (ext == 2) sse_shift64(d, count, 0, use_mmx ? 1 : 2);
+                        else if (ext == 6) sse_shift64(d, count, 1, use_mmx ? 1 : 2);
+                        else if (!use_mmx && ext == 3) sse_shift_bytes128(d, count & 0xFF, 0); // PSRLDQ
+                        else if (!use_mmx && ext == 7) sse_shift_bytes128(d, count & 0xFF, 1); // PSLLDQ
                     }
                     if (use_mmx) memcpy(&ctx->regs.mm[dst], d, 8); else memcpy(ctx->regs.xmm[dst], d, 16);
                     return 0;
@@ -1964,44 +2243,52 @@ int x86_step(x86_context* ctx) {
         // ---- BSF (0xBC): bit scan forward ----
         if (op2 == 0xBC) {
             uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+            const bool narrow = operand_size == 16;
             uint32_t src_val;
             if (modrm_mod(modrm) == 3) {
                 src_val = *x86_reg_ptr(ctx, modrm_rm(modrm));
+                if (narrow) src_val &= 0xFFFFu;
             } else {
                 int consumed = 0;
                 uint32_t addr = calc_ea(ctx, modrm, &consumed);
                 ctx->regs.eip += consumed - 1;
-                src_val = x86_mem_read32(ctx, addr);
+                src_val = narrow ? x86_mem_read16(ctx, addr) : x86_mem_read32(ctx, addr);
             }
             if (src_val == 0) {
                 ctx->regs.eflags |= X86_ZF;
             } else {
                 ctx->regs.eflags &= ~X86_ZF;
                 int idx = 0;
-                while (!(src_val & (1 << idx))) idx++;
-                *x86_reg_ptr(ctx, modrm_reg(modrm)) = idx;
+                while (!(src_val & (1u << idx))) idx++;
+                uint32_t* dst = x86_reg_ptr(ctx, modrm_reg(modrm));
+                if (narrow) *dst = (*dst & 0xFFFF0000u) | (uint32_t)idx;
+                else *dst = (uint32_t)idx;
             }
             return 0;
         }
         // ---- BSR (0xBD): bit scan reverse ----
         if (op2 == 0xBD) {
             uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+            const bool narrow = operand_size == 16;
             uint32_t src_val;
             if (modrm_mod(modrm) == 3) {
                 src_val = *x86_reg_ptr(ctx, modrm_rm(modrm));
+                if (narrow) src_val &= 0xFFFFu;
             } else {
                 int consumed = 0;
                 uint32_t addr = calc_ea(ctx, modrm, &consumed);
                 ctx->regs.eip += consumed - 1;
-                src_val = x86_mem_read32(ctx, addr);
+                src_val = narrow ? x86_mem_read16(ctx, addr) : x86_mem_read32(ctx, addr);
             }
             if (src_val == 0) {
                 ctx->regs.eflags |= X86_ZF;
             } else {
                 ctx->regs.eflags &= ~X86_ZF;
-                int idx = 31;
+                int idx = narrow ? 15 : 31;
                 while (!(src_val & (1u << idx))) idx--;
-                *x86_reg_ptr(ctx, modrm_reg(modrm)) = idx;
+                uint32_t* dst = x86_reg_ptr(ctx, modrm_reg(modrm));
+                if (narrow) *dst = (*dst & 0xFFFF0000u) | (uint32_t)idx;
+                else *dst = (uint32_t)idx;
             }
             return 0;
         }
@@ -2056,29 +2343,68 @@ int x86_step(x86_context* ctx) {
                                      ((val & 0xFF0000) >> 8) | ((val & 0xFF000000) >> 24);
             return 0;
         }
-        // ---- XADD (0xC0/0xC1): exchange and add ----
+        // ---- XADD (0xC0=byte, 0xC1=word/dword): exchange and add ----
         if (op2 == 0xC0 || op2 == 0xC1) {
             uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
-            int size = (op2 == 0xC1) ? 4 : 1;
+            const int bits = (op2 == 0xC0) ? 8 : (operand_size == 16 ? 16 : 32);
+            const int reg = modrm_reg(modrm), rm = modrm_rm(modrm);
             if (modrm_mod(modrm) == 3) {
-                if (size == 4) {
-                    uint32_t* reg1 = x86_reg_ptr(ctx, modrm_reg(modrm));
-                    uint32_t* reg2 = x86_reg_ptr(ctx, modrm_rm(modrm));
-                    uint32_t tmp = *reg1;
-                    *reg1 += *reg2;
-                    *reg2 = tmp;
-                    x86_update_flags_logic(ctx, *reg1);
+                if (bits == 8) {
+                    uint8_t* dp = r8p(ctx, rm);
+                    uint8_t* sp = r8p(ctx, reg);
+                    uint8_t a = *dp, b = *sp;
+                    uint8_t r = (uint8_t)(a + b);
+                    flag_add_width(ctx, a, b, r, 8);
+                    if (dp == sp) *dp = r;
+                    else { *dp = r; *sp = a; }
+                } else if (bits == 16) {
+                    uint32_t* dp = x86_reg_ptr(ctx, rm);
+                    uint32_t* sp = x86_reg_ptr(ctx, reg);
+                    uint16_t a = (uint16_t)*dp, b = (uint16_t)*sp;
+                    uint16_t r = (uint16_t)(a + b);
+                    flag_add_width(ctx, a, b, r, 16);
+                    if (dp == sp) *dp = (*dp & 0xFFFF0000u) | r;
+                    else {
+                        *dp = (*dp & 0xFFFF0000u) | r;
+                        *sp = (*sp & 0xFFFF0000u) | a;
+                    }
+                } else {
+                    uint32_t* dp = x86_reg_ptr(ctx, rm);
+                    uint32_t* sp = x86_reg_ptr(ctx, reg);
+                    uint32_t a = *dp, b = *sp;
+                    uint32_t r = a + b;
+                    flag_add_width(ctx, a, b, r, 32);
+                    if (dp == sp) *dp = r;
+                    else { *dp = r; *sp = a; }
                 }
             } else {
                 int consumed = 0;
                 uint32_t addr = calc_ea(ctx, modrm, &consumed);
                 ctx->regs.eip += consumed - 1;
-                if (size == 4) {
-                    uint32_t mem = x86_mem_read32(ctx, addr);
-                    uint32_t reg = *x86_reg_ptr(ctx, modrm_reg(modrm));
-                    x86_mem_write32(ctx, addr, mem + reg);
-                    *x86_reg_ptr(ctx, modrm_reg(modrm)) = mem;
-                    x86_update_flags_logic(ctx, mem + reg);
+                if (bits == 8) {
+                    uint8_t a = x86_mem_read8(ctx, addr);
+                    uint8_t* sp = r8p(ctx, reg);
+                    uint8_t b = *sp;
+                    uint8_t r = (uint8_t)(a + b);
+                    flag_add_width(ctx, a, b, r, 8);
+                    x86_mem_write8(ctx, addr, r);
+                    *sp = a;
+                } else if (bits == 16) {
+                    uint32_t* sp = x86_reg_ptr(ctx, reg);
+                    uint16_t a = x86_mem_read16(ctx, addr);
+                    uint16_t b = (uint16_t)*sp;
+                    uint16_t r = (uint16_t)(a + b);
+                    flag_add_width(ctx, a, b, r, 16);
+                    x86_mem_write16(ctx, addr, r);
+                    *sp = (*sp & 0xFFFF0000u) | a;
+                } else {
+                    uint32_t* sp = x86_reg_ptr(ctx, reg);
+                    uint32_t a = x86_mem_read32(ctx, addr);
+                    uint32_t b = *sp;
+                    uint32_t r = a + b;
+                    flag_add_width(ctx, a, b, r, 32);
+                    x86_mem_write32(ctx, addr, r);
+                    *sp = a;
                 }
             }
             return 0;
@@ -2087,81 +2413,189 @@ int x86_step(x86_context* ctx) {
         // ---- SHLD (0xA4=imm8, 0xA5=CL) ----
         if (op2 == 0xA4 || op2 == 0xA5) {
             uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
-            uint8_t count;
-            if (op2 == 0xA4) {
-                count = x86_mem_read8(ctx, ctx->regs.eip++);
-            } else {
-                count = ctx->regs.ecx & 0x1F;
-            }
-            uint32_t src_val;
-            if (modrm_mod(modrm) == 3) {
-                src_val = *x86_reg_ptr(ctx, modrm_rm(modrm));
-                uint32_t* dst = x86_reg_ptr(ctx, modrm_reg(modrm));
-                if (count == 0) { /* no change */ }
-                else if (count < 32) {
-                    uint64_t combined = ((uint64_t)*dst << 32) | src_val;
-                    *dst = (uint32_t)(combined >> (32 - count));
-                    // flags
-                    ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | ((*dst >> (count - 1)) & 1 ? X86_CF : 0);
-                    if (count == 1) {
-                        // OF handling simplified
-                    }
-                }
+            const bool narrow = operand_size == 16;
+            const int countmask = narrow ? 15 : 31;
+            const int reg = modrm_reg(modrm), rm = modrm_rm(modrm);
+            uint32_t src_val = *x86_reg_ptr(ctx, reg);
+            if (narrow) src_val &= 0xFFFFu;
+            uint32_t addr = 0;
+            bool is_reg = modrm_mod(modrm) == 3;
+            uint32_t dst;
+            if (is_reg) {
+                dst = *x86_reg_ptr(ctx, rm);
+                if (narrow) dst &= 0xFFFFu;
             } else {
                 int consumed = 0;
-                uint32_t addr = calc_ea(ctx, modrm, &consumed);
+                addr = calc_ea(ctx, modrm, &consumed);
                 ctx->regs.eip += consumed - 1;
-                src_val = x86_mem_read32(ctx, addr); // simplified
+                dst = narrow ? x86_mem_read16(ctx, addr) : x86_mem_read32(ctx, addr);
+            }
+            // The imm8 form places the immediate after any SIB/displacement.
+            uint8_t raw_count = (op2 == 0xA4) ? x86_mem_read8(ctx, ctx->regs.eip++)
+                                              : (uint8_t)ctx->regs.ecx;
+            const int count = raw_count & countmask;
+            { char _b[128]; snprintf(_b,sizeof(_b),"DBGSHLD is_reg=%d count=%d addr=%08X dst=%08X src=%08X narrow=%d",(int)is_reg,count,addr,dst,src_val,(int)narrow); if(ctx->log) ctx->log(_b); fprintf(stderr,"%s\n",_b); }
+            if (count != 0) {
+                uint32_t res;
+                if (narrow) res = (uint16_t)((dst << count) | (src_val >> (16 - count)));
+                else res = (uint32_t)((dst << count) | (src_val >> (32 - count)));
+                uint32_t f = ctx->regs.eflags & ~(X86_CF | X86_ZF | X86_SF | X86_PF | X86_OF);
+                uint32_t cf = narrow ? ((dst >> (16 - count)) & 1u) : ((dst >> (32 - count)) & 1u);
+                if (cf) f |= X86_CF;
+                if (count == 1) {
+                    uint32_t old_msb = narrow ? (dst & 0x8000u) : (dst & 0x80000000u);
+                    uint32_t new_msb = narrow ? (res & 0x8000u) : (res & 0x80000000u);
+                    if ((old_msb != 0) != (new_msb != 0)) f |= X86_OF;
+                }
+                if (res == 0) f |= X86_ZF;
+                if (narrow ? (res & 0x8000u) : (res & 0x80000000u)) f |= X86_SF;
+                if ((__builtin_popcount(res & 0xFFu) & 1) == 0) f |= X86_PF;
+                ctx->regs.eflags = f;
+                fprintf(stderr, "DBGSHLD2 res=%08X is_reg=%d addr=%08X\n", res, (int)is_reg, addr);
+                if (is_reg) {
+                    uint32_t* dp = x86_reg_ptr(ctx, rm);
+                    if (narrow) *dp = (*dp & 0xFFFF0000u) | (res & 0xFFFFu);
+                    else *dp = res;
+                } else {
+                    if (narrow) x86_mem_write16(ctx, addr, (uint16_t)res);
+                    else x86_mem_write32(ctx, addr, res);
+                    fprintf(stderr, "DBGSHLD3 mem_now=%08X base=%p\n", x86_mem_read32(ctx, addr), (void*)ctx->mem.base);
+                }
             }
             return 0;
         }
         // ---- SHRD (0xAC=imm8, 0xAD=CL) ----
         if (op2 == 0xAC || op2 == 0xAD) {
             uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
-            uint8_t count;
-            if (op2 == 0xAC) {
-                count = x86_mem_read8(ctx, ctx->regs.eip++);
+            const bool narrow = operand_size == 16;
+            const int countmask = narrow ? 15 : 31;
+            const int reg = modrm_reg(modrm), rm = modrm_rm(modrm);
+            uint32_t src_val = *x86_reg_ptr(ctx, reg);
+            if (narrow) src_val &= 0xFFFFu;
+            uint32_t addr = 0;
+            bool is_reg = modrm_mod(modrm) == 3;
+            uint32_t dst;
+            if (is_reg) {
+                dst = *x86_reg_ptr(ctx, rm);
+                if (narrow) dst &= 0xFFFFu;
             } else {
-                count = ctx->regs.ecx & 0x1F;
+                int consumed = 0;
+                addr = calc_ea(ctx, modrm, &consumed);
+                ctx->regs.eip += consumed - 1;
+                dst = narrow ? x86_mem_read16(ctx, addr) : x86_mem_read32(ctx, addr);
             }
-            if (modrm_mod(modrm) == 3) {
-                uint32_t src_val = *x86_reg_ptr(ctx, modrm_rm(modrm));
-                uint32_t* dst = x86_reg_ptr(ctx, modrm_reg(modrm));
-                if (count > 0 && count < 32) {
-                    uint64_t combined = ((uint64_t)src_val << 32) | *dst;
-                    *dst = (uint32_t)(combined >> count);
-                    ctx->regs.eflags = (ctx->regs.eflags & ~X86_CF) | ((*dst >> (count - 1)) & 1 ? 0 : X86_CF); // simplified
+            uint8_t raw_count = (op2 == 0xAC) ? x86_mem_read8(ctx, ctx->regs.eip++)
+                                              : (uint8_t)ctx->regs.ecx;
+            const int count = raw_count & countmask;
+            if (count != 0) {
+                uint32_t res;
+                if (narrow) res = (uint16_t)((dst >> count) | (src_val << (16 - count)));
+                else res = (dst >> count) | (src_val << (32 - count));
+                uint32_t f = ctx->regs.eflags & ~(X86_CF | X86_ZF | X86_SF | X86_PF | X86_OF);
+                if ((dst >> (count - 1)) & 1u) f |= X86_CF;
+                if (count == 1) {
+                    uint32_t old_msb = narrow ? (dst & 0x8000u) : (dst & 0x80000000u);
+                    uint32_t new_msb = narrow ? (res & 0x8000u) : (res & 0x80000000u);
+                    if ((old_msb != 0) != (new_msb != 0)) f |= X86_OF;
+                }
+                if (res == 0) f |= X86_ZF;
+                if (narrow ? (res & 0x8000u) : (res & 0x80000000u)) f |= X86_SF;
+                if ((__builtin_popcount(res & 0xFFu) & 1) == 0) f |= X86_PF;
+                ctx->regs.eflags = f;
+                if (is_reg) {
+                    uint32_t* dp = x86_reg_ptr(ctx, rm);
+                    if (narrow) *dp = (*dp & 0xFFFF0000u) | (res & 0xFFFFu);
+                    else *dp = res;
+                } else {
+                    if (narrow) x86_mem_write16(ctx, addr, (uint16_t)res);
+                    else x86_mem_write32(ctx, addr, res);
                 }
             }
             return 0;
         }
-        // ---- CMPXCHG (0xB0=byte, 0xB1=dword) ----
+        // ---- CMPXCHG (0xB0=byte, 0xB1=word/dword) ----
         if (op2 == 0xB0 || op2 == 0xB1) {
             uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
-            if (op2 == 0xB1) {
-                if (modrm_mod(modrm) == 3) {
-                    uint32_t* reg = x86_reg_ptr(ctx, modrm_rm(modrm));
-                    uint32_t* acc = &ctx->regs.eax;
-                    if (*acc == *reg) {
-                        ctx->regs.eflags |= X86_ZF;
-                        *reg = *x86_reg_ptr(ctx, modrm_reg(modrm));
-                    } else {
-                        ctx->regs.eflags &= ~X86_ZF;
-                        *acc = *reg;
-                    }
+            const int bits = (op2 == 0xB0) ? 8 : (operand_size == 16 ? 16 : 32);
+            const int reg = modrm_reg(modrm), rm = modrm_rm(modrm);
+            uint32_t addr = 0;
+            const bool is_reg = modrm_mod(modrm) == 3;
+            if (!is_reg) {
+                int consumed = 0;
+                addr = calc_ea(ctx, modrm, &consumed);
+                ctx->regs.eip += consumed - 1;
+            }
+            if (bits == 8) {
+                uint8_t* dstp = is_reg ? r8p(ctx, rm) : nullptr;
+                uint8_t dst = is_reg ? *dstp : x86_mem_read8(ctx, addr);
+                uint8_t src = *r8p(ctx, reg);
+                uint8_t acc = (uint8_t)ctx->regs.eax;
+                flag_sub_width(ctx, acc, dst, (uint8_t)(acc - dst), 8);
+                if (acc == dst) {
+                    if (is_reg) *dstp = src;
+                    else x86_mem_write8(ctx, addr, src);
                 } else {
-                    int consumed = 0;
-                    uint32_t addr = calc_ea(ctx, modrm, &consumed);
-                    ctx->regs.eip += consumed - 1;
-                    uint32_t mem = x86_mem_read32(ctx, addr);
-                    if (ctx->regs.eax == mem) {
-                        ctx->regs.eflags |= X86_ZF;
-                        x86_mem_write32(ctx, addr, *x86_reg_ptr(ctx, modrm_reg(modrm)));
-                    } else {
-                        ctx->regs.eflags &= ~X86_ZF;
-                        ctx->regs.eax = mem;
-                    }
+                    ctx->regs.eax = (ctx->regs.eax & 0xFFFFFF00u) | dst;
                 }
+            } else if (bits == 16) {
+                uint32_t* dstp = is_reg ? x86_reg_ptr(ctx, rm) : nullptr;
+                uint32_t dst = is_reg ? (*dstp & 0xFFFFu) : x86_mem_read16(ctx, addr);
+                uint32_t src = *x86_reg_ptr(ctx, reg) & 0xFFFFu;
+                uint32_t acc = ctx->regs.eax & 0xFFFFu;
+                flag_sub_width(ctx, acc, dst, (acc - dst) & 0xFFFFu, 16);
+                if (acc == dst) {
+                    if (is_reg) *dstp = (*dstp & 0xFFFF0000u) | src;
+                    else x86_mem_write16(ctx, addr, (uint16_t)src);
+                } else {
+                    ctx->regs.eax = (ctx->regs.eax & 0xFFFF0000u) | dst;
+                }
+            } else {
+                uint32_t* dstp = is_reg ? x86_reg_ptr(ctx, rm) : nullptr;
+                uint32_t dst = is_reg ? *dstp : x86_mem_read32(ctx, addr);
+                uint32_t src = *x86_reg_ptr(ctx, reg);
+                uint32_t acc = ctx->regs.eax;
+                flag_sub_width(ctx, acc, dst, acc - dst, 32);
+                if (acc == dst) {
+                    if (is_reg) *dstp = src;
+                    else x86_mem_write32(ctx, addr, src);
+                } else {
+                    ctx->regs.eax = dst;
+                }
+            }
+            return 0;
+        }
+
+        // ---- CMPXCHG8B (0x0F 0xC7 /1) ----
+        if (op2 == 0xC7) {
+            uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+            if (modrm_reg(modrm) == 1 && modrm_mod(modrm) != 3) {
+                int consumed = 0;
+                uint32_t addr = calc_ea(ctx, modrm, &consumed);
+                ctx->regs.eip += consumed - 1;
+                uint64_t mem = xg_read64(ctx, addr);
+                uint64_t acc = ((uint64_t)ctx->regs.edx << 32) | ctx->regs.eax;
+                if (acc == mem) {
+                    ctx->regs.eflags |= X86_ZF;
+                    uint64_t nv = ((uint64_t)ctx->regs.ecx << 32) | ctx->regs.ebx;
+                    xg_write64(ctx, addr, nv);
+                } else {
+                    ctx->regs.eflags &= ~X86_ZF;
+                    ctx->regs.eax = (uint32_t)(mem & 0xFFFFFFFFu);
+                    ctx->regs.edx = (uint32_t)(mem >> 32);
+                }
+                return 0;
+            }
+        }
+        // ---- MOVNTI (0x0F 0xC3): non-temporal store of r16/r32 ----
+        if (op2 == 0xC3) {
+            uint8_t modrm = x86_mem_read8(ctx, ctx->regs.eip++);
+            int reg = modrm_reg(modrm);
+            if (modrm_mod(modrm) != 3) {
+                int consumed = 0;
+                uint32_t addr = calc_ea(ctx, modrm, &consumed);
+                ctx->regs.eip += consumed - 1;
+                if (operand_size == 16) x86_mem_write16(ctx, addr, (uint16_t)*x86_reg_ptr(ctx, reg));
+                else x86_mem_write32(ctx, addr, *x86_reg_ptr(ctx, reg));
             }
             return 0;
         }

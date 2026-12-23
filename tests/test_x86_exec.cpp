@@ -1813,6 +1813,454 @@ int main() {
         x86_mem_free(&c);
     }
 
+    printf("== CPUID hides unsupported SSE3+/SSE4 features ==\n");
+    {
+        const uint8_t code[] = {0x0F, 0xA2};
+        put(&ctx, 0x10000, code, sizeof(code));
+        ctx.regs.eip = 0x10000; ctx.regs.eax = 0;
+        x86_step(&ctx);
+        CHECK(ctx.regs.eax <= 0x0Au, "CPUID max basic leaf is at most 0x0A");
+        ctx.regs.eip = 0x10000; ctx.regs.eax = 1;
+        x86_step(&ctx);
+        const uint32_t unsupported = (1u<<0)|(1u<<9)|(1u<<19)|(1u<<20)|(1u<<22)|(1u<<23)|(1u<<26);
+        CHECK((ctx.regs.ecx & unsupported) == 0,
+              "CPUID ECX does not advertise unimplemented SSE3/SSSE3/SSE4/POPCNT/MOVBE/XSAVE");
+    }
+
+    printf("== SSE logical ops cover all 128 bits ==\n");
+    {
+        uint32_t a[4] = {0xAAAAAAAAu, 0xBBBBBBBBu, 0xCCCCCCCCu, 0xDDDDDDDDu};
+        uint32_t b[4] = {0x0F0F0F0Fu, 0xF0F0F0F0u, 0x00FF00FFu, 0xFF00FF00u};
+        memcpy(ctx.regs.xmm[0], a, 16); memcpy(ctx.regs.xmm[1], b, 16);
+        const uint8_t pxor[] = {0x66, 0x0F, 0xEF, 0xC1};
+        put(&ctx, 0x10000, pxor, sizeof(pxor));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        uint32_t r[4]; memcpy(r, ctx.regs.xmm[0], 16);
+        CHECK(r[0] == (a[0]^b[0]) && r[1] == (a[1]^b[1]) &&
+              r[2] == (a[2]^b[2]) && r[3] == (a[3]^b[3]),
+              "PXOR updates all four dwords of the XMM destination");
+        memcpy(ctx.regs.xmm[0], a, 16);
+        const uint8_t pand[] = {0x66, 0x0F, 0xDB, 0xC1};
+        put(&ctx, 0x10000, pand, sizeof(pand));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(r, ctx.regs.xmm[0], 16);
+        CHECK(r[0] == (a[0]&b[0]) && r[3] == (a[3]&b[3]),
+              "PAND updates the high dword too");
+    }
+
+    printf("== Scalar SSE preserves upper lanes ==\n");
+    {
+        float a[4] = {1.0f, 2.0f, 3.0f, 4.0f}, b[4] = {5.0f, 9.0f, 9.0f, 9.0f}, r[4];
+        memcpy(ctx.regs.xmm[0], a, 16); memcpy(ctx.regs.xmm[1], b, 16);
+        const uint8_t addss[] = {0xF3, 0x0F, 0x58, 0xC1};
+        put(&ctx, 0x10000, addss, sizeof(addss));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(r, ctx.regs.xmm[0], 16);
+        CHECK(r[0] == 6.0f && r[1] == 2.0f && r[2] == 3.0f && r[3] == 4.0f,
+              "ADDSS updates lane 0 and preserves the other three lanes");
+        double da[2] = {1.0, 2.0}, db[2] = {3.0, 9.0}, dr[2];
+        memcpy(ctx.regs.xmm[0], da, 16); memcpy(ctx.regs.xmm[1], db, 16);
+        const uint8_t addsd[] = {0xF2, 0x0F, 0x58, 0xC1};
+        put(&ctx, 0x10000, addsd, sizeof(addsd));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(dr, ctx.regs.xmm[0], 16);
+        CHECK(dr[0] == 4.0 && dr[1] == 2.0, "ADDSD updates lane 0 and preserves the upper lane");
+    }
+
+    printf("== PSHUFLW / PSHUFHW write XMM, not MMX ==\n");
+    {
+        uint16_t src[8] = {0, 1, 2, 3, 4, 5, 6, 7}, out[8];
+        memset(ctx.regs.xmm[0], 0, 16);
+        memcpy(ctx.regs.xmm[1], src, 16);
+        ctx.regs.mm[0] = 0x1122334455667788ull;
+        const uint8_t pshuflw[] = {0xF2, 0x0F, 0x70, 0xC1, 0x1B};
+        put(&ctx, 0x10000, pshuflw, sizeof(pshuflw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(out, ctx.regs.xmm[0], 16);
+        CHECK(out[0] == 3 && out[1] == 2 && out[2] == 1 && out[3] == 0 &&
+              out[4] == 4 && out[7] == 7,
+              "PSHUFLW permutes the low four words of XMM and preserves the high half");
+        CHECK(ctx.regs.mm[0] == 0x1122334455667788ull, "PSHUFLW leaves MMX untouched");
+        memset(ctx.regs.xmm[0], 0, 16);
+        const uint8_t pshufhw[] = {0xF3, 0x0F, 0x70, 0xC1, 0x1B};
+        put(&ctx, 0x10000, pshufhw, sizeof(pshufhw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(out, ctx.regs.xmm[0], 16);
+        CHECK(out[0] == 0 && out[3] == 3 && out[4] == 7 && out[7] == 4,
+              "PSHUFHW permutes the high four words of XMM and preserves the low half");
+        CHECK(ctx.regs.mm[0] == 0x1122334455667788ull, "PSHUFHW leaves MMX untouched");
+    }
+
+    printf("== PSRLDQ / PSLLDQ / PSRLQ / PSLLQ ==\n");
+    {
+        uint8_t src[16], out[16];
+        for (int i = 0; i < 16; i++) src[i] = (uint8_t)(0x10 + i);
+        memcpy(ctx.regs.xmm[0], src, 16);
+        const uint8_t psrldq[] = {0x66, 0x0F, 0x73, 0xD8, 0x04};
+        put(&ctx, 0x10000, psrldq, sizeof(psrldq));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(out, ctx.regs.xmm[0], 16);
+        CHECK(out[0] == 0x14 && out[11] == 0x1F && out[12] == 0 && out[15] == 0,
+              "PSRLDQ shifts the whole 128-bit register right");
+        memcpy(ctx.regs.xmm[0], src, 16);
+        const uint8_t pslldq[] = {0x66, 0x0F, 0x73, 0xF8, 0x02};
+        put(&ctx, 0x10000, pslldq, sizeof(pslldq));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(out, ctx.regs.xmm[0], 16);
+        CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0x10 && out[15] == 0x1D,
+              "PSLLDQ shifts the whole 128-bit register left");
+        uint64_t q[2] = {0x1122334455667788ull, 0x99AABBCCDDEEFF00ull}, qr[2];
+        memcpy(ctx.regs.xmm[0], q, 16);
+        const uint8_t psrlq[] = {0x66, 0x0F, 0x73, 0xD0, 0x04};
+        put(&ctx, 0x10000, psrlq, sizeof(psrlq));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(qr, ctx.regs.xmm[0], 16);
+        CHECK(qr[0] == (q[0] >> 4) && qr[1] == (q[1] >> 4),
+              "PSRLQ shifts both qwords");
+        memcpy(ctx.regs.xmm[0], q, 16);
+        const uint8_t psrlq_16[] = {0x66, 0x0F, 0x73, 0xD0, 0x10};
+        put(&ctx, 0x10000, psrlq_16, sizeof(psrlq_16));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(qr, ctx.regs.xmm[0], 16);
+        CHECK(qr[0] == (q[0] >> 16) && qr[1] == (q[1] >> 16),
+              "PSRLQ by 16 shifts each qword right by 16 bits");
+        memcpy(ctx.regs.xmm[0], q, 16);
+        const uint8_t psrlq_big[] = {0x66, 0x0F, 0x73, 0xD0, 0x40};
+        put(&ctx, 0x10000, psrlq_big, sizeof(psrlq_big));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(qr, ctx.regs.xmm[0], 16);
+        CHECK(qr[0] == 0 && qr[1] == 0, "PSRLQ by 64 clears both qwords");
+        uint16_t wsrc[8] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
+        memcpy(ctx.regs.xmm[0], wsrc, 16);
+        const uint8_t psrlw_big[] = {0x66, 0x0F, 0x71, 0xD0, 0x10};
+        put(&ctx, 0x10000, psrlw_big, sizeof(psrlw_big));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(out, ctx.regs.xmm[0], 16);
+        bool allzero = true; for (int i = 0; i < 16; i++) if (out[i]) allzero = false;
+        CHECK(allzero, "PSRLW count 16 clears the destination");
+    }
+
+    printf("== MOVLPS / MOVHPS / MOVHLPS / MOVLHPS ==\n");
+    {
+        const uint64_t lo = 0x1111111111111111ull, hi = 0x2222222222222222ull;
+        const uint64_t memval = 0x3333333333333333ull;
+        uint8_t bytes[16];
+        memcpy(bytes, &lo, 8); memcpy(bytes + 8, &hi, 8);
+        memcpy(ctx.regs.xmm[0], bytes, 16);
+        ctx.regs.ecx = 0x10400;
+        x86_mem_write32(&ctx, 0x10400, (uint32_t)memval);
+        x86_mem_write32(&ctx, 0x10404, (uint32_t)(memval >> 32));
+        const uint8_t movlps_ld[] = {0x0F, 0x12, 0x01};
+        put(&ctx, 0x10000, movlps_ld, sizeof(movlps_ld));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        uint64_t rlo, rhi; memcpy(&rlo, ctx.regs.xmm[0], 8); memcpy(&rhi, ctx.regs.xmm[0] + 8, 8);
+        CHECK(rlo == memval && rhi == hi, "MOVLPS loads the low 64 bits and preserves the high 64");
+
+        uint64_t newmem = 0x4444444444444444ull;
+        x86_mem_write32(&ctx, 0x10400, (uint32_t)newmem);
+        x86_mem_write32(&ctx, 0x10404, (uint32_t)(newmem >> 32));
+        const uint8_t movhps_ld[] = {0x0F, 0x16, 0x01};
+        put(&ctx, 0x10000, movhps_ld, sizeof(movhps_ld));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(&rlo, ctx.regs.xmm[0], 8); memcpy(&rhi, ctx.regs.xmm[0] + 8, 8);
+        CHECK(rlo == memval && rhi == newmem, "MOVHPS loads the high 64 bits and preserves the low 64");
+
+        const uint8_t movlps_st[] = {0x0F, 0x13, 0x01};
+        put(&ctx, 0x10000, movlps_st, sizeof(movlps_st));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        uint64_t stored_lo = ((uint64_t)x86_mem_read32(&ctx, 0x10404) << 32) | x86_mem_read32(&ctx, 0x10400);
+        CHECK(stored_lo == memval, "MOVLPS store writes the low 64 bits");
+        const uint8_t movhps_st[] = {0x0F, 0x17, 0x01};
+        put(&ctx, 0x10000, movhps_st, sizeof(movhps_st));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        uint64_t stored_hi = ((uint64_t)x86_mem_read32(&ctx, 0x10404) << 32) | x86_mem_read32(&ctx, 0x10400);
+        CHECK(stored_hi == newmem, "MOVHPS store writes the high 64 bits");
+
+        // MOVHLPS xmm0, xmm1: low = xmm1.high, high preserved.
+        memcpy(ctx.regs.xmm[1], bytes + 8, 8);
+        uint64_t other = 0x5555555555555555ull;
+        memcpy(ctx.regs.xmm[1] + 8, &other, 8);
+        const uint8_t movhlps[] = {0x0F, 0x12, 0xC1};
+        put(&ctx, 0x10000, movhlps, sizeof(movhlps));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(&rlo, ctx.regs.xmm[0], 8); memcpy(&rhi, ctx.regs.xmm[0] + 8, 8);
+        CHECK(rlo == other && rhi == newmem, "MOVHLPS copies xmm1.high into xmm0.low");
+        const uint8_t movlhps[] = {0x0F, 0x16, 0xC1};
+        put(&ctx, 0x10000, movlhps, sizeof(movlhps));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(&rlo, ctx.regs.xmm[0], 8); memcpy(&rhi, ctx.regs.xmm[0] + 8, 8);
+        CHECK(rlo == other && rhi == hi, "MOVLHPS copies xmm1.low into xmm0.high");
+    }
+
+    printf("== SSE2 saturating / widening integer ops ==\n");
+    {
+        uint16_t wa[8], wb[8], wo[8];
+        uint16_t mul_a[8] = {0x8000, 3, 0xFFFF, 5, 1, 2, 3, 4};
+        uint16_t mul_b[8] = {2, 4, 2, 0xFFFF, 1, 1, 1, 1};
+        memcpy(ctx.regs.xmm[0], mul_a, 16); memcpy(ctx.regs.xmm[1], mul_b, 16);
+        const uint8_t pmullw[] = {0x66, 0x0F, 0xD5, 0xC1};
+        put(&ctx, 0x10000, pmullw, sizeof(pmullw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(wo, ctx.regs.xmm[0], 16);
+        CHECK(wo[0] == 0x0000 && wo[1] == 12 && wo[2] == 0xFFFE && wo[3] == 0xFFFB,
+              "PMULLW multiplies low 16 bits of each lane");
+        uint16_t hw_a[8] = {0x4000, 0xFFFF, 0x7FFF, 0, 1, 1, 1, 1};
+        uint16_t hw_b[8] = {0x4000, 2, 0x7FFF, 1, 1, 1, 1, 1};
+        memcpy(ctx.regs.xmm[0], hw_a, 16); memcpy(ctx.regs.xmm[1], hw_b, 16);
+        const uint8_t pmulhw[] = {0x66, 0x0F, 0xE5, 0xC1};
+        put(&ctx, 0x10000, pmulhw, sizeof(pmulhw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(wo, ctx.regs.xmm[0], 16);
+        CHECK(wo[0] == 0x1000 && wo[1] == 0xFFFF && wo[2] == 0x3FFF && wo[3] == 0,
+              "PMULHW returns the signed high 16 bits");
+        uint16_t hu_a[8] = {0xFFFF, 0x8000, 1, 1, 1, 1, 1, 1};
+        uint16_t hu_b[8] = {0xFFFF, 0x8000, 1, 1, 1, 1, 1, 1};
+        memcpy(ctx.regs.xmm[0], hu_a, 16); memcpy(ctx.regs.xmm[1], hu_b, 16);
+        const uint8_t pmulhuw[] = {0x66, 0x0F, 0xE4, 0xC1};
+        put(&ctx, 0x10000, pmulhuw, sizeof(pmulhuw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(wo, ctx.regs.xmm[0], 16);
+        CHECK(wo[0] == 0xFFFE && wo[1] == 0x4000, "PMULHUW returns the unsigned high 16 bits");
+
+        uint32_t ua[4] = {0xFFFFFFFFu, 0, 2, 0x80000000u};
+        uint32_t ub[4] = {3, 0, 0x80000000u, 0};
+        uint64_t uq[2];
+        memcpy(ctx.regs.xmm[0], ua, 16); memcpy(ctx.regs.xmm[1], ub, 16);
+        const uint8_t pmuludq[] = {0x66, 0x0F, 0xF4, 0xC1};
+        put(&ctx, 0x10000, pmuludq, sizeof(pmuludq));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(uq, ctx.regs.xmm[0], 16);
+        CHECK(uq[0] == 0x2FFFFFFFDu && uq[1] == 0x100000000ull,
+              "PMULUDQ multiplies even dwords into 64-bit lanes");
+
+        uint32_t mda[4] = {0x00020001u, 0x00040003u, 0, 0};
+        uint32_t mdb[4] = {0x00060005u, 0x00080007u, 0, 0};
+        int32_t mdr[4];
+        memcpy(ctx.regs.xmm[0], mda, 16); memcpy(ctx.regs.xmm[1], mdb, 16);
+        const uint8_t pmaddwd[] = {0x66, 0x0F, 0xF5, 0xC1};
+        put(&ctx, 0x10000, pmaddwd, sizeof(pmaddwd));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(mdr, ctx.regs.xmm[0], 16);
+        CHECK(mdr[0] == 17 && mdr[1] == 53, "PMADDWD computes pairwise 16x16 dot products");
+
+        uint8_t sda[16] = {1,2,3,4,5,6,7,8, 10,0,0,0,0,0,0,0};
+        uint8_t sdb[16] = {0};
+        uint16_t sdo[8];
+        memcpy(ctx.regs.xmm[0], sda, 16); memcpy(ctx.regs.xmm[1], sdb, 16);
+        const uint8_t psadbw[] = {0x66, 0x0F, 0xF6, 0xC1};
+        put(&ctx, 0x10000, psadbw, sizeof(psadbw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(sdo, ctx.regs.xmm[0], 16);
+        CHECK(sdo[0] == 36 && sdo[4] == 10 && sdo[1] == 0 && sdo[5] == 0,
+              "PSADBW sums absolute byte differences per 64-bit half");
+
+        uint8_t sat_a[16], sat_b[16], sat_o[16];
+        memset(sat_a, 0, 16); memset(sat_b, 0, 16);
+        sat_a[0] = 200; sat_b[0] = 100; sat_a[1] = 10; sat_b[1] = 20;
+        memcpy(ctx.regs.xmm[0], sat_a, 16); memcpy(ctx.regs.xmm[1], sat_b, 16);
+        const uint8_t paddusb[] = {0x66, 0x0F, 0xDC, 0xC1};
+        put(&ctx, 0x10000, paddusb, sizeof(paddusb));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(sat_o, ctx.regs.xmm[0], 16);
+        CHECK(sat_o[0] == 255 && sat_o[1] == 30, "PADDUSB saturates unsigned bytes at 255");
+        memcpy(ctx.regs.xmm[0], sat_a, 16);
+        const uint8_t psubusb[] = {0x66, 0x0F, 0xD8, 0xC1};
+        put(&ctx, 0x10000, psubusb, sizeof(psubusb));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(sat_o, ctx.regs.xmm[0], 16);
+        CHECK(sat_o[0] == 100 && sat_o[1] == 0, "PSUBUSB saturates unsigned bytes at 0");
+        uint16_t sw_a[8] = {0x7FFF, 0x8000, 10, 20, 0, 0, 0, 0};
+        uint16_t sw_b[8] = {1, 0xFFFF, 5, 30, 0, 0, 0, 0};
+        uint16_t sw_o[8];
+        memcpy(ctx.regs.xmm[0], sw_a, 16); memcpy(ctx.regs.xmm[1], sw_b, 16);
+        const uint8_t paddsw[] = {0x66, 0x0F, 0xED, 0xC1};
+        put(&ctx, 0x10000, paddsw, sizeof(paddsw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(sw_o, ctx.regs.xmm[0], 16);
+        CHECK(sw_o[0] == 0x7FFF && sw_o[1] == 0x8000 && sw_o[2] == 15,
+              "PADDSW saturates signed words");
+        uint16_t min_a[8] = {5, 0xFFF0, 1, 2, 3, 4, 5, 6};
+        uint16_t min_b[8] = {3, 10, 1, 2, 3, 4, 5, 6};
+        uint16_t min_o[8];
+        memcpy(ctx.regs.xmm[0], min_a, 16); memcpy(ctx.regs.xmm[1], min_b, 16);
+        const uint8_t pminsw[] = {0x66, 0x0F, 0xEA, 0xC1};
+        put(&ctx, 0x10000, pminsw, sizeof(pminsw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(min_o, ctx.regs.xmm[0], 16);
+        CHECK(min_o[0] == 3 && min_o[1] == 0xFFF0, "PMINSW compares signed words");
+        memcpy(ctx.regs.xmm[0], min_a, 16);
+        const uint8_t pmaxsw[] = {0x66, 0x0F, 0xEE, 0xC1};
+        put(&ctx, 0x10000, pmaxsw, sizeof(pmaxsw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(min_o, ctx.regs.xmm[0], 16);
+        CHECK(min_o[0] == 5 && min_o[1] == 10, "PMAXSW compares signed words");
+        uint16_t avg_a[8] = {2, 4, 1, 1, 1, 1, 1, 1}, avg_b[8] = {3, 5, 1, 1, 1, 1, 1, 1}, avg_o[8];
+        memcpy(ctx.regs.xmm[0], avg_a, 16); memcpy(ctx.regs.xmm[1], avg_b, 16);
+        const uint8_t pavgw[] = {0x66, 0x0F, 0xE3, 0xC1};
+        put(&ctx, 0x10000, pavgw, sizeof(pavgw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(avg_o, ctx.regs.xmm[0], 16);
+        CHECK(avg_o[0] == 3 && avg_o[1] == 5, "PAVGW averages unsigned words");
+        uint64_t qa[2] = {0xFFFFFFFFFFFFFFFFull, 1}, qb[2] = {1, 2}, qo[2];
+        memcpy(ctx.regs.xmm[0], qa, 16); memcpy(ctx.regs.xmm[1], qb, 16);
+        const uint8_t paddq[] = {0x66, 0x0F, 0xD4, 0xC1};
+        put(&ctx, 0x10000, paddq, sizeof(paddq));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        memcpy(qo, ctx.regs.xmm[0], 16);
+        CHECK(qo[0] == 0 && qo[1] == 3, "PADDQ adds both 64-bit lanes");
+    }
+
+    printf("== SHLD / SHRD register and memory forms ==\n");
+    {
+        ctx.regs.eax = 0x12345678u; ctx.regs.ecx = 0x9ABCDEF0u; ctx.regs.eflags = 0;
+        const uint8_t shld_imm[] = {0x0F, 0xA4, 0xC8, 0x04};
+        put(&ctx, 0x10000, shld_imm, sizeof(shld_imm));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(ctx.regs.eax == 0x23456789u, "SHLD reg,reg,imm shifts in bits from the source");
+        CHECK((ctx.regs.eflags & X86_CF) != 0, "SHLD sets CF from the last bit shifted out");
+        ctx.regs.eax = 0x12345678u; ctx.regs.ecx = 0x9ABCDEF0u; ctx.regs.eflags = 0;
+        const uint8_t shld_mem[] = {0x0F, 0xA4, 0x0D, 0x00, 0x04, 0x01, 0x00, 0x04};
+        x86_mem_write32(&ctx, 0x10400, 0x12345678u);
+        put(&ctx, 0x10000, shld_mem, sizeof(shld_mem));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        printf("DBG shld mem=%08X eip=%08X ecx=%08X\\n", x86_mem_read32(&ctx,0x10400), ctx.regs.eip, ctx.regs.ecx);
+        CHECK(x86_mem_read32(&ctx, 0x10400) == 0x23456789u, "SHLD memory form updates the operand");
+        ctx.regs.eax = 0x12345678u; ctx.regs.ecx = 0x9ABCDEF0u; ctx.regs.eflags = 0;
+        const uint8_t shrd_imm[] = {0x0F, 0xAC, 0xC8, 0x04};
+        put(&ctx, 0x10000, shrd_imm, sizeof(shrd_imm));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(ctx.regs.eax == 0x01234567u, "SHRD reg,reg,imm shifts in bits from the source");
+        CHECK((ctx.regs.eflags & X86_CF) != 0, "SHRD sets CF from the last bit shifted out");
+        x86_mem_write32(&ctx, 0x10400, 0x12345678u);
+        ctx.regs.ecx = 0xFEDCBA98u;
+        const uint8_t shrd_mem[] = {0x0F, 0xAC, 0x0D, 0x00, 0x04, 0x01, 0x00, 0x08};
+        put(&ctx, 0x10000, shrd_mem, sizeof(shrd_mem));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(x86_mem_read32(&ctx, 0x10400) == 0x98123456u, "SHRD memory form updates the operand");
+    }
+
+    printf("== XADD and CMPXCHG widths and flags ==\n");
+    {
+        ctx.regs.eax = 5; ctx.regs.ecx = 7; ctx.regs.eflags = 0;
+        const uint8_t xadd32[] = {0x0F, 0xC1, 0xC8};
+        put(&ctx, 0x10000, xadd32, sizeof(xadd32));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(ctx.regs.eax == 12 && ctx.regs.ecx == 5, "XADD r32 exchanges old dest into source");
+        CHECK((ctx.regs.eflags & X86_CF) == 0, "XADD computes flags from addition");
+        ctx.regs.eax = 0xFF; ctx.regs.ecx = 0x02; ctx.regs.eflags = 0;
+        const uint8_t xadd8[] = {0x0F, 0xC0, 0xC8};
+        put(&ctx, 0x10000, xadd8, sizeof(xadd8));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK((ctx.regs.eax & 0xFF) == 0x01 && (ctx.regs.ecx & 0xFF) == 0xFF,
+              "XADD r/m8 exchanges bytes");
+        CHECK((ctx.regs.eflags & X86_CF) != 0, "XADD byte sets carry on overflow");
+        x86_mem_write32(&ctx, 0x10400, 5); ctx.regs.ecx = 7;
+        const uint8_t xadd_mem[] = {0x0F, 0xC1, 0x0D, 0x00, 0x04, 0x01, 0x00};
+        put(&ctx, 0x10000, xadd_mem, sizeof(xadd_mem));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(x86_mem_read32(&ctx, 0x10400) == 12 && ctx.regs.ecx == 5,
+              "XADD memory form updates the cell and source register");
+
+        x86_mem_write32(&ctx, 0x10400, 0x22); ctx.regs.eax = 0x22; ctx.regs.ecx = 0x77;
+        const uint8_t cmpxchg8_mem[] = {0x0F, 0xB0, 0x0D, 0x00, 0x04, 0x01, 0x00};
+        put(&ctx, 0x10000, cmpxchg8_mem, sizeof(cmpxchg8_mem));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(x86_mem_read32(&ctx, 0x10400) == 0x77 && (ctx.regs.eflags & X86_ZF) != 0,
+              "CMPXCHG r/m8 writes the source on equality");
+        x86_mem_write32(&ctx, 0x10400, 0x22); ctx.regs.eax = 0x11; ctx.regs.ecx = 0x77;
+        put(&ctx, 0x10000, cmpxchg8_mem, sizeof(cmpxchg8_mem));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK((ctx.regs.eax & 0xFF) == 0x22 && x86_mem_read32(&ctx, 0x10400) == 0x22 &&
+              (ctx.regs.eflags & X86_ZF) == 0,
+              "CMPXCHG r/m8 loads AL on mismatch");
+        ctx.regs.eax = 0x1234; ctx.regs.ecx = 0xAAAA1234u; ctx.regs.edx = 0x5678;
+        const uint8_t cmpxchg16[] = {0x66, 0x0F, 0xB1, 0xD1};
+        put(&ctx, 0x10000, cmpxchg16, sizeof(cmpxchg16));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(ctx.regs.ecx == 0xAAAA5678u && (ctx.regs.eflags & X86_ZF) != 0,
+              "CMPXCHG r/m16 writes the low word and preserves the upper half");
+        ctx.regs.eax = 0x1111; ctx.regs.ecx = 0xAAAA1234u;
+        put(&ctx, 0x10000, cmpxchg16, sizeof(cmpxchg16));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK((ctx.regs.eax & 0xFFFF) == 0x1234 && (ctx.regs.eflags & X86_ZF) == 0,
+              "CMPXCHG r/m16 mismatch updates AX");
+    }
+
+    printf("== BSF / BSR operand-size 16 ==\n");
+    {
+        ctx.regs.eax = 0x0010; ctx.regs.ecx = 0xAAAA5555u;
+        const uint8_t bsf16[] = {0x66, 0x0F, 0xBC, 0xC8};
+        put(&ctx, 0x10000, bsf16, sizeof(bsf16));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(ctx.regs.ecx == 0xAAAA0004u, "BSF r16 scans only the low 16 bits");
+        ctx.regs.eax = 0x00008000; ctx.regs.ecx = 0xAAAA5555u;
+        const uint8_t bsr16[] = {0x66, 0x0F, 0xBD, 0xC8};
+        put(&ctx, 0x10000, bsr16, sizeof(bsr16));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(ctx.regs.ecx == 0xAAAA000Fu, "BSR r16 scans from bit 15");
+        ctx.regs.eax = 0x00010000; ctx.regs.ecx = 0xAAAA5555u;
+        put(&ctx, 0x10000, bsr16, sizeof(bsr16));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK((ctx.regs.eflags & X86_ZF) != 0 && ctx.regs.ecx == 0xAAAA5555u,
+              "BSR r16 treats a zero low word as zero");
+    }
+
+    printf("== SSE2/SSE extra opcodes: MOVNTI, LDDQU, PINSRW, PEXTRW, CMPXCHG8B, UD2 ==\n");
+    {
+        ctx.regs.eax = 0xCAFEBABEu;
+        const uint8_t movnti[] = {0x0F, 0xC3, 0x05, 0x00, 0x04, 0x01, 0x00};
+        put(&ctx, 0x10000, movnti, sizeof(movnti));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(x86_mem_read32(&ctx, 0x10400) == 0xCAFEBABEu, "MOVNTI stores r32 to memory");
+        uint8_t pat[16];
+        for (int i = 0; i < 16; i++) pat[i] = (uint8_t)(0xA0 + i);
+        for (int i = 0; i < 4; i++)
+            x86_mem_write32(&ctx, 0x10400 + (uint32_t)i * 4,
+                            (uint32_t)pat[i*4] | ((uint32_t)pat[i*4+1] << 8) |
+                            ((uint32_t)pat[i*4+2] << 16) | ((uint32_t)pat[i*4+3] << 24));
+        ctx.regs.ecx = 0x10400;
+        const uint8_t lddqu[] = {0xF2, 0x0F, 0xF0, 0x01};
+        put(&ctx, 0x10000, lddqu, sizeof(lddqu));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(memcmp(ctx.regs.xmm[0], pat, 16) == 0, "LDDQU loads 16 unaligned bytes");
+        memset(ctx.regs.xmm[0], 0, 16); ctx.regs.ecx = 0x1234ABCDu;
+        const uint8_t pinsrw[] = {0x66, 0x0F, 0xC4, 0xC1, 0x02};
+        put(&ctx, 0x10000, pinsrw, sizeof(pinsrw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        uint16_t wout[8]; memcpy(wout, ctx.regs.xmm[0], 16);
+        CHECK(wout[2] == 0xABCD, "PINSRW inserts a word into the selected lane");
+        memset(ctx.regs.xmm[1], 0, 16); wout[2] = 0xBEEF;
+        memcpy(ctx.regs.xmm[1], wout, 16);
+        const uint8_t pextrw[] = {0x66, 0x0F, 0xC5, 0xC1, 0x02};
+        put(&ctx, 0x10000, pextrw, sizeof(pextrw));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(ctx.regs.eax == 0xBEEF, "PEXTRW extracts the selected word");
+        x86_mem_write32(&ctx, 0x10400, 0x55667788u);
+        x86_mem_write32(&ctx, 0x10404, 0x11223344u);
+        ctx.regs.eax = 0x55667788u; ctx.regs.edx = 0x11223344u;
+        ctx.regs.ebx = 0xAAAAAAAAu; ctx.regs.ecx = 0xBBBBBBBBu;
+        const uint8_t cmpxchg8b[] = {0x0F, 0xC7, 0x0D, 0x00, 0x04, 0x01, 0x00};
+        put(&ctx, 0x10000, cmpxchg8b, sizeof(cmpxchg8b));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(x86_mem_read32(&ctx, 0x10400) == 0xAAAAAAAAu &&
+              x86_mem_read32(&ctx, 0x10404) == 0xBBBBBBBBu &&
+              (ctx.regs.eflags & X86_ZF) != 0,
+              "CMPXCHG8B swaps in ECX:EBX when EDX:EAX matches");
+        ctx.regs.eax = 0; ctx.regs.edx = 0;
+        put(&ctx, 0x10000, cmpxchg8b, sizeof(cmpxchg8b));
+        ctx.regs.eip = 0x10000; x86_step(&ctx);
+        CHECK(ctx.regs.eax == 0xAAAAAAAAu && ctx.regs.edx == 0xBBBBBBBBu &&
+              (ctx.regs.eflags & X86_ZF) == 0,
+              "CMPXCHG8B loads EDX:EAX on mismatch");
+        const uint8_t ud2[] = {0x0F, 0x0B};
+        put(&ctx, 0x10000, ud2, sizeof(ud2));
+        ctx.regs.eip = 0x10000; ctx.running = 1; ctx.execution = X86_EXEC_OK;
+        int rc = x86_step(&ctx);
+        CHECK(rc == -1 && ctx.running == 0 && ctx.execution == X86_EXEC_BAD_INSTRUCTION,
+              "UD2 stops the guest with BAD_INSTRUCTION");
+        ctx.running = 1; ctx.execution = X86_EXEC_OK;
+    }
+
     printf("\nRESULT: %s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;
 }
