@@ -3537,6 +3537,17 @@ int TRT_GUEST_ABI trt_GetCharWidthW(void* hdc, u32 first, u32 last, i32* buf) {
 int TRT_GUEST_ABI trt_GetCharWidthA(void* hdc, u32 first, u32 last, i32* buf) {
   return gdi_char_widths(hdc, first, last, buf);
 }
+int TRT_GUEST_ABI trt_GetCharWidthI(void* hdc, u32 giFirst, u32 cgi, const u16* pgi, i32* piWidths) {
+  if (!piWidths) return 0;
+  gdi_font_metrics m;
+  gdi_metrics(hdc, &m);
+  for (u32 i = 0; i < cgi; ++i) {
+    u32 ch = pgi ? (u32)pgi[i] : (giFirst + i);
+    (void)ch;
+    piWidths[i] = m.ave_w;
+  }
+  return 1;
+}
 
 // GetCharABCWidthsFloat*: ABCFLOAT is three floats (a, b, c) per character.
 // The model font has no side bearings, so a and c are zero and b is the advance.
@@ -9585,6 +9596,7 @@ int trt_bridge_register_gdi(void) {
       {"GetCharWidth32W", (void*)&trt_GetCharWidth32W},
       {"GetCharWidthA", (void*)&trt_GetCharWidthA},
       {"GetCharWidthW", (void*)&trt_GetCharWidthW},
+      {"GetCharWidthI", (void*)&trt_GetCharWidthI},
       {"GetCharABCWidthsFloatA", (void*)&trt_GetCharABCWidthsFloatA},
       {"GetCharABCWidthsFloatW", (void*)&trt_GetCharABCWidthsFloatW},
       {"GetCharacterPlacementW", (void*)&trt_GetCharacterPlacementW},

@@ -22,6 +22,10 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "images.h"  // trt_call_guest (subclass base dispatch)
 
 // unique name, file scope, OUTSIDE extern "C" (the log collision rule)

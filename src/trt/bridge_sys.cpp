@@ -127,6 +127,14 @@ u32 TRT_STDCALL trt_GetVersion(void) {
   return ((u32)bd << 16) | ((u32)mn << 8) | (u32)mj;
 }
 
+u32 TRT_STDCALL trt_WTSGetActiveConsoleSessionId(void) {
+  return 1;
+}
+
+u32 TRT_STDCALL trt_ConvertDefaultLocale(u32 locale) {
+  return locale ? locale : 0x0409u;
+}
+
 // GetSystemInfo(SYSTEM_INFO*)
 void TRT_STDCALL trt_GetSystemInfo(void* si) {
   if (!si) return;
@@ -539,6 +547,8 @@ int trt_bridge_register_system(void) {
       {"GetVersionExW", (void*)&trt_GetVersionExW},
       {"GetVersionExA", (void*)&trt_GetVersionExA},
       {"GetVersion", (void*)&trt_GetVersion},
+      {"WTSGetActiveConsoleSessionId", (void*)&trt_WTSGetActiveConsoleSessionId},
+      {"ConvertDefaultLocale", (void*)&trt_ConvertDefaultLocale},
       {"GetSystemInfo", (void*)&trt_GetSystemInfo},
       {"GetNativeSystemInfo", (void*)&trt_GetNativeSystemInfo},
       {"GetSystemTimes", (void*)&trt_GetSystemTimes},

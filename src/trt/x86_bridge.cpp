@@ -46,6 +46,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #endif
 
 // MSVC has no POSIX strcasecmp/strncasecmp; map to the _stricmp family.
@@ -1799,6 +1800,8 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"kernel32","GetTimeZoneInformation",1},{"kernel32","FileTimeToLocalFileTime",2},
         {"kernel32","GetSystemTimeAsFileTime",1},{"kernel32","QueryPerformanceFrequency",1},
         {"kernel32","GetVersion",0},{"kernel32","GetVersionExA",1},
+        {"kernel32","WTSGetActiveConsoleSessionId",0},
+        {"kernel32","ConvertDefaultLocale",1},
         {"kernel32","GetVersionExW",1},{"kernel32","IsDebuggerPresent",0},
         {"kernel32","SetUnhandledExceptionFilter",1},{"kernel32","UnhandledExceptionFilter",1},
         {"kernel32","GetStartupInfoA",1},{"kernel32","GetStartupInfoW",1},
@@ -1979,7 +1982,10 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"user32","TabbedTextOutA",8},{"user32","TabbedTextOutW",8},
         {"user32","GetTabbedTextExtentA",5},
         {"user32","DrawTextExW",6},{"user32","DrawTextExA",6},
-        {"user32","DrawEdge",4},{"user32","DrawFocusRect",2},{"user32","GetDlgCtrlID",1},
+        {"user32","DrawEdge",4},{"user32","DrawFrameControl",4},{"user32","DrawStateA",10},
+        {"user32","GrayStringA",9},{"user32","ScrollDC",7},
+        {"user32","OpenInputDesktop",3},{"user32","ReuseDDElParam",5},{"user32","UnpackDDElParam",4},
+        {"user32","DrawFocusRect",2},{"user32","GetDlgCtrlID",1},
         {"user32","GetWindowTextW",3},{"user32","GetWindowLongA",2},
         {"user32","GetWindowLongW",2},{"user32","SetWindowLongA",3},
         {"user32","SetWindowLongW",3},{"user32","InvalidateRect",3},
@@ -2593,6 +2599,14 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"winmm","waveOutPause",1},{"winmm","waveOutRestart",1},
         {"winmm","waveOutBreakLoop",1},{"winmm","waveOutMessage",4},
         {"winmm","waveOutGetErrorTextW",3},{"winmm","waveOutGetErrorTextA",3},
+        {"winmm","waveOutGetID",2},
+        {"winmm","mixerGetNumDevs",0},{"winmm","mixerGetDevCapsA",3},
+        {"winmm","mixerGetDevCapsW",3},{"winmm","mixerOpen",5},
+        {"winmm","mixerClose",1},{"winmm","mixerGetLineInfoA",3},
+        {"winmm","mixerGetLineInfoW",3},{"winmm","mixerGetLineControlsA",3},
+        {"winmm","mixerGetLineControlsW",3},{"winmm","mixerGetControlDetailsA",3},
+        {"winmm","mixerGetControlDetailsW",3},{"winmm","mixerSetControlDetails",3},
+        {"winmm","mixerGetID",3},
         {"winmm","joyGetNumDevs",0},{"winmm","joyGetPos",2},
         {"winmm","joyGetPosEx",2},{"winmm","joyGetDevCapsA",3},
         {"winmm","joyGetDevCapsW",3},{"winmm","joyGetThreshold",2},
@@ -3069,6 +3083,10 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"user32","GetWindowDC",1},
         {"user32","TrackMouseEvent",1},
         {"user32","GetKeyboardLayout",1},
+        {"user32","LoadKeyboardLayoutA",2},
+        {"user32","LoadKeyboardLayoutW",2},
+        {"user32","ActivateKeyboardLayout",2},
+        {"user32","UnloadKeyboardLayout",1},
         {"user32","GetClipboardData",1},
         {"user32","CloseClipboard",0},
         {"user32","OpenClipboard",1},
@@ -7642,6 +7660,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         if (strcmp(symbol, "GetCharWidth32W") == 0) return 4;
         if (strcmp(symbol, "GetCharWidthA") == 0) return 4;
         if (strcmp(symbol, "GetCharWidthW") == 0) return 4;
+        if (strcmp(symbol, "GetCharWidthI") == 0) return 5;
         if (strcmp(symbol, "GetCharABCWidthsFloatA") == 0) return 4;
         if (strcmp(symbol, "GetCharABCWidthsFloatW") == 0) return 4;
         if (strcmp(symbol, "GetCharacterPlacementW") == 0) return 6;

@@ -1927,6 +1927,20 @@ void* TRT_STDCALL trt_ActivateKeyboardLayout(void* hkl, u32 Flags) {
   (void)Flags;
   return hkl ? hkl : (void*)(uintptr_t)0x04090409ULL;
 }
+void* TRT_STDCALL trt_LoadKeyboardLayoutA(const char* pwszKLID, u32 Flags) {
+  (void)pwszKLID;
+  (void)Flags;
+  return (void*)(uintptr_t)0x04090409ULL;
+}
+void* TRT_STDCALL trt_LoadKeyboardLayoutW(const u16* pwszKLID, u32 Flags) {
+  (void)pwszKLID;
+  (void)Flags;
+  return (void*)(uintptr_t)0x04090409ULL;
+}
+int TRT_STDCALL trt_UnloadKeyboardLayout(void* hkl) {
+  (void)hkl;
+  return 1;
+}
 
 // ---- Cursors & Icons ----
 static void* g_current_cursor = (void*)(uintptr_t)0x00020001ULL;
@@ -4447,6 +4461,43 @@ int TRT_STDCALL trt_DrawTextA(void* hdc, const char* text, int count,
   std::vector<u16> wide((size_t)count + 1);
   for (int i = 0; i < count; ++i) wide[(size_t)i] = (u16)(u8)text[i];
   return trt_gdi_draw_text(hdc, wide.data(), count, rect, format);
+}
+int TRT_STDCALL trt_DrawFrameControl(void* dc, i32* rect, u32 type, u32 state) {
+  (void)type; (void)state;
+  if (!dc || !rect) return 0;
+  return 1;
+}
+int TRT_STDCALL trt_DrawStateA(void* hdc, void* hbr, void* func, intptr_t lData, intptr_t wData,
+                               int x, int y, int cx, int cy, u32 flags) {
+  (void)hdc; (void)hbr; (void)func; (void)lData; (void)wData;
+  (void)x; (void)y; (void)cx; (void)cy; (void)flags;
+  return 0;
+}
+u32 TRT_STDCALL trt_GrayStringA(void* hdc, void* hBrush, void* lpOutputFunc,
+                                intptr_t lpData, int nCount, int X, int Y, int nWidth, int nHeight) {
+  (void)hdc; (void)hBrush; (void)lpOutputFunc; (void)lpData;
+  (void)nCount; (void)X; (void)Y; (void)nWidth; (void)nHeight;
+  return 1;
+}
+int TRT_STDCALL trt_ScrollDC(void* hdc, int dx, int dy, const i32* lprcScroll,
+                             const i32* lprcClip, void* hrgnUpdate, i32* lprcUpdate) {
+  (void)hdc; (void)dx; (void)dy; (void)lprcScroll; (void)lprcClip;
+  (void)hrgnUpdate; (void)lprcUpdate;
+  return 0;
+}
+void* TRT_STDCALL trt_OpenInputDesktop(u32 dwFlags, int fInherit, u32 dwDesiredAccess) {
+  (void)dwFlags; (void)fInherit; (void)dwDesiredAccess;
+  return (void*)(uintptr_t)0x10030;
+}
+intptr_t TRT_STDCALL trt_ReuseDDElParam(intptr_t lParam, u32 msgIn, u32 msgOut, uintptr_t uiLo, uintptr_t uiHi) {
+  (void)lParam; (void)msgIn; (void)msgOut; (void)uiLo; (void)uiHi;
+  return 0;
+}
+int TRT_STDCALL trt_UnpackDDElParam(u32 msg, intptr_t lParam, uintptr_t* puiLo, uintptr_t* puiHi) {
+  (void)msg; (void)lParam;
+  if (puiLo) *puiLo = 0;
+  if (puiHi) *puiHi = 0;
+  return 0;
 }
 int TRT_STDCALL trt_DrawFocusRect(void* dc, const i32* r) {
   return r && trt_user32_dc_is_valid(dc) && trt_raster::focus_frame(dc, r[0], r[1], r[2], r[3]);
@@ -7400,6 +7451,9 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"GetKeyboardLayoutNameA", (void*)&trt_GetKeyboardLayoutNameA},
   {"GetKeyboardLayoutList", (void*)&trt_GetKeyboardLayoutList},
   {"ActivateKeyboardLayout", (void*)&trt_ActivateKeyboardLayout},
+  {"LoadKeyboardLayoutA", (void*)&trt_LoadKeyboardLayoutA},
+  {"LoadKeyboardLayoutW", (void*)&trt_LoadKeyboardLayoutW},
+  {"UnloadKeyboardLayout", (void*)&trt_UnloadKeyboardLayout},
   {"SetCursor", (void*)&trt_SetCursor},
   {"GetCursor", (void*)&trt_GetCursor},
   {"GetCursorInfo", (void*)&trt_GetCursorInfo},
@@ -7580,6 +7634,13 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"MessageBoxIndirectA", (void*)&trt_MessageBoxIndirectA},
   {"DestroyIcon", (void*)&trt_DestroyIcon},
   {"DrawEdge", (void*)&trt_DrawEdge},
+  {"DrawFrameControl", (void*)&trt_DrawFrameControl},
+  {"DrawStateA", (void*)&trt_DrawStateA},
+  {"GrayStringA", (void*)&trt_GrayStringA},
+  {"ScrollDC", (void*)&trt_ScrollDC},
+  {"OpenInputDesktop", (void*)&trt_OpenInputDesktop},
+  {"ReuseDDElParam", (void*)&trt_ReuseDDElParam},
+  {"UnpackDDElParam", (void*)&trt_UnpackDDElParam},
   {"DrawTextExW", (void*)&trt_DrawTextExW},
   {"DrawTextExA", (void*)&trt_DrawTextExA},
   {"DrawFocusRect", (void*)&trt_DrawFocusRect},
